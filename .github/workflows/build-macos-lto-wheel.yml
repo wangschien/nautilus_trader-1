@@ -1,0 +1,110 @@
+name: Build macOS LTO trial wheel
+
+on:
+  workflow_call:
+    inputs:
+      lto:
+        required: true
+        type: string
+    outputs:
+      source-sha:
+        value: ${{ jobs.build.outputs.source-sha }}
+      python-version:
+        value: ${{ jobs.build.outputs.python-version }}
+      wheel-version:
+        value: ${{ jobs.build.outputs.wheel-version }}
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_SHA: 7aedc1d3b15a8b8020ec3bcaadc9b183c2a7f2e8
+  PYTHON_VERSION: "3.14.10"
+  WHEEL_VERSION: "2.0.0rc10.dev20261128"
+
+jobs:
+  build:
+    runs-on: macos-latest
+    outputs:
+      source-sha: ${{ steps.manifest.outputs.source-sha }}
+      python-version: ${{ steps.manifest.outputs.python-version }}
+      wheel-version: ${{ steps.manifest.outputs.wheel-version }}
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/build-macos
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        with:
+          egress-policy: ${{ vars.STEP_SECURITY_EGRESS_POLICY || 'block' }}
+          allowed-endpoints: >-
+            ${{ vars.COMMON_ALLOWED_ENDPOINTS }}
+            ${{ vars.CI_ALLOWED_ENDPOINTS }}
+
+      - name: Checkout wheel source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+
+      - name: Common setup
+        uses: $/.github/actions/common-setup
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          free-disk-space: "true"
+          rust-cache-enabled: "false"
+
+      - name: Record wheel inputs
+        id: manifest
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          printf 'source-sha=%s\npython-version=%s\nwheel-version=%s\n' \
+            "$SOURCE_SHA" "$PYTHON_VERSION" "$WHEEL_VERSION" >> "$GITHUB_OUTPUT"
+          sw_vers
+          sysctl hw.ncpu hw.memsize machdep.cpu.brand_string
+          xcodebuild -version
+          rustc --version --verbose
+
+      - name: Set wheel version
+        working-directory: python
+        env:
+          PUBLISH_WHEEL_VERSION: ${{ env.WHEEL_VERSION }}
+        run: bash ../scripts/ci/update-pyproject-version.sh
+
+      - name: Build wheel and record swap usage
+        working-directory: python
+        shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_LTO: ${{ inputs.lto }}
+        run: |
+          bash ../scripts/package-version.sh --check > /dev/null
+          MATURIN_VERSION="$(bash ../scripts/maturin-version.bash)"
+          (
+            while :; do
+              date -u '+%Y-%m-%dT%H:%M:%SZ'
+              sysctl vm.swapusage
+              sleep 60
+            done
+          ) &
+          swap_sampler=$!
+          trap 'kill "$swap_sampler" 2>/dev/null || true' EXIT
+          /usr/bin/time -lp uv run --no-project --no-build --with "maturin==${MATURIN_VERSION}" -- \
+            maturin build --locked --release --timings --out ../dist
+
+      - name: Upload Cargo timings
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cargo-timings-${{ inputs.lto }}
+          path: target/build-macos/cargo-timings/*.html
+          if-no-files-found: warn
+
+      - name: Test installed wheel
+        working-directory: python
+        run: bash ../scripts/ci/test-wheel.bash
+
+      - name: Upload wheel
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel-${{ inputs.lto }}
+          path: dist/*.whl
+          if-no-files-found: error

@@ -1,0 +1,96 @@
+name: macOS LTO trial
+
+on:
+  push:
+    branches: [test-macos-lto]
+
+permissions:
+  contents: read
+
+jobs:
+  build-fat:
+    name: Build fat-LTO wheel
+    uses: $/.github/workflows/build-macos-lto-wheel.yml
+    with:
+      lto: fat
+
+  build-thin:
+    name: Build ThinLTO wheel
+    uses: $/.github/workflows/build-macos-lto-wheel.yml
+    with:
+      lto: thin
+
+  compare-runtime:
+    name: Compare wheel runtime
+    needs: build-thin
+    runs-on: macos-latest
+    steps:
+      - uses: step-security/harden-runner@46b06cea07f9e64621fdf066ba77ac6915163d43 # v2.22.3
+        with:
+          egress-policy: ${{ vars.STEP_SECURITY_EGRESS_POLICY || 'block' }}
+          allowed-endpoints: >-
+            ${{ vars.COMMON_ALLOWED_ENDPOINTS }}
+            ${{ vars.CI_ALLOWED_ENDPOINTS }}
+            packages.nautechsystems.io:443
+
+      - name: Checkout trial
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Checkout wheel source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.build-thin.outputs.source-sha }}
+          path: wheel-source
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ needs.build-thin.outputs.python-version }}
+
+      - name: Download ThinLTO wheel
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wheel-thin
+          path: wheels/thin
+
+      - name: Download and verify published fat-LTO wheel
+        env:
+          WHEEL_VERSION: ${{ needs.build-thin.outputs.wheel-version }}
+        run: |
+          wheel="nautilus_trader-${WHEEL_VERSION}-cp314-cp314-macosx_11_0_arm64.whl"
+          mkdir -p wheels/fat
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://packages.nautechsystems.io/simple/nautilus-trader/$wheel" \
+            --output "wheels/fat/$wheel"
+          printf '%s  %s\n' \
+            ebad0b37c59d24284c84a6a4053ec15a0f0533db0d484f2fa81514e4a2575683 \
+            "wheels/fat/$wheel" | shasum -a 256 --check
+
+      - name: Install wheels into separate environments
+        env:
+          WHEEL_VERSION: ${{ needs.build-thin.outputs.wheel-version }}
+        run: |
+          wheel="nautilus_trader-${WHEEL_VERSION}-cp314-cp314-macosx_11_0_arm64.whl"
+          for profile in fat thin; do
+            python -m venv "$RUNNER_TEMP/$profile"
+            "$RUNNER_TEMP/$profile/bin/python" -m pip install --no-deps "wheels/$profile/$wheel"
+          done
+
+      - name: Compare backtest performance
+        env:
+          SOURCE_SHA: ${{ needs.build-thin.outputs.source-sha }}
+          WHEEL_VERSION: ${{ needs.build-thin.outputs.wheel-version }}
+        run: |
+          sw_vers
+          sysctl hw.ncpu hw.memsize machdep.cpu.brand_string
+          python -B scripts/ci/compare-wheel-lto.py
+
+      - name: Upload runtime samples
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runtime-samples
+          path: runtime-samples.json
+          if-no-files-found: error
