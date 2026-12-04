@@ -8805,6 +8805,119 @@ async fn native_amendment_reserves_old_fills_and_new_remaining_quantity(
 }
 
 #[rstest]
+#[tokio::test]
+async fn ws_fill_during_dispatched_increase_preserves_resting_leaves_and_hold() {
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        peer.balance.lock().unwrap()["balance_dollars"] = "10.0000".into();
+        peer.submissions.ack_gate.add_permits(1);
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+        let order = native_order_builder(&harness, "ws-increase", OrderSide::Buy)
+            .quantity(Quantity::from("2.00"))
+            .price(Price::from("0.60"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let id = order.client_order_id();
+        let ready = || {
+            harness
+                .exec_engine()
+                .borrow()
+                .get_client(&harness.client_id())
+                .unwrap()
+                .is_connected()
+        };
+        native_submit(&harness, &order, None);
+        native_wait(&mut output, || {
+            native_status(&harness, id) == OrderStatus::Accepted && ready()
+        })
+        .await;
+        assert_eq!(native_balance(&harness).locked.as_decimal(), dec("1.20"));
+
+        peer.orders_gate
+            .forget_permits(tokio::sync::Semaphore::MAX_PERMITS);
+        peer.orders_read.notified().await;
+        let cached = harness.cache().borrow().order(&id).unwrap().clone();
+        native_modify(&harness, &cached, Some(Quantity::from("3.00")), None);
+        peer.changes.written.notified().await;
+
+        native_fill(&peer, "2.00", false);
+        let source = peer.orders.lock().unwrap()["orders"][0].clone();
+        assert_eq!(source["status"], "resting");
+        assert_eq!(
+            dec(source["remaining_count_fp"].as_str().unwrap()),
+            Decimal::ONE
+        );
+        peer.balance.lock().unwrap()["balance_dollars"] = "8.7999".into();
+        let fill = {
+            let mut fills = peer.fills.lock().unwrap();
+            let fill = &mut fills["fills"][0];
+            fill["trade_id"] = fill["fill_id"].clone();
+            fill.clone()
+        };
+        let ts = fill["created_time"]
+            .as_str()
+            .unwrap()
+            .parse::<jiff::Timestamp>()
+            .unwrap();
+        let notice = json!({"type":"fill", "sid":0, "msg":{
+            "trade_id":fill["fill_id"], "order_id":fill["order_id"], "client_order_id":id.as_str(),
+            "market_ticker":fill["ticker"], "exchange_index":3, "subaccount":0,
+            "book_side":fill["book_side"], "outcome_side":fill["outcome_side"],
+            "count_fp":fill["count_fp"], "yes_price_dollars":fill["yes_price_dollars"],
+            "fee_cost":fill["fee_cost"], "is_taker":fill["is_taker"], "ts_ms":ts.as_millisecond()
+        }});
+        *peer.notification.lock().unwrap() = Some(notice);
+        peer.notification_ready.notify_one();
+        let premature = tokio::time::timeout(
+            Duration::from_millis(600),
+            native_wait(&mut output, || {
+                native_status(&harness, id) == OrderStatus::Filled
+            }),
+        )
+        .await;
+        assert!(
+            premature.is_err(),
+            "the old quantity closed the order: {premature:?}"
+        );
+        assert_eq!(native_balance(&harness).locked.as_decimal(), dec("1.20"));
+
+        peer.changes.ack_gate.add_permits(1);
+        peer.orders_gate
+            .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+        let events = native_wait(&mut output, || {
+            native_balance(&harness).total.as_decimal() == dec("8.7999") && ready()
+        })
+        .await;
+        let fills: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                OrderEventAny::Filled(fill) => Some(fill),
+                _ => None,
+            })
+            .collect();
+        let [received] = fills.as_slice() else {
+            panic!("expected one fill after reconciling the amendment: {events:?}");
+        };
+        assert_eq!(
+            received.trade_id.as_str(),
+            fill["fill_id"].as_str().unwrap()
+        );
+        assert_eq!(received.client_order_id, id);
+        assert_eq!(received.last_qty, Quantity::from("2.00"));
+        let current = harness.cache().borrow().order(&id).unwrap().clone();
+        assert_eq!(current.status(), OrderStatus::PartiallyFilled);
+        assert_eq!(current.quantity(), Quantity::from("3.00"));
+        assert_eq!(current.leaves_qty(), Quantity::from("1.00"));
+        assert_eq!(current.trade_ids(), [&received.trade_id]);
+        assert_eq!(native_balance(&harness).locked.as_decimal(), dec("0.60"));
+        assert_eq!(native_balance(&harness).free.as_decimal(), dec("8.1999"));
+        native_disconnect(&harness).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest]
 #[case::before_amend("amend", true, false, (OrderStatus::PartiallyFilled, "0.50", "0.25", "0.500000"))]
 #[case::before_decrease("decrease", true, false, (OrderStatus::PartiallyFilled, "0.50", "0.25", "0.600000"))]
 #[case::during_amend("amend", false, false, (OrderStatus::PartiallyFilled, "0.50", "0.25", "0.500000"))]
