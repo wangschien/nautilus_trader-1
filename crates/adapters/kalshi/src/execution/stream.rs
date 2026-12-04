@@ -139,7 +139,7 @@ impl PrivateStream {
             let result = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => break,
-                result = self.recover(&mut receiver) => result,
+                result = self.recover(&mut receiver, startup.is_some()) => result,
             };
 
             match result {
@@ -184,6 +184,7 @@ impl PrivateStream {
     async fn recover(
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+        startup: bool,
     ) -> anyhow::Result<RecoveryOutcome> {
         let epoch = self
             .ws_client
@@ -200,7 +201,9 @@ impl PrivateStream {
             snapshot,
             started_at,
             notices_cutoff,
-        } = self.collect(receiver, &query, &mut notices).await?;
+        } = self
+            .collect(receiver, &query, &mut notices, startup)
+            .await?;
         anyhow::ensure!(
             balance.balance_dollars.0 >= Decimal::ZERO
                 && balance.balance_dollars.0.normalize().scale() <= 4,
@@ -556,10 +559,16 @@ impl PrivateStream {
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
         query: &AccountQuery,
         notices: &mut RecoveryNotices,
+        startup: bool,
     ) -> anyhow::Result<CollectedRecovery> {
         let http = self.http.clone();
         let collection = async {
-            let before = http.get_account_balance(query).await?;
+            // Only bootstrap distinguishes cash activity from a fatal context mismatch
+            let before = if startup {
+                Some(http.get_account_balance(query).await?.balance_dollars)
+            } else {
+                None
+            };
             let started_at = get_atomic_clock_realtime().get_time_ns();
 
             let (notices_cutoff, start, tracked, owned, external): (_, _, Vec<_>, Vec<_>, Vec<_>) = {
@@ -606,7 +615,7 @@ impl PrivateStream {
             let balance = http.get_account_balance(query).await?;
 
             Ok(CollectedRecovery {
-                cash_changed: before.balance_dollars != balance.balance_dollars,
+                cash_changed: before.is_some_and(|cash| cash != balance.balance_dollars),
                 balance,
                 snapshot,
                 started_at,
@@ -1127,6 +1136,83 @@ mod tests {
 
     use super::*;
     use crate::config::KalshiDataClientConfig;
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::startup(true, false, 2)]
+    #[case::runtime(false, false, 1)]
+    #[case::failed_startup(true, true, 1)]
+    #[case::failed_runtime(false, true, 0)]
+    #[tokio::test]
+    async fn recovery_balance_reads_follow_the_phase(
+        #[case] startup: bool,
+        #[case] invalid_cutoff: bool,
+        #[case] expected_reads: usize,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let transport = KalshiDataClientConfig {
+            api_key_id: Some("recovery-balance-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            base_url_http: Some(format!("http://{address}").into()),
+            ..Default::default()
+        };
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+
+        let peer = nautilus_common::live::dst::task::spawn(serve_recovery(
+            listener,
+            Arc::clone(&observed),
+            move |target| {
+                let route = target.split('?').next().unwrap();
+                let key = match route {
+                    "/account/limits" => "limits",
+                    "/account/endpoint_costs" => "costs",
+                    "/portfolio/balance" => "balance",
+                    "/historical/cutoff" if invalid_cutoff => {
+                        let mut cutoff = fixtures["cutoff"].clone();
+                        cutoff
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("market_positions_last_updated_ts");
+                        return (200, cutoff);
+                    }
+                    "/historical/cutoff" => "cutoff",
+                    "/portfolio/orders" | "/historical/orders" => "empty_orders",
+                    "/portfolio/fills" | "/historical/fills" => "empty_fills",
+                    "/portfolio/positions" => "empty_positions",
+                    _ => panic!("unexpected request {target}"),
+                };
+                (200, fixtures[key].clone())
+            },
+        ));
+        let mut private = stream(&transport);
+        private.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
+        let (_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let collected = time::timeout(
+            Duration::from_secs(8),
+            private.collect(
+                &mut receiver,
+                &private.config.account_query(),
+                &mut RecoveryNotices::default(),
+                startup,
+            ),
+        )
+        .await
+        .unwrap();
+        peer.abort();
+
+        assert_eq!(collected.is_err(), invalid_cutoff);
+        let observed = observed.lock().unwrap();
+        assert_eq!(
+            observed
+                .iter()
+                .filter(|route| route.starts_with("/portfolio/balance"))
+                .count(),
+            expected_reads,
+        );
+    }
 
     #[tokio::test]
     async fn refresh_requests_coalesce_only_the_queued_burst() {
@@ -2076,7 +2162,7 @@ mod tests {
             let (output, mut events) = tokio::sync::mpsc::unbounded_channel();
             private.emitter.set_sender(output);
             let (_pending, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-            let mut recovery = Box::pin(private.recover(&mut receiver));
+            let mut recovery = Box::pin(private.recover(&mut receiver, true));
             tokio::select! {
                 result = &mut recovery => panic!("recovery finished before blocked collection: {result:?}"),
                 () = blocked.notified() => {},
@@ -2220,7 +2306,7 @@ mod tests {
             let (output, _events) = tokio::sync::mpsc::unbounded_channel();
             private.emitter.set_sender(output);
             let (_pending, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-            let outcome = private.recover(&mut receiver).await;
+            let outcome = private.recover(&mut receiver, true).await;
             let settles = covered && !admitted;
 
             {
