@@ -43,6 +43,29 @@ use crate::{
 
 const RECOVERY_MAX_PAGES: u32 = 100;
 
+#[derive(Clone, Copy)]
+pub(super) struct PageBudget<'a> {
+    max_pages: u32,
+    on_advance: Option<&'a (dyn Fn() + Sync)>,
+}
+
+impl From<u32> for PageBudget<'_> {
+    fn from(max_pages: u32) -> Self {
+        Self {
+            max_pages,
+            on_advance: None,
+        }
+    }
+}
+
+impl PageBudget<'_> {
+    fn advance(self) {
+        if let Some(on_advance) = self.on_advance {
+            on_advance();
+        }
+    }
+}
+
 /// Complete REST source collection for one subaccount and shard.
 ///
 /// Records retain the venue's values and omissions. Separate requests are not an atomic account
@@ -195,10 +218,14 @@ pub(super) async fn collect_recovery_snapshot(
     start: UnixNanos,
     tracked: &[InstrumentId],
     owned: &[OrderAny],
+    on_advance: Option<&(dyn Fn() + Sync)>,
 ) -> Result<KalshiExecutionSnapshot, KalshiHttpError> {
     use nautilus_model::orders::Order as _;
 
-    let max_pages = RECOVERY_MAX_PAGES;
+    let max_pages = PageBudget {
+        max_pages: RECOVERY_MAX_PAGES,
+        on_advance,
+    };
     let cutoff = http.get_historical_cutoff().await?;
 
     if !matches!(cutoff.market_positions_last_updated_ts, Field::Value(_)) {
@@ -265,7 +292,10 @@ pub(super) async fn collect_recovery_snapshot(
         .await?;
     }
 
-    recover_order_fills(http, account, &orders, owned, &cutoff, &mut fills).await?;
+    recover_order_fills(
+        http, account, &orders, owned, &cutoff, &mut fills, max_pages,
+    )
+    .await?;
     let orders = retain_orders(orders, &fills, Some(start), owned)?;
     let positions = collect_positions_current(http, account, None, max_pages).await?;
     let mut targets: HashSet<_> = tracked.iter().map(|id| id.symbol.to_string()).collect();
@@ -278,6 +308,7 @@ pub(super) async fn collect_recovery_snapshot(
     for ticker in targets {
         positions_settled
             .extend(collect_positions_settled(http, account, Some(&ticker), max_pages).await?);
+        max_pages.advance();
     }
 
     positions_settled.sort_by(|a, b| a.ticker.cmp(&b.ticker));
@@ -297,7 +328,7 @@ async fn recover_order(
     account: &AccountQuery,
     id: &str,
     ticker: &str,
-    max_pages: u32,
+    max_pages: PageBudget<'_>,
     orders: &mut HashMap<String, Order>,
 ) -> Result<(), KalshiHttpError> {
     if orders.contains_key(id) {
@@ -324,6 +355,7 @@ async fn recover_order(
         Err(e) => return Err(e),
     }
 
+    max_pages.advance();
     Ok(())
 }
 
@@ -334,6 +366,7 @@ async fn recover_order_fills(
     owned: &[OrderAny],
     cutoff: &HistoricalCutoff,
     fills: &mut Vec<Fill>,
+    max_pages: PageBudget<'_>,
 ) -> Result<(), KalshiHttpError> {
     use nautilus_model::orders::Order as _;
     let mut retained: HashMap<_, _> = fills
@@ -368,7 +401,7 @@ async fn recover_order_fills(
             Some(context.ts_init()),
             get_atomic_clock_realtime().get_time_ns(),
             cutoff,
-            RECOVERY_MAX_PAGES,
+            max_pages,
         )
         .await?
         {
@@ -376,6 +409,7 @@ async fn recover_order_fills(
                 merge(&mut retained, fill.fill_id.clone(), fill)?;
             }
         }
+        max_pages.advance();
     }
 
     *fills = retained.into_values().collect();
@@ -383,13 +417,13 @@ async fn recover_order_fills(
     Ok(())
 }
 
-pub(super) async fn collect_orders(
+pub(super) async fn collect_orders<'a>(
     http: &KalshiHttpClient,
     account: &AccountQuery,
     ticker: Option<&str>,
-    max_pages: u32,
+    max_pages: impl Into<PageBudget<'a>>,
 ) -> Result<HashMap<String, Order>, KalshiHttpError> {
-    collect_orders_window(http, account, ticker, None, max_pages).await
+    collect_orders_window(http, account, ticker, None, max_pages.into()).await
 }
 
 async fn collect_orders_window(
@@ -397,7 +431,7 @@ async fn collect_orders_window(
     account: &AccountQuery,
     ticker: Option<&str>,
     start: Option<UnixNanos>,
-    max_pages: u32,
+    max_pages: PageBudget<'_>,
 ) -> Result<HashMap<String, Order>, KalshiHttpError> {
     let min_ts =
         start.map(|start| (start.as_u64() / NANOSECONDS_IN_SECOND).saturating_sub(1) as i64);
@@ -450,7 +484,7 @@ async fn collect_orders_window(
 async fn collect_orders_live(
     http: &KalshiHttpClient,
     query: &OrdersQuery,
-    max_pages: u32,
+    max_pages: PageBudget<'_>,
 ) -> Result<HashMap<String, Order>, KalshiHttpError> {
     let mut orders = HashMap::new();
     collect_pages(
@@ -486,14 +520,15 @@ async fn collect_orders_live(
     Ok(orders)
 }
 
-pub(super) async fn collect_fills(
+pub(super) async fn collect_fills<'a>(
     http: &KalshiHttpClient,
     query: &FillsQuery,
     lookback_start: Option<UnixNanos>,
     ts_init: UnixNanos,
     cutoff: &HistoricalCutoff,
-    max_pages: u32,
+    max_pages: impl Into<PageBudget<'a>>,
 ) -> Result<Vec<Fill>, KalshiHttpError> {
+    let max_pages = max_pages.into();
     let account = AccountQuery {
         subaccount: query.subaccount,
         exchange_index: query.exchange_index,
@@ -582,12 +617,13 @@ pub(super) async fn collect_fills(
     Ok(retained_fills)
 }
 
-pub(super) async fn collect_positions_current(
+pub(super) async fn collect_positions_current<'a>(
     http: &KalshiHttpClient,
     account: &AccountQuery,
     ticker: Option<&str>,
-    max_pages: u32,
+    max_pages: impl Into<PageBudget<'a>>,
 ) -> Result<Vec<MarketPosition>, KalshiHttpError> {
+    let max_pages = max_pages.into();
     let mut positions = HashMap::new();
     collect_pages(
         max_pages,
@@ -632,7 +668,8 @@ async fn collect_positions(
     max_pages: u32,
 ) -> Result<(Vec<MarketPosition>, Vec<MarketPosition>), KalshiHttpError> {
     let positions = collect_positions_current(http, account, ticker, max_pages).await?;
-    let positions_settled = collect_positions_settled(http, account, ticker, max_pages).await?;
+    let positions_settled =
+        collect_positions_settled(http, account, ticker, max_pages.into()).await?;
     Ok((positions, positions_settled))
 }
 
@@ -640,7 +677,7 @@ async fn collect_positions_settled(
     http: &KalshiHttpClient,
     account: &AccountQuery,
     ticker: Option<&str>,
-    max_pages: u32,
+    max_pages: PageBudget<'_>,
 ) -> Result<Vec<MarketPosition>, KalshiHttpError> {
     let mut positions_settled = HashMap::new();
     collect_pages(
@@ -705,7 +742,7 @@ async fn collect_positions_settled(
 }
 
 async fn collect_pages<T, F, Fut>(
-    max_pages: u32,
+    max_pages: PageBudget<'_>,
     records: &mut HashMap<String, T>,
     identity: fn(&T) -> String,
     mut fetch: F,
@@ -718,8 +755,10 @@ where
     let mut cursor = None;
     let mut pagination = Pagination::new(None);
 
-    for _ in 0..max_pages {
+    for _ in 0..max_pages.max_pages {
         let (page, next, empty) = fetch(cursor).await?;
+        let previous = records.len();
+
         for record in page {
             let key = identity(&record);
             if key.is_empty() {
@@ -734,6 +773,10 @@ where
         cursor = pagination.advance(next, empty)?;
         if cursor.is_none() {
             return Ok(());
+        }
+
+        if records.len() > previous {
+            max_pages.advance();
         }
     }
 
@@ -883,6 +926,39 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[tokio::test]
+    async fn recovery_pagination_reports_validated_progress_through_the_page_limit() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let advances = AtomicU32::new(0);
+        let progress = || {
+            advances.fetch_add(1, Ordering::Relaxed);
+        };
+        let mut records = HashMap::new();
+        collect_pages(
+            PageBudget {
+                max_pages: RECOVERY_MAX_PAGES,
+                on_advance: Some(&progress),
+            },
+            &mut records,
+            u32::to_string,
+            |cursor| async move {
+                let value = cursor.map_or(1, |cursor| cursor.parse::<u32>().unwrap());
+                let next = if value < RECOVERY_MAX_PAGES {
+                    Field::Value((value + 1).to_string())
+                } else {
+                    Field::Missing
+                };
+                Ok((vec![value], next, false))
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(records.len(), RECOVERY_MAX_PAGES as usize);
+        assert_eq!(advances.load(Ordering::Relaxed), RECOVERY_MAX_PAGES - 1);
+    }
 
     #[rstest]
     #[case(Field::Value(7), None)]
