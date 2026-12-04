@@ -77,6 +77,8 @@ pub struct PrivateState {
     pub(super) mutations_dispatched: HashSet<UUID4>,
     bindings: HashMap<VenueOrderId, ClientOrderId>,
     fills: FifoCache<TradeId, 100_000>,
+    // Retains accounted fill ownership for as long as the orders are tracked
+    accounted_fills: HashMap<TradeId, ClientOrderId>,
     conflicting_fill_aliases: Option<FifoCache<(VenueOrderId, TradeId), 100_000>>,
     pub(super) positions: HashMap<InstrumentId, Decimal>,
     pub(super) external_leaves: HashMap<(InstrumentId, OrderSide), Decimal>,
@@ -116,6 +118,7 @@ impl PrivateState {
             mutations_dispatched: HashSet::new(),
             bindings: HashMap::new(),
             fills: FifoCache::new(),
+            accounted_fills: HashMap::new(),
             conflicting_fill_aliases: None,
             positions: HashMap::new(),
             external_leaves: HashMap::new(),
@@ -220,12 +223,10 @@ impl PrivateState {
             prior.source_ts.max(order.ts_last())
         });
 
-        let mut accounted = prior.map_or_default(|prior| prior.accounted.clone());
-
         if self.ledger.total_is_unknown() {
             for trade_id in order.trade_ids() {
                 self.fills.add(*trade_id);
-                accounted.insert(*trade_id);
+                self.accounted_fills.entry(*trade_id).or_insert(id);
             }
         }
 
@@ -241,11 +242,7 @@ impl PrivateState {
         self.orders.remove(&id);
         let venue_id = order.venue_order_id();
 
-        let context = PrivateOrder {
-            order,
-            accounted,
-            source_ts,
-        };
+        let context = PrivateOrder { order, source_ts };
 
         if let Some(venue_id) = venue_id {
             self.bindings.insert(venue_id, id);
@@ -304,7 +301,6 @@ impl PrivateState {
             PrivateOrder {
                 source_ts: next.ts_last(),
                 order: next.clone(),
-                accounted: HashSet::new(),
             },
         );
 
@@ -433,7 +429,6 @@ impl PrivateState {
             PrivateOrder {
                 source_ts: order.ts_last(),
                 order: order.clone(),
-                accounted: HashSet::new(),
             },
         );
 
@@ -756,6 +751,20 @@ impl PrivateState {
             notice.conflicted = true;
         }
 
+        if let Some(owner) = self
+            .accounted_fills
+            .get(&id)
+            .and_then(|id| self.orders.get(id))
+        {
+            notice.conflicted |= notice
+                .order
+                .zip(owner.order.venue_order_id())
+                .is_some_and(|(observed, expected)| observed != expected)
+                || notice
+                    .instrument
+                    .is_some_and(|instrument| instrument != owner.order.instrument_id());
+        }
+
         self.notices_fills.insert(id, notice);
         self.rewind_recovery(rewind);
         instrument_id?;
@@ -790,7 +799,7 @@ impl PrivateState {
                 .conflicting_fill_aliases
                 .as_ref()
                 .is_some_and(|aliases| aliases.contains(&(venue_id, trade_id)))
-            || self.fill_accounted(id, trade_id)
+            || self.accounted_fills.contains_key(&trade_id)
             || order.trade_ids().contains(&&trade_id)
             || order.strategy_id().is_external()
             || !matches!(
@@ -1090,10 +1099,7 @@ impl PrivateState {
                 anyhow::ensure!(
                     emitted.venue_order_id.as_str() == fill.order_id
                         && (self.fills.contains(id)
-                            || self
-                                .orders
-                                .get(&emitted.client_order_id)
-                                .is_some_and(|context| context.accounted.contains(id))
+                            || self.accounted_fills.get(id) == Some(&emitted.client_order_id)
                             || plans
                                 .iter()
                                 .any(|plan| plan.accounts_for(emitted.client_order_id, *id))),
@@ -1821,7 +1827,7 @@ impl PrivateState {
     ) -> bool {
         self.orders.get(&id).is_some_and(|context| {
             context.order.filled_qty().as_decimal() >= filled
-                && trade.is_none_or(|trade| context.accounted.contains(&trade))
+                && trade.is_none_or(|trade| self.accounted_fills.get(&trade) == Some(&id))
         })
     }
 
@@ -2039,11 +2045,7 @@ impl PrivateState {
     }
 
     fn fill_accounted(&self, id: ClientOrderId, trade_id: TradeId) -> bool {
-        self.fills.contains(&trade_id)
-            || self
-                .orders
-                .get(&id)
-                .is_some_and(|context| context.accounted.contains(&trade_id))
+        self.fills.contains(&trade_id) || self.accounted_fills.get(&trade_id) == Some(&id)
     }
 
     pub(super) fn openings(
@@ -2256,11 +2258,7 @@ impl PrivateState {
             }
 
             apply_fill(&mut self.positions, report.instrument_id, &report)?;
-            self.orders
-                .get_mut(&id)
-                .expect("plan owns context")
-                .accounted
-                .insert(report.trade_id);
+            self.accounted_fills.entry(report.trade_id).or_insert(id);
             self.positions_ts
                 .entry(report.instrument_id)
                 .and_modify(|ts| *ts = (*ts).max(report.ts_event))
@@ -2296,10 +2294,6 @@ impl PrivateState {
         }
 
         self.bindings.insert(plan.venue_id, id);
-        let accounted = self
-            .orders
-            .get(&id)
-            .map_or_default(|context| context.accounted.clone());
         let source_ts = self
             .orders
             .get(&id)
@@ -2308,7 +2302,6 @@ impl PrivateState {
             id,
             PrivateOrder {
                 order: plan.original.clone(),
-                accounted,
                 source_ts,
             },
         );
@@ -2737,7 +2730,6 @@ pub(super) struct Settlement {
 #[derive(Clone, Debug)]
 pub(super) struct PrivateOrder {
     pub(super) order: OrderAny,
-    accounted: HashSet<TradeId>,
     source_ts: UnixNanos,
 }
 
@@ -3349,7 +3341,7 @@ mod tests {
         raw.created_time = Field::Value(jiff::Timestamp::from_millisecond(now_ms as i64).unwrap());
         a.last_update_time = raw.created_time.clone();
         let report = reports::fill(&raw, &instrument, emitter.account_id(), &a, ts).unwrap();
-        let plan = state.plan_order(&a, &[report], &instrument, &emitter, ts);
+        let plan = state.plan_order(&a, std::slice::from_ref(&report), &instrument, &emitter, ts);
         let premature = output.try_recv();
         assert!(
             premature.is_err(),
@@ -3377,6 +3369,13 @@ mod tests {
         state.apply_plans(vec![plan], &emitter).unwrap();
         state.clear_notices(cutoff);
 
+        for i in 0..100_001 {
+            state.fills.add(TradeId::new(format!("other-{i}")));
+        }
+        assert!(!state.fills.contains(&trade));
+        assert!(state.fill_accounted(a_id, trade));
+
+        let balance = state.ledger.balance().unwrap();
         state.notice_fill(&replay).unwrap();
         state
             .emit_ws_fill(&wire, &instrument, &emitter, ts)
@@ -3398,6 +3397,43 @@ mod tests {
         assert_eq!(state.positions[&instrument.id], Decimal::new(75, 2));
         assert!(state.fill_accounted(a_id, trade));
         assert!(state.orders[&b_id].order.trade_ids().is_empty());
+
+        let plan = state
+            .plan_order(&snapshot.orders[0], &[report], &instrument, &emitter, ts)
+            .unwrap()
+            .unwrap();
+        let cutoff = state.begin_recovery();
+        state
+            .check_notices(
+                &snapshot,
+                std::slice::from_ref(&plan),
+                &RecoveryNotices::default(),
+                cutoff,
+            )
+            .unwrap();
+        assert_eq!(state.notices_fills[&trade].order, Some(fill.venue_order_id));
+        state.apply_plans(vec![plan], &emitter).unwrap();
+        state.clear_notices(cutoff);
+        assert!(output.try_recv().is_err());
+        assert_eq!(state.positions[&instrument.id], Decimal::new(75, 2));
+        assert_eq!(state.ledger.balance().unwrap(), balance);
+
+        let fresh_trade = TradeId::from("fresh-b");
+        let fresh = buy_fill_notice(&b, "0.75", fresh_trade, now_ms);
+        state.notice_fill(&fresh).unwrap();
+        state
+            .emit_ws_fill(
+                &reports::WsFill::deserialize(&fresh).unwrap(),
+                &instrument,
+                &emitter,
+                ts,
+            )
+            .unwrap();
+        let ExecutionEvent::Order(OrderEventAny::Filled(fresh)) = output.try_recv().unwrap() else {
+            panic!("expected an immediate fill for the new trade");
+        };
+        assert_eq!((fresh.client_order_id, fresh.trade_id), (b_id, fresh_trade));
+        assert!(output.try_recv().is_err());
     }
 
     #[rstest]
