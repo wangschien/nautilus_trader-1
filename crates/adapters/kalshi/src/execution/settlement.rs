@@ -86,6 +86,7 @@ pub(super) struct SettlementBarrier {
     tracked: HashSet<InstrumentId>,
     receipts: HashMap<ClientOrderId, Receipt>,
     reports: HashMap<TradeId, (InstrumentId, VenueOrderId)>,
+    observed_fills: HashMap<TradeId, VenueOrderId>,
     seals: HashMap<InstrumentId, Seal>,
 }
 
@@ -135,6 +136,32 @@ impl SettlementBarrier {
                 terminal: order.is_closed(),
             },
         );
+    }
+
+    pub(super) fn has_pending_report(&self, order: &OrderAny, trade: TradeId) -> bool {
+        self.reports.contains_key(&trade)
+            || self.observed_fills.contains_key(&trade)
+            || self
+                .receipts
+                .get(&order.client_order_id())
+                .is_some_and(|receipt| {
+                    receipt.filled > order.filled_qty() || receipt.terminal && !order.is_closed()
+                })
+    }
+
+    pub(super) fn fill_observed(&self, venue: VenueOrderId, trade: TradeId) -> bool {
+        self.observed_fills.get(&trade) == Some(&venue)
+    }
+
+    pub(super) fn observe_fill(&mut self, venue: VenueOrderId, trade: TradeId) {
+        self.observed_fills.insert(trade, venue);
+        self.reports.remove(&trade);
+    }
+
+    pub(super) fn account_fill(&mut self, trade: TradeId) {
+        // The order receipt registered for this plan now covers engine delivery
+        self.reports.remove(&trade);
+        self.observed_fills.remove(&trade);
     }
 
     pub(super) fn recovery_start(&self, start: UnixNanos, prior: UnixNanos) -> UnixNanos {
@@ -253,12 +280,22 @@ impl SettlementBarrier {
         });
 
         self.reports.retain(|trade, (id, venue)| {
-            !cache
+            let received = cache
                 .client_order_id(venue)
                 .and_then(|client| cache.order_ref(client))
-                .is_some_and(|order| {
-                    order.instrument_id() == *id && order.trade_ids().contains(&trade)
-                })
+                .filter(|order| {
+                    order.instrument_id() == *id
+                        && order.account_id() == Some(account)
+                        && order.trade_ids().contains(&trade)
+                });
+
+            if received
+                .as_ref()
+                .is_some_and(|order| !order.strategy_id().is_external())
+            {
+                self.observed_fills.insert(*trade, *venue);
+            }
+            received.is_none()
         });
 
         for (id, seal) in &mut self.seals {

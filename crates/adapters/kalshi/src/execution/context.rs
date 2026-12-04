@@ -24,7 +24,11 @@ use nautilus_common::{
     cache::{Cache, fifo::FifoCache},
     messages::ExecutionReport,
 };
-use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_core::{
+    Params, UUID4, UnixNanos,
+    datetime::{NANOSECONDS_IN_MILLISECOND, NANOSECONDS_IN_SECOND},
+    time::get_atomic_clock_realtime,
+};
 use nautilus_live::{ExecutionEventEmitter, execution::context::OrderContext};
 use nautilus_model::{
     enums::{AccountType, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
@@ -52,7 +56,7 @@ use super::{
 use crate::{
     common::{enums::OrderType as VenueOrderType, parse::parse_instrument_id},
     http::models::{
-        BookSide, Field, FixedPoint, MarketPosition, Order as VenueOrder,
+        BookSide, Field, Fill, FixedPoint, MarketPosition, Order as VenueOrder,
         OrderStatus as VenueStatus, OutcomeSide,
     },
     websocket::messages::KalshiWsMessage,
@@ -73,6 +77,7 @@ pub struct PrivateState {
     pub(super) mutations_dispatched: HashSet<UUID4>,
     bindings: HashMap<VenueOrderId, ClientOrderId>,
     fills: FifoCache<TradeId, 100_000>,
+    conflicting_fill_aliases: Option<FifoCache<(VenueOrderId, TradeId), 100_000>>,
     pub(super) positions: HashMap<InstrumentId, Decimal>,
     pub(super) external_leaves: HashMap<(InstrumentId, OrderSide), Decimal>,
     positions_ts: HashMap<InstrumentId, UnixNanos>,
@@ -111,6 +116,7 @@ impl PrivateState {
             mutations_dispatched: HashSet::new(),
             bindings: HashMap::new(),
             fills: FifoCache::new(),
+            conflicting_fill_aliases: None,
             positions: HashMap::new(),
             external_leaves: HashMap::new(),
             positions_ts: HashMap::new(),
@@ -685,20 +691,176 @@ impl PrivateState {
             .map(VenueOrderId::new_checked)
             .transpose();
 
+        // REST can expose only seconds precision, including when a covered fill is replayed
+        let rewind =
+            UnixNanos::from(u64::from(start) / NANOSECONDS_IN_SECOND * NANOSECONDS_IN_SECOND);
         let sequence = self.next_notice();
 
-        let notice = FillNotice {
+        let mut notice = FillNotice {
             instrument: instrument_id.as_ref().ok().copied(),
             order: order.as_ref().ok().copied().flatten(),
             ts_event: start,
             sequence,
+            conflicted: false,
+            emitted: None,
         };
 
+        if let Some(previous) = self.notices_fills.get_mut(&id) {
+            notice.conflicted = previous.conflicted
+                || previous
+                    .order
+                    .zip(notice.order)
+                    .is_some_and(|(a, b)| a != b)
+                || previous
+                    .instrument
+                    .zip(notice.instrument)
+                    .is_some_and(|(a, b)| a != b);
+
+            if previous.emitted.is_some() {
+                previous.sequence = sequence;
+                previous.conflicted = notice.conflicted;
+                self.rewind_recovery(rewind);
+                anyhow::ensure!(
+                    !notice.conflicted,
+                    "conflicting private fill notification identities"
+                );
+                return Ok(());
+            }
+        }
+
         self.notices_fills.insert(id, notice);
-        self.rewind_recovery(start);
+        self.rewind_recovery(rewind);
         instrument_id?;
         order?;
         Ok(())
+    }
+
+    pub(super) fn emit_ws_fill(
+        &mut self,
+        fill: &reports::WsFill,
+        instrument: &BinaryOption,
+        emitter: &ExecutionEventEmitter,
+        ts_init: UnixNanos,
+    ) -> anyhow::Result<()> {
+        let venue_id = VenueOrderId::new_checked(&fill.order_id)?;
+        let trade_id = TradeId::new_checked(&fill.trade_id)?;
+        let Some(&id) = self.bindings.get(&venue_id) else {
+            return Ok(());
+        };
+        let Some(notice) = self.notices_fills.get(&trade_id) else {
+            return Ok(());
+        };
+        let Some(context) = self.orders.get(&id) else {
+            return Ok(());
+        };
+        let order = &context.order;
+
+        if notice.conflicted
+            || notice.emitted.is_some()
+            || self
+                .conflicting_fill_aliases
+                .as_ref()
+                .is_some_and(|aliases| aliases.contains(&(venue_id, trade_id)))
+            || self.fill_accounted(id, trade_id)
+            || order.trade_ids().contains(&&trade_id)
+            || order.strategy_id().is_external()
+            || !matches!(
+                order.status(),
+                OrderStatus::Accepted
+                    | OrderStatus::PartiallyFilled
+                    | OrderStatus::PendingUpdate
+                    | OrderStatus::PendingCancel
+            )
+            || order.venue_order_id() != Some(venue_id)
+            || order.account_id() != Some(emitter.account_id())
+            || order.instrument_id() != instrument.id
+            || notice.instrument != Some(instrument.id)
+            || fill
+                .client_order_id
+                .as_ref()
+                .is_some_and(|client| client != id.as_str())
+        {
+            return Ok(());
+        }
+
+        let mut barrier = self.barrier.lock().expect("settlement barrier lock");
+        if barrier.is_blocked()
+            || barrier.sealed(instrument.id)
+            || barrier.has_pending_report(order, trade_id)
+        {
+            return Ok(());
+        }
+
+        let report = fill.report(instrument, order, emitter.account_id(), ts_init)?;
+        anyhow::ensure!(
+            report.order_side == order.order_side()
+                && report.last_qty <= order.leaves_qty()
+                && order
+                    .ts_accepted()
+                    .is_some_and(|accepted| u64::from(report.ts_event)
+                        / NANOSECONDS_IN_MILLISECOND
+                        >= u64::from(accepted) / NANOSECONDS_IN_MILLISECOND),
+            "private WS fill disagrees with locally bound order"
+        );
+        let filled = fill_event(order, &report, ts_init);
+        let event = OrderEventAny::Filled(filled.clone());
+        let mut updated = order.clone();
+        updated.apply(event.clone())?;
+        emitter.try_send_order_event(event)?;
+
+        barrier.receipt(&updated);
+        drop(barrier);
+        self.orders.get_mut(&id).expect("bound order exists").order = updated;
+        self.notices_fills
+            .get_mut(&trade_id)
+            .expect("fill notice exists")
+            .emitted = Some(Box::new(filled));
+
+        Ok(())
+    }
+
+    // REST documents trade_id as an alias of fill_id. A conflicting alias cannot authorize a
+    // second order event, even when the REST fill arrived before the WS notification.
+    pub(super) fn note_rest_fill(&mut self, raw: &Fill, report: &FillReport) -> anyhow::Result<()> {
+        if raw.trade_id != raw.fill_id {
+            let alias = TradeId::new_checked(&raw.trade_id)?;
+            anyhow::ensure!(
+                !self
+                    .notices_fills
+                    .get(&alias)
+                    .is_some_and(|notice| notice.emitted.is_some())
+                    && !self
+                        .bindings
+                        .get(&report.venue_order_id)
+                        .and_then(|id| self.orders.get(id))
+                        .is_some_and(|context| context.order.trade_ids().contains(&&alias)),
+                "REST fill identity disagrees with a previously emitted trade"
+            );
+            self.conflicting_fill_aliases
+                .get_or_insert_with(FifoCache::new)
+                .add((report.venue_order_id, alias));
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn preserve_fill_holds(
+        &self,
+        plans: &[OrderPlan],
+        holds: &mut HashMap<super::account::ReservationId, Decimal>,
+    ) {
+        for (trade, notice) in &self.notices_fills {
+            let Some(fill) = &notice.emitted else {
+                continue;
+            };
+            let id = fill.client_order_id;
+            if !self.fill_accounted(id, *trade)
+                && !plans.iter().any(|plan| plan.accounts_for(id, *trade))
+                && let Some(amount) = self.ledger.reservation(id)
+            {
+                holds.insert(super::account::ReservationId::Client(id), amount);
+            }
+        }
     }
 
     fn notice_order(
@@ -875,6 +1037,21 @@ impl PrivateState {
                 anyhow::ensure!(
                     actual == expected,
                     "REST recovery does not yet cover received fill identities"
+                );
+            }
+
+            if let Some(emitted) = &notice.emitted {
+                anyhow::ensure!(
+                    emitted.venue_order_id.as_str() == fill.order_id
+                        && (self.fills.contains(id)
+                            || self
+                                .orders
+                                .get(&emitted.client_order_id)
+                                .is_some_and(|context| context.accounted.contains(id))
+                            || plans
+                                .iter()
+                                .any(|plan| plan.accounts_for(emitted.client_order_id, *id))),
+                    "REST recovery has not accounted for the emitted fill"
                 );
             }
 
@@ -1319,6 +1496,7 @@ impl PrivateState {
         let before_filled = order.filled_qty();
 
         for fill in fills {
+            let emitted = self.check_emitted_fill(fill)?;
             if self.fill_accounted(id, fill.trade_id) {
                 continue;
             }
@@ -1330,7 +1508,10 @@ impl PrivateState {
                     && fill.order_side == context.identity.order_side
                     && fill.commission.currency == Currency::USD()
                     && fill.commission.as_decimal() >= Decimal::ZERO
-                    && fill.ts_event >= ts_accepted
+                    && (fill.ts_event >= ts_accepted
+                        || emitted
+                            && u64::from(fill.ts_event) / 1_000_000_000
+                                == u64::from(ts_accepted) / 1_000_000_000)
                     && fill.ts_event <= ts_last,
                 "private fill identity or fee mismatch"
             );
@@ -1340,32 +1521,16 @@ impl PrivateState {
                 continue;
             }
 
-            let filled = OrderFilled::new(
-                order.trader_id(),
-                order.strategy_id(),
-                instrument.id,
-                id,
-                venue_id,
-                emitter.account_id(),
-                fill.trade_id,
-                context.identity.order_side,
-                context.identity.order_type,
-                fill.last_qty,
-                fill.last_px,
-                Currency::USD(),
-                fill.liquidity_side,
-                UUID4::new(),
-                fill.ts_event,
-                ts_init,
-                false,
-                None,
-                Some(fill.commission),
-                None,
-            );
-
-            let event = OrderEventAny::Filled(filled);
+            let event = OrderEventAny::Filled(fill_event(&order, fill, ts_init));
             order.apply(event.clone())?;
-            fresh.push((Some(event), fill.clone()));
+            // A report can be returned to a caller without ever reaching the engine
+            let observed = !order.strategy_id().is_external()
+                && self
+                    .barrier
+                    .lock()
+                    .expect("settlement barrier lock")
+                    .fill_observed(venue_id, fill.trade_id);
+            fresh.push(((!observed).then_some(event), fill.clone()));
         }
 
         anyhow::ensure!(
@@ -1705,18 +1870,57 @@ impl PrivateState {
             .is_some_and(|order| order.filled_qty() >= report.filled_qty)
     }
 
+    fn check_emitted_fill(&self, report: &FillReport) -> anyhow::Result<bool> {
+        let Some(fill) = self
+            .notices_fills
+            .get(&report.trade_id)
+            .and_then(|notice| notice.emitted.as_ref())
+        else {
+            return Ok(false);
+        };
+        let rest_ns = u64::from(report.ts_event);
+        let ws_ns = u64::from(fill.ts_event);
+        let precision = if rest_ns.is_multiple_of(NANOSECONDS_IN_SECOND) {
+            NANOSECONDS_IN_SECOND
+        } else {
+            NANOSECONDS_IN_MILLISECOND
+        };
+        anyhow::ensure!(
+            report
+                .client_order_id
+                .is_none_or(|id| id == fill.client_order_id)
+                && report.venue_order_id == fill.venue_order_id
+                && report.instrument_id == fill.instrument_id
+                && report.account_id == fill.account_id
+                && report.order_side == fill.order_side
+                && report.last_qty == fill.last_qty
+                && report.last_px == fill.last_px
+                && Some(report.commission) == fill.commission
+                && report.liquidity_side == fill.liquidity_side
+                && rest_ns / precision == ws_ns / precision,
+            "REST fill conflicts with the previously emitted WS fill"
+        );
+        Ok(true)
+    }
+
     fn check_fill_report(
         &self,
         cache: &Cache,
         barrier: &mut SettlementBarrier,
         report: &FillReport,
     ) -> anyhow::Result<bool> {
+        if self.check_emitted_fill(report)? {
+            return Ok(true);
+        }
         let id = report
             .client_order_id
             .or_else(|| cache.client_order_id(&report.venue_order_id).copied());
-        let received = id
-            .and_then(|id| cache.order_ref(&id))
-            .is_some_and(|order| order.trade_ids().contains(&&report.trade_id));
+        let cached_fill = id.and_then(|id| cache.order_ref(&id)).filter(|order| {
+            order.venue_order_id() == Some(report.venue_order_id)
+                && order.account_id() == Some(report.account_id)
+                && order.trade_ids().contains(&&report.trade_id)
+        });
+        let received = cached_fill.is_some();
         let covered =
             id.is_some_and(|id| self.report_covered(id, Some(report.trade_id), Decimal::ZERO));
 
@@ -1728,7 +1932,10 @@ impl PrivateState {
             anyhow::bail!("unapplied fill report after settlement");
         }
 
-        Ok(received)
+        if !covered && cached_fill.is_some_and(|order| !order.strategy_id().is_external()) {
+            barrier.observe_fill(report.venue_order_id, report.trade_id);
+        }
+        Ok(received || covered)
     }
 
     fn order_is_stale(
@@ -1980,6 +2187,8 @@ impl PrivateState {
         for (index, event, report) in fills {
             let plan = &plans[index];
             let id = plan.original.client_order_id();
+            let order = &mut self.orders.get_mut(&id).expect("plan owns context").order;
+
             if let Some(event) = event {
                 if plan.external.is_some() {
                     emitter.try_send_execution_report(ExecutionReport::Fill(Box::new(
@@ -1988,12 +2197,14 @@ impl PrivateState {
                 } else {
                     emitter.try_send_order_event(event.clone())?;
                 }
-
-                self.orders
-                    .get_mut(&id)
-                    .expect("plan owns context")
-                    .order
-                    .apply(event)?;
+                order.apply(event)?;
+            } else if !order.trade_ids().contains(&&report.trade_id) {
+                // The engine received this REST report before private recovery
+                order.apply(OrderEventAny::Filled(fill_event(
+                    order,
+                    &report,
+                    report.ts_init,
+                )))?;
             }
 
             apply_fill(&mut self.positions, report.instrument_id, &report)?;
@@ -2007,6 +2218,13 @@ impl PrivateState {
                 .and_modify(|ts| *ts = (*ts).max(report.ts_event))
                 .or_insert(report.ts_event);
             self.fills.add(report.trade_id);
+
+            if plan.external.is_none() {
+                self.barrier
+                    .lock()
+                    .expect("settlement barrier lock")
+                    .account_fill(report.trade_id);
+            }
         }
 
         for plan in plans {
@@ -2112,7 +2330,16 @@ impl PrivateState {
             context.source_ts = context.source_ts.max(plan.source_ts);
         }
 
-        if plan.mapped && plan.result.is_closed() {
+        if plan.mapped
+            && plan.result.is_closed()
+            && !self.notices_fills.iter().any(|(trade, notice)| {
+                notice
+                    .emitted
+                    .as_ref()
+                    .is_some_and(|fill| fill.client_order_id == id)
+                    && !self.fill_accounted(id, *trade)
+            })
+        {
             self.ledger.release(id);
         }
 
@@ -2295,12 +2522,14 @@ impl RecoveryOrderTerms {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct FillNotice {
     instrument: Option<InstrumentId>,
     order: Option<VenueOrderId>,
     ts_event: UnixNanos,
     sequence: u64,
+    conflicted: bool,
+    emitted: Option<Box<OrderFilled>>,
 }
 
 #[derive(Debug, Default)]
@@ -2479,6 +2708,14 @@ pub struct OrderPlan {
 }
 
 impl OrderPlan {
+    fn accounts_for(&self, id: ClientOrderId, trade: TradeId) -> bool {
+        self.original.client_order_id() == id
+            && self
+                .fresh
+                .iter()
+                .any(|(_, report)| report.trade_id == trade)
+    }
+
     pub(super) fn hold_terms(&self) -> (Decimal, Decimal) {
         (
             self.result.leaves_qty().as_decimal(),
@@ -2496,6 +2733,31 @@ impl OrderPlan {
     pub(super) fn has_events(&self) -> bool {
         !self.before.is_empty() || !self.fresh.is_empty() || !self.after.is_empty()
     }
+}
+
+fn fill_event(order: &OrderAny, fill: &FillReport, ts_init: UnixNanos) -> OrderFilled {
+    OrderFilled::new(
+        order.trader_id(),
+        order.strategy_id(),
+        fill.instrument_id,
+        order.client_order_id(),
+        fill.venue_order_id,
+        fill.account_id,
+        fill.trade_id,
+        fill.order_side,
+        order.order_type(),
+        fill.last_qty,
+        fill.last_px,
+        Currency::USD(),
+        fill.liquidity_side,
+        UUID4::new(),
+        fill.ts_event,
+        ts_init,
+        false,
+        None,
+        Some(fill.commission),
+        None,
+    )
 }
 
 fn ordered_fills(plans: &[OrderPlan]) -> Vec<(usize, Option<OrderEventAny>, FillReport)> {
@@ -2691,6 +2953,257 @@ mod tests {
 
         emitter.set_sender(sender);
         (emitter, receiver)
+    }
+
+    #[rstest]
+    #[case::buy(OrderSide::Buy, "bid", "yes", true, Decimal::ONE)]
+    #[case::sell(OrderSide::Sell, "ask", "no", false, -Decimal::ONE)]
+    fn ws_fill_retries_failed_send_and_leaves_each_trade_for_rest_accounting(
+        #[case] side: OrderSide,
+        #[case] book: &str,
+        #[case] outcome: &str,
+        #[case] taker: bool,
+        #[case] signed_qty: Decimal,
+    ) {
+        let instrument = instrument();
+        let mut source = source(&instrument, side);
+        let mut order = submitted(&instrument, side, "client-a");
+        let (closed_emitter, closed) = emitter();
+        drop(closed);
+        let (emitter, mut output) = emitter();
+        let second = u64::from(timestamp(&source.created_time).unwrap()) / 1_000_000_000;
+        source.created_time =
+            Field::Value(jiff::Timestamp::from_millisecond((second * 1000 + 123) as i64).unwrap());
+        let accepted = timestamp(&source.created_time).unwrap();
+        let venue = VenueOrderId::from(source.order_id.as_str());
+        order
+            .apply(OrderEventAny::Accepted(OrderAccepted::new(
+                order.trader_id(),
+                order.strategy_id(),
+                instrument.id,
+                order.client_order_id(),
+                venue,
+                emitter.account_id(),
+                UUID4::new(),
+                accepted,
+                accepted,
+                false,
+            )))
+            .unwrap();
+        let id = order.client_order_id();
+        let mut state = state(order, &instrument);
+        let cash = Decimal::from(10);
+        let hold = Decimal::ONE;
+        state
+            .ledger
+            .refresh(
+                cash,
+                HashMap::from([(super::super::account::ReservationId::Client(id), hold)]),
+            )
+            .unwrap();
+
+        let now_ms = u64::from(accepted) / 1_000_000 + 2;
+        let ts_event = UnixNanos::from(now_ms * 1_000_000);
+        let mut reports = Vec::new();
+
+        for (index, trade) in ["ws-first", "ws-second"].into_iter().enumerate() {
+            let value = serde_json::json!({
+                "trade_id": trade, "order_id": source.order_id, "client_order_id": id.as_str(),
+                "market_ticker": source.ticker, "exchange_index": 3, "book_side": book,
+                "outcome_side": outcome, "count_fp": "1.00", "yes_price_dollars": "0.50",
+                "fee_cost": "0.0100", "is_taker": taker, "ts_ms": now_ms,
+            });
+            let wire = reports::WsFill::deserialize(&value).unwrap();
+            if index == 0 {
+                let mut malformed = value.clone();
+                malformed["fill_id"] = serde_json::Value::Null;
+                state.notice_fill(&malformed).unwrap();
+                let malformed = reports::WsFill::deserialize(&malformed).unwrap();
+                assert!(
+                    state
+                        .emit_ws_fill(&malformed, &instrument, &emitter, ts_event)
+                        .is_err()
+                );
+                assert!(output.try_recv().is_err());
+            }
+            state.notice_fill(&value).unwrap();
+            assert!(
+                state
+                    .emit_ws_fill(&wire, &instrument, &closed_emitter, ts_event)
+                    .is_err()
+            );
+            assert_eq!(state.orders[&id].order.trade_ids().len(), index);
+            state
+                .emit_ws_fill(&wire, &instrument, &emitter, ts_event)
+                .unwrap();
+            let ExecutionEvent::Order(OrderEventAny::Filled(fill)) = output.try_recv().unwrap()
+            else {
+                panic!("expected WS order fill");
+            };
+            assert_eq!(fill.trade_id, TradeId::from(trade));
+            assert_eq!(fill.last_px, Price::from("0.50"));
+            assert_eq!(fill.ts_event, ts_event);
+            assert_eq!(
+                fill.liquidity_side,
+                if taker {
+                    LiquiditySide::Taker
+                } else {
+                    LiquiditySide::Maker
+                }
+            );
+            state.notice_fill(&value).unwrap();
+            state
+                .emit_ws_fill(&wire, &instrument, &emitter, ts_event)
+                .unwrap();
+            assert!(output.try_recv().is_err());
+            assert!(!state.fill_accounted(id, fill.trade_id));
+            reports.push(
+                wire.report(
+                    &instrument,
+                    &state.orders[&id].order,
+                    emitter.account_id(),
+                    ts_event,
+                )
+                .unwrap(),
+            );
+        }
+
+        assert_eq!(state.orders[&id].order.status(), OrderStatus::Filled);
+        assert_eq!(state.positions[&instrument.id], Decimal::ZERO);
+        let mut holds = HashMap::new();
+        state.preserve_fill_holds(&[], &mut holds);
+        assert_eq!(
+            holds[&super::super::account::ReservationId::Client(id)],
+            hold
+        );
+
+        source.status = VenueStatus::Executed;
+        source.fill_count_fp = FixedPoint(Decimal::from(2));
+        source.remaining_count_fp = FixedPoint(Decimal::ZERO);
+        source.last_update_time =
+            Field::Value(jiff::Timestamp::from_millisecond(now_ms as i64).unwrap());
+
+        if taker {
+            for report in &mut reports {
+                report.ts_event = UnixNanos::from(second * 1_000_000_000);
+            }
+        }
+        let uncovered = state
+            .plan_order(&source, &[], &instrument, &emitter, ts_event)
+            .unwrap()
+            .unwrap();
+        state.apply_plans(vec![uncovered], &emitter).unwrap();
+        assert_eq!(state.ledger.reservation(id), Some(hold));
+        let mut conflict = reports.clone();
+        conflict[0].last_px = Price::from("0.51");
+        assert!(
+            state
+                .plan_order(&source, &conflict, &instrument, &emitter, ts_event)
+                .is_err()
+        );
+        let plan = state
+            .plan_order(&source, &reports, &instrument, &emitter, ts_event)
+            .unwrap()
+            .unwrap();
+        assert!(plan.fresh.iter().all(|(event, _)| event.is_none()));
+        assert_eq!(plan.fresh.len(), 2);
+        let mut holds = HashMap::new();
+        state.preserve_fill_holds(std::slice::from_ref(&plan), &mut holds);
+        assert!(holds.is_empty());
+        state.apply_plans(vec![plan], &emitter).unwrap();
+        assert!(output.try_recv().is_err());
+        assert_eq!(
+            state.positions[&instrument.id],
+            signed_qty * Decimal::from(2)
+        );
+        assert!(
+            reports
+                .iter()
+                .all(|fill| state.fill_accounted(id, fill.trade_id))
+        );
+    }
+
+    #[rstest]
+    #[case::received(true)]
+    #[case::discarded(false)]
+    fn ws_defers_to_a_report_and_rest_recovers_even_if_it_was_discarded(#[case] received: bool) {
+        let instrument = instrument();
+        let source = source(&instrument, OrderSide::Buy);
+        let (emitter, mut output) = emitter();
+        let mut order = submitted(&instrument, OrderSide::Buy, "client-a");
+        let fill = report(&source, &instrument, emitter.account_id());
+        let accepted = timestamp(&source.created_time).unwrap();
+        order
+            .apply(OrderEventAny::Accepted(OrderAccepted::new(
+                order.trader_id(),
+                order.strategy_id(),
+                instrument.id,
+                order.client_order_id(),
+                fill.venue_order_id,
+                emitter.account_id(),
+                UUID4::new(),
+                accepted,
+                accepted,
+                false,
+            )))
+            .unwrap();
+        let id = order.client_order_id();
+        let mut state = state(order.clone(), &instrument);
+        let mut cache = Cache::default();
+        cache.add_order(order.clone(), None, None, false).unwrap();
+        state
+            .admit_reports(&cache, &[], std::slice::from_ref(&fill), None)
+            .unwrap();
+
+        if received {
+            let event = OrderEventAny::Filled(fill_event(&order, &fill, fill.ts_init));
+            cache.update_order(&event).unwrap();
+            state
+                .barrier
+                .lock()
+                .unwrap()
+                .observe(&cache, emitter.account_id());
+        }
+        assert!(state.orders[&id].order.trade_ids().is_empty());
+
+        let value = serde_json::json!({
+            "trade_id": fill.trade_id.as_str(), "order_id": source.order_id,
+            "market_ticker": source.ticker, "exchange_index": 3, "book_side": "bid",
+            "outcome_side": "yes", "count_fp": "0.75", "yes_price_dollars": "0.6001",
+            "fee_cost": fill.commission.as_decimal().to_string(), "is_taker": true,
+            "ts_ms": u64::from(fill.ts_event) / 1_000_000,
+        });
+        state.notice_fill(&value).unwrap();
+        let wire = reports::WsFill::deserialize(&value).unwrap();
+        state
+            .emit_ws_fill(&wire, &instrument, &emitter, fill.ts_event)
+            .unwrap();
+        assert!(output.try_recv().is_err());
+
+        let plan = state
+            .plan_order(
+                &source,
+                std::slice::from_ref(&fill),
+                &instrument,
+                &emitter,
+                fill.ts_init,
+            )
+            .unwrap()
+            .unwrap();
+        state.apply_plans(vec![plan], &emitter).unwrap();
+        assert_eq!(state.orders[&id].order.trade_ids(), [&fill.trade_id]);
+        assert!(state.fill_accounted(id, fill.trade_id));
+        assert_eq!(state.positions[&instrument.id], fill.last_qty.as_decimal());
+        let events = std::iter::from_fn(|| output.try_recv().ok())
+            .filter(|event| matches!(event, ExecutionEvent::Order(OrderEventAny::Filled(_))))
+            .count();
+        assert_eq!(events, usize::from(!received));
+        // A late historical query must not re-register a fill already covered by the plan
+        state
+            .admit_reports(&cache, &[], std::slice::from_ref(&fill), None)
+            .unwrap();
+        let barrier = state.barrier.lock().unwrap();
+        assert!(!barrier.has_pending_report(&state.orders[&id].order, fill.trade_id));
     }
 
     #[rstest]
