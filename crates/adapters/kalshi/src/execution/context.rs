@@ -5191,8 +5191,12 @@ mod tests {
             .unwrap();
         state.orders.clear();
         state.bindings.clear();
+        state.accounted_fills.clear();
         state.fills.clear();
         state.restore(cached);
+
+        // The restored ownership must suppress replay after the FIFO forgets the fill
+        state.fills.clear();
         let plan = state
             .plan_order(
                 &source,
