@@ -505,6 +505,10 @@ impl KalshiExecutionClient {
             report.client_order_id = Some(cached.client_order_id());
         }
 
+        self.private
+            .lock()
+            .expect("private state lock is not poisoned")
+            .note_rest_fill(value, &report)?;
         Ok(report)
     }
 
@@ -1952,6 +1956,12 @@ impl KalshiExecutionClient {
         anyhow::ensure!(
             self.core.is_connected() && ws_client.is_active(),
             "Kalshi submission requires an active execution connection"
+        );
+
+        Self::apply_instrument(
+            self.config.exchange_index,
+            &self.definitions,
+            InstrumentAny::BinaryOption(definition.clone()),
         );
 
         Ok(Some(submit::Submission {
