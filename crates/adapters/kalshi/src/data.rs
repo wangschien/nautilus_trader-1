@@ -371,6 +371,13 @@ impl DataClient for KalshiDataClient {
             return Ok(());
         }
 
+        if let Some(ws) = &self.ws_client
+            && !self.session_tasks.all_finished()
+            && ws.recovering_connection()
+        {
+            return ws.wait_for_session(|| self.is_connected()).await;
+        }
+
         self.begin_session_shutdown();
         self.session_tasks
             .finish_shutdown(TASK_GRACE, TASK_FORCE)
@@ -912,9 +919,11 @@ impl Session {
         startup: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     ) {
         let mut startup = Some(startup);
-        let result = self
-            .receive(&mut receiver, &cancellation, &mut startup)
-            .await;
+        let result = tokio::select! {
+            biased;
+            result = self.receive(&mut receiver, &cancellation, &mut startup) => result,
+            () = self.ws_client.reconnect_on_close(|| self.connected.store(false, Ordering::Release)) => Ok(()),
+        };
 
         self.connected.store(false, Ordering::Release);
         self.books.stop(false);
@@ -965,21 +974,34 @@ impl Session {
                 event = receiver.recv() => event.context("WebSocket event receiver closed")?,
             };
 
+            if self.ws_client.is_stale_event(&event) {
+                continue;
+            }
+
             match recovery.classify(&event) {
                 RecoveryAction::Ignore => continue,
                 RecoveryAction::Recover => {
                     periodic.clear();
                     self.refresh(&self.instruments, cancellation).await?;
                     refresh_tick.reset();
+
+                    if self.ws_client.is_stale_event(&event) {
+                        continue;
+                    }
                 }
                 RecoveryAction::Dispatch => {}
             }
 
-            if matches!(&event, KalshiWsEvent::Ready { .. })
-                && let Some(startup) = startup.take()
-            {
+            if let KalshiWsEvent::Ready { generation } = &event {
+                if !self.ws_client.is_active() {
+                    continue;
+                }
                 self.connected.store(true, Ordering::Release);
-                let _ = startup.send(Ok(()));
+                self.ws_client.mark_session_ready(generation + 1);
+
+                if let Some(startup) = startup.take() {
+                    let _ = startup.send(Ok(()));
+                }
             }
 
             self.books.event(
@@ -1670,6 +1692,7 @@ mod tests {
         ));
 
         let (ws_client, _events) = KalshiWebSocketClient::new(peer.config.clone()).unwrap();
+        ws_client.connect().await.unwrap();
 
         let tasks = TaskGroup::new();
 
