@@ -682,6 +682,10 @@ Kalshi validates market, exchange, and shard trading status when it receives the
   submissions, amendments, and cancellations proceed while recovery is incomplete.
   Reduce-only orders submitted while readiness is down are denied; retry with a new client order ID
   after recovery.
+- **Retained quote capacity**: A transient response to a tracked ordinary submission can leave
+  readiness in place while recovery resolves the order. The full reservation remains in force.
+  Single reduce-only orders must prove capacity with that pending order included, at admission and
+  again before dispatch. Reduce-only lists wait for reconciliation of the quote.
 - **Overlapping submissions**: Reservations, acknowledgments, and rejections can overtake a recovery
   pass. The pass keeps the hold of each open order that its REST evidence does not show yet, so an
   older balance response cannot erase a newer hold. An acknowledgment that reports fills not yet
@@ -824,8 +828,8 @@ managing an uncertain modification or cancellation again.
   event.
 - **Shutdown**: Shutdown denies orders still in admission.
 - **Connection changes**: A connection change before transmission stops the queued write. A
-  session change also stops a single reduce-only submission; a reduce-only list child is checked
-  only at admission. Submissions receive `OrderRejected`, and modifications or cancellations
+  session change also stops a queued reduce-only submission or a list containing one.
+  Submissions receive `OrderRejected`, and modifications or cancellations
   receive matching denials. Retry proven-unsent commands after the client
   reconnects, or after readiness returns for a reduce-only session change.
 - **Uncertain outcomes**: Timeouts, cancellation after transmission, malformed success responses,

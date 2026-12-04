@@ -99,6 +99,14 @@ impl SubmissionBatch {
     fn admit(&mut self, holds: Vec<Decimal>) -> anyhow::Result<()> {
         let state = Arc::clone(&self.submissions[0].state);
         let mut state = state.lock().expect("private state lock is not poisoned");
+        anyhow::ensure!(
+            state.uncertain_quotes.is_empty()
+                || !self
+                    .submissions
+                    .iter()
+                    .any(|child| child.order.is_reduce_only()),
+            "Kalshi reduce-only batch requires reconciled submissions"
+        );
         self.submissions
             .iter_mut()
             .zip(holds)
@@ -254,7 +262,12 @@ async fn submit_orders(chunk: &[Submission], epoch: Option<(u64, u64)>) -> bool 
         &first.ws_client,
         &first.cancellation,
         epoch,
-        None,
+        chunk
+            .iter()
+            .find(|child| child.order.is_reduce_only())
+            .map(|child| submit::ReductionDispatch::Batch {
+                session: child.session.clone(),
+            }),
     );
 
     let result = http.create_batch(&request, false).await;
