@@ -690,6 +690,12 @@ impl PrivateState {
             .and_then(serde_json::Value::as_str)
             .map(VenueOrderId::new_checked)
             .transpose();
+        let client = value
+            .get("client_order_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|client| !client.is_empty())
+            .map(ClientOrderId::new_checked)
+            .transpose();
 
         // REST can expose only seconds precision, including when a covered fill is replayed
         let rewind =
@@ -699,17 +705,22 @@ impl PrivateState {
         let mut notice = FillNotice {
             instrument: instrument_id.as_ref().ok().copied(),
             order: order.as_ref().ok().copied().flatten(),
+            client: client.as_ref().ok().copied().flatten(),
             ts_event: start,
             sequence,
-            conflicted: false,
+            conflicted: client.is_err(),
             emitted: None,
         };
 
         if let Some(previous) = self.notices_fills.get_mut(&id) {
-            notice.conflicted = previous.conflicted
+            notice.conflicted |= previous.conflicted
                 || previous
                     .order
                     .zip(notice.order)
+                    .is_some_and(|(a, b)| a != b)
+                || previous
+                    .client
+                    .zip(notice.client)
                     .is_some_and(|(a, b)| a != b)
                 || previous
                     .instrument
@@ -729,6 +740,7 @@ impl PrivateState {
 
             // Sparse replays must preserve previously observed identities
             notice.order = previous.order.or(notice.order);
+            notice.client = previous.client.or(notice.client);
             notice.instrument = if notice.order.is_some() {
                 previous.instrument.or(notice.instrument)
             } else {
@@ -737,10 +749,18 @@ impl PrivateState {
             };
         }
 
+        // Preserve contradictions even when the notice lacks the fields needed to emit a fill
+        if let Some((venue, client)) = notice.order.zip(notice.client)
+            && self.bindings.get(&venue).is_some_and(|id| *id != client)
+        {
+            notice.conflicted = true;
+        }
+
         self.notices_fills.insert(id, notice);
         self.rewind_recovery(rewind);
         instrument_id?;
         order?;
+        client?;
         Ok(())
     }
 
@@ -831,10 +851,12 @@ impl PrivateState {
         barrier.receipt(&updated);
         drop(barrier);
         self.orders.get_mut(&id).expect("bound order exists").order = updated;
-        self.notices_fills
+        let notice = self
+            .notices_fills
             .get_mut(&trade_id)
-            .expect("fill notice exists")
-            .emitted = Some(Box::new(filled));
+            .expect("fill notice exists");
+        notice.client = Some(id);
+        notice.emitted = Some(Box::new(filled));
 
         Ok(())
     }
@@ -2552,6 +2574,7 @@ impl RecoveryOrderTerms {
 struct FillNotice {
     instrument: Option<InstrumentId>,
     order: Option<VenueOrderId>,
+    client: Option<ClientOrderId>,
     ts_event: UnixNanos,
     sequence: u64,
     conflicted: bool,
@@ -3240,6 +3263,141 @@ mod tests {
             state.positions[&fill_instrument.id],
             report.last_qty.as_decimal()
         );
+    }
+
+    #[rstest]
+    #[case::omitted_conflict("client-a", None, false)]
+    #[case::repeated_conflict("client-a", Some("client-a"), false)]
+    #[case::corrected_conflict("client-a", Some("client-b"), false)]
+    #[case::incomplete_conflict("client-a", None, true)]
+    #[case::compatible_replay("client-b", None, true)]
+    fn sparse_ws_replay_preserves_client_order_identity(
+        #[case] first_client: &str,
+        #[case] replay_client: Option<&str>,
+        #[case] incomplete: bool,
+    ) {
+        let instrument = instrument();
+        let mut a = source(&instrument, OrderSide::Buy);
+        a.order_id = "venue-a".into();
+        a.client_order_id = "client-a".into();
+        let mut b = a.clone();
+        b.order_id = "venue-b".into();
+        b.client_order_id = "client-b".into();
+        let order_a = bound_buy(&instrument, &a);
+        let order_b = bound_buy(&instrument, &b);
+        let a_id = order_a.client_order_id();
+        let b_id = order_b.client_order_id();
+        let now_ms = order_b.ts_accepted().unwrap().as_u64() / 1_000_000 + 4;
+        let ts = UnixNanos::from(now_ms * 1_000_000);
+        let (emitter, mut output) = emitter();
+        let mut state = state(order_a, &instrument);
+        state.restore(order_b);
+        let trade = TradeId::from("client-id-replay");
+        let mut first = buy_fill_notice(&b, "0.75", trade, now_ms);
+        first["client_order_id"] = first_client.into();
+        let mut replay = first.clone();
+
+        if let Some(client) = replay_client {
+            replay["client_order_id"] = client.into();
+        } else {
+            replay.as_object_mut().unwrap().remove("client_order_id");
+        }
+
+        if incomplete {
+            first.as_object_mut().unwrap().remove("fee_cost");
+        }
+
+        state.notice_fill(&first).unwrap();
+        if let Ok(wire) = reports::WsFill::deserialize(&first) {
+            state
+                .emit_ws_fill(&wire, &instrument, &emitter, ts)
+                .unwrap();
+        }
+        assert!(output.try_recv().is_err());
+
+        state.notice_fill(&replay).unwrap();
+        let wire = reports::WsFill::deserialize(&replay).unwrap();
+        state
+            .emit_ws_fill(&wire, &instrument, &emitter, ts)
+            .unwrap();
+        if first_client == b.client_order_id {
+            let ExecutionEvent::Order(OrderEventAny::Filled(fill)) = output.try_recv().unwrap()
+            else {
+                panic!("expected an immediate fill for the compatible replay");
+            };
+            assert_eq!(fill.client_order_id, b_id);
+            assert_eq!(fill.trade_id, trade);
+            assert!(output.try_recv().is_err());
+            return;
+        }
+
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut raw: Fill = serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
+        raw.fill_id = trade.to_string();
+        raw.trade_id.clone_from(&raw.fill_id);
+        raw.order_id.clone_from(&a.order_id);
+        raw.ticker.clone_from(&a.ticker);
+        raw.market_ticker.clone_from(&a.ticker);
+        raw.book_side = a.book_side;
+        raw.outcome_side = a.outcome_side;
+        raw.yes_price_dollars = FixedPoint(Decimal::new(5, 1));
+        raw.no_price_dollars = raw.yes_price_dollars;
+        raw.count_fp = a.fill_count_fp;
+        raw.fee_cost = FixedPoint(Decimal::new(1, 2));
+        raw.is_taker = true;
+        raw.created_time = Field::Value(jiff::Timestamp::from_millisecond(now_ms as i64).unwrap());
+        a.last_update_time = raw.created_time.clone();
+        let report = reports::fill(&raw, &instrument, emitter.account_id(), &a, ts).unwrap();
+        let plan = state.plan_order(&a, &[report], &instrument, &emitter, ts);
+        let premature = output.try_recv();
+        assert!(
+            premature.is_err(),
+            "premature event {premature:?}, REST plan {plan:?}"
+        );
+        let plan = plan.unwrap().unwrap();
+        let snapshot = super::super::KalshiExecutionSnapshot {
+            orders: vec![a],
+            fills: vec![raw],
+            positions: Vec::new(),
+            positions_settled: Vec::new(),
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+            lookback_start: Some(state.start),
+            ts_init: ts,
+        };
+        let cutoff = state.begin_recovery();
+        state
+            .check_notices(
+                &snapshot,
+                std::slice::from_ref(&plan),
+                &RecoveryNotices::default(),
+                cutoff,
+            )
+            .unwrap();
+        state.apply_plans(vec![plan], &emitter).unwrap();
+        state.clear_notices(cutoff);
+
+        state.notice_fill(&replay).unwrap();
+        state
+            .emit_ws_fill(&wire, &instrument, &emitter, ts)
+            .unwrap();
+        let fills: Vec<_> = std::iter::from_fn(|| output.try_recv().ok())
+            .filter_map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Filled(fill)) => Some(fill),
+                _ => None,
+            })
+            .collect();
+        let [fill] = fills.as_slice() else {
+            panic!("expected one authoritative fill: {fills:?}");
+        };
+        assert_eq!(fill.client_order_id, a_id);
+        assert_eq!(fill.venue_order_id, VenueOrderId::from("venue-a"));
+        assert_eq!(fill.trade_id, trade);
+        assert_eq!(fill.last_qty, Quantity::from("0.75"));
+        assert_eq!(fill.commission.unwrap().as_decimal(), Decimal::new(1, 2));
+        assert_eq!(state.positions[&instrument.id], Decimal::new(75, 2));
+        assert!(state.fill_accounted(a_id, trade));
+        assert!(state.orders[&b_id].order.trade_ids().is_empty());
     }
 
     #[rstest]

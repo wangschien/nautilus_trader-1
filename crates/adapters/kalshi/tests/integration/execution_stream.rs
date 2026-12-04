@@ -4756,6 +4756,123 @@ async fn complete_ws_fills_reach_engine_before_rest_orders_and_reconcile_once(
 }
 
 #[tokio::test]
+async fn sparse_conflicting_ws_fill_reconciles_to_the_authoritative_order_once() {
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        peer.balance.lock().unwrap()["balance_dollars"] = "10.00".into();
+        seed_flat_native_position(&peer);
+        peer.submissions.ack_gate.add_permits(2);
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+        let a = native_order(&harness, "client-a", OrderSide::Buy, false);
+        let b = native_order(&harness, "client-b", OrderSide::Buy, false);
+        let a_id = a.client_order_id();
+        let b_id = b.client_order_id();
+        let connected = || {
+            harness
+                .exec_engine()
+                .borrow()
+                .get_client(&harness.client_id())
+                .unwrap()
+                .is_connected()
+        };
+
+        for order in [&a, &b] {
+            native_submit(&harness, order, None);
+            native_wait(&mut output, || {
+                native_status(&harness, order.client_order_id()) == OrderStatus::Accepted
+                    && connected()
+            })
+            .await;
+        }
+        assert_eq!(native_balance(&harness).locked.as_decimal(), dec("1.50"));
+        let b_venue = harness.cache().borrow().order(&b_id).unwrap().venue_order_id().unwrap();
+
+        peer.orders_gate
+            .forget_permits(tokio::sync::Semaphore::MAX_PERMITS);
+        native_fill_for_order(&peer, a_id.as_str(), "0.75", false);
+        peer.balance.lock().unwrap()["balance_dollars"] = "9.5499".into();
+        peer.positions.lock().unwrap()["market_positions"][0]["fees_paid_dollars"] =
+            "0.0001".into();
+        let fill = {
+            let mut fills = peer.fills.lock().unwrap();
+            let fill = &mut fills["fills"][0];
+            fill["trade_id"] = fill["fill_id"].clone();
+            fill.clone()
+        };
+        let ts = fill["created_time"].as_str().unwrap().parse::<jiff::Timestamp>().unwrap();
+        let first = json!({"type":"fill", "sid":0, "msg": {
+            "trade_id": fill["fill_id"], "order_id": b_venue.as_str(), "client_order_id": a_id.as_str(),
+            "market_ticker": fill["ticker"], "exchange_index": 3, "subaccount": 0,
+            "book_side": fill["book_side"], "outcome_side": fill["outcome_side"],
+            "count_fp": fill["count_fp"], "yes_price_dollars": fill["yes_price_dollars"],
+            "fee_cost": fill["fee_cost"], "is_taker": fill["is_taker"], "ts_ms": ts.as_millisecond()
+        }});
+        let mut replay = first.clone();
+        replay["msg"].as_object_mut().unwrap().remove("client_order_id");
+        *peer.notification.lock().unwrap() = Some(first);
+        peer.notification_ready.notify_one();
+        while peer.notification.lock().unwrap().is_some() {
+            tokio::task::yield_now().await;
+        }
+        *peer.notification.lock().unwrap() = Some(replay.clone());
+        peer.notification_ready.notify_one();
+        let premature = tokio::time::timeout(
+            Duration::from_millis(500),
+            native_wait(&mut output, || native_status(&harness, b_id) != OrderStatus::Accepted),
+        )
+        .await;
+        assert!(premature.is_err(), "conflicting replay published: {premature:?}");
+        assert_eq!(native_balance(&harness).total.as_decimal(), dec("10.00"));
+        assert_eq!(native_balance(&harness).locked.as_decimal(), dec("1.50"));
+
+        peer.orders_gate
+            .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+        let events = native_wait(&mut output, || {
+            native_balance(&harness).total.as_decimal() == dec("9.5499") && connected()
+        })
+        .await;
+        let [OrderEventAny::Filled(event)] = events.as_slice() else {
+            panic!("expected one authoritative fill: {events:?}");
+        };
+        assert_eq!(event.client_order_id, a_id);
+        assert_eq!(event.venue_order_id.as_str(), fill["order_id"].as_str().unwrap());
+        assert_eq!(event.trade_id.as_str(), fill["fill_id"].as_str().unwrap());
+        assert_eq!(event.last_qty, Quantity::from("0.75"));
+        assert_eq!(event.commission.unwrap().as_decimal(), dec("0.0001"));
+
+        let expected = peer.balance_reads.load(Ordering::SeqCst) + 2;
+        *peer.notification.lock().unwrap() = Some(replay);
+        peer.notification_ready.notify_one();
+        let events = native_wait(&mut output, || {
+            peer.balance_reads.load(Ordering::SeqCst) >= expected && connected()
+        })
+        .await;
+        assert!(events.is_empty());
+        let balance = native_balance(&harness);
+        assert_eq!(balance.total.as_decimal(), dec("9.5499"));
+        assert_eq!(balance.locked.as_decimal(), dec("1.05"));
+        assert_eq!(balance.free.as_decimal(), dec("8.4999"));
+        {
+            let cache = harness.cache().borrow();
+            assert_eq!(cache.order(&a_id).unwrap().trade_ids(), [&event.trade_id]);
+            assert!(cache.order(&b_id).unwrap().trade_ids().is_empty());
+            let positions = cache.positions_open_refs(
+                None,
+                Some(&a.instrument_id()),
+                None,
+                Some(&harness.account_id()),
+                None,
+            );
+            assert_eq!(positions.len(), 1);
+            assert_eq!(positions[0].signed_decimal_qty(), dec("0.75"));
+        }
+        native_disconnect(&harness).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn native_private_notice_keeps_submissions_admitted_during_recovery() {
     tokio::time::timeout(Duration::from_secs(18), async {
         let peer = Peer::with_timeout(None, 10).await;
