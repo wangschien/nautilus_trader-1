@@ -6019,7 +6019,7 @@ async fn native_notified_fill_readiness_admits_reduce_only_close(
     tokio::time::timeout(Duration::from_secs(48), async {
         let peer = Peer::with_timeout(None, if timeout { 60 } else { 10 }).await;
         if basic_quota {
-            peer.limits.lock().unwrap()[usage_tier] = basic.into();
+            peer.limits.lock().unwrap()["usage_tier"] = "basic".into();
         }
         let (harness, mut output, _data) = native_consumer(&peer).await;
         if reconnect {
@@ -13711,6 +13711,10 @@ async fn native_execution_reconnects_after_peer_close() {
     .unwrap();
 }
 
+#[rstest]
+#[case("unknown")]
+#[case("rate_limited")]
+#[case("reject")]
 #[tokio::test]
 async fn native_ambiguous_quote_preserves_proven_reduce_only_capacity(#[case] mode: &str) {
     tokio::time::timeout(Duration::from_secs(18), async {

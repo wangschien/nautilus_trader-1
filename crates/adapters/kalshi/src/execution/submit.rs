@@ -773,7 +773,7 @@ pub(super) mod tests {
             base_url_ws: Some(format!("ws://{address}/ws").into()),
             ..Default::default()
         };
-        let (mut quote, _output) = pending();
+        let (mut quote, _output, _) = pending();
         let (socket, _events) = KalshiWebSocketClient::new(transport).unwrap();
         socket.connect().await.unwrap();
         quote.epoch = socket.connection_epoch().unwrap();
@@ -805,7 +805,7 @@ pub(super) mod tests {
 
     #[rstest]
     fn reduction_dispatch_checks_retained_capacity_and_reservations() {
-        let (mut quote, _output) = pending();
+        let (mut quote, _output, _) = pending();
         let mut state = quote.state.lock().unwrap();
         let instrument_id = quote.order.instrument_id();
         state.positions.insert(instrument_id, Decimal::ONE);

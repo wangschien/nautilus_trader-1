@@ -800,6 +800,11 @@ impl PrivateState {
         if !cash.covers(balance_seconds) {
             self.invalidate();
             anyhow::bail!("Kalshi startup balance predates a recovered fill");
+        }
+
+        Ok(())
+    }
+
     pub(super) fn emit_ws_fill(
         &mut self,
         fill: &reports::WsFill,

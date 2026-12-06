@@ -229,31 +229,6 @@ impl PrivateStream {
         }
     }
 
-    async fn receive_during<T>(
-        &self,
-        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
-        notices: &mut RecoveryNotices,
-        work: impl Future<Output = anyhow::Result<T>>,
-    ) -> anyhow::Result<T> {
-        tokio::pin!(work);
-
-        loop {
-            tokio::select! {
-                biased;
-                event = receiver.recv() => match event {
-                    Some(KalshiWsEvent::Error { .. } | KalshiWsEvent::Ready { .. }) | None => {
-                        anyhow::bail!(private transport changed during recovery);
-                    }
-                    Some(KalshiWsEvent::Message { message, .. }) => {
-                        self.notice(&message, Some(notices))?;
-                    }
-                    Some(_) => {},
-                },
-                result = &mut work => return result,
-            }
-        }
-    }
-
     async fn recover(
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
@@ -279,15 +254,9 @@ impl PrivateStream {
             .collect(receiver, &query, &mut notices, on_advance)
             .await?;
         anyhow::ensure!(
-            balance.balance_dollars.0 >= Decimal::ZERO
-                && balance.balance_dollars.0.normalize().scale() <= 4,
+            balance >= Decimal::ZERO && balance.normalize().scale() <= 4,
             "invalid Direct cash precision"
         );
-        let seconds = u64::try_from(balance.updated_ts).context("negative account timestamp")?;
-        let nanos = seconds
-            .checked_mul(1_000_000_000)
-            .context("account timestamp overflow")?;
-        let ts_event = UnixNanos::from(nanos);
 
         let prepared = async {
             let settlements = self
@@ -1355,6 +1324,9 @@ mod tests {
 
         assert_eq!(completed, progress);
         assert_eq!(start.elapsed(), Duration::from_secs(expected_seconds));
+    }
+
+    #[rstest]
     #[case::startup(true, false, 2)]
     #[case::runtime(false, false, 1)]
     #[case::failed_startup(true, true, 1)]
@@ -1374,8 +1346,11 @@ mod tests {
             ..Default::default()
         };
         let observed = Arc::new(Mutex::new(Vec::new()));
-        let fixtures: serde_json::Value =
+        let mut fixtures: serde_json::Value =
             serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        // Direct cash precision is validated (max 4 decimals); the shared fixture has 6.
+        fixtures["balance"]["balance_dollars"] =
+            serde_json::Value::String("123.4567".to_string());
 
         let peer = nautilus_common::live::dst::task::spawn(serve_recovery(
             listener,
