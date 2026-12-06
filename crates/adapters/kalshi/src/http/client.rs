@@ -887,6 +887,7 @@ impl KalshiHttpClient {
             max_pages,
             |q| async move { self.get_markets(&q).await },
             |m| m.ticker.clone(),
+            None,
         )
         .await
     }
@@ -906,6 +907,7 @@ impl KalshiHttpClient {
             max_pages,
             |q| async move { self.get_historical_markets(&q).await },
             |m| m.ticker.clone(),
+            None,
         )
         .await
     }
@@ -925,6 +927,7 @@ impl KalshiHttpClient {
             max_pages,
             |q| async move { self.get_events(&q).await },
             |e| e.event_ticker.clone(),
+            None,
         )
         .await
     }
@@ -944,6 +947,7 @@ impl KalshiHttpClient {
             max_pages,
             |q| async move { self.get_trades(&q).await },
             |t| t.trade_id.clone(),
+            None,
         )
         .await
     }
@@ -963,6 +967,7 @@ impl KalshiHttpClient {
             max_pages,
             |q| async move { self.get_historical_trades(&q).await },
             |t| t.trade_id.clone(),
+            None,
         )
         .await
     }
@@ -982,6 +987,7 @@ impl KalshiHttpClient {
             max_pages,
             |q| async move { self.get_fills(&q).await },
             |f| format!("{}:{}", f.exchange_index, f.fill_id),
+            None,
         )
         .await
     }
@@ -1001,6 +1007,7 @@ impl KalshiHttpClient {
             max_pages,
             |q| async move { self.get_historical_fills(&q).await },
             |f| format!("{}:{}", f.exchange_index, f.fill_id),
+            None,
         )
         .await
     }
@@ -1020,6 +1027,7 @@ impl KalshiHttpClient {
             max_pages,
             |q| async move { self.get_orders(&q).await },
             |o| o.order_id.clone(),
+            None,
         )
         .await
     }
@@ -1039,6 +1047,7 @@ impl KalshiHttpClient {
             max_pages,
             |q| async move { self.get_historical_orders(&q).await },
             |o| o.order_id.clone(),
+            None,
         )
         .await
     }
@@ -1053,11 +1062,22 @@ impl KalshiHttpClient {
         query: SettlementsQuery,
         max_pages: u32,
     ) -> Result<Pages<Settlement>, KalshiHttpError> {
+        self.get_all_settlements_with_progress(query, max_pages, None)
+            .await
+    }
+
+    pub(crate) async fn get_all_settlements_with_progress(
+        &self,
+        query: SettlementsQuery,
+        max_pages: u32,
+        on_advance: Option<&(dyn Fn() + Sync)>,
+    ) -> Result<Pages<Settlement>, KalshiHttpError> {
         self.collect_pages(
             query,
             max_pages,
             |q| async move { self.get_settlements(&q).await },
             |s| format!("{}:{}", s.exchange_index, s.ticker),
+            on_advance,
         )
         .await
     }
@@ -1159,6 +1179,7 @@ impl KalshiHttpClient {
         max_pages: u32,
         fetch: F,
         identity: fn(&P::Item) -> String,
+        on_advance: Option<&(dyn Fn() + Sync)>,
     ) -> Result<Pages<P::Item>, KalshiHttpError>
     where
         Q: CursorQuery,
@@ -1199,6 +1220,9 @@ impl KalshiHttpClient {
                 ));
             }
 
+            if let Some(on_advance) = on_advance {
+                on_advance();
+            }
             query.set_cursor(result.next_cursor.clone());
         }
 

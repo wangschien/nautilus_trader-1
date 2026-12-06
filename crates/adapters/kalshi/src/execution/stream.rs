@@ -59,6 +59,31 @@ use crate::{
     },
 };
 
+const RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct RecoveryDeadline(Mutex<time::Instant>);
+
+impl RecoveryDeadline {
+    fn new() -> Self {
+        Self(Mutex::new(time::Instant::now() + RECOVERY_TIMEOUT))
+    }
+
+    fn extend(&self) {
+        *self.0.lock().expect("recovery deadline lock") = time::Instant::now() + RECOVERY_TIMEOUT;
+    }
+
+    async fn expired(&self) {
+        loop {
+            let deadline = *self.0.lock().expect("recovery deadline lock");
+            time::sleep_until(deadline).await;
+
+            if time::Instant::now() >= *self.0.lock().expect("recovery deadline lock") {
+                return;
+            }
+        }
+    }
+}
+
 pub(super) enum PrivateStreamCommand {
     Refresh,
 }
@@ -164,10 +189,17 @@ impl PrivateStream {
                 continue;
             }
 
+            let deadline = RecoveryDeadline::new();
+            // Extend only when a paginated source or a variable-size lookup loop makes progress
+            let advance = || deadline.extend();
+            let on_advance = startup.is_none().then_some(&advance as &(dyn Fn() + Sync));
             let result = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => break,
-                result = self.recover(&mut receiver) => result,
+                () = deadline.expired(), if startup.is_none() => {
+                    Err(anyhow::anyhow!("Kalshi private recovery deadline exceeded"))
+                }
+                result = self.recover(&mut receiver, on_advance) => result,
             };
 
             match result {
@@ -198,12 +230,13 @@ impl PrivateStream {
     async fn recover(
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+        on_advance: Option<&(dyn Fn() + Sync)>,
     ) -> anyhow::Result<RecoveryOutcome> {
         let epoch = self
             .ws_client
             .connection_epoch()
             .context("private transport is not active")?;
-        self.scope_position_notices().await?;
+        self.scope_position_notices(on_advance).await?;
 
         let query = self.config.account_query();
 
@@ -215,11 +248,24 @@ impl PrivateStream {
             snapshot,
             started_at,
             notices_cutoff,
-        } = self.collect(receiver, &query, &mut notices).await?;
+        } = self
+            .collect(receiver, &query, &mut notices, on_advance)
+            .await?;
+        anyhow::ensure!(
+            balance.balance_dollars.0 >= Decimal::ZERO
+                && balance.balance_dollars.0.normalize().scale() <= 4,
+            "invalid Direct cash precision"
+        );
+        let seconds = u64::try_from(balance.updated_ts).context("negative account timestamp")?;
+        let nanos = seconds
+            .checked_mul(1_000_000_000)
+            .context("account timestamp overflow")?;
+        let ts_event = UnixNanos::from(nanos);
 
         let prepared = async {
-            let settlements = self.prepare_settlements(&snapshot).await?;
-            self.load_definitions(&snapshot, &settlements).await?;
+            let settlements = self.prepare_settlements(&snapshot, on_advance).await?;
+            self.load_definitions(&snapshot, &settlements, on_advance)
+                .await?;
             // Plans hold cancellations against every notice received so far
             self.check_preparation(receiver, &mut notices)?;
             let (plans, holds) = self.prepare_orders(&snapshot, started_at)?;
@@ -443,7 +489,10 @@ impl PrivateStream {
         let _ = state.check_order_notices(orders, u64::MAX);
     }
 
-    async fn scope_position_notices(&self) -> anyhow::Result<()> {
+    async fn scope_position_notices(
+        &self,
+        on_advance: Option<&(dyn Fn() + Sync)>,
+    ) -> anyhow::Result<()> {
         let pending: Vec<_> = self
             .state
             .lock()
@@ -473,6 +522,10 @@ impl PrivateStream {
                 let Field::Value(shard) = market.exchange_index else {
                     anyhow::bail!("private position lacks confirmed exchange shard");
                 };
+
+                if let Some(on_advance) = on_advance {
+                    on_advance();
+                }
 
                 if i64::from(shard) != i64::from(self.config.exchange_index) {
                     self.state
@@ -572,6 +625,7 @@ impl PrivateStream {
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
         query: &AccountQuery,
         notices: &mut RecoveryNotices,
+        on_advance: Option<&(dyn Fn() + Sync)>,
     ) -> anyhow::Result<CollectedRecovery> {
         let http = self.http.clone();
         let collection = async {
@@ -607,7 +661,8 @@ impl PrivateStream {
             };
 
             let mut snapshot =
-                collect_recovery_snapshot(&http, query, start, &tracked, &owned).await?;
+                collect_recovery_snapshot(&http, query, start, &tracked, &owned, on_advance)
+                    .await?;
 
             for id in external {
                 if snapshot
@@ -625,6 +680,10 @@ impl PrivateStream {
                     "external order lookup identity mismatch"
                 );
                 snapshot.orders.push(order);
+
+                if let Some(on_advance) = on_advance {
+                    on_advance();
+                }
             }
 
             let balance = http.get_account_balance(query).await?;
@@ -680,6 +739,7 @@ impl PrivateStream {
     async fn prepare_settlements(
         &self,
         snapshot: &KalshiExecutionSnapshot,
+        on_advance: Option<&(dyn Fn() + Sync)>,
     ) -> anyhow::Result<Vec<Settlement>> {
         let mut settlement_targets: HashSet<_> = self
             .state
@@ -747,13 +807,14 @@ impl PrivateStream {
             if needs_opening {
                 let page = self
                     .http
-                    .get_all_settlements(
+                    .get_all_settlements_with_progress(
                         SettlementsQuery {
                             ticker: Some(position.ticker.clone()),
                             subaccount: self.config.subaccount,
                             ..Default::default()
                         },
                         100,
+                        on_advance,
                     )
                     .await?;
 
@@ -794,6 +855,10 @@ impl PrivateStream {
                 ts_event: ts_settled,
                 net,
             });
+
+            if let Some(on_advance) = on_advance {
+                on_advance();
+            }
         }
 
         let requests = self
@@ -840,6 +905,10 @@ impl PrivateStream {
                 ts_event,
                 net: None,
             });
+
+            if let Some(on_advance) = on_advance {
+                on_advance();
+            }
         }
 
         Ok(settlements)
@@ -849,6 +918,7 @@ impl PrivateStream {
         &self,
         snapshot: &KalshiExecutionSnapshot,
         settlements: &[Settlement],
+        on_advance: Option<&(dyn Fn() + Sync)>,
     ) -> anyhow::Result<()> {
         let mut needed = HashSet::new();
         for settlement in settlements {
@@ -908,6 +978,11 @@ impl PrivateStream {
                 }
 
                 let definition = definition?;
+
+                if let Some(on_advance) = on_advance {
+                    on_advance();
+                }
+
                 if let Some(sender) = &self.data_sender {
                     let data = InstrumentAny::BinaryOption(definition.clone()).into();
                     sender
@@ -1171,6 +1246,35 @@ mod tests {
 
     use super::*;
     use crate::config::KalshiDataClientConfig;
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::no_progress(false, 30)]
+    #[case::paginated_progress(true, 32)]
+    #[tokio::test(start_paused = true)]
+    async fn recovery_deadline_tracks_validated_pagination(
+        #[case] progress: bool,
+        #[case] expected_seconds: u64,
+    ) {
+        let start = time::Instant::now();
+        let deadline = RecoveryDeadline::new();
+        let recover = async {
+            time::sleep(Duration::from_secs(16)).await;
+
+            if progress {
+                deadline.extend();
+            }
+            time::sleep(Duration::from_secs(16)).await;
+        };
+        let completed = tokio::select! {
+            biased;
+            () = deadline.expired() => false,
+            () = recover => true,
+        };
+
+        assert_eq!(completed, progress);
+        assert_eq!(start.elapsed(), Duration::from_secs(expected_seconds));
+    }
 
     #[tokio::test]
     async fn refresh_requests_coalesce_only_the_queued_burst() {
@@ -1689,7 +1793,7 @@ mod tests {
             ts_init: UnixNanos::from(u64::MAX - 1000),
         };
 
-        let result = stream.prepare_settlements(&snapshot).await;
+        let result = stream.prepare_settlements(&snapshot, None).await;
         server.await.unwrap();
 
         if final_market {
@@ -1840,6 +1944,7 @@ mod tests {
                 start,
                 &tracked,
                 &owned,
+                None,
             )
             .await
             .unwrap();
@@ -2120,7 +2225,7 @@ mod tests {
             let (output, mut events) = tokio::sync::mpsc::unbounded_channel();
             private.emitter.set_sender(output);
             let (_pending, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-            let mut recovery = Box::pin(private.recover(&mut receiver));
+            let mut recovery = Box::pin(private.recover(&mut receiver, None));
             tokio::select! {
                 result = &mut recovery => panic!("recovery finished before blocked collection: {result:?}"),
                 () = blocked.notified() => {},
@@ -2264,7 +2369,7 @@ mod tests {
             let (output, _events) = tokio::sync::mpsc::unbounded_channel();
             private.emitter.set_sender(output);
             let (_pending, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-            let outcome = private.recover(&mut receiver).await;
+            let outcome = private.recover(&mut receiver, None).await;
             let settles = covered && !admitted;
 
             {
@@ -2364,7 +2469,7 @@ mod tests {
 
             for _ in 0..3 {
                 barrier.lock().unwrap().invalidate("next session");
-                batches.push(stream.prepare_settlements(&snapshot).await.unwrap());
+                batches.push(stream.prepare_settlements(&snapshot, None).await.unwrap());
             }
 
             server.abort();
@@ -2437,7 +2542,7 @@ mod tests {
         let position_notice = serde_json::from_value(position_notice).unwrap();
         assert!(private.notice(&position_notice, None).unwrap());
 
-        private.scope_position_notices().await.unwrap();
+        private.scope_position_notices(None).await.unwrap();
 
         assert_eq!(private.state.lock().unwrap().start, start);
     }
@@ -2530,7 +2635,7 @@ mod tests {
             start,
             "unscoped position notice must not rewind history"
         );
-        stream.scope_position_notices().await.unwrap();
+        stream.scope_position_notices(None).await.unwrap();
         assert_eq!(
             stream.state.lock().unwrap().start,
             if owned { UnixNanos::from(0) } else { start }
@@ -2551,6 +2656,7 @@ mod tests {
                 recovery_start,
                 &[],
                 &[],
+                None,
             )
             .await
             .unwrap();

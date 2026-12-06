@@ -1070,6 +1070,10 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
   final closes on its data channel. Starting a new runtime does not reconstruct that history.
 - **Recovery budget**: Each source has a 100-page budget. Recovery reads balance twice. Shared rate
   limits can delay readiness; budget other clients against the same account limits.
+- **Running recovery deadline**: After startup, a recovery pass has 30 seconds. A validated page
+  with new evidence or progress through per-order and per-market lookups extends the deadline.
+  Expiration cancels the pass and retries from retained evidence. The HTTP request timeout still
+  applies to ordinary requests.
 - **Polling**: A one-second timer requests serial recovery while the private WebSocket is active.
   Passes can run back to back when reads take longer than the interval. Basic and Advanced accounts
   have one balance read per second.

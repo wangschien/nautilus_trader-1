@@ -5634,20 +5634,22 @@ async fn native_limit_fill_before_ack_and_duplicate_delivery_apply_once(
 }
 
 #[rstest]
-#[case(TimeInForce::Ioc, false, false, false)]
-#[case(TimeInForce::Fok, false, false, false)]
-#[case::during_recovery(TimeInForce::Ioc, true, false, false)]
-#[case::order_notice_during_recovery(TimeInForce::Ioc, true, true, false)]
-#[case::reconnected_socket(TimeInForce::Ioc, true, false, true)]
+#[case(TimeInForce::Ioc, false, false, false, false)]
+#[case(TimeInForce::Fok, false, false, false, false)]
+#[case::during_recovery(TimeInForce::Ioc, true, false, false, false)]
+#[case::order_notice_during_recovery(TimeInForce::Ioc, true, true, false, false)]
+#[case::reconnected_socket(TimeInForce::Ioc, true, false, true, false)]
+#[case::runtime_deadline(TimeInForce::Ioc, true, false, false, true)]
 #[tokio::test]
 async fn native_notified_fill_readiness_admits_reduce_only_close(
     #[case] tif: TimeInForce,
     #[case] during_recovery: bool,
     #[case] order_notice: bool,
     #[case] reconnect: bool,
+    #[case] timeout: bool,
 ) {
-    tokio::time::timeout(Duration::from_secs(40), async {
-        let peer = Peer::with_timeout(None, 10).await;
+    tokio::time::timeout(Duration::from_secs(48), async {
+        let peer = Peer::with_timeout(None, if timeout { 60 } else { 10 }).await;
         let (harness, mut output, _data) = native_consumer(&peer).await;
         if reconnect {
             *peer.notification.lock().unwrap() = Some(json!({"type": "disconnect"}));
@@ -5815,7 +5817,15 @@ async fn native_notified_fill_readiness_admits_reduce_only_close(
         *peer.positions.lock().unwrap() =
             json!({"market_positions":[position],"event_positions":[],"cursor":""});
         peer.balance.lock().unwrap()["balance_dollars"] = "0.994100".into();
-        if pass_end.is_some() {
+
+        if timeout {
+            // The first cutoff stays blocked until the request is abandoned by the pass deadline
+            let start = tokio::time::Instant::now();
+            peer.cutoff_read.notified().await;
+            assert!(start.elapsed() >= Duration::from_secs(28));
+            peer.cutoff_gate
+                .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+        } else if pass_end.is_some() {
             peer.cutoff_gate.add_permits(1);
         }
 
@@ -5825,7 +5835,7 @@ async fn native_notified_fill_readiness_admits_reduce_only_close(
                 && native_balance(&harness).total.as_decimal() == dec("0.9941")
         });
 
-        let events = if let Some(pass_end) = pass_end {
+        let events = if let Some(pass_end) = pass_end.filter(|_| !timeout) {
             let restarted = wait_until_async(
                 || async { peer.balance_reads.load(Ordering::SeqCst) > pass_end },
                 Duration::from_secs(10),
