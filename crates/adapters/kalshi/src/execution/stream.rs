@@ -15,6 +15,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -36,6 +37,7 @@ use nautilus_model::{
     reports::PositionStatusReport,
 };
 use rust_decimal::Decimal;
+use serde::Deserialize;
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -173,8 +175,8 @@ impl PrivateStream {
                         log::warn!("Kalshi private stream requires recovery: {message}");
                         false
                     }
-                    Some(KalshiWsEvent::Message { message, .. }) => {
-                        self.notice(&message, None).unwrap_or_else(|e| {
+                    Some(KalshiWsEvent::Message { generation, message }) => {
+                        self.notice(&message, generation, None).unwrap_or_else(|e| {
                             log::warn!("Kalshi private notification requires authoritative recovery: {e}");
                             true
                         })
@@ -227,6 +229,31 @@ impl PrivateStream {
         }
     }
 
+    async fn receive_during<T>(
+        &self,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+        notices: &mut RecoveryNotices,
+        work: impl Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        tokio::pin!(work);
+
+        loop {
+            tokio::select! {
+                biased;
+                event = receiver.recv() => match event {
+                    Some(KalshiWsEvent::Error { .. } | KalshiWsEvent::Ready { .. }) | None => {
+                        anyhow::bail!(private transport changed during recovery);
+                    }
+                    Some(KalshiWsEvent::Message { message, .. }) => {
+                        self.notice(&message, Some(notices))?;
+                    }
+                    Some(_) => {},
+                },
+                result = &mut work => return result,
+            }
+        }
+    }
+
     async fn recover(
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
@@ -236,11 +263,11 @@ impl PrivateStream {
             .ws_client
             .connection_epoch()
             .context("private transport is not active")?;
-        self.scope_position_notices(on_advance).await?;
+        let mut notices = RecoveryNotices::default();
+        self.receive_during(receiver, &mut notices, self.scope_position_notices(on_advance))
+            .await?;
 
         let query = self.config.account_query();
-
-        let mut notices = RecoveryNotices::default();
         let CollectedRecovery {
             balance,
             ts_event,
@@ -263,9 +290,19 @@ impl PrivateStream {
         let ts_event = UnixNanos::from(nanos);
 
         let prepared = async {
-            let settlements = self.prepare_settlements(&snapshot, on_advance).await?;
-            self.load_definitions(&snapshot, &settlements, on_advance)
+            let settlements = self
+                .receive_during(
+                    receiver,
+                    &mut notices,
+                    self.prepare_settlements(&snapshot, on_advance),
+                )
                 .await?;
+            self.receive_during(
+                receiver,
+                &mut notices,
+                self.load_definitions(&snapshot, &settlements, on_advance),
+            )
+            .await?;
             // Plans hold cancellations against every notice received so far
             self.check_preparation(receiver, &mut notices)?;
             let (plans, holds) = self.prepare_orders(&snapshot, started_at)?;
@@ -333,6 +370,7 @@ impl PrivateStream {
         };
 
         holds.extend(pending_holds(&state, &snapshot)?);
+        state.preserve_fill_holds(&plans, &mut holds);
 
         let openings = retry_if_active(
             state.openings(&plans, &snapshot.positions, &settlements),
@@ -562,6 +600,7 @@ impl PrivateStream {
     fn notice(
         &self,
         message: &KalshiWsMessage,
+        generation: u64,
         recovery: Option<&mut RecoveryNotices>,
     ) -> anyhow::Result<bool> {
         if !relevant(message, &self.config.account_query()) {
@@ -578,6 +617,29 @@ impl PrivateStream {
         state.notice(message, recovery.is_some())?;
         if let Some(notices) = recovery {
             notices.record(message)?;
+        }
+
+        if let KalshiWsMessage::Fill(data) = message
+            && self
+                .ws_client
+                .connection_epoch()
+                .is_some_and(|(next_generation, _)| next_generation == generation.wrapping_add(1))
+            && let Ok(fill) = reports::WsFill::deserialize(&data.msg)
+            && fill.exchange_index == self.config.exchange_index
+            && data
+                .msg
+                .get("subaccount_number")
+                .is_none_or(|value| value.as_u64() == Some(u64::from(self.config.subaccount)))
+            && let Ok(id) = crate::common::parse::parse_instrument_id(&fill.market_ticker)
+            && let Some(instrument) = self.instrument_definition(&id)
+            && let Err(e) = state.emit_ws_fill(
+                &fill,
+                &instrument,
+                &self.emitter,
+                get_atomic_clock_realtime().get_time_ns(),
+            )
+        {
+            log::debug!("Kalshi WS fill awaits authoritative recovery: {e}");
         }
 
         Ok(true)
@@ -600,8 +662,11 @@ impl PrivateStream {
                     self.invalidate();
                     anyhow::bail!("private connection changed during preparation")
                 }
-                KalshiWsEvent::Message { message, .. } => {
-                    let result = self.notice(&message, Some(notices)).map(|_| ());
+                KalshiWsEvent::Message {
+                    generation,
+                    message,
+                } => {
+                    let result = self.notice(&message, generation, Some(notices)).map(|_| ());
                     coverage = coverage.and(result);
                 }
                 _ => {}
@@ -722,7 +787,16 @@ impl PrivateStream {
             })
         };
 
-        tokio::pin!(collection);
+        self.receive_during(receiver, notices, collection).await
+    }
+
+    async fn receive_during<T>(
+        &self,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+        notices: &mut RecoveryNotices,
+        work: impl Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        tokio::pin!(work);
 
         loop {
             tokio::select! {
@@ -732,13 +806,12 @@ impl PrivateStream {
                     Some(KalshiWsEvent::Error { .. } | KalshiWsEvent::Ready { .. }) | None => {
                         anyhow::bail!("private transport changed during recovery");
                     }
-                    Some(KalshiWsEvent::Message { message, .. }) => {
-                        self.notice(&message, Some(notices))?;
+                    Some(KalshiWsEvent::Message { generation, message }) => {
+                        self.notice(&message, generation, Some(notices))?;
                     }
                     Some(_) => {},
                 },
-                result = &mut collection => return result,
-
+                result = &mut work => return result,
             }
         }
     }
@@ -1078,6 +1151,10 @@ impl PrivateStream {
                 continue;
             };
 
+            let mut state = self
+                .state
+                .lock()
+                .expect("private state lock is not poisoned");
             let mut fills = Vec::new();
 
             for fill in snapshot
@@ -1093,21 +1170,18 @@ impl PrivateStream {
                     snapshot.ts_init,
                 )?;
                 report.client_order_id = Some(context.client_order_id());
+                state.note_rest_fill(fill, &report)?;
                 fills.push(report);
             }
 
-            let plan = self
-                .state
-                .lock()
-                .expect("private state lock is not poisoned")
-                .plan_recovered_order(
-                    source,
-                    &fills,
-                    &definition,
-                    &self.emitter,
-                    snapshot.ts_init,
-                    context.clone(),
-                )?;
+            let plan = state.plan_recovered_order(
+                source,
+                &fills,
+                &definition,
+                &self.emitter,
+                snapshot.ts_init,
+                context.clone(),
+            )?;
 
             if plan
                 .as_ref()
@@ -2617,7 +2691,7 @@ mod tests {
         fill_notice["msg"]["market_ticker"] = serde_json::json!(id.symbol.as_str());
         fill_notice["msg"]["ts"] = serde_json::json!(start.as_u64() / 1_000_000_000);
         let fill_notice = serde_json::from_value(fill_notice).unwrap();
-        assert!(private.notice(&fill_notice, None).unwrap());
+        assert!(private.notice(&fill_notice, 0, None).unwrap());
 
         let mut position_notice = serde_json::from_str::<serde_json::Value>(include_str!(
             "../../test_data/websocket_messages.json"
@@ -2626,7 +2700,7 @@ mod tests {
             .clone();
         position_notice["msg"]["market_ticker"] = serde_json::json!(id.symbol.as_str());
         let position_notice = serde_json::from_value(position_notice).unwrap();
-        assert!(private.notice(&position_notice, None).unwrap());
+        assert!(private.notice(&position_notice, 0, None).unwrap());
 
         private.scope_position_notices(None).await.unwrap();
 
@@ -2715,7 +2789,7 @@ mod tests {
         notice["msg"]["market_ticker"] = serde_json::json!(ticker);
         let notice = serde_json::from_value(notice).unwrap();
 
-        assert!(stream.notice(&notice, None).unwrap());
+        assert!(stream.notice(&notice, 0, None).unwrap());
         assert_eq!(
             stream.state.lock().unwrap().start,
             start,

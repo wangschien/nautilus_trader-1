@@ -25,6 +25,7 @@ use nautilus_model::{
     types::{Currency, Money, Quantity},
 };
 use rust_decimal::Decimal;
+use serde::Deserialize;
 
 use super::timestamp;
 use crate::{
@@ -306,6 +307,70 @@ pub fn fill(
     );
 
     Ok(report)
+}
+
+#[derive(Deserialize)]
+pub(super) struct WsFill {
+    pub trade_id: String,
+    #[serde(default)]
+    fill_id: Field<String>,
+    pub order_id: String,
+    pub client_order_id: Option<String>,
+    pub market_ticker: String,
+    pub exchange_index: u32,
+    book_side: BookSide,
+    outcome_side: OutcomeSide,
+    count_fp: FixedPoint,
+    yes_price_dollars: FixedPoint,
+    fee_cost: FixedPoint,
+    is_taker: bool,
+    ts_ms: u64,
+}
+
+impl WsFill {
+    pub(super) fn report(
+        &self,
+        instrument: &BinaryOption,
+        order: &OrderAny,
+        account_id: AccountId,
+        ts_init: UnixNanos,
+    ) -> anyhow::Result<FillReport> {
+        anyhow::ensure!(
+            matches!(&self.fill_id, Field::Missing)
+                || matches!(&self.fill_id, Field::Value(alias) if alias == &self.trade_id),
+            "private WS fill identity aliases disagree"
+        );
+        let ts_event = self
+            .ts_ms
+            .checked_mul(1_000_000)
+            .map(UnixNanos::from)
+            .context("private fill timestamp overflow")?;
+        anyhow::ensure!(
+            ts_event != UnixNanos::default() && ts_event <= ts_init,
+            "private fill timestamp outside the recovery window"
+        );
+        anyhow::ensure!(self.fee_cost.0 >= Decimal::ZERO, "negative fill fee");
+        Ok(FillReport::new(
+            account_id,
+            instrument.id,
+            VenueOrderId::new_checked(&self.order_id)?,
+            TradeId::new_checked(&self.trade_id)?,
+            direction(self.book_side, self.outcome_side)?,
+            size(self.count_fp, instrument.size_precision)?,
+            price(self.yes_price_dollars, instrument.price_precision)?,
+            Money::from_decimal_exact(self.fee_cost.0, Currency::USD())?,
+            if self.is_taker {
+                LiquiditySide::Taker
+            } else {
+                LiquiditySide::Maker
+            },
+            Some(order.client_order_id()),
+            None,
+            ts_event,
+            ts_init,
+            None,
+        ))
+    }
 }
 
 pub(super) fn position(

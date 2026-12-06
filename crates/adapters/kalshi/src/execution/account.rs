@@ -72,6 +72,10 @@ impl AccountLedger {
         )
     }
 
+    pub(super) fn reservation(&self, id: ClientOrderId) -> Option<Decimal> {
+        self.reservations.get(&ReservationId::Client(id)).copied()
+    }
+
     pub(super) fn release(&mut self, client_order_id: ClientOrderId) {
         self.reservations
             .remove(&ReservationId::Client(client_order_id));
