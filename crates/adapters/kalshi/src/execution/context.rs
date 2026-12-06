@@ -69,6 +69,7 @@ pub struct PrivateState {
     pub(super) start: UnixNanos,
     pub(super) startup_cash: Option<StartupCash>,
     pub(super) submissions: HashSet<ClientOrderId>,
+    pub(super) uncertain_quotes: HashSet<ClientOrderId>,
     pub(super) batches: HashSet<UUID4>,
     pub(super) mutations: HashMap<ClientOrderId, PendingMutation>,
     pub(super) mutations_dispatched: HashSet<UUID4>,
@@ -108,6 +109,7 @@ impl PrivateState {
             start: get_atomic_clock_realtime().get_time_ns(),
             startup_cash: None,
             submissions: HashSet::new(),
+            uncertain_quotes: HashSet::new(),
             batches: HashSet::new(),
             mutations: HashMap::new(),
             mutations_dispatched: HashSet::new(),
@@ -308,7 +310,7 @@ impl PrivateState {
         Ok(())
     }
 
-    fn check_reduction(
+    pub(super) fn check_reduction(
         &self,
         order: &OrderAny,
         position_qty: Option<Decimal>,
@@ -337,7 +339,10 @@ impl PrivateState {
 
         for context in self.orders.values() {
             let pending = &context.order;
-            if !pending.is_closed() && pending.instrument_id() == id && pending.order_side() == side
+            if pending.client_order_id() != order.client_order_id()
+                && !pending.is_closed()
+                && pending.instrument_id() == id
+                && pending.order_side() == side
             {
                 available = available
                     .checked_sub(pending.leaves_qty().as_decimal())
@@ -368,7 +373,8 @@ impl PrivateState {
         anyhow::ensure!(
             !self.orders.values().any(|context| {
                 let pending = &context.order;
-                !pending.is_closed()
+                pending.client_order_id() != order.client_order_id()
+                    && !pending.is_closed()
                     && pending.instrument_id() == order.instrument_id()
                     && pending.strategy_id() == order.strategy_id()
                     && (order.is_reduce_only() || pending.is_reduce_only())
@@ -1123,6 +1129,12 @@ impl PrivateState {
     }
 
     pub(super) fn advance_recovery(&mut self, start: UnixNanos) {
+        self.uncertain_quotes.retain(|id| {
+            self.orders.get(id).is_some_and(|context| {
+                context.order.status() == OrderStatus::Submitted
+                    && context.order.venue_order_id().is_none()
+            })
+        });
         let start = self
             .orders
             .values()

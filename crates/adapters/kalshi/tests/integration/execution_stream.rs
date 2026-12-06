@@ -3988,6 +3988,11 @@ impl SubmissionPeer {
         self.written.notify_one();
 
         let (status, body) = match mode.as_str() {
+            "rate_limited" => (
+                429,
+                json!({"error":{"code":"too_many_requests","message":"too many requests"}})
+                    .to_string(),
+            ),
             "unknown" => (503, fixtures["error"].to_string()),
             "rate-limited-json" => (
                 429,
@@ -13250,6 +13255,94 @@ async fn native_execution_reconnects_after_peer_close() {
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(peer.sessions.load(Ordering::SeqCst), 0);
         assert_eq!(peer.subscriptions.lock().unwrap().len(), before * 2);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn native_ambiguous_quote_preserves_proven_reduce_only_capacity(#[case] mode: &str) {
+    tokio::time::timeout(Duration::from_secs(18), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        let instrument = bootstrap_instrument();
+        let (harness, mut client, mut output, _data) =
+            bootstrap_consumer(&peer, &instrument, false);
+        let position_id = PositionId::from(format!("{}-OWNER-001", instrument.id));
+        bootstrap_opening_position(&harness, &instrument, OrderSide::Buy, position_id);
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut position = fixtures["positions"]["market_positions"][0].clone();
+        position["ticker"] = instrument.id.symbol.as_str().into();
+        position["position_fp"] = "0.25".into();
+        *peer.positions.lock().unwrap() =
+            json!({"market_positions":[position],"event_positions":[],"cursor":""});
+
+        client.start().unwrap();
+        let queued = connect_consuming_accounts(&mut client, &mut output).await;
+        replay_bootstrap(&queued);
+        harness.register_client(Box::new(client)).unwrap();
+
+        let connected = || {
+            harness
+                .exec_engine()
+                .borrow()
+                .get_client(&harness.client_id())
+                .unwrap()
+                .is_connected()
+        };
+
+        let started = peer.cutoff_read.notified();
+        peer.cutoff_gate
+            .forget_permits(peer.cutoff_gate.available_permits());
+        started.await;
+        assert!(connected());
+        *peer.submissions.outcome.lock().unwrap() = mode.into();
+        peer.submissions.ack_gate.add_permits(1);
+        // Another strategy buys; a fill can only increase the net long. It cannot consume this sell capacity.
+        let quote = native_order_builder(&harness, "quote-other", OrderSide::Buy)
+            .quantity(Quantity::from("0.01"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        native_submit(&harness, &quote, None);
+        peer.submissions.written.notified().await;
+
+        if mode == "reject" {
+            native_wait(&mut output, || {
+                native_status(&harness, quote.client_order_id()) == OrderStatus::Rejected
+            })
+            .await;
+        } else {
+            native_wait(&mut output, || {
+                native_status(&harness, quote.client_order_id()) == OrderStatus::Submitted
+            })
+            .await;
+            // Let the completed HTTP response reach the submission task while recovery is held
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert!(connected());
+            assert_eq!(
+                native_status(&harness, quote.client_order_id()),
+                OrderStatus::Submitted
+            );
+            assert_eq!(native_balance(&harness).locked.as_decimal(), dec("0.006"));
+        }
+        let order = native_order_builder(&harness, "reduce-recovering", OrderSide::Sell)
+            .strategy_id("OWNER-001".into())
+            .quantity(Quantity::from("0.25"))
+            .time_in_force(TimeInForce::Ioc)
+            .reduce_only(true)
+            .build();
+        *peer.submissions.outcome.lock().unwrap() = "immediate".into();
+        peer.submissions.ack_gate.add_permits(1);
+        native_submit(&harness, &order, None);
+        peer.submissions.written.notified().await;
+        assert_eq!(peer.submissions.writes.lock().unwrap().len(), 2);
+        native_wait(&mut output, || {
+            native_status(&harness, order.client_order_id()) == OrderStatus::Accepted
+        })
+        .await;
+        peer.cutoff_gate
+            .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+        native_disconnect(&harness).await;
     })
     .await
     .unwrap();

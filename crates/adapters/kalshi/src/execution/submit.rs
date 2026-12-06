@@ -24,7 +24,7 @@ use nautilus_live::{ExecutionEventEmitter, execution::failure::CommandFailure};
 use nautilus_model::{
     enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
     events::OrderDeniedReason,
-    identifiers::VenueOrderId,
+    identifiers::{ClientOrderId, VenueOrderId},
     instruments::BinaryOption,
     orders::{Order, OrderAny},
 };
@@ -89,14 +89,22 @@ impl Submission {
             return;
         }
 
-        let session = self.order.is_reduce_only().then(|| self.session.clone());
+        let reduction = self
+            .order
+            .is_reduce_only()
+            .then(|| ReductionDispatch::Single {
+                session: self.session.clone(),
+                id: self.order.client_order_id(),
+                position_qty: self.position_qty,
+                ready: Arc::clone(&self.ready),
+            });
         self.http = transport(
             &self.http,
             &self.state,
             &self.ws_client,
             &self.cancellation,
             Some(self.epoch),
-            session,
+            reduction,
         );
         let result = self.http.submit_order(&self.request).await;
 
@@ -121,7 +129,8 @@ impl Submission {
             !self.order.is_reduce_only()
                 || self.ready.load(Ordering::Acquire)
                     && state.session == self.session
-                    && state.epoch == Some(self.epoch),
+                    && state.epoch == Some(self.epoch)
+                    && (state.uncertain_quotes.is_empty() || state.mutations.is_empty()),
             "Kalshi submission requires current-session readiness"
         );
         expiry(
@@ -149,6 +158,7 @@ impl Submission {
 
     fn apply_outcome(&self, result: Result<CreateOrderResponse, KalshiHttpError>) -> bool {
         let reason = result.as_ref().err().map(rejection_reason);
+        let transient = result.as_ref().is_err_and(KalshiHttpError::is_retryable);
 
         let (outcome, due_post_only) = match result {
             Ok(ack) => (
@@ -170,7 +180,9 @@ impl Submission {
                     self.reject(reason.as_deref().unwrap_or("Order rejected"), due_post_only);
                 }
                 CommandFailure::Ambiguous(reason) => {
-                    self.invalidate();
+                    if !transient || !self.retain_uncertain_quote() {
+                        self.invalidate();
+                    }
                     log::warn!("Kalshi submission requires recovery: {reason}");
                 }
             }
@@ -183,6 +195,42 @@ impl Submission {
         }
 
         resolved
+    }
+
+    fn retain_uncertain_quote(&self) -> bool {
+        if self.order.is_reduce_only() || self.cancellation.is_cancelled() {
+            return false;
+        }
+
+        let mut state = self
+            .state
+            .lock()
+            .expect("private state lock is not poisoned");
+        let id = self.order.client_order_id();
+
+        // Every possible fill is still covered by this order's original leaves and reservation
+        let retain = self.ready.load(Ordering::Acquire)
+            && state.session == self.session
+            && state.epoch == Some(self.epoch)
+            && self.ws_client.connection_epoch() == Some(self.epoch)
+            && !state.reports_admitted
+            && state.mutations.is_empty()
+            && !state
+                .barrier
+                .lock()
+                .expect("settlement barrier lock")
+                .is_blocked()
+            && state.ledger.has_client(id)
+            && state.orders.get(&id).is_some_and(|current| {
+                current.order.status() == OrderStatus::Submitted
+                    && current.order.ts_last() == self.order.ts_last()
+                    && current.order.quantity() == self.order.quantity()
+            });
+
+        if retain {
+            state.uncertain_quotes.insert(id);
+        }
+        retain
     }
 
     pub(super) fn invalidate(&self) {
@@ -270,14 +318,55 @@ impl Drop for Submission {
     }
 }
 
-// A session also requires the recovered state that admitted the command to remain current
+pub(super) enum ReductionDispatch {
+    Single {
+        session: String,
+        id: ClientOrderId,
+        position_qty: Option<Decimal>,
+        ready: Arc<AtomicBool>,
+    },
+    Batch {
+        session: String,
+    },
+}
+
+impl ReductionDispatch {
+    fn is_current(&self, state: &PrivateState, epoch: Option<(u64, u64)>) -> bool {
+        let (session, id, position_qty, ready) = match self {
+            Self::Single {
+                session,
+                id,
+                position_qty,
+                ready,
+            } => (session, id, position_qty, ready),
+            Self::Batch { session } => {
+                return state.session == *session
+                    && state.epoch == epoch
+                    && state.uncertain_quotes.is_empty();
+            }
+        };
+
+        ready.load(Ordering::Acquire)
+            && state.session == *session
+            && state.epoch == epoch
+            && !state.reports_admitted
+            && (state.uncertain_quotes.is_empty() || state.mutations.is_empty())
+            && state.ledger.has_client(*id)
+            && state.orders.get(id).is_some_and(|context| {
+                let order = &context.order;
+                order.status() == OrderStatus::Submitted
+                    && state.check_reduction(order, *position_qty).is_ok()
+            })
+    }
+}
+
 pub(super) fn transport(
     http: &KalshiHttpClient,
     state: &Arc<Mutex<PrivateState>>,
     ws_client: &KalshiWebSocketClient,
     cancellation: &CancellationToken,
     epoch: Option<(u64, u64)>,
-    session: Option<String>,
+    reduction: Option<ReductionDispatch>,
 ) -> KalshiHttpClient {
     let state = Arc::clone(state);
     let ws_client = ws_client.clone();
@@ -288,9 +377,9 @@ pub(super) fn transport(
             !cancellation.is_cancelled()
                 && epoch.is_some()
                 && ws_client.connection_epoch() == epoch
-                && session
+                && reduction
                     .as_ref()
-                    .is_none_or(|session| state.session == *session && state.epoch == epoch)
+                    .is_none_or(|reduction| reduction.is_current(&state, epoch))
                 && !state
                     .barrier
                     .lock()
@@ -657,6 +746,110 @@ pub(super) mod tests {
         assert!(!submission.ready.load(Ordering::Acquire));
         assert_eq!(submission.state.lock().unwrap().epoch, None);
         assert!(output.try_recv().is_err());
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::service_unavailable(KalshiHttpError::Status(503), true)]
+    #[case::sent_timeout(KalshiHttpError::Transport(nautilus_network::http::HttpClientError::TimeoutError("peer timed out".into())), true)]
+    #[case::not_dispatched(KalshiHttpError::Canceled { dispatched: false }, false)]
+    #[tokio::test]
+    async fn transient_submission_retains_only_dispatched_unknown_orders(
+        #[case] error: KalshiHttpError,
+        #[case] uncertain: bool,
+    ) {
+        use futures_util::StreamExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let peer = nautilus_common::live::dst::task::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            while websocket.next().await.is_some() {}
+        });
+        let transport = crate::config::KalshiDataClientConfig {
+            api_key_id: Some("scoped-submission-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            base_url_ws: Some(format!("ws://{address}/ws").into()),
+            ..Default::default()
+        };
+        let (mut quote, _output) = pending();
+        let (socket, _events) = KalshiWebSocketClient::new(transport).unwrap();
+        socket.connect().await.unwrap();
+        quote.epoch = socket.connection_epoch().unwrap();
+        quote.ws_client = socket;
+
+        {
+            let mut state = quote.state.lock().unwrap();
+            state.ledger.refresh(Decimal::ONE, HashMap::new()).unwrap();
+            state.epoch = Some(quote.epoch);
+            state
+                .submit(&mut quote.order, Decimal::new(75, 2), None, &quote.emitter)
+                .unwrap();
+            quote.ready.store(true, Ordering::Release);
+        }
+
+        assert_eq!(quote.resolve(Err(error)), !uncertain);
+        let id = quote.order.client_order_id();
+        {
+            let state = quote.state.lock().unwrap();
+            assert!(quote.ready.load(Ordering::Acquire));
+            assert_eq!(state.epoch, Some(quote.epoch));
+            assert_eq!(state.session, quote.session);
+            assert_eq!(state.uncertain_quotes.contains(&id), uncertain);
+            assert_eq!(state.ledger.has_client(id), uncertain);
+        }
+        quote.ws_client.stop().await.unwrap();
+        peer.abort();
+    }
+
+    #[rstest]
+    fn reduction_dispatch_checks_retained_capacity_and_reservations() {
+        let (mut quote, _output) = pending();
+        let mut state = quote.state.lock().unwrap();
+        let instrument_id = quote.order.instrument_id();
+        state.positions.insert(instrument_id, Decimal::ONE);
+        state.ledger.refresh(Decimal::ONE, HashMap::new()).unwrap();
+        state.epoch = Some(quote.epoch);
+        state
+            .submit(&mut quote.order, Decimal::new(75, 2), None, &quote.emitter)
+            .unwrap();
+        state.uncertain_quotes.insert(quote.order.client_order_id());
+
+        let mut close = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument_id)
+            .client_order_id("reserved-close".into())
+            .strategy_id("CLOSE-001".into())
+            .side(OrderSide::Sell)
+            .quantity(Quantity::from("1.00"))
+            .price(Price::from("0.600000"))
+            .time_in_force(TimeInForce::Ioc)
+            .reduce_only(true)
+            .build();
+        let position_qty = Some(Decimal::ONE);
+        state
+            .submit(&mut close, Decimal::new(4, 1), position_qty, &quote.emitter)
+            .unwrap();
+        let id = close.client_order_id();
+        let guard = ReductionDispatch::Single {
+            session: quote.session.clone(),
+            id,
+            position_qty,
+            ready: Arc::new(AtomicBool::new(true)),
+        };
+        let batch = ReductionDispatch::Batch {
+            session: quote.session.clone(),
+        };
+
+        assert!(guard.is_current(&state, Some(quote.epoch)));
+        assert!(!batch.is_current(&state, Some(quote.epoch)));
+        state
+            .external_leaves
+            .insert((instrument_id, OrderSide::Sell), Decimal::new(1, 2));
+        assert!(!guard.is_current(&state, Some(quote.epoch)));
+        state.external_leaves.clear();
+        state.ledger.release(id);
+        assert!(!guard.is_current(&state, Some(quote.epoch)));
     }
 
     #[rstest]
