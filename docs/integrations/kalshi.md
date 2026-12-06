@@ -1068,8 +1068,9 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
   traded volume, including offsetting fills. Purged orders, restarts without retained history, or
   trades through another client can leave gaps. These gaps keep the client unready and withhold
   final closes on its data channel. Starting a new runtime does not reconstruct that history.
-- **Recovery budget**: Each source has a 100-page budget. Recovery reads balance twice. Shared rate
-  limits can delay readiness; budget other clients against the same account limits.
+- **Recovery budget**: Each source has a 100-page budget. Startup recovery reads balance before and
+  after the snapshot. Running recovery reads balance once after the snapshot. Shared rate limits
+  can delay readiness; budget other clients against the same account limits.
 - **Running recovery deadline**: After startup, a recovery pass has 30 seconds. A validated page
   with new evidence or progress through per-order and per-market lookups extends the deadline.
   Expiration cancels the pass and retries from retained evidence. The HTTP request timeout still

@@ -628,8 +628,15 @@ impl PrivateStream {
         on_advance: Option<&(dyn Fn() + Sync)>,
     ) -> anyhow::Result<CollectedRecovery> {
         let http = self.http.clone();
+        // Startup iff no deadline-extension callback (running recovery passes one)
+        let startup = on_advance.is_none();
         let collection = async {
-            let before = http.get_account_balance(query).await?;
+            // Only bootstrap distinguishes cash activity from a fatal context mismatch
+            let before = if startup {
+                Some(http.get_account_balance(query).await?.balance_dollars)
+            } else {
+                None
+            };
             let started_at = get_atomic_clock_realtime().get_time_ns();
 
             let (notices_cutoff, start, tracked, owned, external, startup_pending): (
@@ -706,7 +713,7 @@ impl PrivateStream {
             }
 
             Ok(CollectedRecovery {
-                cash_changed: before.balance_dollars != balance.balance_dollars,
+                cash_changed: before.is_some_and(|cash| cash != balance.balance_dollars),
                 balance: total,
                 ts_event: UnixNanos::from(nanos),
                 snapshot,
@@ -1274,6 +1281,85 @@ mod tests {
 
         assert_eq!(completed, progress);
         assert_eq!(start.elapsed(), Duration::from_secs(expected_seconds));
+    #[case::startup(true, false, 2)]
+    #[case::runtime(false, false, 1)]
+    #[case::failed_startup(true, true, 1)]
+    #[case::failed_runtime(false, true, 0)]
+    #[tokio::test]
+    async fn recovery_balance_reads_follow_the_phase(
+        #[case] startup: bool,
+        #[case] invalid_cutoff: bool,
+        #[case] expected_reads: usize,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let transport = KalshiDataClientConfig {
+            api_key_id: Some("recovery-balance-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            base_url_http: Some(format!("http://{address}").into()),
+            ..Default::default()
+        };
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+
+        let peer = nautilus_common::live::dst::task::spawn(serve_recovery(
+            listener,
+            Arc::clone(&observed),
+            move |target| {
+                let route = target.split('?').next().unwrap();
+                let key = match route {
+                    "/account/limits" => "limits",
+                    "/account/endpoint_costs" => "costs",
+                    "/portfolio/balance" => "balance",
+                    "/historical/cutoff" if invalid_cutoff => {
+                        let mut cutoff = fixtures["cutoff"].clone();
+                        cutoff
+                            .as_object_mut()
+                            .unwrap()
+                            .remove("market_positions_last_updated_ts");
+                        return (200, cutoff);
+                    }
+                    "/historical/cutoff" => "cutoff",
+                    "/portfolio/orders" | "/historical/orders" => "empty_orders",
+                    "/portfolio/fills" | "/historical/fills" => "empty_fills",
+                    "/portfolio/positions" => "empty_positions",
+                    _ => panic!("unexpected request {target}"),
+                };
+                (200, fixtures[key].clone())
+            },
+        ));
+        let mut private = stream(&transport);
+        private.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
+        let (_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let advance = || {};
+        let on_advance = if startup {
+            None
+        } else {
+            Some(&advance as &(dyn Fn() + Sync))
+        };
+        let collected = time::timeout(
+            Duration::from_secs(8),
+            private.collect(
+                &mut receiver,
+                &private.config.account_query(),
+                &mut RecoveryNotices::default(),
+                on_advance,
+            ),
+        )
+        .await
+        .unwrap();
+        peer.abort();
+
+        assert_eq!(collected.is_err(), invalid_cutoff);
+        let observed = observed.lock().unwrap();
+        assert_eq!(
+            observed
+                .iter()
+                .filter(|route| route.starts_with("/portfolio/balance"))
+                .count(),
+            expected_reads,
+        );
     }
 
     #[tokio::test]
