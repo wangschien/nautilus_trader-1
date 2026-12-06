@@ -40,7 +40,13 @@ use super::{
     handler::{HandlerCommand, KalshiWsHandler},
     messages::{KalshiSubscription, KalshiUpdateAction, KalshiWsMessage},
 };
-use crate::{common::credential::KalshiCredential, config::KalshiDataClientConfig};
+use crate::{
+    common::{
+        consts::{RECONNECT_BASE_BACKOFF, RECONNECT_MAX_BACKOFF},
+        credential::KalshiCredential,
+    },
+    config::KalshiDataClientConfig,
+};
 
 /// Events from one authenticated protocol generation.
 #[derive(Clone, Debug, PartialEq)]
@@ -81,8 +87,8 @@ impl KalshiWsEvent {
 ///
 /// Subscription calls record intent; events report venue confirmation or failure.
 /// Intent survives disconnect and stop. Reset clears it, and dispose permanently closes admission.
-/// Automatic transport reconnection is disabled. After an unexpected disconnect, call `stop`
-/// before `connect` to create a freshly signed connection and restore retained intent.
+/// This client uses explicit connection management. Calling `connect` after a closed transport
+/// creates a freshly signed connection and restores retained intent.
 /// Clones share lifecycle, subscription intent, and task ownership.
 #[derive(Clone)]
 pub struct KalshiWebSocketClient {
@@ -119,6 +125,7 @@ impl KalshiWebSocketClient {
             state: Mutex::new(ClientState::default()),
             lifecycle: tokio::sync::Mutex::new(()),
             generation: AtomicU64::new(0),
+            session_ready: AtomicU64::new(0),
             subscriptions: SubscriptionState::new('|'),
             auth: AuthTracker::new(),
             ready: AtomicBool::new(false),
@@ -143,6 +150,13 @@ impl KalshiWebSocketClient {
     /// task admission fails, or retained subscriptions are not restored before the timeout.
     pub async fn connect(&self) -> anyhow::Result<()> {
         let _lifecycle = self.inner.lifecycle.lock().await;
+        self.connect_locked().await
+    }
+
+    async fn connect_locked(&self) -> anyhow::Result<()> {
+        if self.transport_closed() {
+            self.stop_locked().await?;
+        }
 
         let exists = {
             let state = self
@@ -216,7 +230,89 @@ impl KalshiWebSocketClient {
             anyhow::bail!("Kalshi WebSocket subscription restoration timed out");
         }
 
+        self.inner
+            .state
+            .lock()
+            .expect("client state lock is not poisoned")
+            .connected_once = true;
         Ok(())
+    }
+
+    fn transport_closed(&self) -> bool {
+        self.inner
+            .state
+            .lock()
+            .expect("client state lock is not poisoned")
+            .transport_closed()
+    }
+
+    pub(crate) async fn reconnect_on_close(&self, on_close: impl Fn()) {
+        // The native session owns this future and drops it before stopping its socket
+        loop {
+            time::sleep(RECONNECT_BASE_BACKOFF).await;
+            let reconnect = {
+                let state = self
+                    .inner
+                    .state
+                    .lock()
+                    .expect("client state lock is not poisoned");
+                state.connected_once && state.transport_closed()
+            };
+
+            if !reconnect {
+                continue;
+            }
+
+            on_close();
+            let mut backoff = RECONNECT_BASE_BACKOFF;
+
+            loop {
+                match self.connect().await {
+                    Ok(()) => break,
+                    Err(e) => log::warn!("Kalshi WebSocket reconnect failed: {e}"),
+                }
+
+                time::sleep(backoff).await;
+                backoff = (backoff * 2).min(RECONNECT_MAX_BACKOFF);
+            }
+        }
+    }
+
+    pub(crate) fn is_stale_event(&self, event: &KalshiWsEvent) -> bool {
+        // Events use the generation returned by fetch_add when their handler was created
+        event.generation().saturating_add(1) < self.inner.generation.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn recovering_connection(&self) -> bool {
+        let state = self
+            .inner
+            .state
+            .lock()
+            .expect("client state lock is not poisoned");
+        let generation = self.inner.generation.load(Ordering::Acquire);
+        state.connected_once
+            && (state
+                .ws_client
+                .as_ref()
+                .is_none_or(|client| client.is_closed() || client.is_disconnecting())
+                || generation > 1 && generation > self.inner.session_ready.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn mark_session_ready(&self, generation: u64) {
+        self.inner
+            .session_ready
+            .fetch_max(generation, Ordering::Release);
+    }
+
+    pub(crate) async fn wait_for_session(&self, ready: impl Fn() -> bool) -> anyhow::Result<()> {
+        let timeout = Duration::from_secs(self.inner.config.ws_timeout_secs);
+        time::timeout(timeout, async {
+            while !ready() {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("Kalshi session recovery timed out"))
     }
 
     async fn wait_ready(&self) {
@@ -546,6 +642,7 @@ pub(super) struct Shared {
     pub state: Mutex<ClientState>,
     lifecycle: tokio::sync::Mutex<()>,
     pub generation: AtomicU64,
+    session_ready: AtomicU64,
     pub subscriptions: SubscriptionState,
     pub auth: AuthTracker,
     pub ready: AtomicBool,
@@ -559,11 +656,20 @@ pub(super) struct ClientState {
     sender: Option<tokio::sync::mpsc::UnboundedSender<HandlerCommand>>,
     ws_client: Option<Arc<WebSocketClient>>,
     disposed: bool,
+    connected_once: bool,
 }
 
 impl ClientState {
+    fn transport_closed(&self) -> bool {
+        self.ws_client
+            .as_ref()
+            .is_some_and(|client| client.is_closed())
+    }
+
     fn notify(&self) -> anyhow::Result<()> {
-        if let Some(sender) = &self.sender {
+        if !self.transport_closed()
+            && let Some(sender) = &self.sender
+        {
             sender
                 .send(HandlerCommand::Reconcile)
                 .map_err(|_| anyhow::anyhow!("Kalshi WebSocket handler stopped"))?;
@@ -646,10 +752,25 @@ fn connection_config(config: &KalshiDataClientConfig) -> anyhow::Result<WebSocke
 
 #[cfg(all(test, not(all(feature = "simulation", madsim))))]
 pub(super) mod tests {
-    use std::sync::Arc;
+    use std::sync::{Arc, atomic::Ordering};
+
+    use rstest::rstest;
 
     use super::{KalshiWebSocketClient, KalshiWsEvent, Shared, WebSocketConfig};
     use crate::config::KalshiDataClientConfig;
+
+    #[rstest]
+    fn events_from_a_replaced_handler_are_stale() {
+        let (client, _) = KalshiWebSocketClient::new(KalshiDataClientConfig::default()).unwrap();
+        let first = KalshiWsEvent::Ready { generation: 0 };
+        let second = KalshiWsEvent::Ready { generation: 1 };
+
+        client.inner.generation.store(1, Ordering::Release);
+        assert!(!client.is_stale_event(&first));
+        client.inner.generation.store(2, Ordering::Release);
+        assert!(client.is_stale_event(&first));
+        assert!(!client.is_stale_event(&second));
+    }
 
     pub(in crate::websocket) fn transport_config(
         config: &KalshiDataClientConfig,

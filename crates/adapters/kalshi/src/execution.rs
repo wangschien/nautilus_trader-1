@@ -745,13 +745,11 @@ impl ExecutionClient for KalshiExecutionClient {
             return false;
         }
 
-        if !self.core.is_connected()
-            || !self.ready.load(Ordering::Acquire)
-            || !self
-                .ws_client
-                .as_ref()
-                .is_some_and(KalshiWebSocketClient::is_active)
-        {
+        let Some(ws) = &self.ws_client else {
+            return false;
+        };
+
+        if !self.core.is_connected() || !self.ready.load(Ordering::Acquire) {
             return false;
         }
 
@@ -760,19 +758,18 @@ impl ExecutionClient for KalshiExecutionClient {
             .lock()
             .expect("private state lock is not poisoned");
 
-        if private.epoch.is_none()
-            || private.epoch
-                != self
-                    .ws_client
-                    .as_ref()
-                    .and_then(KalshiWebSocketClient::connection_epoch)
-        {
+        let Some(epoch) = private.epoch else {
+            return false;
+        };
+
+        if ws.connection_epoch() != Some(epoch) {
             return false;
         }
 
         let session = private.session.clone();
         drop(private);
-        self.core
+        let observed = self
+            .core
             .cache()
             .account(&self.core.account_id)
             .and_then(|account| account.last_event())
@@ -782,7 +779,12 @@ impl ExecutionClient for KalshiExecutionClient {
                     .and_then(serde_json::Value::as_str)
                     .map(String::from)
             })
-            .is_some_and(|value| value == session)
+            .is_some_and(|value| value == session);
+
+        if observed {
+            ws.mark_session_ready(epoch.0);
+        }
+        observed
     }
 
     fn client_id(&self) -> ClientId {
@@ -887,6 +889,13 @@ impl ExecutionClient for KalshiExecutionClient {
             "Kalshi bootstrap requires an execution sender"
         );
         self.subscribe_instruments();
+
+        if let Some(ws) = &self.ws_client
+            && !self.session_tasks.all_finished()
+            && ws.recovering_connection()
+        {
+            return ws.wait_for_session(|| self.is_connected()).await;
+        }
 
         if self.core.is_connected()
             && self

@@ -52,9 +52,9 @@ The adapter is implemented in Rust and exposed to Python through PyO3. It provid
   counts.
 - **WebSocket dispose**: `dispose` clears intent and reference counts and permanently rejects new
   connections and subscriptions.
-- **Disconnected recovery**: Automatic reconnects are disabled. After an unexpected disconnect,
-  call `stop()` and then `connect()` on the same Kalshi client. The new connection signs fresh
-  headers and replays retained intent. Terminal channel errors 9, 10, and 25 require this recovery.
+- **Disconnected recovery**: The low-level client uses explicit connection management. Calling
+  `connect()` after a transport closes signs fresh headers and replays retained intent. Terminal
+  channel errors 9, 10, and 25 require an explicit stop and connect when the socket stays open.
 - **Command rejections**: Market-limit and rate-limit errors 26 and 27 emit errors and retain
   pending intent for a later connection instead of triggering that replay.
 
@@ -398,8 +398,9 @@ unsupported funding, book-depth, book-delta, and custom-data requests return exp
   selected-market metadata.
 - **Independent requests**: Instrument, book, and history requests run independently of WebSocket
   recovery.
-- **Disconnected recovery**: Automatic reconnects are disabled. Call `stop()` and then `connect()`
-  after an unexpected disconnect. The explicit connection replays retained subscriptions.
+- **Disconnected recovery**: Running data and execution clients open a freshly signed transport
+  after closure and replay retained subscriptions. Data refreshes lifecycle and book state.
+  Execution restores readiness after recovery and account observation for the new session.
 - **Shutdown**: `stop()` and `disconnect()` cancel pending requests and reject new requests until
   the next `connect()`. `stop()` preserves demand, reset clears it, and disposal permanently rejects
   new work.
@@ -1321,8 +1322,8 @@ cached orders. Keep clients active until their positions settle.
 
 - **HTTP**: The client ignores ambient proxy variables and does not follow redirects. Lower-level
   transport retries can replay a signed request without entering adapter quota or signing.
-- **WebSocket**: The client uses the configured URL, timeout, backend, and explicit proxy. Automatic
-  reconnects are disabled; call `stop()` and then `connect()` after an unexpected disconnect.
+- **WebSocket**: The client uses the configured URL, timeout, backend, and explicit proxy. Managed
+  data and execution sessions reconnect after transport closure with bounded exponential backoff.
 - **Tungstenite**: This backend is rejected because its TRACE handshake logs can expose
   authentication headers.
 - **Sockudo**: WARN and ERROR handshake diagnostics can include the endpoint authority and a static

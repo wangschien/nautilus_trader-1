@@ -1948,3 +1948,101 @@ async fn lifecycle_batches_report_partial_acceptance_and_preserve_demand(
     .await
     .unwrap();
 }
+
+#[rstest::rstest]
+#[case::automatic(false)]
+#[case::explicit_connect_shares_recovery(true)]
+#[tokio::test]
+async fn native_market_data_reconnects_after_peer_close(#[case] connect: bool) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut peer = Peer::new().await;
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        let ids = ids();
+        let mut client = KalshiDataClient::new(
+            *KALSHI_CLIENT_ID,
+            peer.config.clone(),
+            ids.clone(),
+            sender.into(),
+        )
+        .unwrap();
+        client.subscribe_quotes(quotes(ids[0])).unwrap();
+        client.subscribe_quotes(quotes(ids[0])).unwrap();
+        client
+            .subscribe_trades(trades(ids[0]).with_instrument_ids(ids.clone()))
+            .unwrap();
+
+        client.connect().await.unwrap();
+        assert!(client.is_connected());
+        client.connect().await.unwrap();
+        assert_eq!(peer.requests.load(Ordering::SeqCst), 12);
+
+        for id in &ids {
+            assert_eq!(definition(&mut events).await.id, *id);
+        }
+
+        let mut channels = Vec::new();
+
+        for _ in 0..3 {
+            let command = peer.command().await;
+            assert_eq!(command["cmd"], "subscribe");
+            let channel = command["params"]["channels"][0]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            if channel != "market_lifecycle_v2" {
+                assert_eq!(
+                    command["params"]["market_tickers"],
+                    serde_json::json!([ids[0].symbol.as_str(), ids[1].symbol.as_str()])
+                );
+            }
+
+            channels.push(channel);
+        }
+
+        channels.sort();
+        assert_eq!(channels, vec!["market_lifecycle_v2", "ticker", "trade"]);
+
+        peer.revision.store(1, Ordering::SeqCst);
+        peer.emit("close", ids[0], false);
+        nautilus_common::testing::wait_until_async(
+            || async { client.is_disconnected() },
+            Duration::from_secs(6),
+        )
+        .await;
+
+        if connect {
+            client.connect().await.unwrap();
+        }
+
+        for id in &ids {
+            let updated = tokio::time::timeout(Duration::from_secs(5), definition(&mut events))
+                .await
+                .expect("reconnected stream did not refresh revised metadata");
+            assert_eq!(updated.id, *id);
+            assert_eq!(updated.description.unwrap().as_str(), "revision-1");
+        }
+
+        for _ in 0..3 {
+            assert_eq!(peer.command().await["cmd"], "subscribe");
+        }
+        nautilus_common::testing::wait_until_async(
+            || async { client.is_connected() },
+            Duration::from_secs(6),
+        )
+        .await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(500), peer.command())
+                .await
+                .is_err()
+        );
+        peer.emit("trade", ids[0], false);
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            DataEvent::Data(Data::Trade(_))
+        ));
+        client.disconnect().await.unwrap();
+    })
+    .await
+    .unwrap();
+}

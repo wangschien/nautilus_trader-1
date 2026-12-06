@@ -91,9 +91,37 @@ pub(super) struct PrivateStream {
 impl PrivateStream {
     pub(super) async fn run(
         self,
+        receiver: tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+        requests: tokio::sync::mpsc::UnboundedReceiver<PrivateStreamCommand>,
+        cancellation: CancellationToken,
+        startup: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+    ) {
+        tokio::select! {
+            biased;
+            () = self.receive(receiver, requests, &cancellation, startup) => {},
+            () = self.ws_client.reconnect_on_close(|| self.invalidate_connection()) => {},
+        }
+
+        self.invalidate_connection();
+
+        if let Err(e) = self.ws_client.stop().await {
+            log::warn!("Kalshi private shutdown failed: {e}");
+        }
+    }
+
+    fn invalidate_connection(&self) {
+        self.ready.store(false, Ordering::Release);
+        self.state
+            .lock()
+            .expect("private state lock is not poisoned")
+            .invalidate();
+    }
+
+    async fn receive(
+        &self,
         mut receiver: tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
         mut requests: tokio::sync::mpsc::UnboundedReceiver<PrivateStreamCommand>,
-        cancellation: CancellationToken,
+        cancellation: &CancellationToken,
         startup: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     ) {
         let mut startup = Some(startup);
@@ -110,6 +138,7 @@ impl PrivateStream {
                     None => break,
                 },
                 event = receiver.recv() => match event {
+                    Some(event) if self.ws_client.is_stale_event(&event) => false,
                     Some(KalshiWsEvent::Ready { .. }) => {
                         self.invalidate();
                         true
@@ -163,12 +192,6 @@ impl PrivateStream {
                     }
                 }
             }
-        }
-
-        self.invalidate();
-
-        if let Err(e) = self.ws_client.stop().await {
-            log::warn!("Kalshi private shutdown failed: {e}");
         }
     }
 
@@ -515,6 +538,10 @@ impl PrivateStream {
         let mut coverage = Ok(());
 
         while let Ok(event) = receiver.try_recv() {
+            if self.ws_client.is_stale_event(&event) {
+                continue;
+            }
+
             match event {
                 KalshiWsEvent::Ready { .. } | KalshiWsEvent::Error { .. } => {
                     self.invalidate();
@@ -635,6 +662,7 @@ impl PrivateStream {
             tokio::select! {
                 biased;
                 event = receiver.recv() => match event {
+                    Some(event) if self.ws_client.is_stale_event(&event) => {},
                     Some(KalshiWsEvent::Error { .. } | KalshiWsEvent::Ready { .. }) | None => {
                         anyhow::bail!("private transport changed during recovery");
                     }

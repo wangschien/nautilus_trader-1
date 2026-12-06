@@ -5634,19 +5634,36 @@ async fn native_limit_fill_before_ack_and_duplicate_delivery_apply_once(
 }
 
 #[rstest]
-#[case(TimeInForce::Ioc, false, false)]
-#[case(TimeInForce::Fok, false, false)]
-#[case::during_recovery(TimeInForce::Ioc, true, false)]
-#[case::order_notice_during_recovery(TimeInForce::Ioc, true, true)]
+#[case(TimeInForce::Ioc, false, false, false)]
+#[case(TimeInForce::Fok, false, false, false)]
+#[case::during_recovery(TimeInForce::Ioc, true, false, false)]
+#[case::order_notice_during_recovery(TimeInForce::Ioc, true, true, false)]
+#[case::reconnected_socket(TimeInForce::Ioc, true, false, true)]
 #[tokio::test]
 async fn native_notified_fill_readiness_admits_reduce_only_close(
     #[case] tif: TimeInForce,
     #[case] during_recovery: bool,
     #[case] order_notice: bool,
+    #[case] reconnect: bool,
 ) {
     tokio::time::timeout(Duration::from_secs(40), async {
         let peer = Peer::with_timeout(None, 10).await;
         let (harness, mut output, _data) = native_consumer(&peer).await;
+        if reconnect {
+            *peer.notification.lock().unwrap() = Some(json!({"type": "disconnect"}));
+            peer.notification_ready.notify_one();
+            let restored = native_wait(&mut output, || {
+                peer.subscriptions.lock().unwrap().len() == 6
+                    && harness
+                        .exec_engine()
+                        .borrow()
+                        .get_client(&harness.client_id())
+                        .unwrap()
+                        .is_connected()
+            })
+            .await;
+            assert!(restored.is_empty());
+        }
         let order = native_order_builder(&harness, "native-current", OrderSide::Buy)
             .quantity(Quantity::from("0.01"))
             .time_in_force(tif)
@@ -13131,4 +13148,40 @@ fn book_oracle() -> (BTreeMap<Decimal, Decimal>, BTreeMap<Decimal, Decimal>) {
     }
 
     (bids, asks)
+}
+
+#[tokio::test]
+async fn native_execution_reconnects_after_peer_close() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let peer = Peer::new(None).await;
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+        let before = peer.subscriptions.lock().unwrap().len();
+        assert_eq!(before, 3);
+        *peer.notification.lock().unwrap() = Some(json!({"type":"disconnect"}));
+        peer.notification_ready.notify_one();
+        wait_until_async(
+            || async { peer.sessions.load(Ordering::SeqCst) == 0 },
+            Duration::from_secs(5),
+        )
+        .await;
+        let recovered = native_wait(&mut output, || {
+            harness
+                .exec_engine()
+                .borrow()
+                .get_client(&harness.client_id())
+                .unwrap()
+                .is_connected()
+                && peer.subscriptions.lock().unwrap().len() == before * 2
+        })
+        .await;
+        assert!(recovered.is_empty(), "reconnect emitted order events");
+        assert_eq!(peer.subscriptions.lock().unwrap().len(), 6);
+        assert_eq!(peer.sessions.load(Ordering::SeqCst), 1);
+        native_disconnect(&harness).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(peer.sessions.load(Ordering::SeqCst), 0);
+        assert_eq!(peer.subscriptions.lock().unwrap().len(), before * 2);
+    })
+    .await
+    .unwrap();
 }
