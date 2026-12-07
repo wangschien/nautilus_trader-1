@@ -2056,7 +2056,27 @@ async fn startup_rejects_missing_fills_or_opening_exposure(
         }
 
         assert!(!client.is_connected());
-        assert!(output.try_recv().is_err());
+        let mut trades = Vec::new();
+
+        while let Ok(event) = output.try_recv() {
+            assert!(times_out, "fatal opening error published {event:?}");
+
+            match event {
+                ExecutionEvent::Account(_) => {}
+                ExecutionEvent::Report(ExecutionReport::OrderWithFills(order, fills)) => {
+                    assert!(fills.is_empty());
+                    assert!(order.filled_qty <= Quantity::from("0.25"));
+                    assert!(matches!(order.order_status, OrderStatus::Accepted | OrderStatus::PartiallyFilled));
+                }
+                ExecutionEvent::Report(ExecutionReport::Fill(fill)) => trades.push(fill.trade_id),
+                event => panic!("uncovered opening evidence published {event:?}"),
+            }
+        }
+
+        if times_out {
+            assert_eq!(trades, [TradeId::from("fill-a")]);
+        }
+
         assert!(
             harness
                 .cache()
@@ -2083,23 +2103,65 @@ async fn startup_rejects_missing_fills_or_opening_exposure(
     .unwrap();
 }
 
+#[rstest]
+#[case::single_shortfall(false, "0.75")]
+#[case::orphan_and_shortfall(true, "0.75")]
+#[case::unexplained_remainder(true, "1.00")]
 #[tokio::test]
-async fn startup_recovers_fill_available_before_next_pass() {
+async fn startup_recovers_fill_available_before_next_pass(#[case] mixed: bool, #[case] net: &str) {
     tokio::time::timeout(Duration::from_secs(15), async {
         let peer = Peer::new(None).await;
         let instrument = bootstrap_instrument();
         let (harness, mut client, mut output, _data) =
             bootstrap_consumer(&peer, &instrument, false);
         filled_bootstrap(&peer, &instrument, false, [Decimal::ZERO; 2]);
+        let orphan_order = mixed.then(|| {
+            let mut fills = peer.fills.lock().unwrap();
+            fills["fills"][0]["order_id"] = "order-orphan".into();
+            let mut orders = peer.orders.lock().unwrap();
+            let source = &mut orders["orders"][0];
+            let mut orphan = source.clone();
+            orphan["order_id"] = "order-orphan".into();
+            orphan["fill_count_fp"] = "0.25".into();
+            orphan["initial_count_fp"] = "0.25".into();
+            source["fill_count_fp"] = "0.50".into();
+            source["initial_count_fp"] = "0.50".into();
+            *peer.order_lookup.lock().unwrap() = Some(Value::Null);
+            orphan
+        });
         let late_fill = peer.fills.lock().unwrap()["fills"]
             .as_array_mut()
             .unwrap()
             .pop()
             .unwrap();
+        peer.positions.lock().unwrap()["market_positions"][0]["position_fp"] = net.into();
+
+        if net == "1.00" {
+            let error = client.connect().await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("KALSHI_OPENING_CONTEXT_REQUIRED"),
+                "{error}"
+            );
+            assert!(!client.is_connected());
+            assert!(output.try_recv().is_err());
+            return;
+        }
+
         let fills = Arc::clone(&peer.fills);
+        let orders = Arc::clone(&peer.orders);
         let position_read = Arc::clone(&peer.position_read);
         let restore_fill = async move {
             position_read.notified().await;
+
+            if let Some(orphan) = orphan_order {
+                orders.lock().unwrap()["orders"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(orphan);
+            }
+
             fills.lock().unwrap()["fills"]
                 .as_array_mut()
                 .unwrap()
@@ -2127,8 +2189,19 @@ async fn startup_recovers_fill_available_before_next_pass() {
                     .order(&ClientOrderId::from("order-a"))
                     .unwrap()
                     .filled_qty(),
-                Quantity::from("0.75")
+                Quantity::from(if mixed { "0.50" } else { "0.75" })
             );
+
+            if mixed {
+                assert_eq!(
+                    cache
+                        .order(&ClientOrderId::from("order-orphan"))
+                        .unwrap()
+                        .filled_qty(),
+                    Quantity::from("0.25")
+                );
+            }
+
             assert_eq!(
                 cache.positions_open(None, None, None, None, None)[0].quantity,
                 Quantity::from("0.75")
@@ -5972,6 +6045,8 @@ async fn native_limit_fill_before_ack_and_duplicate_delivery_apply_once(
         position["ticker"] = source["ticker"].clone();
         position["position_fp"] = net.into();
         position["last_updated_ts"] = now.to_string().into();
+        // An order-list read can predate the fill page and require a direct lookup.
+        *peer.order_lookup.lock().unwrap() = Some(source.clone());
         *peer.orders.lock().unwrap() = json!({"orders":[source],"cursor":""});
         *peer.fills.lock().unwrap() = json!({"fills":[fill],"cursor":""});
         *peer.positions.lock().unwrap() =
@@ -7094,7 +7169,7 @@ async fn native_rest_only_fill_publishes_during_local_submissions() {
 }
 
 #[tokio::test]
-async fn native_recovery_retains_order_confirmation_when_another_fill_is_missing() {
+async fn native_recovery_publishes_order_confirmation_when_another_fill_is_missing() {
     tokio::time::timeout(Duration::from_secs(18), async {
         let peer = Peer::with_timeout(None, 10).await;
         peer.submissions.ack_gate.add_permits(2);
@@ -7164,12 +7239,26 @@ async fn native_recovery_retains_order_confirmation_when_another_fill_is_missing
         wait_until_async(|| async { !connected() }, Duration::from_secs(5)).await;
         peer.cutoff_gate.add_permits(1);
 
-        tokio::select! {
-            biased;
-            event = output.recv() => panic!("incomplete order planning published {event:?}"),
-            () = retry => {},
-        }
+        let events = native_wait(&mut output, || {
+            harness
+                .cache()
+                .borrow()
+                .order(&amended.client_order_id())
+                .is_some_and(|order| order.price() == Some(Price::from("0.400000")))
+        })
+        .await;
+        retry.await;
+
+        let [OrderEventAny::Updated(update)] = events.as_slice() else {
+            panic!("expected the supported amendment, received {events:?}");
+        };
+        assert_eq!(update.client_order_id, amended.client_order_id());
+        assert_eq!(update.price, Some(Price::from("0.400000")));
         assert!(!connected());
+        assert_eq!(
+            native_status(&harness, filled.client_order_id()),
+            OrderStatus::Accepted
+        );
 
         {
             let mut orders = peer.orders.lock().unwrap();
@@ -7195,7 +7284,7 @@ async fn native_recovery_retains_order_confirmation_when_another_fill_is_missing
         let events = tokio::select! {
             biased;
             events = recovered => events,
-            () = next_pass => panic!("confirmed order terms did not survive the failed pass"),
+            () = next_pass => panic!("retry did not apply covering order and fill evidence"),
         };
 
         let ([OrderEventAny::Updated(update), OrderEventAny::Filled(fill)]

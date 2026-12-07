@@ -32,7 +32,7 @@ pub(super) struct Coverage {
 }
 
 impl Coverage {
-    fn covers(self, required: Self) -> bool {
+    pub(super) fn covers(self, required: Self) -> bool {
         self.through >= required.through && self.filled >= required.filled
     }
 }
@@ -87,14 +87,26 @@ pub(super) fn check_fill_evidence(
     Ok(())
 }
 
-pub(super) type PositionGaps = HashMap<InstrumentId, BTreeMap<UnixNanos, Vec<Decimal>>>;
+pub(super) type PositionGaps = HashMap<InstrumentId, PositionGap>;
 
-pub(super) fn position_gaps(gaps: &[FillGap]) -> PositionGaps {
+#[derive(Default)]
+pub(super) struct PositionGap {
+    pub(super) fills: BTreeMap<UnixNanos, Vec<Decimal>>,
+    shortfalls: Vec<(UnixNanos, Decimal)>,
+}
+
+pub(super) fn position_gaps(
+    gaps: &[FillGap],
+    filled_qty: impl Fn(VenueOrderId) -> Decimal,
+    in_filled_qty: impl Fn(&FillReport) -> bool,
+) -> anyhow::Result<PositionGaps> {
     let mut positions = PositionGaps::new();
     let mut seen = HashSet::new();
+    let mut observed: HashMap<_, Vec<_>> = HashMap::new();
 
     for gap in gaps {
-        let groups = positions.entry(gap.instrument_id).or_default();
+        let position = positions.entry(gap.instrument_id).or_default();
+
         for fill in &gap.fills {
             if seen.insert(fill.trade_id) {
                 let qty = fill.last_qty.as_decimal();
@@ -103,11 +115,50 @@ pub(super) fn position_gaps(gaps: &[FillGap]) -> PositionGaps {
                 } else {
                     -qty
                 };
-                groups.entry(fill.ts_event).or_default().push(signed);
+                position
+                    .fills
+                    .entry(fill.ts_event)
+                    .or_default()
+                    .push(signed);
+
+                if !in_filled_qty(fill) {
+                    observed
+                        .entry(gap.venue_order_id)
+                        .or_default()
+                        .push((fill.ts_event, qty));
+                }
             }
         }
     }
-    positions
+
+    for gap in gaps.iter().filter(|gap| !gap.missing_qty.is_zero()) {
+        // A trade observed after the shortage was recorded can cover part of that
+        // order's old cumulative count. Count it only as whole-fill evidence.
+        let filled = observed
+            .get(&gap.venue_order_id)
+            .into_iter()
+            .flatten()
+            .filter(|(ts, _)| *ts <= gap.required.through)
+            .try_fold(filled_qty(gap.venue_order_id), |sum, (_, qty)| {
+                sum.checked_add(*qty)
+                    .context("deferred order count overflow")
+            })?;
+        let remaining = (gap.required.filled - filled)
+            .max(Decimal::ZERO)
+            .min(gap.missing_qty.abs());
+        let signed = if gap.missing_qty.is_sign_negative() {
+            -remaining
+        } else {
+            remaining
+        };
+        positions
+            .entry(gap.instrument_id)
+            .or_default()
+            .shortfalls
+            .push((gap.retry_from, signed));
+    }
+
+    Ok(positions)
 }
 
 pub(super) fn explains_position(
@@ -116,79 +167,115 @@ pub(super) fn explains_position(
     difference: Decimal,
     through: UnixNanos,
 ) -> anyhow::Result<bool> {
-    let Some(groups) = gaps.get(&id) else {
+    let Some(gap) = gaps.get(&id) else {
         return Ok(false);
     };
+    let (minimum, maximum) = signed_bounds(
+        gap.shortfalls
+            .iter()
+            .filter_map(|&(when, qty)| (when <= through).then_some(qty)),
+    )?;
+    let lower = difference
+        .checked_sub(maximum)
+        .context("deferred position delta overflow")?;
+    let upper = difference
+        .checked_sub(minimum)
+        .context("deferred position delta overflow")?;
     let mut prefix = Decimal::ZERO;
-    for (_, deltas) in groups.range(..=through) {
+
+    if (lower..=upper).contains(&prefix) {
+        return Ok(true);
+    }
+
+    for (_, deltas) in gap.fills.range(..=through) {
         let before = prefix;
         prefix = deltas.iter().try_fold(prefix, |sum, delta| {
             sum.checked_add(*delta)
                 .context("deferred position delta overflow")
         })?;
-        if prefix == difference {
+
+        if (lower..=upper).contains(&prefix) {
             return Ok(true);
         }
+
         if deltas.len() > 1 {
-            // The position read can end within this timestamp group. Every earlier
-            // group must be covered, and every included fill must be counted whole.
-            let remaining = difference
+            // A position read can include part of a tied group, but each observed
+            // trade must count whole. Only the unseen shortfall supplies a range.
+            let lower = lower
                 .checked_sub(before)
                 .context("deferred position delta overflow")?;
-            if has_whole_fill_sum(deltas, remaining)? {
+            let upper = upper
+                .checked_sub(before)
+                .context("deferred position delta overflow")?;
+
+            if has_whole_fill_sum(deltas, lower, upper)? {
                 return Ok(true);
             }
         }
     }
+
     Ok(false)
 }
 
-fn has_whole_fill_sum(deltas: &[Decimal], difference: Decimal) -> anyhow::Result<bool> {
-    let (min, max) =
-        deltas
-            .iter()
-            .try_fold((Decimal::ZERO, Decimal::ZERO), |(min, max), &delta| {
-                let bounds = if delta < Decimal::ZERO {
-                    min.checked_add(delta).map(|min| (min, max))
-                } else {
-                    max.checked_add(delta).map(|max| (min, max))
-                };
-                bounds.context("deferred position delta overflow")
-            })?;
-    if difference < min || difference > max {
+fn signed_bounds(mut deltas: impl Iterator<Item = Decimal>) -> anyhow::Result<(Decimal, Decimal)> {
+    deltas.try_fold((Decimal::ZERO, Decimal::ZERO), |(min, max), delta| {
+        let bounds = if delta < Decimal::ZERO {
+            min.checked_add(delta).map(|min| (min, max))
+        } else {
+            max.checked_add(delta).map(|max| (min, max))
+        };
+        bounds.context("deferred position delta overflow")
+    })
+}
+
+fn has_whole_fill_sum(deltas: &[Decimal], lower: Decimal, upper: Decimal) -> anyhow::Result<bool> {
+    let (min, max) = signed_bounds(deltas.iter().copied())?;
+
+    if upper < min || lower > max {
         return Ok(false);
     }
 
     // Including a sell is equivalent to starting with it included and omitting
     // its magnitude. From either extreme all steps have the same sign.
-    let from_min = difference
-        .checked_sub(min)
-        .context("deferred position delta overflow")?;
-    let from_max = max
-        .checked_sub(difference)
-        .context("deferred position delta overflow")?;
-    let target = from_min.min(from_max);
-    if target.is_zero() {
+    let lower = lower.max(min);
+    let upper = upper.min(max);
+
+    if lower == min || upper == max {
         return Ok(true);
     }
+
+    let distance = |from: Decimal, to: Decimal| {
+        to.checked_sub(from)
+            .context("deferred position delta overflow")
+    };
+    let (start, end) = if distance(min, lower)? <= distance(upper, max)? {
+        (distance(min, lower)?, distance(min, upper)?)
+    } else {
+        (distance(upper, max)?, distance(lower, max)?)
+    };
     let mut sums = HashSet::from([Decimal::ZERO]);
     let mut next = Vec::new();
+
     for qty in deltas.iter().map(Decimal::abs) {
-        if qty > target {
+        if qty > end {
             continue;
         }
 
-        let remaining = target - qty;
-        next.extend(
-            sums.iter()
-                .filter(|&&sum| sum <= remaining)
-                .map(|sum| sum + qty),
-        );
-        sums.extend(next.drain(..));
-        if sums.contains(&target) {
-            return Ok(true);
+        let remaining = end - qty;
+
+        for &sum in sums.iter().filter(|&&sum| sum <= remaining) {
+            let sum = sum + qty;
+
+            if sum >= start {
+                return Ok(true);
+            }
+
+            next.push(sum);
         }
+
+        sums.extend(next.drain(..));
     }
+
     Ok(false)
 }
 
@@ -208,6 +295,7 @@ pub(super) fn confirmed_fills(
     // reach the same sum by leaving out the extra fills.
     let mut prefixes = HashMap::from([(Decimal::ZERO, 0)]);
     let mut next = Vec::new();
+
     for (index, qty) in quantities.clone().enumerate() {
         if qty > target {
             continue;
@@ -219,6 +307,7 @@ pub(super) fn confirmed_fills(
                 .filter(|&&sum| sum <= remaining)
                 .map(|&sum| sum + qty),
         );
+
         for sum in next.drain(..) {
             prefixes.entry(sum).or_insert(index + 1);
         }
@@ -229,6 +318,7 @@ pub(super) fn confirmed_fills(
     // the uncovered side, a fill is confirmed if that side can never include it.
     let mut remainders = HashSet::from([target]);
     let mut prior = HashSet::new();
+
     for (index, qty) in quantities.enumerate().rev() {
         if qty > target {
             continue;
@@ -236,11 +326,13 @@ pub(super) fn confirmed_fills(
         let reachable = |sum| prefixes.get(&sum).is_some_and(|&len| len <= index);
         let mut can_include = false;
         let mut can_omit = false;
+
         for sum in remainders.drain() {
             if reachable(sum) {
                 prior.insert(sum);
                 can_omit = true;
             }
+
             if sum >= qty && reachable(sum - qty) {
                 prior.insert(sum - qty);
                 can_include = true;
@@ -345,6 +437,7 @@ impl GapAges {
             let (first, expired) =
                 self.observe_order((gap.venue_order_id, gap.reason), latest, now);
             let reason = gap.reason.description();
+
             if let Some((required, duration)) = expired {
                 log::error!(
                     "Kalshi REST order {} recovery gap persists after {duration:?} ({reason}): reported {:?}, needs {:?}",
@@ -428,19 +521,94 @@ mod tests {
         let id = InstrumentId::from("TEST.KALSHI");
         let gaps = HashMap::from([(
             id,
-            BTreeMap::from([
-                (1.into(), vec![Decimal::ONE]),
-                (
-                    2.into(),
-                    vec![Decimal::TWO, Decimal::new(-3, 0), Decimal::new(4, 0)],
-                ),
-            ]),
+            PositionGap {
+                fills: BTreeMap::from([
+                    (1.into(), vec![Decimal::ONE]),
+                    (
+                        2.into(),
+                        vec![Decimal::TWO, Decimal::new(-3, 0), Decimal::new(4, 0)],
+                    ),
+                ]),
+                ..PositionGap::default()
+            },
         )]);
 
         // The earlier group plus the sell and the larger buy in the tied group.
         assert!(explains_position(&gaps, id, Decimal::TWO, 2.into()).unwrap());
         assert!(!explains_position(&gaps, id, Decimal::TWO, 1.into()).unwrap());
         assert!(!explains_position(&gaps, id, Decimal::new(6, 0), 2.into()).unwrap());
+    }
+
+    #[rstest]
+    fn position_shortfall_excludes_already_observed_trades_for_the_same_order() {
+        use nautilus_model::{
+            enums::LiquiditySide,
+            identifiers::{AccountId, TradeId},
+            types::{Currency, Money, Price, Quantity},
+        };
+
+        let id = InstrumentId::from("TEST.KALSHI");
+        let order_id = VenueOrderId::from("order-a");
+        let when = UnixNanos::from(2);
+        let fill = FillReport::new(
+            AccountId::from("KALSHI-001"),
+            id,
+            order_id,
+            TradeId::from("fill-a"),
+            OrderSide::Buy,
+            Quantity::from("0.25"),
+            Price::from("0.60"),
+            Money::from_decimal_exact(Decimal::ZERO, Currency::USD()).unwrap(),
+            LiquiditySide::Maker,
+            None,
+            None,
+            when,
+            when,
+            None,
+        );
+        let observed = FillGap {
+            venue_order_id: order_id,
+            instrument_id: id,
+            reported: None,
+            reason: GapReason::MissingOrder,
+            retry_from: when,
+            required: Coverage {
+                through: when,
+                filled: Decimal::new(25, 2),
+            },
+            fills: vec![fill],
+            quantity: Decimal::new(25, 2),
+            missing_qty: Decimal::ZERO,
+        };
+        let shortage = FillGap {
+            required: Coverage {
+                through: when,
+                filled: Decimal::new(50, 2),
+            },
+            reason: GapReason::MissingFills,
+            fills: Vec::new(),
+            quantity: Decimal::ZERO,
+            missing_qty: Decimal::new(50, 2),
+            ..observed
+        };
+
+        for already_counted in [false, true] {
+            let filled = if already_counted {
+                Decimal::new(25, 2)
+            } else {
+                Decimal::ZERO
+            };
+            let gaps = position_gaps(
+                &[observed.clone(), observed.clone(), shortage.clone()],
+                |_| filled,
+                |_| already_counted,
+            )
+            .unwrap();
+
+            assert!(explains_position(&gaps, id, Decimal::new(50, 2), when).unwrap());
+            assert!(!explains_position(&gaps, id, Decimal::new(75, 2), when).unwrap());
+            assert!(!explains_position(&gaps, id, Decimal::new(50, 2), 1.into()).unwrap());
+        }
     }
 
     #[rstest]

@@ -961,8 +961,12 @@ impl PrivateState {
                 .map_or(ReservationId::Venue(gap.venue_order_id), |id| {
                     ReservationId::Client(*id)
                 });
+
             if let Some(amount) = self.ledger.reservation_for(id) {
-                holds.entry(id).or_insert(amount);
+                holds
+                    .entry(id)
+                    .and_modify(|hold| *hold = (*hold).max(amount))
+                    .or_insert(amount);
             }
         }
     }
@@ -1338,6 +1342,7 @@ impl PrivateState {
         let covered = |sequence, instrument: Option<InstrumentId>| {
             sequence <= cutoff && instrument.map_or(gaps.is_empty(), |id| !gaps.contains_key(&id))
         };
+
         for notice in self
             .notices_fills
             .values()
@@ -1463,13 +1468,17 @@ impl PrivateState {
         Ok(order.map(|context| context.order.clone()))
     }
 
+    pub(super) fn bound_order(&self, id: VenueOrderId) -> Option<&OrderAny> {
+        self.bindings
+            .get(&id)
+            .and_then(|client_id| self.orders.get(client_id))
+            .map(|context| &context.order)
+    }
+
     pub(super) fn missing_order_fill_pending(&self, fill: &FillReport) -> anyhow::Result<bool> {
         let emitted = self.check_emitted_fill(fill)?;
         let bound = self.bindings.get(&fill.venue_order_id);
-        if let Some(order) = bound
-            .and_then(|id| self.orders.get(id))
-            .map(|context| &context.order)
-        {
+        if let Some(order) = self.bound_order(fill.venue_order_id) {
             anyhow::ensure!(
                 order.instrument_id() == fill.instrument_id
                     && order.order_side() == fill.order_side
@@ -1477,6 +1486,7 @@ impl PrivateState {
                 "private fill identity or direction mismatch"
             );
         }
+
         if let Some(owner) = self.accounted_fills.get(&fill.trade_id) {
             anyhow::ensure!(
                 bound == Some(owner),
@@ -1484,6 +1494,7 @@ impl PrivateState {
             );
             return Ok(false);
         }
+
         if self.fills.contains(&fill.trade_id) {
             return Ok(false);
         }
@@ -1538,6 +1549,7 @@ impl PrivateState {
         let mut required = order.map_or(Decimal::ZERO, |order| order.filled_qty().as_decimal());
         let mut supported = Vec::new();
         let mut candidates = Vec::new();
+
         for fill in fills {
             let emitted = self.check_emitted_fill(&fill)?;
             anyhow::ensure!(
@@ -1553,6 +1565,7 @@ impl PrivateState {
             {
                 continue;
             }
+
             if order.is_some_and(|order| order.trade_ids().contains(&&fill.trade_id)) {
                 supported.push(fill);
             } else {
@@ -1596,6 +1609,7 @@ impl PrivateState {
             } else {
                 None
             };
+
             for (index, fill) in group.iter().enumerate() {
                 if confirmed.as_ref().is_some_and(|selected| selected[index]) {
                     supported.push(fill.clone());
@@ -1609,6 +1623,7 @@ impl PrivateState {
                 gap.fills.push(fill.clone());
             }
         }
+
         if required < reported.filled {
             gap.reason = GapReason::MissingFills;
             let missing = reported.filled - required;
@@ -1759,11 +1774,10 @@ impl PrivateState {
         }
 
         let terms = self.recovery_terms(&order, source, instrument, ts_last, mapped)?;
+
         if !cached_ahead
             && let Some((quantity, price)) = terms
-            && !(partial
-                && quantity < order.quantity()
-                && quantity.as_decimal() <= source.fill_count_fp.0)
+            && !(partial && quantity < order.quantity())
         {
             let update = OrderUpdated::new(
                 order.trader_id(),
@@ -2312,7 +2326,6 @@ impl PrivateState {
         positions: &[MarketPosition],
         settlements: &[Settlement],
         gaps: &PositionGaps,
-        fill_gaps: &[FillGap],
         deferred_settlements: &HashSet<InstrumentId>,
     ) -> anyhow::Result<HashMap<InstrumentId, Decimal>> {
         let mut openings = self.positions.clone();
@@ -2341,7 +2354,6 @@ impl PrivateState {
                     position.position_fp.0,
                     delta,
                     gaps,
-                    fill_gaps,
                     timestamp(&Field::Value(position.last_updated_ts))?,
                 )?,
             );
@@ -2356,10 +2368,11 @@ impl PrivateState {
                 continue;
             }
             let delta = deltas.remove(id).unwrap_or(Decimal::ZERO);
+
             if let Some(net) = settlement.net {
                 openings.insert(
                     *id,
-                    self.opening(*id, net, delta, gaps, fill_gaps, settlement.ts_event)?,
+                    self.opening(*id, net, delta, gaps, settlement.ts_event)?,
                 );
             } else {
                 anyhow::ensure!(
@@ -2379,7 +2392,6 @@ impl PrivateState {
         net: Decimal,
         delta: Decimal,
         gaps: &PositionGaps,
-        fill_gaps: &[FillGap],
         through: UnixNanos,
     ) -> anyhow::Result<Decimal> {
         let opening = net
@@ -2392,27 +2404,9 @@ impl PrivateState {
             let difference = opening
                 .checked_sub(expected)
                 .context("initial position overflow")?;
+
             if explains_position(gaps, id, difference, through)? {
                 return Ok(expected);
-            }
-            let missing = fill_gaps.iter().filter(|gap| {
-                gap.instrument_id == id
-                    && gap.retry_from <= through
-                    && (gap.missing_qty > Decimal::ZERO && difference > Decimal::ZERO
-                        || gap.missing_qty < Decimal::ZERO && difference < Decimal::ZERO)
-            });
-            let mut possible = Decimal::ZERO;
-            for gap in missing {
-                possible = possible
-                    .checked_add(gap.missing_qty)
-                    .context("missing fill count overflow")?;
-
-                if difference.abs() <= possible.abs() {
-                    anyhow::bail!(
-                        "missing fill evidence for {} can account for the position difference on {id}",
-                        gap.venue_order_id
-                    );
-                }
             }
 
             if prior.is_none() || !self.positions_ts.contains_key(&id) {
@@ -2469,7 +2463,7 @@ impl PrivateState {
             if deferred.contains(&id) {
                 anyhow::ensure!(
                     gaps.get(&id)
-                        .and_then(|groups| groups.last_key_value())
+                        .and_then(|gap| gap.fills.last_key_value())
                         .is_none_or(|(last, _)| *last <= settlement.ts_event)
                         && self
                             .positions_ts
@@ -5643,7 +5637,6 @@ mod tests {
                 &[],
                 &settlements,
                 &PositionGaps::new(),
-                &[],
                 &HashSet::new(),
             )
             .unwrap();
@@ -7294,7 +7287,6 @@ mod tests {
                 Decimal::ONE,
                 Decimal::ZERO,
                 &PositionGaps::new(),
-                &[],
                 UnixNanos::default(),
             )
             .unwrap_err();
@@ -7322,7 +7314,6 @@ mod tests {
                 Decimal::TWO,
                 Decimal::ZERO,
                 &PositionGaps::new(),
-                &[],
                 UnixNanos::default(),
             )
             .unwrap_err();
