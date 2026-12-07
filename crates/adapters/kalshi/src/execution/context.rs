@@ -1531,8 +1531,9 @@ impl PrivateState {
             reason: GapReason::OrderBehind,
             retry_from: accepted,
             required: reported,
-            groups: Vec::new(),
+            fills: Vec::new(),
             quantity: Decimal::ZERO,
+            missing_qty: Decimal::ZERO,
         };
         let mut required = order.map_or(Decimal::ZERO, |order| order.filled_qty().as_decimal());
         let mut supported = Vec::new();
@@ -1595,7 +1596,6 @@ impl PrivateState {
             } else {
                 None
             };
-            let mut quantities = Vec::new();
             for (index, fill) in group.iter().enumerate() {
                 if confirmed.as_ref().is_some_and(|selected| selected[index]) {
                     supported.push(fill.clone());
@@ -1606,29 +1606,26 @@ impl PrivateState {
                     .quantity
                     .checked_add(qty)
                     .context("deferred fill count overflow")?;
-                quantities.push(if fill.order_side == OrderSide::Buy {
-                    qty
-                } else {
-                    -qty
-                });
+                gap.fills.push(fill.clone());
             }
-            gap.groups.push((
-                Coverage {
-                    through,
-                    filled: required,
-                },
-                quantities,
-            ));
         }
         if required < reported.filled {
             gap.reason = GapReason::MissingFills;
-        } else if let Some((first, _)) = gap.groups.first() {
-            gap.retry_from = first.through;
+            let missing = reported.filled - required;
+            gap.missing_qty =
+                if reports::direction(source.book_side, source.outcome_side)? == OrderSide::Buy {
+                    missing
+                } else {
+                    -missing
+                };
+        } else if let Some(first) = gap.fills.first() {
+            gap.retry_from = first.ts_event;
         }
-        if let Some((latest, _)) = gap.groups.last() {
+
+        if let Some(latest) = gap.fills.last() {
             gap.required = Coverage {
-                through: latest.through.max(reported.through),
-                filled: latest.filled.max(reported.filled),
+                through: latest.ts_event.max(reported.through),
+                filled: required.max(reported.filled),
             };
         }
         Ok((supported, gap))
@@ -2315,6 +2312,7 @@ impl PrivateState {
         positions: &[MarketPosition],
         settlements: &[Settlement],
         gaps: &PositionGaps,
+        fill_gaps: &[FillGap],
         deferred_settlements: &HashSet<InstrumentId>,
     ) -> anyhow::Result<HashMap<InstrumentId, Decimal>> {
         let mut openings = self.positions.clone();
@@ -2343,6 +2341,7 @@ impl PrivateState {
                     position.position_fp.0,
                     delta,
                     gaps,
+                    fill_gaps,
                     timestamp(&Field::Value(position.last_updated_ts))?,
                 )?,
             );
@@ -2360,7 +2359,7 @@ impl PrivateState {
             if let Some(net) = settlement.net {
                 openings.insert(
                     *id,
-                    self.opening(*id, net, delta, gaps, settlement.ts_event)?,
+                    self.opening(*id, net, delta, gaps, fill_gaps, settlement.ts_event)?,
                 );
             } else {
                 anyhow::ensure!(
@@ -2380,6 +2379,7 @@ impl PrivateState {
         net: Decimal,
         delta: Decimal,
         gaps: &PositionGaps,
+        fill_gaps: &[FillGap],
         through: UnixNanos,
     ) -> anyhow::Result<Decimal> {
         let opening = net
@@ -2395,6 +2395,26 @@ impl PrivateState {
             if explains_position(gaps, id, difference, through)? {
                 return Ok(expected);
             }
+            let missing = fill_gaps.iter().filter(|gap| {
+                gap.instrument_id == id
+                    && gap.retry_from <= through
+                    && (gap.missing_qty > Decimal::ZERO && difference > Decimal::ZERO
+                        || gap.missing_qty < Decimal::ZERO && difference < Decimal::ZERO)
+            });
+            let mut possible = Decimal::ZERO;
+            for gap in missing {
+                possible = possible
+                    .checked_add(gap.missing_qty)
+                    .context("missing fill count overflow")?;
+
+                if difference.abs() <= possible.abs() {
+                    anyhow::bail!(
+                        "missing fill evidence for {} can account for the position difference on {id}",
+                        gap.venue_order_id
+                    );
+                }
+            }
+
             if prior.is_none() || !self.positions_ts.contains_key(&id) {
                 return Err(RecoveryContextError::Position.into());
             }
@@ -3095,6 +3115,10 @@ impl OrderPlan {
 
     pub(super) fn filled_coverage(&self) -> (VenueOrderId, Decimal) {
         (self.venue_id, self.result.filled_qty().as_decimal())
+    }
+
+    pub(super) fn fills(&self) -> impl Iterator<Item = &FillReport> {
+        self.fresh.iter().map(|(_, fill)| fill)
     }
 
     pub(super) fn hold_terms(&self) -> (Decimal, Decimal) {
@@ -5619,6 +5643,7 @@ mod tests {
                 &[],
                 &settlements,
                 &PositionGaps::new(),
+                &[],
                 &HashSet::new(),
             )
             .unwrap();
@@ -7269,6 +7294,7 @@ mod tests {
                 Decimal::ONE,
                 Decimal::ZERO,
                 &PositionGaps::new(),
+                &[],
                 UnixNanos::default(),
             )
             .unwrap_err();
@@ -7296,6 +7322,7 @@ mod tests {
                 Decimal::TWO,
                 Decimal::ZERO,
                 &PositionGaps::new(),
+                &[],
                 UnixNanos::default(),
             )
             .unwrap_err();

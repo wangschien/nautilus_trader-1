@@ -2021,10 +2021,15 @@ async fn startup_reconciliation_preserves_exact_execution(
 }
 
 #[rstest]
-#[case(true)]
-#[case(false)]
+#[case::persistent_fill_shortfall(true, "0.75", true)]
+#[case::unexplained_exposure(false, "1.75", false)]
+#[case::shortfall_cannot_explain_exposure(true, "1.75", false)]
 #[tokio::test]
-async fn startup_rejects_missing_fills_or_opening_exposure(#[case] missing_fill: bool) {
+async fn startup_rejects_missing_fills_or_opening_exposure(
+    #[case] missing_fill: bool,
+    #[case] position: &str,
+    #[case] times_out: bool,
+) {
     tokio::time::timeout(Duration::from_secs(15), async {
         let peer = Peer::new(None).await;
         let instrument = bootstrap_instrument();
@@ -2036,16 +2041,19 @@ async fn startup_rejects_missing_fills_or_opening_exposure(#[case] missing_fill:
                 .as_array_mut()
                 .unwrap()
                 .pop();
-        } else {
-            peer.positions.lock().unwrap()["market_positions"][0]["position_fp"] = "1.75".into();
         }
+        peer.positions.lock().unwrap()["market_positions"][0]["position_fp"] = position.into();
 
         let error = client.connect().await.unwrap_err();
 
-        assert_eq!(
-            error.to_string(),
-            "KALSHI_OPENING_CONTEXT_REQUIRED: position cycle lacks cached opening authority; restore complete cached orders and positions"
-        );
+        if times_out {
+            assert!(error.to_string().contains("bootstrap timed out"), "{error}");
+        } else {
+            assert_eq!(
+                error.to_string(),
+                "KALSHI_OPENING_CONTEXT_REQUIRED: position cycle lacks cached opening authority; restore complete cached orders and positions"
+            );
+        }
 
         assert!(!client.is_connected());
         assert!(output.try_recv().is_err());
@@ -2070,6 +2078,63 @@ async fn startup_rejects_missing_fills_or_opening_exposure(#[case] missing_fill:
                 .positions(None, None, None, None, None)
                 .is_empty()
         );
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn startup_recovers_fill_available_before_next_pass() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let peer = Peer::new(None).await;
+        let instrument = bootstrap_instrument();
+        let (harness, mut client, mut output, _data) =
+            bootstrap_consumer(&peer, &instrument, false);
+        filled_bootstrap(&peer, &instrument, false, [Decimal::ZERO; 2]);
+        let late_fill = peer.fills.lock().unwrap()["fills"]
+            .as_array_mut()
+            .unwrap()
+            .pop()
+            .unwrap();
+        let fills = Arc::clone(&peer.fills);
+        let position_read = Arc::clone(&peer.position_read);
+        let restore_fill = async move {
+            position_read.notified().await;
+            fills.lock().unwrap()["fills"]
+                .as_array_mut()
+                .unwrap()
+                .push(late_fill);
+        };
+
+        let (events, ()) = tokio::join!(
+            connect_consuming_accounts(&mut client, &mut output),
+            restore_fill,
+        );
+        assert!(client.is_connected());
+        let trades: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                ExecutionEvent::Report(ExecutionReport::Fill(fill)) => Some(fill.trade_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(trades, [TradeId::from("fill-a"), TradeId::from("fill-b")]);
+        replay_bootstrap(&events);
+        {
+            let cache = harness.cache().borrow();
+            assert_eq!(
+                cache
+                    .order(&ClientOrderId::from("order-a"))
+                    .unwrap()
+                    .filled_qty(),
+                Quantity::from("0.75")
+            );
+            assert_eq!(
+                cache.positions_open(None, None, None, None, None)[0].quantity,
+                Quantity::from("0.75")
+            );
+        }
+        client.disconnect().await.unwrap();
     })
     .await
     .unwrap();

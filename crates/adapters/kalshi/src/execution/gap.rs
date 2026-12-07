@@ -18,7 +18,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::Context;
 use nautilus_common::live::dst::time::{Duration, Instant};
 use nautilus_core::UnixNanos;
-use nautilus_model::identifiers::{InstrumentId, VenueOrderId};
+use nautilus_model::{
+    enums::OrderSide,
+    identifiers::{InstrumentId, VenueOrderId},
+    reports::FillReport,
+};
 use rust_decimal::Decimal;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,7 +37,7 @@ impl Coverage {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(super) enum GapReason {
     MissingOrder,
     OrderBehind,
@@ -50,6 +54,7 @@ impl GapReason {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct FillGap {
     pub(super) venue_order_id: VenueOrderId,
     pub(super) instrument_id: InstrumentId,
@@ -57,12 +62,53 @@ pub(super) struct FillGap {
     pub(super) reason: GapReason,
     pub(super) retry_from: UnixNanos,
     pub(super) required: Coverage,
-    // Keep whole signed fills at each order coverage bound for position checks.
-    pub(super) groups: Vec<(Coverage, Vec<Decimal>)>,
+    pub(super) fills: Vec<FillReport>,
     pub(super) quantity: Decimal,
+    // The order count can make a position difference retryable, but cannot supply a fill
+    pub(super) missing_qty: Decimal,
+}
+
+pub(super) fn check_fill_evidence(
+    previous: &FillReport,
+    current: &FillReport,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        previous.venue_order_id == current.venue_order_id
+            && previous.instrument_id == current.instrument_id
+            && previous.account_id == current.account_id
+            && previous.order_side == current.order_side
+            && previous.ts_event == current.ts_event
+            && previous.last_qty == current.last_qty
+            && previous.last_px == current.last_px
+            && previous.commission == current.commission
+            && previous.liquidity_side == current.liquidity_side,
+        "deferred REST fill conflicts with current evidence"
+    );
+    Ok(())
 }
 
 pub(super) type PositionGaps = HashMap<InstrumentId, BTreeMap<UnixNanos, Vec<Decimal>>>;
+
+pub(super) fn position_gaps(gaps: &[FillGap]) -> PositionGaps {
+    let mut positions = PositionGaps::new();
+    let mut seen = HashSet::new();
+
+    for gap in gaps {
+        let groups = positions.entry(gap.instrument_id).or_default();
+        for fill in &gap.fills {
+            if seen.insert(fill.trade_id) {
+                let qty = fill.last_qty.as_decimal();
+                let signed = if fill.order_side == OrderSide::Buy {
+                    qty
+                } else {
+                    -qty
+                };
+                groups.entry(fill.ts_event).or_default().push(signed);
+            }
+        }
+    }
+    positions
+}
 
 pub(super) fn explains_position(
     gaps: &PositionGaps,
@@ -216,16 +262,84 @@ const GAP_TIMEOUT: Duration = Duration::from_secs(10);
 type GapObservations = HashMap<(VenueOrderId, GapReason), Vec<(Coverage, Instant)>>;
 
 #[derive(Default)]
-pub(super) struct GapAges(GapObservations);
+pub(super) struct GapAges {
+    observations: GapObservations,
+    pending: HashMap<(VenueOrderId, GapReason), FillGap>,
+}
 
 impl GapAges {
-    pub(super) fn observe(
-        &mut self,
+    pub(super) fn pending(&self) -> impl Iterator<Item = &FillGap> {
+        self.pending.values()
+    }
+
+    pub(super) fn remember(&mut self, gaps: Vec<FillGap>) -> anyhow::Result<()> {
+        let known: HashMap<_, _> = self
+            .pending()
+            .flat_map(|gap| &gap.fills)
+            .map(|fill| (fill.trade_id, fill))
+            .collect();
+
+        for current in gaps.iter().flat_map(|gap| &gap.fills) {
+            if let Some(previous) = known.get(&current.trade_id) {
+                check_fill_evidence(previous, current)?;
+            }
+        }
+
+        for mut gap in gaps {
+            let key = (gap.venue_order_id, gap.reason);
+            if let Some(previous) = self.pending.remove(&key) {
+                if previous.required.filled > gap.required.filled {
+                    gap.missing_qty = previous.missing_qty;
+                }
+
+                gap.retry_from = gap.retry_from.min(previous.retry_from);
+                gap.required.through = gap.required.through.max(previous.required.through);
+                gap.required.filled = gap.required.filled.max(previous.required.filled);
+                let seen: HashSet<_> = gap.fills.iter().map(|fill| fill.trade_id).collect();
+                gap.fills.extend(
+                    previous
+                        .fills
+                        .into_iter()
+                        .filter(|fill| !seen.contains(&fill.trade_id)),
+                );
+            }
+            self.pending.insert(key, gap);
+        }
+        Ok(())
+    }
+
+    pub(super) fn unresolved(
+        &self,
         reported: &HashMap<VenueOrderId, Coverage>,
-        gaps: &[FillGap],
-        now: Instant,
-    ) {
-        self.clear_covered(reported);
+        mut fill_covered: impl FnMut(&FillReport) -> anyhow::Result<bool>,
+    ) -> anyhow::Result<Vec<FillGap>> {
+        let mut unresolved = Vec::new();
+
+        for gap in self.pending.values() {
+            let mut gap = gap.clone();
+            gap.reported = reported.get(&gap.venue_order_id).copied();
+            if gap
+                .reported
+                .is_some_and(|evidence| evidence.covers(gap.required))
+            {
+                gap.missing_qty = Decimal::ZERO;
+            }
+            let mut fills = Vec::new();
+            for fill in gap.fills {
+                if !fill_covered(&fill)? {
+                    fills.push(fill);
+                }
+            }
+            gap.fills = fills;
+            if !gap.fills.is_empty() || !gap.missing_qty.is_zero() {
+                unresolved.push(gap);
+            }
+        }
+        unresolved.sort_by_key(|gap| (gap.venue_order_id, gap.reason));
+        Ok(unresolved)
+    }
+
+    pub(super) fn observe(&mut self, gaps: &[FillGap], now: Instant) {
         for gap in gaps {
             let latest = gap.required;
             let (first, expired) =
@@ -249,9 +363,26 @@ impl GapAges {
         }
     }
 
+    pub(super) fn commit(
+        &mut self,
+        reported: &HashMap<VenueOrderId, Coverage>,
+        gaps: Vec<FillGap>,
+    ) {
+        self.pending = gaps
+            .into_iter()
+            .map(|gap| ((gap.venue_order_id, gap.reason), gap))
+            .collect();
+        self.clear_covered(reported);
+        self.observations
+            .retain(|key, _| self.pending.contains_key(key));
+    }
+
     fn clear_covered(&mut self, reported: &HashMap<VenueOrderId, Coverage>) {
-        self.0.retain(|(id, _), observations| {
-            if let Some(evidence) = reported.get(id) {
+        self.observations.retain(|key, observations| {
+            // A cumulative count can clear a diagnostic bound only after its specific fills clear
+            if self.pending.get(key).is_none_or(|gap| gap.fills.is_empty())
+                && let Some(evidence) = reported.get(&key.0)
+            {
                 observations.retain(|(required, _)| !evidence.covers(*required));
             }
             !observations.is_empty()
@@ -264,7 +395,7 @@ impl GapAges {
         current: Coverage,
         now: Instant,
     ) -> (bool, Option<(Coverage, Duration)>) {
-        let observations = self.0.entry(key).or_default();
+        let observations = self.observations.entry(key).or_default();
         let first = observations.is_empty();
         if !observations.iter().any(|(seen, _)| *seen == current) {
             observations.push((current, now));
@@ -380,6 +511,6 @@ mod tests {
             (false, Some((second, GAP_TIMEOUT)))
         );
         ages.clear_covered(&HashMap::from([(order_id, second)]));
-        assert!(ages.0.is_empty());
+        assert!(ages.observations.is_empty());
     }
 }

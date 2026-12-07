@@ -31,7 +31,6 @@ use nautilus_common::{
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
-    enums::OrderSide,
     identifiers::{InstrumentId, VenueOrderId},
     instruments::{BinaryOption, InstrumentAny},
     orders::Order,
@@ -46,7 +45,9 @@ use super::{
     account::ReservationId,
     collect_recovery_snapshot,
     context::{OrderPlan, PrivateState, RecoveryContextError, RecoveryNotices, Settlement},
-    gap::{Coverage, FillGap, GapAges, GapReason, PositionGaps},
+    gap::{
+        Coverage, FillGap, GapAges, GapReason, PositionGaps, check_fill_evidence, position_gaps,
+    },
     load_definition, reports, timestamp,
 };
 use crate::{
@@ -260,7 +261,13 @@ impl PrivateStream {
             started_at,
             notices_cutoff,
         } = self
-            .collect(receiver, &query, &mut notices, on_advance)
+            .collect(
+                receiver,
+                &query,
+                &mut notices,
+                on_advance,
+                gap_ages.pending().map(|gap| gap.retry_from).min(),
+            )
             .await?;
         anyhow::ensure!(
             balance >= Decimal::ZERO && balance.normalize().scale() <= 4,
@@ -287,53 +294,40 @@ impl PrivateStream {
             // Plans hold cancellations against every notice received so far
             self.check_preparation(receiver, &mut notices)?;
             let (plans, holds, gaps) = self.prepare_orders(&snapshot, started_at)?;
-            let mut position_gaps = PositionGaps::new();
-            for gap in &gaps {
-                let groups = position_gaps.entry(gap.instrument_id).or_default();
-                for (coverage, quantities) in &gap.groups {
-                    groups
-                        .entry(coverage.through)
-                        .or_default()
-                        .extend(quantities);
-                }
-            }
+            let gap_instruments: HashSet<_> = gaps
+                .iter()
+                .chain(gap_ages.pending())
+                .map(|gap| gap.instrument_id)
+                .collect();
             let state = self
                 .state
                 .lock()
                 .expect("private state lock is not poisoned");
             for &id in &requires_flat {
                 anyhow::ensure!(
-                    position_gaps.contains_key(&id)
+                    gap_instruments.contains(&id)
                         || state.has_market_notice_after(id, notices_cutoff)
-                        || !position_gaps.is_empty() && state.has_unattributed_notice()
+                        || !gap_instruments.is_empty() && state.has_unattributed_notice()
                         || state.positions.get(&id).is_some_and(Decimal::is_zero),
                     "final close lacks authoritative flat exposure"
                 );
             }
-            Ok::<_, anyhow::Error>((
-                settlements,
-                requires_flat,
-                plans,
-                holds,
-                gaps,
-                position_gaps,
-            ))
+            Ok::<_, anyhow::Error>((settlements, requires_flat, plans, holds, gaps))
         }
         .await;
 
-        let (mut settlements, requires_flat, mut plans, mut holds, gaps, position_gaps) =
-            match prepared {
-                Ok(prepared) => prepared,
-                Err(e) => {
-                    self.confirm_orders_after_failed_preparation(
-                        &snapshot,
-                        epoch,
-                        receiver,
-                        &mut notices,
-                    );
-                    return retry_if_active(Err(e), cash_changed || notices.received());
-                }
-            };
+        let (mut settlements, requires_flat, mut plans, mut holds, gaps) = match prepared {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                self.confirm_orders_after_failed_preparation(
+                    &snapshot,
+                    epoch,
+                    receiver,
+                    &mut notices,
+                );
+                return retry_if_active(Err(e), cash_changed || notices.received());
+            }
+        };
 
         let mut external_leaves = HashMap::new();
 
@@ -384,6 +378,22 @@ impl PrivateStream {
             );
         }
 
+        gap_ages.remember(gaps)?;
+        let planned_trades: HashMap<_, _> = plans
+            .iter()
+            .flat_map(OrderPlan::fills)
+            .map(|fill| (fill.trade_id, fill))
+            .collect();
+        let gaps = gap_ages.unresolved(&reported, |fill| {
+            if let Some(current) = planned_trades.get(&fill.trade_id) {
+                check_fill_evidence(fill, current)?;
+                return Ok(true);
+            }
+            Ok(!state.missing_order_fill_pending(fill)?)
+        })?;
+        gap_ages.observe(&gaps, time::Instant::now());
+        let position_gaps = position_gaps(&gaps);
+
         // REST can lack notices received after its reads began; those wait for the next pass
         let (coverage, pending) = match state.check_notices(&snapshot, &plans, &notices, u64::MAX) {
             Ok(()) => (Ok(u64::MAX), None),
@@ -429,6 +439,7 @@ impl PrivateStream {
                 &snapshot.positions,
                 &settlements,
                 &position_gaps,
+                &gaps,
                 &deferred_settlements,
             ),
             cash_changed || notices.received(),
@@ -487,15 +498,18 @@ impl PrivateStream {
         }
 
         state.external_leaves = external_leaves;
-        gap_ages.observe(&reported, &gaps, time::Instant::now());
-        if let Some(oldest) = gaps.iter().map(|gap| gap.retry_from).min() {
+        let oldest = gaps.iter().map(|gap| gap.retry_from).min();
+        gap_ages.commit(&reported, gaps);
+
+        if let Some(oldest) = oldest {
             let retry_start = state.start.min(oldest);
             state.advance_recovery(retry_start);
-            let reasons = gaps
-                .iter()
+            let mut reasons = gap_ages
+                .pending()
                 .map(|gap| format!("{} for {}", gap.reason.description(), gap.venue_order_id))
-                .collect::<Vec<_>>()
-                .join(", ");
+                .collect::<Vec<_>>();
+            reasons.sort_unstable();
+            let reasons = reasons.join(", ");
             state.publish_balance(&self.emitter, ts_event)?;
             return Ok(RecoveryOutcome::Incomplete(anyhow::anyhow!(
                 "Kalshi recovery gaps: {reasons}"
@@ -780,6 +794,7 @@ impl PrivateStream {
         query: &AccountQuery,
         notices: &mut RecoveryNotices,
         on_advance: Option<&(dyn Fn() + Sync)>,
+        gap_start: Option<UnixNanos>,
     ) -> anyhow::Result<CollectedRecovery> {
         let http = self.http.clone();
         // Startup iff no deadline-extension callback (running recovery passes one)
@@ -808,7 +823,7 @@ impl PrivateStream {
 
                 (
                     state.begin_recovery(),
-                    state.start,
+                    gap_start.map_or(state.start, |start| start.min(state.start)),
                     state.recovery_targets(),
                     state
                         .orders
@@ -1244,7 +1259,7 @@ impl PrivateStream {
             let (fills, gap) = state.select_recovery_fills(source, id, context.as_ref(), fills)?;
             let deferred_qty = gap.quantity;
             let missing_fills = gap.reason == GapReason::MissingFills;
-            if missing_fills || !gap.groups.is_empty() {
+            if missing_fills || !gap.fills.is_empty() {
                 gaps.push(gap);
             }
 
@@ -1351,19 +1366,13 @@ impl PrivateStream {
                 through: retry_from,
                 filled: Decimal::ZERO,
             };
-            let mut groups = Vec::new();
-            for group in validated.chunk_by(|a, b| a.ts_event == b.ts_event) {
-                let mut quantities = Vec::new();
-                for fill in group {
-                    let qty = fill.last_qty.as_decimal();
-                    required.filled = required
-                        .filled
-                        .checked_add(qty)
-                        .context("deferred fill count overflow")?;
-                    quantities.push(if side == OrderSide::Buy { qty } else { -qty });
-                }
-                required.through = group[0].ts_event;
-                groups.push((required, quantities));
+
+            for fill in &validated {
+                required.filled = required
+                    .filled
+                    .checked_add(fill.last_qty.as_decimal())
+                    .context("deferred fill count overflow")?;
+                required.through = fill.ts_event;
             }
             gaps.push(FillGap {
                 venue_order_id,
@@ -1372,8 +1381,9 @@ impl PrivateStream {
                 reason: GapReason::MissingOrder,
                 retry_from,
                 required,
-                groups,
+                fills: validated,
                 quantity: required.filled,
+                missing_qty: Decimal::ZERO,
             });
         }
         gaps.sort_by_key(|gap| gap.venue_order_id);
@@ -1602,6 +1612,7 @@ mod tests {
                 &private.config.account_query(),
                 &mut RecoveryNotices::default(),
                 on_advance,
+                None,
             ),
         )
         .await
@@ -1898,7 +1909,7 @@ mod tests {
             assert!(gaps.iter().all(|gap| {
                 gap.reason == GapReason::MissingFills
                     && gap.quantity.is_zero()
-                    && gap.groups.is_empty()
+                    && gap.fills.is_empty()
             }));
             assert_eq!(plans.len(), 2);
             assert_eq!(holds.len(), 2);
@@ -2481,11 +2492,13 @@ mod tests {
     async fn private_recovery_applies_independent_fill_and_retries_missing_order(
         #[case] ws_first: bool,
     ) {
+        use std::sync::atomic::AtomicUsize;
+
         use futures_util::StreamExt;
         use nautilus_common::messages::ExecutionEvent;
         use nautilus_live::{runner::AsyncRunner, testing::ExecutionHarness};
         use nautilus_model::{
-            enums::OrderType,
+            enums::{OrderSide, OrderType},
             events::{OrderAccepted, OrderEventAny, OrderSubmitted},
             identifiers::TradeId,
             orders::builder::OrderTestBuilder,
@@ -2651,16 +2664,16 @@ mod tests {
             }))
             .unwrap();
             private.state.lock().unwrap().start = fill_ts;
-            let order_arrived = Arc::new(AtomicBool::new(false));
-            let caught_up = Arc::clone(&order_arrived);
+            // The REST-only case isolates the admission guard from position evidence
+            let mut flat_positions = positions.clone();
+            flat_positions[1]["position_fp"] = "0.00".into();
+            let recovery_pass = Arc::new(AtomicUsize::new(0));
+            let peer_pass = Arc::clone(&recovery_pass);
             let requests = Arc::new(Mutex::new(Vec::new()));
             let server = serve_recovery(listener, Arc::clone(&requests), move |target| {
                 let path = target.split('?').next().unwrap();
-                let available = if caught_up.load(Ordering::Acquire) {
-                    &orders[..]
-                } else {
-                    &orders[..1]
-                };
+                let pass = peer_pass.load(Ordering::Acquire);
+                let available = if pass >= 2 { &orders[..] } else { &orders[..1] };
                 let body = match path {
                     "/account/limits" => fixtures["limits"].clone(),
                     "/account/endpoint_costs" => fixtures["costs"].clone(),
@@ -2680,7 +2693,8 @@ mod tests {
                         json!({"orders": orders, "cursor": ""})
                     }
                     "/portfolio/fills" | "/historical/fills" => {
-                        let fills: Vec<_> = fills
+                        let available = if pass == 1 { &fills[..1] } else { &fills[..] };
+                        let fills: Vec<_> = available
                             .iter()
                             .filter(|fill| {
                                 !target.contains("order_id=")
@@ -2693,6 +2707,11 @@ mod tests {
                         json!({"fills": fills, "cursor": ""})
                     }
                     "/portfolio/positions" if !target.contains("settlement_status=settled") => {
+                        let positions = if pass < 2 && !ws_first {
+                            &flat_positions
+                        } else {
+                            &positions
+                        };
                         json!({"market_positions": positions, "event_positions": [], "cursor": ""})
                     }
                     "/portfolio/positions" | "/historical/positions" => {
@@ -2717,8 +2736,10 @@ mod tests {
             let (_pending, mut receiver) = tokio::sync::mpsc::unbounded_channel();
             let mut gap_ages = GapAges::default();
             let mut fill_count = 0;
-            for pass in 0..3 {
-                if pass == 1 {
+
+            for pass in 0..4 {
+                recovery_pass.store(pass, Ordering::Release);
+                if pass == 2 {
                     if ws_first {
                         let generation = ws_client.connection_epoch().unwrap().0 - 1;
                         private.notice(&ws_fill, generation, None).unwrap();
@@ -2727,16 +2748,16 @@ mod tests {
                             "the WS fill should reach the engine before REST recovery"
                         );
                     }
-                    order_arrived.store(true, Ordering::Release);
                     requests.lock().unwrap().clear();
                 }
                 let outcome = private
                     .recover(&mut receiver, Some(&|| {}), &mut gap_ages)
                     .await
                     .unwrap();
-                if pass == 0 {
+
+                if pass < 2 {
                     let RecoveryOutcome::Incomplete(reason) = outcome else {
-                        panic!("the pass did not report the missing order");
+                        panic!("pass {pass} did not report the missing order");
                     };
                     assert!(
                         reason
@@ -2749,7 +2770,8 @@ mod tests {
                     assert!(matches!(outcome, RecoveryOutcome::Complete));
                     assert!(private.ready.load(Ordering::Acquire));
                 }
-                if pass == 1 {
+
+                if pass == 2 {
                     let requests = requests.lock().unwrap();
                     let cutoff = u64::from(fill_ts) / 1_000_000_000;
                     assert!(requests.iter().any(|target| target.contains("/fills?")
@@ -2779,14 +2801,12 @@ mod tests {
                 if pass == 0 {
                     assert!(updated);
                 }
-                if pass < 2 {
-                    assert_eq!(
-                        fill_ids,
-                        vec![TradeId::from(format!("recovered-fill-{pass}").as_str())]
-                    );
-                } else {
-                    assert!(fill_ids.is_empty());
-                }
+                let expected = match pass {
+                    0 => vec![TradeId::from("recovered-fill-0")],
+                    2 => vec![TradeId::from("recovered-fill-1")],
+                    _ => Vec::new(),
+                };
+                assert_eq!(fill_ids, expected);
                 fill_count += fill_ids.len();
                 let cache = harness.cache().borrow();
                 let first = cache.order(&client_ids[0]).unwrap();
@@ -2795,7 +2815,7 @@ mod tests {
                 let second = cache.order(&client_ids[1]).unwrap();
                 assert_eq!(
                     second.filled_qty(),
-                    Quantity::from(if pass == 0 { "0.00" } else { "0.75" })
+                    Quantity::from(if pass < 2 { "0.00" } else { "0.75" })
                 );
             }
             assert_eq!(fill_count, 2);
