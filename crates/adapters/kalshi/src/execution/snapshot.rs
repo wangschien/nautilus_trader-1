@@ -148,7 +148,7 @@ pub(super) async fn collect_snapshot_at(
     )
     .await?;
 
-    let retained_orders = retain_orders(orders, &retained_fills, lookback_start, &[])?;
+    let retained_orders = retain_orders(orders, &retained_fills, lookback_start, &[], false)?;
 
     let (positions, positions_settled) = collect_positions(http, account, None, max_pages).await?;
     Ok(KalshiExecutionSnapshot {
@@ -167,6 +167,7 @@ fn retain_orders(
     fills: &[Fill],
     lookback_start: Option<UnixNanos>,
     owned: &[OrderAny],
+    allow_missing_orders: bool,
 ) -> Result<Vec<Order>, KalshiHttpError> {
     use nautilus_model::orders::Order as _;
 
@@ -178,6 +179,9 @@ fn retain_orders(
 
     for fill in fills {
         let Some(order) = orders.get(&fill.order_id) else {
+            if allow_missing_orders {
+                continue;
+            }
             return Err(KalshiHttpError::Parse(
                 "fill has no authoritative order evidence".into(),
             ));
@@ -296,7 +300,7 @@ pub(super) async fn collect_recovery_snapshot(
         http, account, &orders, owned, &cutoff, &mut fills, max_pages,
     )
     .await?;
-    let orders = retain_orders(orders, &fills, Some(start), owned)?;
+    let orders = retain_orders(orders, &fills, Some(start), owned, true)?;
     let positions = collect_positions_current(http, account, None, max_pages).await?;
     let mut targets: HashSet<_> = tracked.iter().map(|id| id.symbol.to_string()).collect();
     targets.extend(fills.iter().map(|fill| fill.ticker.clone()));
@@ -338,6 +342,11 @@ async fn recover_order(
     match http.get_order(id).await {
         Ok(response) => {
             validate_order_scope(&response.order, account, false)?;
+            if response.order.order_id != id || response.order.ticker != ticker {
+                return Err(KalshiHttpError::Parse(
+                    "recovery order lookup identity mismatch".into(),
+                ));
+            }
             merge(orders, response.order.order_id.clone(), response.order)?;
         }
         Err(

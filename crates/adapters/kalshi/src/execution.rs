@@ -20,6 +20,7 @@ pub(crate) mod settlement;
 mod account;
 mod batch;
 mod context;
+mod gap;
 mod mutation;
 mod reports;
 mod snapshot;

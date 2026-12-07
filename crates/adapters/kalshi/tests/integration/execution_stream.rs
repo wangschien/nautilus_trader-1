@@ -1135,7 +1135,25 @@ async fn external_order_uncertainty_cannot_release_existing_reservations(
 
         assert!(client.connect().await.is_err());
         assert!(!client.is_connected());
-        assert!(output.try_recv().is_err(), "uncertain external orders published account effects");
+        if filled == "0.00" {
+            assert!(output.try_recv().is_err(), "invalid external orders published account effects");
+        } else {
+            let events: Vec<_> = std::iter::from_fn(|| output.try_recv().ok()).collect();
+            assert!(events.iter().any(|event| matches!(event, ExecutionEvent::Account(_))));
+            for event in events {
+                match event {
+                    ExecutionEvent::Account(state) => {
+                        assert_eq!(state.balances[0].locked.as_decimal(), Decimal::ONE);
+                    }
+                    ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) => {
+                        assert_eq!(report.order_status, OrderStatus::Accepted);
+                        assert!(report.filled_qty.as_decimal().is_zero());
+                        assert!(fills.is_empty());
+                    }
+                    other => panic!("incomplete recovery published unsupported evidence: {other:?}"),
+                }
+            }
+        }
         client.disconnect().await.unwrap();
     }).await.unwrap();
 }
@@ -2024,14 +2042,10 @@ async fn startup_rejects_missing_fills_or_opening_exposure(#[case] missing_fill:
 
         let error = client.connect().await.unwrap_err();
 
-        if missing_fill {
-            assert!(error.to_string().contains("bootstrap timed out"), "{error}");
-        } else {
-            assert_eq!(
-                error.to_string(),
-                "KALSHI_OPENING_CONTEXT_REQUIRED: position cycle lacks cached opening authority; restore complete cached orders and positions"
-            );
-        }
+        assert_eq!(
+            error.to_string(),
+            "KALSHI_OPENING_CONTEXT_REQUIRED: position cycle lacks cached opening authority; restore complete cached orders and positions"
+        );
 
         assert!(!client.is_connected());
         assert!(output.try_recv().is_err());
