@@ -365,15 +365,26 @@ impl GapAges {
     }
 
     pub(super) fn remember(&mut self, gaps: Vec<FillGap>) -> anyhow::Result<()> {
-        let known: HashMap<_, _> = self
-            .pending()
-            .flat_map(|gap| &gap.fills)
-            .map(|fill| (fill.trade_id, fill))
-            .collect();
+        let mut instruments = HashMap::new();
+        let mut sides = HashMap::new();
+        let mut trades = HashMap::new();
 
-        for current in gaps.iter().flat_map(|gap| &gap.fills) {
-            if let Some(previous) = known.get(&current.trade_id) {
-                check_fill_evidence(previous, current)?;
+        for gap in self.pending().chain(&gaps) {
+            let id = gap.venue_order_id;
+            anyhow::ensure!(
+                *instruments.entry(id).or_insert(gap.instrument_id) == gap.instrument_id,
+                "deferred fills disagree on the instrument for {id}"
+            );
+
+            for fill in &gap.fills {
+                anyhow::ensure!(
+                    *sides.entry(id).or_insert(fill.order_side) == fill.order_side,
+                    "deferred fills disagree on the side for {id}"
+                );
+
+                if let Some(previous) = trades.insert(fill.trade_id, fill) {
+                    check_fill_evidence(previous, fill)?;
+                }
             }
         }
 
@@ -515,6 +526,73 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    #[case::market_conflict("B.KALSHI", OrderSide::Buy, false)]
+    #[case::side_conflict("A.KALSHI", OrderSide::Sell, false)]
+    #[case::same_market_and_side("A.KALSHI", OrderSide::Buy, true)]
+    fn retained_fills_require_consistent_order_identity(
+        #[case] market: &str,
+        #[case] side: OrderSide,
+        #[case] consistent: bool,
+    ) {
+        use nautilus_model::{
+            enums::LiquiditySide,
+            identifiers::{AccountId, TradeId},
+            types::{Currency, Money, Price, Quantity},
+        };
+
+        let first_market = InstrumentId::from("A.KALSHI");
+        let order_id = VenueOrderId::from("order-a");
+        let half = Decimal::new(50, 2);
+        let make_gap = |instrument_id, order_side, trade_id, through| FillGap {
+            venue_order_id: order_id,
+            instrument_id,
+            reported: None,
+            reason: GapReason::MissingOrder,
+            retry_from: through,
+            required: Coverage {
+                through,
+                filled: half,
+            },
+            fills: vec![FillReport::new(
+                AccountId::from("KALSHI-001"),
+                instrument_id,
+                order_id,
+                TradeId::from(trade_id),
+                order_side,
+                Quantity::from("0.50"),
+                Price::from("0.60"),
+                Money::from_decimal_exact(Decimal::ZERO, Currency::USD()).unwrap(),
+                LiquiditySide::Maker,
+                None,
+                None,
+                through,
+                through,
+                None,
+            )],
+            quantity: half,
+            missing_qty: Decimal::ZERO,
+        };
+
+        let mut ages = GapAges::default();
+        let first = make_gap(first_market, OrderSide::Buy, "first", 1.into());
+        let next = make_gap(InstrumentId::from(market), side, "second", 2.into());
+        ages.remember(vec![first.clone()]).unwrap();
+        assert_eq!(ages.remember(vec![next]).is_ok(), consistent);
+        ages.remember(vec![first]).unwrap();
+
+        let gaps = ages.unresolved(&HashMap::new(), |_| Ok(false)).unwrap();
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].fills.len(), if consistent { 2 } else { 1 });
+        let positions = position_gaps(&gaps, |_| Decimal::ZERO, |_| false).unwrap();
+        assert_eq!(positions.len(), 1);
+        assert!(explains_position(&positions, first_market, half, 1.into()).unwrap());
+        assert_eq!(
+            explains_position(&positions, first_market, Decimal::ONE, 2.into()).unwrap(),
+            consistent
+        );
+    }
 
     #[rstest]
     fn test_issue_249_position_difference_requires_whole_fills_at_the_boundary() {

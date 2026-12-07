@@ -84,6 +84,8 @@ pub struct PrivateState {
     accounted_fills: HashMap<TradeId, ClientOrderId>,
     conflicting_fill_aliases: Option<FifoCache<(VenueOrderId, TradeId), 100_000>>,
     pub(super) positions: HashMap<InstrumentId, Decimal>,
+    // Positions inferred only while unresolved recovery evidence can explain a mismatch
+    pub(super) provisional_openings: HashSet<InstrumentId>,
     pub(super) external_leaves: HashMap<(InstrumentId, OrderSide), Decimal>,
     positions_ts: HashMap<InstrumentId, UnixNanos>,
     positions_initialized: bool,
@@ -94,6 +96,11 @@ pub struct PrivateState {
     notices_sequence: u64,
     notices_start: Option<UnixNanos>,
     pub(super) reports_admitted: bool,
+}
+
+pub(super) struct PreparedOpenings {
+    pub(super) positions: HashMap<InstrumentId, Decimal>,
+    pub(super) provisional: HashSet<InstrumentId>,
 }
 
 #[allow(
@@ -126,6 +133,7 @@ impl PrivateState {
             accounted_fills: HashMap::new(),
             conflicting_fill_aliases: None,
             positions: HashMap::new(),
+            provisional_openings: HashSet::new(),
             external_leaves: HashMap::new(),
             positions_ts: HashMap::new(),
             positions_initialized: false,
@@ -194,6 +202,7 @@ impl PrivateState {
         }
 
         self.positions = nets;
+        self.provisional_openings.clear();
         self.positions_ts = timestamps;
         self.positions_initialized = true;
         Ok(())
@@ -1547,6 +1556,7 @@ impl PrivateState {
             missing_qty: Decimal::ZERO,
         };
         let mut required = order.map_or(Decimal::ZERO, |order| order.filled_qty().as_decimal());
+        let mut observed_through_report = required;
         let mut supported = Vec::new();
         let mut candidates = Vec::new();
 
@@ -1591,21 +1601,28 @@ impl PrivateState {
                 .checked_add(qty)
                 .context("recovery fill count overflow")?;
             let through = group[0].ts_event;
-            if through <= reported.through && required <= reported.filled {
-                supported.extend_from_slice(group);
-                continue;
+
+            if through <= reported.through {
+                observed_through_report = required;
+                if required <= reported.filled {
+                    supported.extend_from_slice(group);
+                    continue;
+                }
             }
 
-            // A count ending within a group requires a whole-fill match, even
-            // when its timestamp is ahead. Only covered timestamps can be applied.
-            let confirmed = if previous < reported.filled && reported.filled < required {
-                let matched = confirmed_fills(
-                    group.iter().map(|fill| fill.last_qty.as_decimal()),
-                    qty,
-                    reported.filled - previous,
+            // A count ending within an eligible group requires a whole-fill match
+            let confirmed = if through <= reported.through
+                && previous < reported.filled
+                && reported.filled < required
+            {
+                Some(
+                    confirmed_fills(
+                        group.iter().map(|fill| fill.last_qty.as_decimal()),
+                        qty,
+                        reported.filled - previous,
+                    )
+                    .context("private order fill coverage is incomplete")?,
                 )
-                .context("private order fill coverage is incomplete")?;
-                (through <= reported.through).then_some(matched)
             } else {
                 None
             };
@@ -1624,22 +1641,20 @@ impl PrivateState {
             }
         }
 
-        if required < reported.filled {
+        if observed_through_report < reported.filled {
+            // Keep the shortfall bound at the earlier report while retaining the later trades
             gap.reason = GapReason::MissingFills;
-            let missing = reported.filled - required;
+            let missing = reported.filled - observed_through_report;
             gap.missing_qty =
                 if reports::direction(source.book_side, source.outcome_side)? == OrderSide::Buy {
                     missing
                 } else {
                     -missing
                 };
-        } else if let Some(first) = gap.fills.first() {
-            gap.retry_from = first.ts_event;
-        }
-
-        if let Some(latest) = gap.fills.last() {
+        } else if let Some((last, earlier)) = gap.fills.split_last() {
+            gap.retry_from = earlier.first().unwrap_or(last).ts_event;
             gap.required = Coverage {
-                through: latest.ts_event.max(reported.through),
+                through: last.ts_event.max(reported.through),
                 filled: required.max(reported.filled),
             };
         }
@@ -2320,6 +2335,15 @@ impl PrivateState {
         self.fills.contains(&trade_id) || self.accounted_fills.get(&trade_id) == Some(&id)
     }
 
+    pub(super) fn has_verified_opening(&self, id: InstrumentId) -> bool {
+        self.positions.contains_key(&id) && !self.provisional_openings.contains(&id)
+    }
+
+    pub(super) fn has_verified_flat_position(&self, id: InstrumentId) -> bool {
+        self.positions.get(&id).is_some_and(Decimal::is_zero)
+            && !self.provisional_openings.contains(&id)
+    }
+
     pub(super) fn openings(
         &self,
         plans: &[OrderPlan],
@@ -2327,8 +2351,11 @@ impl PrivateState {
         settlements: &[Settlement],
         gaps: &PositionGaps,
         deferred_settlements: &HashSet<InstrumentId>,
-    ) -> anyhow::Result<HashMap<InstrumentId, Decimal>> {
-        let mut openings = self.positions.clone();
+    ) -> anyhow::Result<PreparedOpenings> {
+        let mut openings = PreparedOpenings {
+            positions: self.positions.clone(),
+            provisional: self.provisional_openings.clone(),
+        };
         let mut deltas = HashMap::new();
 
         for (_, fill) in plans.iter().flat_map(|plan| &plan.fresh) {
@@ -2347,36 +2374,31 @@ impl PrivateState {
         for position in positions {
             let id = crate::common::parse::parse_instrument_id(&position.ticker)?;
             let delta = deltas.remove(&id).unwrap_or(Decimal::ZERO);
-            openings.insert(
+            self.reconcile_opening(
+                &mut openings,
                 id,
-                self.opening(
-                    id,
-                    position.position_fp.0,
-                    delta,
-                    gaps,
-                    timestamp(&Field::Value(position.last_updated_ts))?,
-                )?,
-            );
+                position.position_fp.0,
+                delta,
+                gaps,
+                timestamp(&Field::Value(position.last_updated_ts))?,
+            )?;
         }
 
         for settlement in settlements {
             let id = &settlement.instrument_id;
             if settlement.net.is_none()
                 && deferred_settlements.contains(id)
-                && !openings.contains_key(id)
+                && !openings.positions.contains_key(id)
             {
                 continue;
             }
             let delta = deltas.remove(id).unwrap_or(Decimal::ZERO);
 
             if let Some(net) = settlement.net {
-                openings.insert(
-                    *id,
-                    self.opening(*id, net, delta, gaps, settlement.ts_event)?,
-                );
+                self.reconcile_opening(&mut openings, *id, net, delta, gaps, settlement.ts_event)?;
             } else {
                 anyhow::ensure!(
-                    openings.contains_key(id),
+                    openings.positions.contains_key(id),
                     "settlement lacks cached opening authority"
                 );
             }
@@ -2386,14 +2408,15 @@ impl PrivateState {
         Ok(openings)
     }
 
-    fn opening(
+    fn reconcile_opening(
         &self,
+        openings: &mut PreparedOpenings,
         id: InstrumentId,
         net: Decimal,
         delta: Decimal,
         gaps: &PositionGaps,
         through: UnixNanos,
-    ) -> anyhow::Result<Decimal> {
+    ) -> anyhow::Result<()> {
         let opening = net
             .checked_sub(delta)
             .context("initial position overflow")?;
@@ -2406,17 +2429,25 @@ impl PrivateState {
                 .context("initial position overflow")?;
 
             if explains_position(gaps, id, difference, through)? {
-                return Ok(expected);
+                if prior.is_none() || !self.positions_ts.contains_key(&id) {
+                    openings.provisional.insert(id);
+                }
+                openings.positions.insert(id, expected);
+                return Ok(());
             }
 
-            if prior.is_none() || !self.positions_ts.contains_key(&id) {
+            if !self.has_verified_opening(id) || !self.positions_ts.contains_key(&id) {
                 return Err(RecoveryContextError::Position.into());
             }
 
             anyhow::bail!("position cycle lacks cached opening authority");
         }
 
-        Ok(opening)
+        if !gaps.contains_key(&id) {
+            openings.provisional.remove(&id);
+        }
+        openings.positions.insert(id, opening);
+        Ok(())
     }
 
     pub(super) fn check_amendments(&self, plans: &[OrderPlan]) -> anyhow::Result<()> {
@@ -5642,17 +5673,19 @@ mod tests {
             .unwrap();
         assert_eq!(
             state
-                .preview(&[], &openings, &[settlement(122)])
+                .preview(&[], &openings.positions, &[settlement(122)])
                 .unwrap_err()
                 .to_string(),
             "settlement precedes collected execution evidence"
         );
-        assert_eq!(state.positions, openings);
+        assert_eq!(state.positions, openings.positions);
         assert_eq!(state.positions_ts[&instrument.id], UnixNanos::from(123));
-        let projected = state.preview(&[], &openings, &settlements).unwrap();
+        let projected = state
+            .preview(&[], &openings.positions, &settlements)
+            .unwrap();
         assert_eq!(projected[&instrument.id], Decimal::ZERO);
         assert!(state.ledger.total_is_unknown());
-        assert_eq!(state.positions, openings);
+        assert_eq!(state.positions, openings.positions);
     }
 
     #[rstest]
@@ -7282,14 +7315,20 @@ mod tests {
         state.seed_positions([]).unwrap();
 
         let error = state
-            .opening(
-                instrument.id,
-                Decimal::ONE,
-                Decimal::ZERO,
+            .openings(
+                &[],
+                &[],
+                &[Settlement {
+                    instrument_id: instrument.id,
+                    value: Decimal::ONE,
+                    ts_event: UnixNanos::default(),
+                    net: Some(Decimal::ONE),
+                }],
                 &PositionGaps::new(),
-                UnixNanos::default(),
+                &HashSet::new(),
             )
-            .unwrap_err();
+            .err()
+            .unwrap();
         assert!(matches!(
             error.downcast_ref::<RecoveryContextError>(),
             Some(RecoveryContextError::Position)
@@ -7309,14 +7348,20 @@ mod tests {
             .unwrap();
 
         let error = state
-            .opening(
-                instrument.id,
-                Decimal::TWO,
-                Decimal::ZERO,
+            .openings(
+                &[],
+                &[],
+                &[Settlement {
+                    instrument_id: instrument.id,
+                    value: Decimal::ONE,
+                    ts_event: UnixNanos::default(),
+                    net: Some(Decimal::TWO),
+                }],
                 &PositionGaps::new(),
-                UnixNanos::default(),
+                &HashSet::new(),
             )
-            .unwrap_err();
+            .err()
+            .unwrap();
         assert!(error.downcast_ref::<RecoveryContextError>().is_none());
         assert_eq!(
             error.to_string(),

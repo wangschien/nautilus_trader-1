@@ -261,13 +261,7 @@ impl PrivateStream {
             started_at,
             notices_cutoff,
         } = self
-            .collect(
-                receiver,
-                &query,
-                &mut notices,
-                on_advance,
-                gap_ages.pending().map(|gap| gap.retry_from).min(),
-            )
+            .collect(receiver, &query, &mut notices, on_advance, gap_ages)
             .await?;
         anyhow::ensure!(
             balance >= Decimal::ZERO && balance.normalize().scale() <= 4,
@@ -309,7 +303,7 @@ impl PrivateStream {
                     gap_instruments.contains(&id)
                         || state.has_market_notice_after(id, notices_cutoff)
                         || !gap_instruments.is_empty() && state.has_unattributed_notice()
-                        || state.positions.get(&id).is_some_and(Decimal::is_zero),
+                        || state.has_verified_flat_position(id),
                     "final close lacks authoritative flat exposure"
                 );
             }
@@ -444,8 +438,7 @@ impl PrivateStream {
 
         for id in requires_flat {
             anyhow::ensure!(
-                deferred_settlements.contains(&id)
-                    || state.positions.get(&id).is_some_and(Decimal::is_zero),
+                deferred_settlements.contains(&id) || state.has_verified_flat_position(id),
                 "final close lacks authoritative flat exposure"
             );
         }
@@ -461,7 +454,7 @@ impl PrivateStream {
             cash_changed || notices.received(),
         )?;
         settlements.retain(|settlement| !deferred_settlements.contains(&settlement.instrument_id));
-        let projected = state.preview(&plans, &openings, &settlements)?;
+        let projected = state.preview(&plans, &openings.positions, &settlements)?;
         let positions =
             self.prepare_positions(&snapshot, &projected, &position_gaps, &deferred_settlements)?;
 
@@ -479,7 +472,8 @@ impl PrivateStream {
 
         state.ledger.refresh(balance, holds)?;
         state.record_execution(&plans);
-        state.positions = openings;
+        state.positions = openings.positions;
+        state.provisional_openings = openings.provisional;
         state.apply_plans(plans, &self.emitter)?;
         if mapped && let Ok(covered) = coverage {
             state.clear_notices(covered, &position_gaps);
@@ -811,9 +805,10 @@ impl PrivateStream {
         query: &AccountQuery,
         notices: &mut RecoveryNotices,
         on_advance: Option<&(dyn Fn() + Sync)>,
-        gap_start: Option<UnixNanos>,
+        gap_ages: &GapAges,
     ) -> anyhow::Result<CollectedRecovery> {
         let http = self.http.clone();
+        let gap_start = gap_ages.pending().map(|gap| gap.retry_from).min();
         // Startup iff no deadline-extension callback (running recovery passes one)
         let startup = on_advance.is_none();
         let collection = async {
@@ -875,7 +870,10 @@ impl PrivateStream {
                     ) if snapshot
                         .fills
                         .iter()
-                        .any(|fill| fill.order_id == id.as_str()) =>
+                        .any(|fill| fill.order_id == id.as_str())
+                        || gap_ages.pending().any(|gap| {
+                            gap.venue_order_id == id && gap.reason == GapReason::MissingOrder
+                        }) =>
                     {
                         continue;
                     }
@@ -1019,55 +1017,15 @@ impl PrivateStream {
                 .state
                 .lock()
                 .expect("private state lock is not poisoned")
-                .positions
-                .contains_key(&id);
-
-            let mut net = None;
-
-            if needs_opening {
-                let page = self
-                    .http
-                    .get_all_settlements_with_progress(
-                        SettlementsQuery {
-                            ticker: Some(position.ticker.clone()),
-                            subaccount: self.config.subaccount,
-                            ..Default::default()
-                        },
-                        100,
-                        on_advance,
-                    )
-                    .await?;
-
-                anyhow::ensure!(page.complete, "settlement pagination is incomplete");
-
-                let records: Vec<_> = page
-                    .records
-                    .iter()
-                    .filter(|record| {
-                        record.ticker == position.ticker
-                            && i64::from(record.exchange_index)
-                                == i64::from(self.config.exchange_index)
-                    })
-                    .collect();
-
-                anyhow::ensure!(
-                    records.len() == 1,
-                    "settlement lacks unique contract-count authority"
-                );
-                let record = records[0];
-                anyhow::ensure!(
-                    record.yes_count_fp.0 >= Decimal::ZERO
-                        && record.no_count_fp.0 >= Decimal::ZERO
-                        && timestamp(&Field::Value(record.settled_time))? == ts_settled,
-                    "settlement counts or timestamp disagree"
-                );
-                let count = record
-                    .yes_count_fp
-                    .0
-                    .checked_sub(record.no_count_fp.0)
-                    .context("settled contract count overflow")?;
-                net = Some(count);
-            }
+                .has_verified_opening(id);
+            let net = if needs_opening {
+                Some(
+                    self.settlement_net(&position.ticker, ts_settled, on_advance)
+                        .await?,
+                )
+            } else {
+                None
+            };
 
             settlements.push(Settlement {
                 instrument_id: id,
@@ -1113,12 +1071,26 @@ impl PrivateStream {
                     && timestamp(&market.settlement_ts)? == ts_event,
                 "final close lacks authoritative settlement metadata"
             );
-            requires_flat.push(id);
+            let provisional = self
+                .state
+                .lock()
+                .expect("private state lock is not poisoned")
+                .provisional_openings
+                .contains(&id);
+            let net = if provisional {
+                Some(
+                    self.settlement_net(id.symbol.as_str(), ts_event, on_advance)
+                        .await?,
+                )
+            } else {
+                requires_flat.push(id);
+                None
+            };
             settlements.push(Settlement {
                 instrument_id: id,
                 value,
                 ts_event,
-                net: None,
+                net,
             });
 
             if let Some(on_advance) = on_advance {
@@ -1130,6 +1102,54 @@ impl PrivateStream {
             settlements,
             requires_flat,
         })
+    }
+
+    async fn settlement_net(
+        &self,
+        ticker: &str,
+        ts_settled: UnixNanos,
+        on_advance: Option<&(dyn Fn() + Sync)>,
+    ) -> anyhow::Result<Decimal> {
+        let page = self
+            .http
+            .get_all_settlements_with_progress(
+                SettlementsQuery {
+                    ticker: Some(ticker.to_owned()),
+                    subaccount: self.config.subaccount,
+                    ..Default::default()
+                },
+                100,
+                on_advance,
+            )
+            .await?;
+
+        anyhow::ensure!(page.complete, "settlement pagination is incomplete");
+
+        let records: Vec<_> = page
+            .records
+            .iter()
+            .filter(|record| {
+                record.ticker == ticker
+                    && i64::from(record.exchange_index) == i64::from(self.config.exchange_index)
+            })
+            .collect();
+
+        anyhow::ensure!(
+            records.len() == 1,
+            "settlement lacks unique contract-count authority"
+        );
+        let record = records[0];
+        anyhow::ensure!(
+            record.yes_count_fp.0 >= Decimal::ZERO
+                && record.no_count_fp.0 >= Decimal::ZERO
+                && timestamp(&Field::Value(record.settled_time))? == ts_settled,
+            "settlement counts or timestamp disagree"
+        );
+        record
+            .yes_count_fp
+            .0
+            .checked_sub(record.no_count_fp.0)
+            .context("settled contract count overflow")
     }
 
     async fn load_definitions(
@@ -1668,7 +1688,7 @@ mod tests {
                 &private.config.account_query(),
                 &mut RecoveryNotices::default(),
                 on_advance,
-                None,
+                &GapAges::default(),
             ),
         )
         .await
@@ -2550,13 +2570,210 @@ mod tests {
 
     #[cfg(not(all(feature = "simulation", madsim)))]
     #[rstest]
-    #[case::orphan_then_stale_cancel(false, false)]
-    #[case::websocket_first(true, false)]
-    #[case::order_ahead_of_fills(false, true)]
+    #[case::matching_count("0.50", true)]
+    #[case::conflicting_count("1.00", false)]
+    #[tokio::test]
+    async fn settlement_verifies_counts_after_provisional_opening(
+        #[case] count: &str,
+        #[case] covered: bool,
+    ) {
+        use serde_json::{Value, json};
+
+        use crate::http::models::{BookSide, Fill, FixedPoint, MarketPosition, OutcomeSide};
+
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let definitions: Value =
+            serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+        let market = definitions["definitions"]["settled"]["market"].clone();
+        let ticker = market["ticker"].as_str().unwrap().to_owned();
+        let settled = market["settlement_ts"].as_str().unwrap().parse().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let transport = KalshiDataClientConfig {
+            base_url_http: Some(format!("http://{}", listener.local_addr().unwrap()).into()),
+            api_key_id: Some("recovery-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            ..Default::default()
+        };
+        let mut private = stream(&transport);
+        private.config.exchange_index = 2;
+        private.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
+        let definition = crate::http::parse::parse_instrument(
+            &serde_json::from_value(market.clone()).unwrap(),
+            &serde_json::from_value(definitions["definitions"]["settled"]["event"].clone())
+                .unwrap(),
+            1.into(),
+        )
+        .unwrap();
+        let id = definition.id;
+        private.instruments.insert(id);
+        private
+            .definitions
+            .write()
+            .unwrap()
+            .insert(id, definition.clone());
+
+        let mut fill: Fill = serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
+        fill.ticker.clone_from(&ticker);
+        fill.market_ticker.clone_from(&ticker);
+        fill.exchange_index = 2;
+        fill.book_side = BookSide::Bid;
+        fill.outcome_side = OutcomeSide::Yes;
+        fill.count_fp = FixedPoint(Decimal::new(50, 2));
+        let mut position: MarketPosition =
+            serde_json::from_value(fixtures["positions"]["market_positions"][0].clone()).unwrap();
+        position.ticker.clone_from(&ticker);
+        position.exchange_index = 2;
+        position.position_fp = fill.count_fp;
+
+        let mut snapshot = KalshiExecutionSnapshot {
+            positions: vec![position.clone()],
+            positions_settled: Vec::new(),
+            orders: Vec::new(),
+            fills: vec![fill],
+            ts_init: u64::MAX.into(),
+            lookback_start: None,
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+        };
+        let (_, _, gaps) = private
+            .prepare_orders(&snapshot, snapshot.ts_init, &GapAges::default())
+            .unwrap();
+        let position_gaps = position_gaps(&gaps, |_| Decimal::ZERO, |_| false).unwrap();
+        {
+            let mut state = private.state.lock().unwrap();
+            let openings = state
+                .openings(
+                    &[],
+                    &snapshot.positions,
+                    &[],
+                    &position_gaps,
+                    &HashSet::new(),
+                )
+                .unwrap();
+            state.positions = openings.positions;
+            state.provisional_openings = openings.provisional;
+            assert_eq!(state.positions[&id], Decimal::ZERO);
+            assert!(!state.has_verified_opening(id));
+        }
+
+        let mut order = fixtures["order"]["order"].clone();
+        order["ticker"] = ticker.clone().into();
+        order["order_id"] = snapshot.fills[0].order_id.clone().into();
+        order["client_order_id"] = "".into();
+        order["book_side"] = "bid".into();
+        order["outcome_side"] = "yes".into();
+        order["exchange_index"] = 2.into();
+        order["initial_count_fp"] = "0.50".into();
+        order["fill_count_fp"] = "0.50".into();
+        order["remaining_count_fp"] = "0.00".into();
+        order["status"] = "executed".into();
+        snapshot.orders.push(serde_json::from_value(order).unwrap());
+        snapshot.positions.clear();
+        position.last_updated_ts = settled;
+        snapshot.positions_settled.push(position);
+
+        let mut record = fixtures["settlements"]["settlements"][0].clone();
+        record["ticker"] = ticker.into();
+        record["exchange_index"] = 2.into();
+        record["yes_count_fp"] = count.into();
+        record["no_count_fp"] = "0.00".into();
+        record["settled_time"] = market["settlement_ts"].clone();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+
+        let peer = tokio::spawn(serve_recovery(
+            // tokio-import-ok
+            listener,
+            Arc::clone(&requests),
+            move |target| {
+                let path = target.split('?').next().unwrap();
+                let response = match path {
+                    "/account/limits" => fixtures["limits"].clone(),
+                    "/account/endpoint_costs" => fixtures["costs"].clone(),
+                    "/portfolio/settlements" => json!({"settlements":[record],"cursor":""}),
+                    _ if path.starts_with("/markets/") => json!({"market": market}),
+                    _ => panic!("unexpected request {target}"),
+                };
+                (200, response)
+            },
+        ));
+
+        let prepared = private.prepare_settlements(&snapshot, None).await.unwrap();
+        peer.abort();
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|target| target.starts_with("/portfolio/settlements?"))
+        );
+        assert_eq!(prepared.settlements[0].net, Some(count.parse().unwrap()));
+
+        let mut gap_ages = GapAges::default();
+        gap_ages.remember(gaps).unwrap();
+        snapshot.fills.clear();
+        let (plans, _, gaps) = private
+            .prepare_orders(&snapshot, snapshot.ts_init, &gap_ages)
+            .unwrap();
+        assert_eq!(plans.len(), 1);
+        assert!(gaps.is_empty());
+        let mut state = private.state.lock().unwrap();
+        let openings = state.openings(
+            &plans,
+            &[],
+            &prepared.settlements,
+            &PositionGaps::new(),
+            &HashSet::new(),
+        );
+
+        if covered {
+            let openings = openings.unwrap();
+            assert!(!openings.provisional.contains(&id));
+            let projected = state
+                .preview(&plans, &openings.positions, &prepared.settlements)
+                .unwrap();
+            assert_eq!(projected[&id], Decimal::ZERO);
+            state.positions = openings.positions;
+            state.provisional_openings = openings.provisional;
+            let (sender, _events) = tokio::sync::mpsc::unbounded_channel();
+            private.emitter.set_sender(sender);
+            state.apply_plans(plans, &private.emitter).unwrap();
+            let settlement = &prepared.settlements[0];
+            state
+                .settle(
+                    &definition,
+                    settlement.value,
+                    settlement.ts_event,
+                    snapshot.ts_init,
+                    &private.emitter,
+                )
+                .unwrap();
+        } else {
+            assert!(openings.err().unwrap().is::<RecoveryContextError>());
+            assert!(!state.has_verified_opening(id));
+        }
+        assert_eq!(state.barrier.lock().unwrap().sealed(id), covered);
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum GapScenario {
+        StaleCancel,
+        WebSocketFirst,
+        MissingFill,
+        ExternalNotice,
+        LaterFill,
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::orphan_then_stale_cancel(GapScenario::StaleCancel)]
+    #[case::websocket_first(GapScenario::WebSocketFirst)]
+    #[case::order_ahead_of_fills(GapScenario::MissingFill)]
+    #[case::external_notice_after_orphan(GapScenario::ExternalNotice)]
+    #[case::later_fill_after_missing_fill(GapScenario::LaterFill)]
     #[tokio::test]
     async fn private_recovery_applies_independent_fill_while_evidence_is_missing(
-        #[case] ws_first: bool,
-        #[case] missing_fills: bool,
+        #[case] scenario: GapScenario,
     ) {
         use std::sync::atomic::AtomicUsize;
 
@@ -2566,11 +2783,16 @@ mod tests {
         use nautilus_model::{
             enums::{OrderSide, OrderStatus, OrderType},
             events::{OrderAccepted, OrderEventAny, OrderSubmitted},
-            identifiers::TradeId,
+            identifiers::{StrategyId, TradeId},
             orders::builder::OrderTestBuilder,
             types::{Price, Quantity},
         };
         use serde_json::{Value, json};
+
+        let external_notice = scenario == GapScenario::ExternalNotice;
+        let later_fill = scenario == GapScenario::LaterFill;
+        let stale_cancel = scenario == GapScenario::StaleCancel;
+        let missing_fills = matches!(scenario, GapScenario::MissingFill | GapScenario::LaterFill);
 
         tokio::time::timeout(Duration::from_secs(20), async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2667,7 +2889,11 @@ mod tests {
                 position["position_fp"] = "0.75".into();
                 positions.push(position);
 
-                let mut order = OrderTestBuilder::new(OrderType::Limit)
+                let mut builder = OrderTestBuilder::new(OrderType::Limit);
+                if external_notice && index == 1 {
+                    builder.strategy_id(StrategyId::external());
+                }
+                let mut order = builder
                     .trader_id(harness.trader_id())
                     .instrument_id(id)
                     .client_order_id(client_id)
@@ -2732,7 +2958,12 @@ mod tests {
                 }
             }))
             .unwrap();
-            let stale_cancel = !ws_first && !missing_fills;
+            let order_notice = serde_json::from_value(json!({
+                "type": "user_order",
+                "sid": 1,
+                "msg": orders[1],
+            }))
+            .unwrap();
             let reservation = Decimal::new(875, 3);
             {
                 let mut state = private.state.lock().unwrap();
@@ -2754,6 +2985,42 @@ mod tests {
             // Isolate the stale cancellation from position evidence.
             let mut flat_positions = positions.clone();
             flat_positions[1]["position_fp"] = "0.00".into();
+            let mut initial_orders = orders.clone();
+            let mut initial_positions = positions.clone();
+            let mut initial_fills = fills.clone();
+
+            if external_notice {
+                initial_orders[0]["fill_count_fp"] = "0.50".into();
+                initial_orders[0]["remaining_count_fp"] = "0.75".into();
+                initial_positions[0]["position_fp"] = "0.50".into();
+                fills[0]["count_fp"] = "0.50".into();
+                initial_fills[0] = fills[0].clone();
+                let mut independent = fills[0].clone();
+                independent["fill_id"] = "independent-retry-fill".into();
+                independent["trade_id"] = independent["fill_id"].clone();
+                independent["count_fp"] = "0.25".into();
+                independent["created_time"] = "2026-10-16T02:02:03Z".into();
+                fills.insert(1, independent);
+            }
+
+            if later_fill {
+                initial_orders[1]["fill_count_fp"] = "0.50".into();
+                initial_orders[1]["remaining_count_fp"] = "0.75".into();
+                initial_orders[1]["last_update_time"] = fill_time.into();
+                initial_positions[1]["position_fp"] = "0.50".into();
+                initial_positions[1]["last_updated_ts"] = fill_time.into();
+                orders[1]["fill_count_fp"] = "1.00".into();
+                orders[1]["remaining_count_fp"] = "0.25".into();
+                positions[1]["position_fp"] = "1.00".into();
+                fills[1]["count_fp"] = "0.50".into();
+                let late = &mut initial_fills[1];
+                late["fill_id"] = "later-fill".into();
+                late["trade_id"] = late["fill_id"].clone();
+                late["count_fp"] = "0.50".into();
+                late["created_time"] = "2026-10-16T02:02:03Z".into();
+                fills.push(late.clone());
+            }
+
             let recovery_pass = Arc::new(AtomicUsize::new(0));
             let peer_pass = Arc::clone(&recovery_pass);
             let requests = Arc::new(Mutex::new(Vec::new()));
@@ -2763,6 +3030,9 @@ mod tests {
                 let available = match pass {
                     1 if stale_cancel => &stale_orders[..],
                     2.. if stale_cancel => &canceled_orders[..],
+                    0 if external_notice => &initial_orders[..1],
+                    1 if external_notice => &orders[..1],
+                    0..=1 if later_fill => &initial_orders[..],
                     _ if pass >= 2 || missing_fills => &orders[..],
                     _ => &orders[..1],
                 };
@@ -2785,10 +3055,14 @@ mod tests {
                         json!({"orders": orders, "cursor": ""})
                     }
                     "/portfolio/fills" | "/historical/fills" => {
-                        let available = if pass == 1 || missing_fills && pass == 0 {
-                            &fills[..1]
-                        } else {
-                            &fills[..]
+                        let available = match pass {
+                            0 if external_notice => &initial_fills[..],
+                            1 if external_notice => &fills[..2],
+                            0..=1 if later_fill => &initial_fills[..],
+                            0 if missing_fills => &fills[..1],
+                            1 => &fills[..1],
+                            2 if external_notice || later_fill => &fills[..2],
+                            _ => &fills[..],
                         };
                         let fills: Vec<_> = available
                             .iter()
@@ -2803,10 +3077,11 @@ mod tests {
                         json!({"fills": fills, "cursor": ""})
                     }
                     "/portfolio/positions" if !target.contains("settlement_status=settled") => {
-                        let positions = if pass < 2 && stale_cancel {
-                            &flat_positions
-                        } else {
-                            &positions
+                        let positions = match pass {
+                            0..=1 if stale_cancel => &flat_positions,
+                            0 if external_notice => &initial_positions,
+                            0..=1 if later_fill => &initial_positions,
+                            _ => &positions,
                         };
                         json!({"market_positions": positions, "event_positions": [], "cursor": ""})
                     }
@@ -2836,8 +3111,16 @@ mod tests {
 
             for pass in 0..4 {
                 recovery_pass.store(pass, Ordering::Release);
+                if pass == 1 && external_notice {
+                    let mut state = private.state.lock().unwrap();
+                    state.notice(&order_notice, false).unwrap();
+                    assert_eq!(state.external_order_notices().len(), 1);
+                    assert_eq!(gap_ages.pending().count(), 1);
+                    requests.lock().unwrap().clear();
+                }
+
                 if pass == 2 {
-                    if ws_first {
+                    if scenario == GapScenario::WebSocketFirst {
                         let generation = ws_client.connection_epoch().unwrap().0 - 1;
                         private.notice(&ws_fill, generation, None).unwrap();
                         assert!(
@@ -2847,10 +3130,19 @@ mod tests {
                     }
                     requests.lock().unwrap().clear();
                 }
+                let advance = || {};
+                let on_advance =
+                    (!later_fill || pass > 0).then_some(&advance as &(dyn Fn() + Sync));
                 let outcome = private
-                    .recover(&mut receiver, Some(&|| {}), &mut gap_ages)
+                    .recover(&mut receiver, on_advance, &mut gap_ages)
                     .await
                     .unwrap();
+
+                if pass == 1 && external_notice {
+                    assert!(requests.lock().unwrap().iter().any(|target| {
+                        target.split('?').next() == Some("/portfolio/orders/recovery-order-1")
+                    }));
+                }
 
                 if pass < 2 {
                     let RecoveryOutcome::Incomplete(reason) = outcome else {
@@ -2862,15 +3154,18 @@ mod tests {
                         "missing order report for recovery-order-1"
                     };
                     assert!(reason.to_string().contains(expected), "{reason}");
-                    assert_eq!(
-                        private
-                            .state
-                            .lock()
-                            .unwrap()
-                            .ledger
-                            .reservation(client_ids[1]),
-                        Some(reservation)
-                    );
+
+                    if !external_notice {
+                        assert_eq!(
+                            private
+                                .state
+                                .lock()
+                                .unwrap()
+                                .ledger
+                                .reservation(client_ids[1]),
+                            Some(reservation)
+                        );
+                    }
                     assert!(!private.ready.load(Ordering::Acquire));
                     assert!(private.state.lock().unwrap().start <= fill_ts);
                 } else {
@@ -2905,6 +3200,12 @@ mod tests {
                     if let ExecutionEvent::Order(OrderEventAny::Filled(fill)) = &event {
                         fill_ids.push(fill.trade_id);
                         assert_eq!(fill.commission.unwrap().as_decimal(), Decimal::new(1, 6));
+                    }
+
+                    if let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = &event {
+                        assert!(external_notice);
+                        fill_ids.push(fill.trade_id);
+                        assert_eq!(fill.commission.as_decimal(), Decimal::new(1, 6));
                     }
 
                     if let ExecutionEvent::Order(OrderEventAny::Canceled(cancel)) = &event {
@@ -2942,6 +3243,11 @@ mod tests {
                 }
                 let expected = match pass {
                     0 => vec![TradeId::from("recovered-fill-0")],
+                    1 if external_notice => vec![TradeId::from("independent-retry-fill")],
+                    2 if later_fill => vec![
+                        TradeId::from("recovered-fill-1"),
+                        TradeId::from("later-fill"),
+                    ],
                     2 => vec![TradeId::from("recovered-fill-1")],
                     _ => Vec::new(),
                 };
@@ -2949,7 +3255,14 @@ mod tests {
                 fill_count += fill_ids.len();
                 let cache = harness.cache().borrow();
                 let first = cache.order(&client_ids[0]).unwrap();
-                assert_eq!(first.filled_qty(), Quantity::from("0.75"));
+                assert_eq!(
+                    first.filled_qty(),
+                    Quantity::from(if external_notice && pass == 0 {
+                        "0.50"
+                    } else {
+                        "0.75"
+                    })
+                );
                 assert_eq!(first.price(), Some(Price::from("0.600000")));
                 let second = cache.order(&client_ids[1]).unwrap();
 
@@ -2964,10 +3277,19 @@ mod tests {
 
                 assert_eq!(
                     second.filled_qty(),
-                    Quantity::from(if pass < 2 { "0.00" } else { "0.75" })
+                    Quantity::from(if pass < 2 {
+                        "0.00"
+                    } else if later_fill {
+                        "1.00"
+                    } else {
+                        "0.75"
+                    })
                 );
             }
-            assert_eq!(fill_count, 2);
+            assert_eq!(
+                fill_count,
+                if external_notice || later_fill { 3 } else { 2 }
+            );
 
             ws_client.stop().await.unwrap();
             http.abort();
