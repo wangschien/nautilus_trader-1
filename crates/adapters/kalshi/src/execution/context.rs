@@ -883,6 +883,21 @@ impl PrivateState {
         Ok(())
     }
 
+    /// Whether a fill is already accounted locally (emitted directly,
+    /// applied by recovery, or present on a bound order), so a duplicate
+    /// notice for it is not a gap.
+    pub(super) fn fill_notice_accounted(&self, trade_id: &TradeId) -> bool {
+        self.accounted_fills.contains_key(trade_id)
+            || self
+                .notices_fills
+                .get(trade_id)
+                .is_some_and(|notice| notice.emitted.is_some())
+            || self
+                .orders
+                .values()
+                .any(|context| context.order.trade_ids().contains(&trade_id))
+    }
+
     pub(super) fn emit_ws_fill(
         &mut self,
         fill: &reports::WsFill,

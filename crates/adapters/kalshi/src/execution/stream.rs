@@ -31,7 +31,7 @@ use nautilus_common::{
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
-    identifiers::{InstrumentId, VenueOrderId},
+    identifiers::{InstrumentId, TradeId, VenueOrderId},
     instruments::{BinaryOption, InstrumentAny},
     orders::Order,
     reports::PositionStatusReport,
@@ -206,7 +206,8 @@ impl PrivateStream {
                         // `notice()` keeps its return contract (true =
                         // relevant and recorded, false = irrelevant, #276);
                         // the recovery decision lives here, not in it.
-                        match self.notice(&message, generation, None) {
+                        match self.notice_inner(&message, generation, None) {
+                            Ok((_, true)) => Some(true),
                             Ok(_) => None,
                             Err(e) => {
                                 log::warn!("Kalshi private notification requires authoritative recovery: {e}");
@@ -907,8 +908,25 @@ impl PrivateStream {
         generation: u64,
         recovery: Option<&mut RecoveryNotices>,
     ) -> anyhow::Result<bool> {
+        self.notice_inner(message, generation, recovery)
+            .map(|(relevant, _)| relevant)
+    }
+
+    /// Returns `(relevant, recovery_required)`. A live fill notice that
+    /// cannot be delivered directly (sparse identity-only frame, emit
+    /// failure, unbound/conflicted evidence) is a recorded gap: since
+    /// #254 removed the periodic tick, the notice itself must trigger
+    /// the authoritative recovery pass, or the fill and readiness stay
+    /// stuck until some unrelated event. A fill already accounted
+    /// locally is a duplicate, not a gap.
+    fn notice_inner(
+        &self,
+        message: &KalshiWsMessage,
+        generation: u64,
+        recovery: Option<&mut RecoveryNotices>,
+    ) -> anyhow::Result<(bool, bool)> {
         if !relevant(message, &self.config.account_query()) {
-            return Ok(false);
+            return Ok((false, false));
         }
 
         // Direct delivery is live-only (#276): during preparation and
@@ -928,27 +946,53 @@ impl PrivateStream {
             notices.record(message)?;
         }
 
-        if let KalshiWsMessage::Fill(data) = message
-            && self
-                .ws_client
-                .connection_epoch()
-                .is_some_and(|(next_generation, _)| next_generation == generation.wrapping_add(1))
-            && let Ok(fill) = reports::WsFill::deserialize(&data.msg)
-            && fill.exchange_index == self.config.exchange_index
-            && data
+        let mut recovery_required = false;
+        if live && let KalshiWsMessage::Fill(data) = message {
+            let trade_id = data
                 .msg
-                .get("subaccount_number")
-                .is_none_or(|value| value.as_u64() == Some(u64::from(self.config.subaccount)))
-            && let Ok(id) = crate::common::parse::parse_instrument_id(&fill.market_ticker)
-            && let Some(instrument) = self.instrument_definition(&id)
-            && let Err(e) = state.emit_ws_fill(
-                &fill,
-                &instrument,
-                &self.emitter,
-                get_atomic_clock_realtime().get_time_ns(),
-            )
-        {
-            log::debug!("Kalshi WS fill awaits authoritative recovery: {e}");
+                .get("trade_id")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|raw| TradeId::new_checked(raw).ok());
+            let accounted = trade_id
+                .as_ref()
+                .is_some_and(|trade_id| state.fill_notice_accounted(trade_id));
+            if !accounted {
+                let emitted =
+                    self.ws_client
+                        .connection_epoch()
+                        .is_some_and(|(next_generation, _)| {
+                            next_generation == generation.wrapping_add(1)
+                        })
+                        && reports::WsFill::deserialize(&data.msg).is_ok_and(|fill| {
+                            fill.exchange_index == self.config.exchange_index
+                            && data.msg.get("subaccount_number").is_none_or(|value| {
+                                value.as_u64() == Some(u64::from(self.config.subaccount))
+                            })
+                            && crate::common::parse::parse_instrument_id(&fill.market_ticker)
+                                .ok()
+                                .and_then(|id| self.instrument_definition(&id))
+                                .is_some_and(|instrument| {
+                                    match state.emit_ws_fill(
+                                        &fill,
+                                        &instrument,
+                                        &self.emitter,
+                                        get_atomic_clock_realtime().get_time_ns(),
+                                    ) {
+                                        Ok(()) => true,
+                                        Err(e) => {
+                                            log::debug!(
+                                                "Kalshi WS fill awaits authoritative recovery: {e}"
+                                            );
+                                            false
+                                        }
+                                    }
+                                })
+                        });
+                recovery_required = !emitted
+                    || trade_id
+                        .as_ref()
+                        .is_none_or(|trade_id| !state.fill_notice_accounted(trade_id));
+            }
         }
 
         // Direct order delivery (#276): a reportable `UserOrder` frame
@@ -970,9 +1014,10 @@ impl PrivateStream {
             )
         {
             log::debug!("Kalshi WS order update awaits authoritative recovery: {e}");
+            recovery_required = true;
         }
 
-        Ok(true)
+        Ok((true, recovery_required))
     }
 
     fn check_preparation(
@@ -5927,6 +5972,50 @@ mod tests {
             harness.balance_count(),
             balances + 1,
             "one gap notice must run exactly one recovery pass"
+        );
+        harness.shutdown().await;
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test(start_paused = true)]
+    async fn sparse_fill_notice_triggers_recovery() {
+        // A sparse fill notice carries identity only (no count/price/side),
+        // so it cannot be emitted directly; it is a recorded gap and must
+        // trigger one authoritative recovery pass (#254 event-driven gap
+        // recovery), not wait for a periodic tick that no longer exists.
+        let mut harness = periodic_harness(true).await;
+        harness.wait_startup().await.unwrap();
+        let balances = harness.balance_count();
+        let msg = serde_json::json!({
+            "order_id": "order-a",
+            "market_ticker": "TEST-MARKET",
+            "fill_id": "trade-sparse",
+            "trade_id": "trade-sparse",
+            "ts_ms": 1000u64,
+            "subaccount": 0u64,
+            "exchange_index": 3u64,
+        });
+        let message: KalshiWsMessage =
+            serde_json::from_value(serde_json::json!({"type": "fill", "sid": 1, "msg": msg}))
+                .unwrap();
+        harness
+            .events
+            .send(KalshiWsEvent::Message {
+                generation: 0,
+                message,
+            })
+            .unwrap();
+        assert!(
+            harness
+                .wait_until(|| harness.balance_count() >= balances + 1, 500)
+                .await,
+            "a sparse fill notice is a gap and must run one recovery pass"
+        );
+        harness.settle_counts().await;
+        assert_eq!(
+            harness.balance_count(),
+            balances + 1,
+            "one sparse fill notice must run exactly one recovery pass"
         );
         harness.shutdown().await;
     }
