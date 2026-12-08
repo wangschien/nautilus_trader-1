@@ -30,7 +30,7 @@ use nautilus_live::{ExecutionEventEmitter, execution::failure::CommandFailure};
 use nautilus_model::{
     enums::OrderType,
     events::{
-        OrderCancelDenied, OrderCancelRejected, OrderDeniedReason, OrderEventAny,
+        OrderCancelDenied, OrderCancelRejected, OrderCanceled, OrderDeniedReason, OrderEventAny,
         OrderModifyDenied, OrderModifyRejected, OrderUpdated,
     },
     identifiers::ClientOrderId,
@@ -105,9 +105,11 @@ impl Mutation {
         let recovery_required = match result {
             Ok((order_id, client_id, ts_ms, remaining)) => {
                 match self.acknowledge(&order_id, &client_id, ts_ms, remaining) {
-                    Ok(()) => {
-                        self.restore_ready_if_idle();
-                        false
+                    Ok(recovery_required) => {
+                        if !recovery_required {
+                            self.restore_ready_if_idle();
+                        }
+                        recovery_required
                     }
                     Err(e) => {
                         log::warn!("Kalshi change requires recovery: {e}");
@@ -216,7 +218,7 @@ impl Mutation {
         client_id: &Field<String>,
         ts_ms: i64,
         remaining: Option<FixedPoint>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         anyhow::ensure!(
             Some(order_id) == self.order.venue_order_id().as_ref().map(|id| id.as_str()),
             "Kalshi change acknowledgement venue identity mismatch"
@@ -262,6 +264,21 @@ impl Mutation {
             matched = true;
         }
 
+        // Detected gap (#289 regression): the ACK's remaining count
+        // implies a fill the adapter has not accounted yet (the WS
+        // notice is still in flight or sparse). That fill evidence is
+        // only in REST, so one recovery pass is required; a clean ACK
+        // whose remaining matches accounted fills needs none.
+        let recovery_required = match (terms, remaining) {
+            (Some((quantity, _)), Some(remaining)) => {
+                state.orders.get(&id).is_some_and(|context| {
+                    quantity.as_decimal() - remaining.as_decimal()
+                        > context.order.filled_qty().as_decimal()
+                })
+            }
+            _ => false,
+        };
+
         // A definitive ACK resolves this command (#289): the pending
         // mutation no longer blocks the next change or readiness while
         // waiting for a recovery pass to cover it. A superseded
@@ -272,10 +289,37 @@ impl Mutation {
             }
         };
 
-        // A Cancel ACK carries no new terms, so there is nothing to update.
+        // A Cancel ACK carries no new terms; it is itself the venue
+        // confirmation, so emit OrderCanceled directly instead of
+        // waiting for a recovery pass to discover it (#289).
         let Some((quantity, price)) = terms else {
+            if matched
+                && let Some(mut next) = state.orders.get(&id).map(|context| context.order.clone())
+                && !next.is_closed()
+            {
+                let mut canceled = OrderCanceled::new(
+                    next.trader_id(),
+                    next.strategy_id(),
+                    next.instrument_id(),
+                    id,
+                    UUID4::new(),
+                    ts_event,
+                    get_atomic_clock_realtime().get_time_ns(),
+                    false,
+                    next.venue_order_id(),
+                    next.account_id(),
+                    None,
+                );
+                canceled.causation_id = Some(self.command.id());
+                let event = OrderEventAny::Canceled(canceled);
+                next.apply(event.clone())?;
+                self.emitter.try_send_order_event(event)?;
+                let context = state.orders.get_mut(&id).expect("bound order exists");
+                context.order = next;
+                context.emitted_venue_ts = Some(ts_event);
+            }
             resolve_pending(&mut state);
-            return Ok(());
+            return Ok(recovery_required);
         };
 
         // Deliver only a strictly newer venue version than the last emitted
@@ -286,12 +330,12 @@ impl Mutation {
             .and_then(|context| context.emitted_venue_ts);
         if emitted.is_some_and(|emitted| ts_event <= emitted) {
             resolve_pending(&mut state);
-            return Ok(());
+            return Ok(recovery_required);
         }
 
         let Some(mut next) = state.orders.get(&id).map(|context| context.order.clone()) else {
             resolve_pending(&mut state);
-            return Ok(());
+            return Ok(recovery_required);
         };
         if next.quantity() == quantity && next.price() == Some(price) {
             // Terms already known: record the version, emit nothing.
@@ -301,7 +345,7 @@ impl Mutation {
                 .expect("bound order exists")
                 .emitted_venue_ts = Some(ts_event);
             resolve_pending(&mut state);
-            return Ok(());
+            return Ok(recovery_required);
         }
 
         // The venue confirmed the amend; the strategy reads the new terms
@@ -350,7 +394,7 @@ impl Mutation {
         context.order = next;
         context.emitted_venue_ts = Some(ts_event);
         resolve_pending(&mut state);
-        Ok(())
+        Ok(recovery_required)
     }
 
     fn check_admission(&self, state: &PrivateState) -> anyhow::Result<()> {
@@ -1501,6 +1545,89 @@ mod tests {
             lines.is_empty(),
             "a same-price decrease keeps queue position and must not log a reset: {lines:?}"
         );
+    }
+
+    #[rstest]
+    fn ack_before_sparse_fill_289_regression_requires_recovery() {
+        // Amend ACK arrives before the fill notice: remaining 1.00 of
+        // 1.25 implies 0.25 filled, none accounted yet. The ACK is
+        // definitive for the amend but the fill is a detected gap, so
+        // one recovery pass must run to deliver it from REST.
+        let (mutation, mut output, _command_id) = ack_mutation(UnixNanos::from(999_000_000));
+        let recovery_required = mutation
+            .acknowledge(
+                "venue-order",
+                &Field::Value("drop-before-send".to_string()),
+                1000,
+                Some(FixedPoint(Decimal::ONE)),
+            )
+            .unwrap();
+        assert!(
+            recovery_required,
+            "ACK implying an unaccounted fill must require recovery"
+        );
+        assert!(matches!(
+            output.try_recv(),
+            Ok(ExecutionEvent::Order(OrderEventAny::Updated(_)))
+        ));
+    }
+
+    #[rstest]
+    fn clean_ack_289_regression_needs_no_recovery() {
+        // Remaining equals the full amended quantity: no fill implied,
+        // no recovery pass (#289 acceptance preserved).
+        let (mutation, _output, _command_id) = ack_mutation(UnixNanos::from(999_000_000));
+        let recovery_required = mutation
+            .acknowledge(
+                "venue-order",
+                &Field::Value("drop-before-send".to_string()),
+                1000,
+                Some(FixedPoint(Decimal::new(125, 2))),
+            )
+            .unwrap();
+        assert!(!recovery_required);
+    }
+
+    #[rstest]
+    fn cancel_ack_289_regression_emits_canceled() {
+        let (mut mutation, mut output, _command_id) = ack_mutation(UnixNanos::from(999_000_000));
+        let order = mutation.order.clone();
+        let id = order.client_order_id();
+        let cancel = CancelOrder::new(
+            order.trader_id(),
+            None,
+            order.strategy_id(),
+            order.instrument_id(),
+            id,
+            order.venue_order_id(),
+            UUID4::new(),
+            UnixNanos::from(3),
+            None,
+            None,
+        );
+        let command_id = cancel.command_id;
+        mutation.command = Command::Cancel(cancel);
+        {
+            let mut state = mutation.state.lock().unwrap();
+            let pending = state.mutations.get_mut(&id).unwrap();
+            pending.command_id = command_id;
+            pending.terms = None;
+        }
+        let recovery_required = mutation
+            .acknowledge(
+                "venue-order",
+                &Field::Value("drop-before-send".to_string()),
+                1000,
+                None,
+            )
+            .unwrap();
+        assert!(!recovery_required);
+        let ExecutionEvent::Order(OrderEventAny::Canceled(event)) = output.try_recv().unwrap()
+        else {
+            panic!("a definitive cancel ACK must emit OrderCanceled immediately");
+        };
+        assert_eq!(event.causation_id, Some(command_id));
+        assert!(mutation.state.lock().unwrap().orders[&id].order.is_closed());
     }
 
     #[tokio::test]
