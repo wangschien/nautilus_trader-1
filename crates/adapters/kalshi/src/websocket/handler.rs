@@ -30,7 +30,8 @@ use super::{
     client::{KalshiWsEvent, Shared},
     error::KalshiWsError,
     messages::{
-        KalshiCommand, KalshiOperation, KalshiSubscription, KalshiUpdateAction, KalshiWsMessage,
+        KalshiChannel, KalshiCommand, KalshiOperation, KalshiSubscription, KalshiUpdateAction,
+        KalshiWsMessage,
     },
     parse::decode_frame,
 };
@@ -48,6 +49,8 @@ pub(super) struct KalshiWsHandler {
     pending: BTreeMap<u64, PendingCommand>,
     blocked: BTreeMap<String, Option<KalshiSubscription>>,
     sequences: BTreeMap<u64, u64>,
+    arrivals: BTreeMap<(u64, &'static str), u64>,
+    arrivals_window_start: Option<time::Instant>,
 }
 
 impl KalshiWsHandler {
@@ -71,6 +74,8 @@ impl KalshiWsHandler {
             pending: BTreeMap::new(),
             blocked: BTreeMap::new(),
             sequences: BTreeMap::new(),
+            arrivals: BTreeMap::new(),
+            arrivals_window_start: None,
         }
     }
 
@@ -355,6 +360,7 @@ impl KalshiWsHandler {
                 return;
             }
 
+            self.flush_arrivals();
             self.epoch = epoch;
             self.generation = self.shared.generation.fetch_add(1, Ordering::AcqRel);
             self.active.clear();
@@ -389,6 +395,8 @@ impl KalshiWsHandler {
             }
         };
 
+        self.count_arrival(&decoded);
+
         if !self.sequence(&decoded) {
             return;
         }
@@ -406,6 +414,47 @@ impl KalshiWsHandler {
 
             self.reconcile().await;
         }
+    }
+
+    fn count_arrival(&mut self, decoded: &KalshiWsMessage) {
+        let Some((channel, data)) = decoded.data() else {
+            return;
+        };
+        let now = time::Instant::now();
+        if self
+            .arrivals_window_start
+            .is_some_and(|start| now.duration_since(start) >= Duration::from_secs(1))
+        {
+            self.flush_arrivals();
+        }
+        if self.arrivals_window_start.is_none() {
+            self.arrivals_window_start = Some(now);
+        }
+        let channel = match channel {
+            KalshiChannel::OrderbookDelta => "orderbook_delta",
+            KalshiChannel::Ticker => "ticker",
+            KalshiChannel::Trade => "trade",
+            KalshiChannel::Fill => "fill",
+            KalshiChannel::MarketPositions => "market_positions",
+            KalshiChannel::MarketLifecycleV2 => "market_lifecycle_v2",
+            KalshiChannel::UserOrders => "user_orders",
+            KalshiChannel::MultivariateMarketLifecycle => "multivariate_market_lifecycle",
+            KalshiChannel::Communications => "communications",
+            KalshiChannel::OrderGroupUpdates => "order_group_updates",
+            KalshiChannel::CfbenchmarksValue => "cfbenchmarks_value",
+            KalshiChannel::CfbenchmarksValue5hz => "cfbenchmarks_value_5hz",
+            KalshiChannel::PythValue => "pyth_value",
+        };
+        *self.arrivals.entry((data.sid, channel)).or_insert(0) += 1;
+    }
+
+    fn flush_arrivals(&mut self) {
+        for ((sid, channel), count) in std::mem::take(&mut self.arrivals) {
+            log::info!(
+                "Kalshi WS arrivals sid={sid} channel={channel} count={count} window_ms=1000"
+            );
+        }
+        self.arrivals_window_start = None;
     }
 
     async fn dispatch_data(&mut self, decoded: KalshiWsMessage) {
@@ -1916,5 +1965,137 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    // #278: raw WS arrivals must be countable per channel from the log.
+    // Today only emitted events are recorded, so the raw orderbook_delta
+    // rate cannot be read off a window's logs.
+    #[tokio::test(start_paused = true)]
+    async fn logging_278_raw_ws_arrivals_summarized_per_channel() {
+        let _guard = crate::common::test_support::log_test_guard().await;
+        let (listener, config) = peer_config().await;
+        let peer = task::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws_client = accept_async(stream).await.unwrap();
+            while ws_client.next().await.is_some() {}
+        });
+        let (shared, mut events) = shared(config.clone());
+        let (ws_client, _receiver) = reconnected_transport(&config, 0).await;
+        ws_client.set_auth_tracker(shared.auth.clone(), false);
+        shared.auth.succeed();
+        let cancellation = CancellationToken::new();
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let mut handler = KalshiWsHandler::new(
+            Arc::clone(&shared),
+            Arc::clone(&ws_client),
+            receiver,
+            cancellation.clone(),
+        );
+        for (channel, sid) in [
+            (KalshiChannel::OrderbookDelta, 27801),
+            (KalshiChannel::UserOrders, 27802),
+            (KalshiChannel::Fill, 27803),
+            (KalshiChannel::MarketPositions, 27804),
+        ] {
+            let args = KalshiSubscription {
+                channel,
+                market_tickers: vec!["MARKET-A".into()],
+            };
+            shared
+                .state
+                .lock()
+                .unwrap()
+                .desired
+                .insert(args.topic(), args.clone());
+            handler
+                .active
+                .insert(args.topic(), super::ActiveSubscription { sid, args });
+        }
+        handler.sequences.insert(27801, 0);
+        let handle = tokio::spawn(handler.run());
+
+        let frame = |value: serde_json::Value| HandlerCommand::Frame {
+            epoch: 0,
+            received: time::Instant::now(),
+            message: TransportMessage::Text(value.to_string().into_bytes().into()),
+        };
+        for seq in 1..=3 {
+            sender
+                .send(frame(serde_json::json!({
+                    "type": "orderbook_delta", "sid": 27801, "seq": seq,
+                    "msg": {"market_ticker": "MARKET-A", "price_dollars": "0.500000", "delta_fp": "1.00", "side": "yes"}
+                })))
+                .unwrap();
+        }
+        for _ in 0..2 {
+            sender
+                .send(frame(serde_json::json!({
+                    "type": "user_order", "sid": 27802,
+                    "msg": {"order_id": "order-a", "ticker": "MARKET-A"}
+                })))
+                .unwrap();
+        }
+        sender
+            .send(frame(serde_json::json!({
+                "type": "fill", "sid": 27803,
+                "msg": {"trade_id": "fill-a", "market_ticker": "MARKET-A", "ts": 1792112523}
+            })))
+            .unwrap();
+        sender
+            .send(frame(serde_json::json!({
+                "type": "market_position", "sid": 27804,
+                "msg": {"market_ticker": "MARKET-A", "position_fp": "0.00", "realized_pnl_dollars": "0.000000", "fees_paid_dollars": "0.000000", "volume_fp": "1.50"}
+            })))
+            .unwrap();
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+
+        let mark = crate::common::test_support::log_mark();
+        tokio::time::advance(Duration::from_millis(1100)).await;
+        // One more frame after the window: a lazy summary flushes here,
+        // a timer summary has already flushed during the advance. Either
+        // way the first window's counts must now be in the log.
+        sender
+            .send(frame(serde_json::json!({
+                "type": "orderbook_delta", "sid": 27801, "seq": 4,
+                "msg": {"market_ticker": "MARKET-A", "price_dollars": "0.500000", "delta_fp": "1.00", "side": "yes"}
+            })))
+            .unwrap();
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        let logs = crate::common::test_support::logs_since(mark);
+        cancellation.cancel();
+        let _ = handle.await;
+        ws_client.disconnect().await;
+        peer.abort();
+
+        // Behavior guard: every raw frame still dispatched as an event.
+        let dispatched = std::iter::from_fn(|| events.try_recv().ok()).count();
+        assert_eq!(
+            dispatched, 8,
+            "logging must not drop or duplicate WS events"
+        );
+
+        for (sid, channel, count) in [
+            (27801, "orderbook_delta", 3),
+            (27802, "user_orders", 2),
+            (27803, "fill", 1),
+            (27804, "market_positions", 1),
+        ] {
+            assert!(
+                logs.iter().any(|line| {
+                    let line = line.to_ascii_lowercase();
+                    (line.starts_with("info ") || line.starts_with("debug "))
+                        && line.contains("arrivals")
+                        && line.contains(&format!("sid={sid}"))
+                        && line.contains(&format!("channel={channel}"))
+                        && line.contains(&format!("count={count}"))
+                        && line.contains("window_ms=1000")
+                }),
+                "missing WS arrivals summary sid={sid} channel={channel} count={count}; logs: {logs:?}"
+            );
+        }
     }
 }

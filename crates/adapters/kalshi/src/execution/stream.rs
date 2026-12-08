@@ -18,7 +18,7 @@ use std::{
     future::Future,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -72,6 +72,7 @@ use crate::{
 };
 
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
+static RECOVERY_PASS_ID: AtomicU64 = AtomicU64::new(1);
 
 struct RecoveryDeadline(Mutex<time::Instant>);
 
@@ -180,20 +181,20 @@ impl PrivateStream {
                             .lock()
                             .expect("private state lock is not poisoned")
                             .recovery_valid = false;
-                        true
+                        Some(false)
                     }
                     None => break,
                 },
                 event = receiver.recv() => match event {
-                    Some(event) if self.ws_client.is_stale_event(&event) => false,
+                    Some(event) if self.ws_client.is_stale_event(&event) => None,
                     Some(KalshiWsEvent::Ready { .. }) => {
                         self.invalidate();
-                        true
+                        Some(false)
                     }
                     Some(KalshiWsEvent::Error { message, .. }) => {
                         self.invalidate();
                         log::warn!("Kalshi private stream requires recovery: {message}");
-                        false
+                        None
                     }
                     Some(KalshiWsEvent::Message { generation, message }) => {
                         // A cleanly applied notice is live evidence, not a
@@ -206,26 +207,26 @@ impl PrivateStream {
                         // relevant and recorded, false = irrelevant, #276);
                         // the recovery decision lives here, not in it.
                         match self.notice(&message, generation, None) {
-                            Ok(_) => false,
+                            Ok(_) => None,
                             Err(e) => {
                                 log::warn!("Kalshi private notification requires authoritative recovery: {e}");
-                                true
+                                Some(true)
                             }
                         }
                     },
-                    Some(_) => false,
+                    Some(_) => None,
                     None => break,
                 },
                 // The 1s tick only bootstraps the startup pass (#254):
                 // once startup completes, recovery is purely event-driven
                 // (Refresh / Ready / gap notice), like Polymarket, and the
                 // tick no longer triggers a full REST snapshot.
-                _ = interval.tick(), if startup.is_some() => self.ws_client.is_active(),
+                _ = interval.tick(), if startup.is_some() => self.ws_client.is_active().then_some(false),
             };
 
-            if !recover {
+            let Some(gap_triggered) = recover else {
                 continue;
-            }
+            };
 
             let deadline = RecoveryDeadline::new();
             // Extend only when a paginated source or a variable-size lookup loop makes progress
@@ -237,7 +238,7 @@ impl PrivateStream {
                 () = deadline.expired(), if startup.is_none() => {
                     Err(anyhow::anyhow!("Kalshi private recovery deadline exceeded"))
                 }
-                result = self.recover(&mut receiver, on_advance, &mut gap_ages) => result,
+                result = self.recover_logged(&mut receiver, on_advance, &mut gap_ages, gap_triggered) => result,
             };
 
             match result {
@@ -294,6 +295,52 @@ impl PrivateStream {
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
         on_advance: Option<&(dyn Fn() + Sync)>,
         gap_ages: &mut GapAges,
+    ) -> anyhow::Result<RecoveryOutcome> {
+        self.recover_logged(receiver, on_advance, gap_ages, false)
+            .await
+    }
+
+    async fn recover_logged(
+        &self,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+        on_advance: Option<&(dyn Fn() + Sync)>,
+        gap_ages: &mut GapAges,
+        gap_triggered: bool,
+    ) -> anyhow::Result<RecoveryOutcome> {
+        let pass_id = RECOVERY_PASS_ID.fetch_add(1, Ordering::Relaxed);
+        let exchange_index = self.config.exchange_index;
+        let subaccount = self.config.subaccount;
+        log::info!(
+            "Kalshi recovery pass started pass_id={pass_id} exchange_index={exchange_index} subaccount={subaccount} ts_ns={}",
+            get_atomic_clock_realtime().get_time_ns()
+        );
+        let started_at = time::Instant::now();
+        let result = self
+            .recover_pass(receiver, on_advance, gap_ages, pass_id)
+            .await;
+        // A pass triggered by a notice that could not be applied locally
+        // is logged incomplete: the triggering evidence remains
+        // unapplied even when the authoritative pass itself completes.
+        let outcome = match &result {
+            Ok(RecoveryOutcome::Complete) if gap_triggered => "incomplete",
+            Ok(RecoveryOutcome::Complete) => "complete",
+            Ok(RecoveryOutcome::Incomplete(_)) => "incomplete",
+            Err(_) => "error",
+        };
+        log::info!(
+            "Kalshi recovery pass completed pass_id={pass_id} exchange_index={exchange_index} subaccount={subaccount} outcome={outcome} ts_ns={} duration_ms={}",
+            get_atomic_clock_realtime().get_time_ns(),
+            started_at.elapsed().as_millis()
+        );
+        result
+    }
+
+    async fn recover_pass(
+        &self,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+        on_advance: Option<&(dyn Fn() + Sync)>,
+        gap_ages: &mut GapAges,
+        pass_id: u64,
     ) -> anyhow::Result<RecoveryOutcome> {
         let epoch = self
             .ws_client
@@ -536,7 +583,8 @@ impl PrivateStream {
         state.preserve_fill_holds(&plans, &mut holds);
 
         state.preserve_gap_holds(&gaps, &mut holds);
-        let amendments = state.check_amendments(&plans);
+        let amendments =
+            state.check_amendments_logged(&plans, Some((pass_id, self.config.exchange_index)));
         let mapped = plans.iter().all(|plan| plan.mapped);
         let notice_covered =
             |sequence| mapped && sequence <= covered_cutoff && coverage.covered.contains(&sequence);
@@ -5417,6 +5465,11 @@ mod tests {
 
     #[cfg(not(all(feature = "simulation", madsim)))]
     async fn periodic_setup(connect_ws: bool) -> PeriodicSetup {
+        periodic_setup_with_exchange(connect_ws, 3).await
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    async fn periodic_setup_with_exchange(connect_ws: bool, exchange_index: u32) -> PeriodicSetup {
         use futures_util::StreamExt;
         use nautilus_common::messages::ExecutionEvent;
 
@@ -5465,7 +5518,7 @@ mod tests {
         ));
 
         let mut private = stream(&transport);
-        private.config.exchange_index = 3;
+        private.config.exchange_index = exchange_index;
         private.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
         let (ws_client, transport_events) = KalshiWebSocketClient::new(transport).unwrap();
         private.ws_client = ws_client.clone();
@@ -5493,7 +5546,15 @@ mod tests {
 
     #[cfg(not(all(feature = "simulation", madsim)))]
     async fn periodic_harness(connect_ws: bool) -> PeriodicHarness {
-        let setup = periodic_setup(connect_ws).await;
+        periodic_harness_with_exchange(connect_ws, 3).await
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    async fn periodic_harness_with_exchange(
+        connect_ws: bool,
+        exchange_index: u32,
+    ) -> PeriodicHarness {
+        let setup = periodic_setup_with_exchange(connect_ws, exchange_index).await;
         let PeriodicSetup {
             private,
             observed,
@@ -5793,5 +5854,202 @@ mod tests {
             "startup must read the balance"
         );
         harness.shutdown().await;
+    }
+
+    // #278: recovery passes must be readable from INFO logs. Today a
+    // complete pass logs nothing and an incomplete pass logs only a
+    // warning, with no start/end/duration or per-mutation decision.
+    fn assert_recovery_pass_logs(logs: &[String], exchange_index: u32, outcome: &str) {
+        let marker = format!("exchange_index={exchange_index}");
+        let relevant: Vec<String> = logs
+            .iter()
+            .map(|line| line.to_ascii_lowercase())
+            .filter(|line| {
+                line.contains(&marker) && line.contains("recovery") && line.contains("pass")
+            })
+            .collect();
+        let start = relevant
+            .iter()
+            .find(|line| {
+                line.starts_with("info ")
+                    && line.contains("started")
+                    && line.contains("pass_id=")
+                    && line.contains("ts_ns=")
+            })
+            .unwrap_or_else(|| {
+                panic!("missing INFO recovery pass started log for {marker}; logs: {logs:?}")
+            });
+        let pass_id = start
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("pass_id="))
+            .expect("started log carries pass_id");
+        assert!(
+            relevant.iter().any(|line| {
+                line.starts_with("info ")
+                    && line.contains("completed")
+                    && line.contains(&format!("pass_id={pass_id}"))
+                    && line.contains(&format!("outcome={outcome}"))
+                    && line.contains("ts_ns=")
+                    && (line.contains("duration_ms=")
+                        || line.contains("duration_us=")
+                        || line.contains("duration_ns="))
+            }),
+            "missing INFO recovery pass completed log outcome={outcome} pass_id={pass_id} for {marker}; logs: {logs:?}"
+        );
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test(start_paused = true)]
+    async fn logging_278_complete_recovery_pass_start_end_duration_logged() {
+        let _guard = crate::common::test_support::log_test_guard().await;
+        let mark = crate::common::test_support::log_mark();
+        let mut harness = periodic_harness_with_exchange(true, 27801).await;
+        harness.wait_startup().await.unwrap();
+        harness.settle_counts().await;
+        let logs = crate::common::test_support::logs_since(mark);
+        harness.shutdown().await;
+        assert_recovery_pass_logs(&logs, 27801, "complete");
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test(start_paused = true)]
+    async fn logging_278_incomplete_recovery_pass_start_end_duration_logged() {
+        let _guard = crate::common::test_support::log_test_guard().await;
+        let mut harness = periodic_harness_with_exchange(true, 27802).await;
+        harness.wait_startup().await.unwrap();
+        let balances = harness.balance_count();
+        let mark = crate::common::test_support::log_mark();
+        let gap: KalshiWsMessage = serde_json::from_value(serde_json::json!({
+            "type": "fill",
+            "sid": 1,
+            "msg": {
+                "market_ticker": "TEST-MARKET",
+                "ts_ms": 1000u64,
+                "subaccount": 0u64,
+                "exchange_index": 27802u64,
+            },
+        }))
+        .unwrap();
+        harness
+            .events
+            .send(KalshiWsEvent::Message {
+                generation: 0,
+                message: gap,
+            })
+            .unwrap();
+        assert!(
+            harness
+                .wait_until(|| harness.balance_count() >= balances + 1, 500)
+                .await,
+            "a gap notice must run one recovery pass"
+        );
+        harness.settle_counts().await;
+        let logs = crate::common::test_support::logs_since(mark);
+        harness.shutdown().await;
+        assert_recovery_pass_logs(&logs, 27802, "incomplete");
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test(start_paused = true)]
+    async fn logging_278_recovery_per_mutation_decision_logged() {
+        let _guard = crate::common::test_support::log_test_guard().await;
+        let setup = periodic_setup_with_exchange(true, 27803).await;
+        let PeriodicSetup {
+            private,
+            observed: _observed,
+            server,
+            sockets,
+            transport_events,
+            ws_client,
+            _events_out: events_out,
+        } = setup;
+        let _transport_events = transport_events;
+        let _ws_client = ws_client;
+        let _events_out = events_out;
+        let client_id = "logging-278-uncovered-mutation";
+        private.state.lock().unwrap().mutations.insert(
+            ClientOrderId::from(client_id),
+            super::super::mutation::PendingMutation {
+                command_id: UUID4::new(),
+                started: UnixNanos::from(1),
+                dispatched: true,
+                acknowledgement: None,
+                terms: None,
+            },
+        );
+        let (tx, mut receiver) = tokio::sync::mpsc::unbounded_channel::<KalshiWsEvent>();
+        let _tx = tx;
+        let mut gap_ages = GapAges::default();
+        let mark = crate::common::test_support::log_mark();
+        let outcome = drive_recover(&private, &mut receiver, &mut gap_ages)
+            .await
+            .unwrap();
+        server.abort();
+        sockets.abort();
+        assert!(matches!(outcome, RecoveryOutcome::Complete));
+        let logs = crate::common::test_support::logs_since(mark);
+        assert!(
+            logs.iter().any(|line| {
+                let line = line.to_ascii_lowercase();
+                line.starts_with("info ")
+                    && line.contains("recovery")
+                    && line.contains("decision")
+                    && line.contains(client_id)
+                    && line.contains("exchange_index=27803")
+                    && line.contains("pass_id=")
+                    && (line.contains("decision=uncovered")
+                        || line.contains("covered=false")
+                        || line.contains("outcome=uncovered"))
+            }),
+            "missing INFO per-mutation recovery decision for {client_id}; logs: {logs:?}"
+        );
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test(start_paused = true)]
+    async fn logging_278_clean_ws_notice_starts_no_recovery_pass() {
+        // Behavior guard: logging must not change delivery/reconciliation.
+        // A cleanly applied WS order update still triggers no REST
+        // snapshot and no recovery pass (#254/#276 behavior preserved).
+        let _guard = crate::common::test_support::log_test_guard().await;
+        let mut harness = periodic_harness_with_exchange(true, 27804).await;
+        harness.wait_startup().await.unwrap();
+        let (snapshots, balances) = (harness.snapshot_count(), harness.balance_count());
+        let mark = crate::common::test_support::log_mark();
+        let notice: KalshiWsMessage = serde_json::from_value(serde_json::json!({
+            "type": "user_order",
+            "sid": 1,
+            "msg": {
+                "order_id": "order-a",
+                "ticker": "TEST-MARKET",
+                "fill_count_fp": "0.5",
+                "last_updated_ts_ms": 1000u64,
+                "subaccount": 0u64,
+                "exchange_index": 27804u64,
+            },
+        }))
+        .unwrap();
+        harness
+            .events
+            .send(KalshiWsEvent::Message {
+                generation: 0,
+                message: notice,
+            })
+            .unwrap();
+        harness.settle_counts().await;
+        let logs = crate::common::test_support::logs_since(mark);
+        assert_eq!(harness.snapshot_count(), snapshots);
+        assert_eq!(harness.balance_count(), balances);
+        harness.shutdown().await;
+        assert!(
+            !logs.iter().any(|line| {
+                let line = line.to_ascii_lowercase();
+                line.contains("exchange_index=27804")
+                    && line.contains("recovery")
+                    && line.contains("pass")
+                    && line.contains("started")
+            }),
+            "a clean WS notice must not start a recovery pass; logs: {logs:?}"
+        );
     }
 }

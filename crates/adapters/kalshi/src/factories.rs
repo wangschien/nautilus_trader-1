@@ -608,6 +608,9 @@ mod tests {
 
     #[rstest]
     fn test_live_node_constructs_kalshi_clients() {
+        // #278: install the shared log capture first so live-node logging
+        // initialization returns another guard instead of conflicting.
+        crate::common::test_support::install_log_capture();
         std::thread::spawn(|| {
             let trader_id = TraderId::from("TRADER-001");
             let node = LiveNode::builder(trader_id, Environment::Sandbox)

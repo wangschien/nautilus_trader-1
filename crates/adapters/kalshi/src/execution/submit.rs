@@ -28,6 +28,7 @@ use nautilus_model::{
     instruments::BinaryOption,
     orders::{Order, OrderAny},
 };
+use nautilus_network::dst::time::Instant;
 use rust_decimal::Decimal;
 use tokio_util::sync::CancellationToken;
 
@@ -106,7 +107,18 @@ impl Submission {
             Some(self.epoch),
             reduction,
         );
+        let client_order_id = self.order.client_order_id();
+        log::info!(
+            "Kalshi mutation REST sent kind=submit client_order_id={client_order_id} ts_ns={}",
+            nautilus_core::time::get_atomic_clock_realtime().get_time_ns()
+        );
+        let sent_at = Instant::now();
         let result = self.http.submit_order(&self.request).await;
+        log::info!(
+            "Kalshi mutation REST received kind=submit client_order_id={client_order_id} ts_ns={} duration_ms={}",
+            nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
+            sent_at.elapsed().as_millis()
+        );
 
         self.resolve(result);
     }
@@ -1204,6 +1216,71 @@ pub(super) mod tests {
         assert_eq!(
             expiry(&order, UnixNanos::from(now)).map_err(|e| e.to_string()),
             expected.map_err(str::to_owned)
+        );
+    }
+
+    // #278: submit REST timing must be readable from INFO logs, like
+    // amend/cancel. Today `Submission::run` logs nothing on success.
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test]
+    async fn logging_278_submit_rest_sent_and_received_are_logged() {
+        use futures_util::StreamExt;
+
+        let _guard = crate::common::test_support::log_test_guard().await;
+        let client_id = "logging-278-submit";
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_address = http_listener.local_addr().unwrap();
+        let mut fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        fixtures["create"]["order_id"] = "venue-order".into();
+        fixtures["create"]["client_order_id"] = "drop-before-send".into();
+        fixtures["create"]["fill_count"] = "0.00".into();
+        fixtures["create"]["remaining_count"] = "1.25".into();
+        let server = crate::common::test_support::serve_json(http_listener, move |target| {
+            let route = target.split('?').next().unwrap();
+            match route {
+                "/account/limits" => fixtures["limits"].clone(),
+                "/account/endpoint_costs" => fixtures["costs"].clone(),
+                _ => fixtures["create"].clone(),
+            }
+        });
+
+        let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_address = ws_listener.local_addr().unwrap();
+        let peer = nautilus_common::live::dst::task::spawn(async move {
+            let (socket, _) = ws_listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            while websocket.next().await.is_some() {}
+        });
+        let transport = crate::config::KalshiDataClientConfig {
+            api_key_id: Some("logging-278-submit-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            base_url_http: Some(format!("http://{http_address}").into()),
+            base_url_ws: Some(format!("ws://{ws_address}/ws").into()),
+            ..Default::default()
+        };
+        let (mut submission, _output, _refresh) = pending();
+        submission.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
+        submission.request.client_order_id = Some(client_id.into());
+        let (socket, _events) = KalshiWebSocketClient::new(transport).unwrap();
+        socket.connect().await.unwrap();
+        submission.epoch = socket.connection_epoch().unwrap();
+        submission.ws_client = socket;
+        {
+            let mut state = submission.state.lock().unwrap();
+            state.ledger.refresh(Decimal::ONE, HashMap::new()).unwrap();
+            state.epoch = Some(submission.epoch);
+        }
+        submission.ready.store(true, Ordering::Release);
+
+        let mark = crate::common::test_support::log_mark();
+        submission.run().await;
+        server.abort();
+        peer.abort();
+        crate::common::test_support::assert_mutation_rest_logs(
+            &crate::common::test_support::logs_since(mark),
+            "submit",
+            &[client_id, "drop-before-send"],
         );
     }
 }

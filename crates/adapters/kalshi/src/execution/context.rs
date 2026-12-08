@@ -2308,14 +2308,28 @@ impl PrivateState {
             (qty, order.price().context("owned limit order lacks price")?)
         };
 
-        if (mapped && source.status == VenueStatus::Canceled)
-            || !self.order_is_current(order, source, ts_last)
-            || order.quantity().as_decimal() == qty && order.price() == Some(price)
-        {
+        let none_reason = if mapped && source.status == VenueStatus::Canceled {
+            Some("mapped_canceled")
+        } else if !self.order_is_current(order, source, ts_last) {
+            Some("stale_source")
+        } else if order.quantity().as_decimal() == qty && order.price() == Some(price) {
+            Some("terms_unchanged")
+        } else {
+            None
+        };
+        if let Some(reason) = none_reason {
+            log::info!(
+                "Kalshi recovery decision client_order_id={} recovery_terms=none reason={reason}",
+                order.client_order_id()
+            );
             return Ok(None);
         }
 
         let quantity = Quantity::from_decimal_dp(qty, instrument.size_precision)?;
+        log::info!(
+            "Kalshi recovery decision client_order_id={} recovery_terms=some reason=terms_changed",
+            order.client_order_id()
+        );
         Ok(Some((quantity, price)))
     }
 
@@ -2766,6 +2780,37 @@ impl PrivateState {
     }
 
     pub(super) fn check_amendments(&self, plans: &[OrderPlan]) -> anyhow::Result<()> {
+        self.check_amendments_logged(plans, None)
+    }
+
+    pub(super) fn check_amendments_logged(
+        &self,
+        plans: &[OrderPlan],
+        pass: Option<(u64, u32)>,
+    ) -> anyhow::Result<()> {
+        if let Some((pass_id, exchange_index)) = pass {
+            let mapped = plans.iter().all(|plan| plan.mapped);
+            for (id, pending) in &self.mutations {
+                if !pending.dispatched {
+                    continue;
+                }
+                let covered = mapped
+                    && plans.iter().any(|plan| {
+                        plan.result.client_order_id() == *id
+                            && pending.covered(&plan.result, plan.source_ts)
+                    });
+                let (decision, reason) = if covered {
+                    ("covered", "definitive_order_evidence")
+                } else if !mapped {
+                    ("uncovered", "unmapped_order_classification")
+                } else {
+                    ("uncovered", "no_definitive_order_evidence")
+                };
+                log::info!(
+                    "Kalshi recovery decision pass_id={pass_id} exchange_index={exchange_index} client_order_id={id} decision={decision} reason={reason}"
+                );
+            }
+        }
         anyhow::ensure!(
             plans.iter().all(|plan| plan.mapped),
             "Kalshi order classification remains unmapped"
@@ -10081,5 +10126,71 @@ mod tests {
         );
         assert_eq!(state.orders[&id].order.status(), OrderStatus::Accepted);
         let _ = emitter;
+    }
+
+    // #278: whether recovery_terms() returned a plan or None (and why)
+    // must be readable from INFO logs; today both paths are silent, so a
+    // duplicate second OrderUpdated cannot be explained from the log.
+    #[tokio::test]
+    async fn logging_278_recovery_terms_plan_and_none_decisions_logged() {
+        let _guard = crate::common::test_support::log_test_guard().await;
+        let instrument = instrument();
+        let (emitter, _output) = emitter();
+
+        // Changed terms: recovery_terms returns Some((quantity, price)).
+        let mut changed = source(&instrument, OrderSide::Buy);
+        changed.order_id = "logging-278-terms-some-venue".into();
+        changed.client_order_id = "logging-278-terms-some".into();
+        changed.status = VenueStatus::Resting;
+        changed.fill_count_fp = FixedPoint(Decimal::ZERO);
+        changed.remaining_count_fp = FixedPoint(Decimal::from(2));
+        let changed_state = state(bound_buy(&instrument, &changed), &instrument);
+        let mark = crate::common::test_support::log_mark();
+        let plan = changed_state
+            .plan_order(&changed, &[], &instrument, &emitter, UnixNanos::from(543))
+            .unwrap()
+            .unwrap();
+        assert!(plan.has_events());
+        let logs = crate::common::test_support::logs_since(mark);
+        assert!(
+            logs.iter().any(|line| {
+                let line = line.to_ascii_lowercase();
+                line.starts_with("info ")
+                    && line.contains("recovery")
+                    && line.contains("decision")
+                    && line.contains("logging-278-terms-some")
+                    && (line.contains("recovery_terms=some") || line.contains("plan=some"))
+                    && line.contains("reason=")
+            }),
+            "missing INFO recovery_terms=some decision log; logs: {logs:?}"
+        );
+
+        // Unchanged terms: recovery_terms returns None.
+        let mut unchanged = source(&instrument, OrderSide::Buy);
+        unchanged.order_id = "logging-278-terms-none-venue".into();
+        unchanged.client_order_id = "logging-278-terms-none".into();
+        unchanged.status = VenueStatus::Resting;
+        unchanged.yes_price_dollars = FixedPoint(Decimal::new(6, 1));
+        unchanged.no_price_dollars = FixedPoint(Decimal::new(4, 1));
+        unchanged.fill_count_fp = FixedPoint(Decimal::ZERO);
+        unchanged.remaining_count_fp = FixedPoint(Decimal::from(2));
+        let unchanged_state = state(bound_buy(&instrument, &unchanged), &instrument);
+        let mark = crate::common::test_support::log_mark();
+        let _plan = unchanged_state
+            .plan_order(&unchanged, &[], &instrument, &emitter, UnixNanos::from(543))
+            .unwrap();
+        let logs = crate::common::test_support::logs_since(mark);
+        assert!(
+            logs.iter().any(|line| {
+                let line = line.to_ascii_lowercase();
+                line.starts_with("info ")
+                    && line.contains("recovery")
+                    && line.contains("decision")
+                    && line.contains("logging-278-terms-none")
+                    && (line.contains("recovery_terms=none") || line.contains("plan=none"))
+                    && line.contains("reason=")
+            }),
+            "missing INFO recovery_terms=none decision log; logs: {logs:?}"
+        );
     }
 }

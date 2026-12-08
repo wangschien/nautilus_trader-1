@@ -337,8 +337,18 @@ impl Mutation {
             .order
             .venue_order_id()
             .expect("preparation requires a venue identity");
-
-        match prepared {
+        let kind = match prepared {
+            Prepared::Amend { .. } => "amend",
+            Prepared::Decrease { .. } => "decrease",
+            Prepared::Cancel => "cancel",
+        };
+        let client_order_id = self.order.client_order_id();
+        log::info!(
+            "Kalshi mutation REST sent kind={kind} client_order_id={client_order_id} ts_ns={}",
+            get_atomic_clock_realtime().get_time_ns()
+        );
+        let sent_at = Instant::now();
+        let result = match prepared {
             Prepared::Amend { request, .. } => {
                 let amendment = AmendOrderRequest {
                     ticker: request.ticker.clone(),
@@ -404,7 +414,13 @@ impl Mutation {
 
                 Ok((ack.order_id, ack.client_order_id, ack.ts_ms, None))
             }
-        }
+        };
+        log::info!(
+            "Kalshi mutation REST received kind={kind} client_order_id={client_order_id} ts_ns={} duration_ms={}",
+            get_atomic_clock_realtime().get_time_ns(),
+            sent_at.elapsed().as_millis()
+        );
+        result
     }
 
     pub(super) fn reject_validation(&self, reason: &str) {
@@ -1170,6 +1186,108 @@ mod tests {
         assert!(
             output.try_recv().is_err(),
             "exactly one update per acknowledgement"
+        );
+    }
+
+    // #278: mutation REST timing must be readable from INFO logs. Today
+    // `Mutation::send` logs nothing on success, so the amend/cancel
+    // round-trip cannot be measured from a live window's logs.
+    #[allow(
+        dead_code,
+        reason = "shared key fixtures also serve authentication tests"
+    )]
+    mod keys_278 {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/integration/keys.rs"
+        ));
+    }
+
+    async fn mutation_fixture_http(
+        client_id: &str,
+    ) -> (KalshiHttpClient, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        fixtures["amend"]["order_id"] = "venue-order".into();
+        fixtures["amend"]["client_order_id"] = client_id.into();
+        fixtures["cancel"]["order_id"] = "venue-order".into();
+        fixtures["cancel"]["client_order_id"] = client_id.into();
+        let server = crate::common::test_support::serve_json(listener, move |target| {
+            let route = target.split('?').next().unwrap();
+            match route {
+                "/account/limits" => fixtures["limits"].clone(),
+                "/account/endpoint_costs" => fixtures["costs"].clone(),
+                _ if route.ends_with("/amend") => fixtures["amend"].clone(),
+                _ => fixtures["cancel"].clone(),
+            }
+        });
+        let transport = crate::config::KalshiDataClientConfig {
+            api_key_id: Some("logging-278-test".into()),
+            private_key: Some(keys_278::rsa_pkcs8().into()),
+            base_url_http: Some(format!("http://{address}").into()),
+            ..Default::default()
+        };
+        (
+            KalshiHttpClient::new_authenticated(&transport).unwrap(),
+            server,
+        )
+    }
+
+    #[tokio::test]
+    async fn logging_278_amend_rest_sent_and_received_are_logged() {
+        use crate::http::models::{BookSide, SelfTradePrevention, TimeInForce as VenueTimeInForce};
+
+        let _guard = crate::common::test_support::log_test_guard().await;
+        let client_id = "logging-278-amend";
+        let (mut mutation, _output, _command_id) = ack_mutation(UnixNanos::from(999_000_000));
+        let (http, server) = mutation_fixture_http(client_id).await;
+        mutation.http = http;
+        let prepared = Prepared::Amend {
+            target: Box::new(mutation.order.clone()),
+            request: CreateOrderRequest {
+                ticker: mutation.definition.id.symbol.to_string(),
+                side: BookSide::Bid,
+                count: FixedPoint(Decimal::new(125, 2)),
+                price: FixedPoint(Decimal::new(50, 2)),
+                time_in_force: VenueTimeInForce::GoodTillCanceled,
+                self_trade_prevention_type: SelfTradePrevention::TakerAtCross,
+                subaccount: 0,
+                exchange_index: 3,
+                client_order_id: Some(client_id.into()),
+                expiration_time: None,
+                post_only: Some(true),
+                cancel_order_on_pause: None,
+                reduce_only: None,
+            },
+        };
+        let mark = crate::common::test_support::log_mark();
+        let result = mutation.send(&prepared).await.unwrap();
+        server.abort();
+        assert_eq!(result.0, "venue-order");
+        crate::common::test_support::assert_mutation_rest_logs(
+            &crate::common::test_support::logs_since(mark),
+            "amend",
+            &[client_id, "drop-before-send"],
+        );
+    }
+
+    #[tokio::test]
+    async fn logging_278_cancel_rest_sent_and_received_are_logged() {
+        let _guard = crate::common::test_support::log_test_guard().await;
+        let client_id = "logging-278-cancel";
+        let (mut mutation, _output, _command_id) = ack_mutation(UnixNanos::from(999_000_000));
+        let (http, server) = mutation_fixture_http(client_id).await;
+        mutation.http = http;
+        let mark = crate::common::test_support::log_mark();
+        let result = mutation.send(&Prepared::Cancel).await.unwrap();
+        server.abort();
+        assert_eq!(result.0, "venue-order");
+        crate::common::test_support::assert_mutation_rest_logs(
+            &crate::common::test_support::logs_since(mark),
+            "cancel",
+            &[client_id, "drop-before-send"],
         );
     }
 }
