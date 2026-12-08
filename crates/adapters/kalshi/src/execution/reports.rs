@@ -257,32 +257,53 @@ pub fn fill(
     order: &VenueOrder,
     ts_init: UnixNanos,
 ) -> anyhow::Result<FillReport> {
-    anyhow::ensure!(
-        parse_instrument_id(&value.ticker)? == instrument.id
-            && value.market_ticker == value.ticker
-            && order.ticker == value.ticker
-            && order.order_id == value.order_id,
-        "fill order or instrument identity mismatch"
-    );
-    let side = direction(value.book_side, value.outcome_side)?;
-    anyhow::ensure!(
-        side == direction(order.book_side, order.outcome_side)?,
-        "fill and order direction mismatch"
-    );
-    complementary(value.yes_price_dollars, value.no_price_dollars)?;
-    let qty = size(value.count_fp, instrument.size_precision)?;
-    let px = price(value.yes_price_dollars, instrument.price_precision)?;
+    let report = recovery_fill(value, instrument, account_id, order, ts_init)?;
     anyhow::ensure!(
         value.count_fp.0 <= order.fill_count_fp.0,
         "fill exceeds reported cumulative count"
     );
+    Ok(report)
+}
+
+pub(super) fn recovery_fill(
+    value: &Fill,
+    instrument: &BinaryOption,
+    account_id: AccountId,
+    order: &VenueOrder,
+    ts_init: UnixNanos,
+) -> anyhow::Result<FillReport> {
+    anyhow::ensure!(
+        order.ticker == value.ticker && order.order_id == value.order_id,
+        "fill order or instrument identity mismatch"
+    );
+    let mut report = recovery_fill_evidence(value, instrument, account_id, ts_init)?;
+    anyhow::ensure!(
+        report.order_side == direction(order.book_side, order.outcome_side)?,
+        "fill and order direction mismatch"
+    );
+    report.client_order_id = client_id(&order.client_order_id)?;
+    Ok(report)
+}
+
+pub(super) fn recovery_fill_evidence(
+    value: &Fill,
+    instrument: &BinaryOption,
+    account_id: AccountId,
+    ts_init: UnixNanos,
+) -> anyhow::Result<FillReport> {
+    anyhow::ensure!(
+        parse_instrument_id(&value.ticker)? == instrument.id && value.market_ticker == value.ticker,
+        "fill order or instrument identity mismatch"
+    );
+    let side = direction(value.book_side, value.outcome_side)?;
+    complementary(value.yes_price_dollars, value.no_price_dollars)?;
+    let qty = size(value.count_fp, instrument.size_precision)?;
+    let px = price(value.yes_price_dollars, instrument.price_precision)?;
     anyhow::ensure!(value.fee_cost.0 >= Decimal::ZERO, "negative fill fee");
     let commission = Money::from_decimal_exact(value.fee_cost.0, Currency::USD())?;
     let ts_event = timestamp(&value.created_time)?;
     let venue_order_id = VenueOrderId::new_checked(&value.order_id)?;
     let trade_id = TradeId::new_checked(&value.fill_id)?;
-    let client_order_id = client_id(&order.client_order_id)?;
-
     let liquidity = if value.is_taker {
         LiquiditySide::Taker
     } else {
@@ -299,7 +320,7 @@ pub fn fill(
         px,
         commission,
         liquidity,
-        client_order_id,
+        None,
         None,
         ts_event,
         ts_init,

@@ -48,6 +48,7 @@ use serde::Deserialize;
 use super::{
     KalshiExecutionSnapshot,
     account::AccountLedger,
+    gap::{Coverage, FillGap, GapReason, PositionGaps, confirmed_fills, explains_position},
     mutation::{Command, PendingMutation},
     reports,
     settlement::SettlementBarrier,
@@ -83,6 +84,8 @@ pub struct PrivateState {
     accounted_fills: HashMap<TradeId, ClientOrderId>,
     conflicting_fill_aliases: Option<FifoCache<(VenueOrderId, TradeId), 100_000>>,
     pub(super) positions: HashMap<InstrumentId, Decimal>,
+    // Positions inferred only while unresolved recovery evidence can explain a mismatch
+    pub(super) provisional_openings: HashSet<InstrumentId>,
     pub(super) external_leaves: HashMap<(InstrumentId, OrderSide), Decimal>,
     positions_ts: HashMap<InstrumentId, UnixNanos>,
     positions_initialized: bool,
@@ -93,6 +96,16 @@ pub struct PrivateState {
     notices_sequence: u64,
     notices_start: Option<UnixNanos>,
     pub(super) reports_admitted: bool,
+}
+
+pub(super) struct PreparedOpenings {
+    pub(super) positions: HashMap<InstrumentId, Decimal>,
+    pub(super) provisional: HashSet<InstrumentId>,
+}
+
+pub(super) struct NoticeCoverage {
+    pub(super) covered: HashSet<u64>,
+    pub(super) result: anyhow::Result<()>,
 }
 
 #[allow(
@@ -125,6 +138,7 @@ impl PrivateState {
             accounted_fills: HashMap::new(),
             conflicting_fill_aliases: None,
             positions: HashMap::new(),
+            provisional_openings: HashSet::new(),
             external_leaves: HashMap::new(),
             positions_ts: HashMap::new(),
             positions_initialized: false,
@@ -193,6 +207,7 @@ impl PrivateState {
         }
 
         self.positions = nets;
+        self.provisional_openings.clear();
         self.positions_ts = timestamps;
         self.positions_initialized = true;
         Ok(())
@@ -661,12 +676,13 @@ impl PrivateState {
             .context("private fill notification lacks stable identity")?;
         let id = TradeId::new_checked(raw)?;
 
-        if let Some(alias) = value.get("fill_id").and_then(serde_json::Value::as_str) {
-            anyhow::ensure!(
-                alias == raw,
-                "private fill notification identities disagree"
-            );
-        }
+        // A conflicting fill_id alias is a supplied INVALID identity (rule (c)):
+        // it is recorded on the retained pending sequence below instead of
+        // returning before the notice is stored (rule (d)).
+        let alias_error = value
+            .get("fill_id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|alias| alias != raw);
 
         let instrument_id = value
             .get("market_ticker")
@@ -699,6 +715,15 @@ impl PrivateState {
             .filter(|client| !client.is_empty())
             .map(ClientOrderId::new_checked)
             .transpose();
+        // A present-but-wrong-type identity is SUPPLIED, not absent (rule (c)):
+        // it is recorded as an invalid identity below, but it is not an
+        // ingestion error — the notice is retained and ingestion succeeds.
+        let order_invalid_type = value
+            .get("order_id")
+            .is_some_and(|field| field.as_str().is_none());
+        let client_invalid_type = value
+            .get("client_order_id")
+            .is_some_and(|field| field.as_str().is_none());
 
         // REST can expose only seconds precision, including when a covered fill is replayed
         let rewind =
@@ -711,8 +736,14 @@ impl PrivateState {
             client: client.as_ref().ok().copied().flatten(),
             ts_event: start,
             sequence,
-            conflicted: client.is_err(),
+            conflicted: alias_error || client.is_err() || client_invalid_type,
+            invalid_identity: alias_error
+                || order.is_err()
+                || client.is_err()
+                || order_invalid_type
+                || client_invalid_type,
             emitted: None,
+            rest_order: None,
         };
 
         if let Some(previous) = self.notices_fills.get_mut(&id) {
@@ -733,6 +764,8 @@ impl PrivateState {
             if previous.emitted.is_some() {
                 previous.sequence = sequence;
                 previous.conflicted = notice.conflicted;
+                previous.invalid_identity = notice.invalid_identity;
+                previous.rest_order = None;
                 self.rewind_recovery(rewind);
                 anyhow::ensure!(
                     !notice.conflicted,
@@ -741,9 +774,11 @@ impl PrivateState {
                 return Ok(());
             }
 
-            // Sparse replays must preserve previously observed identities
-            notice.order = previous.order.or(notice.order);
-            notice.client = previous.client.or(notice.client);
+            // A new sequence carries ONLY the identities actually supplied by
+            // that notice (rule (a)): the venue order ID and client ID are
+            // never inherited from a previous sequence. The instrument keeps
+            // the previous merge: a market-only notice uses the latest
+            // explicit ticker for REST coverage.
             notice.instrument = if notice.order.is_some() {
                 previous.instrument.or(notice.instrument)
             } else {
@@ -778,6 +813,14 @@ impl PrivateState {
         instrument_id?;
         order?;
         client?;
+        // The validation error is reported only after the notice has been
+        // retained as a pending sequence (rule (d)): the error must not leave
+        // the previous sequence's binding in place as if the new notice
+        // never arrived, and must not allow the pass to clear the trade.
+        anyhow::ensure!(
+            !alias_error,
+            "private fill notification identities disagree"
+        );
         Ok(())
     }
 
@@ -946,6 +989,30 @@ impl PrivateState {
         }
     }
 
+    pub(super) fn preserve_gap_holds(
+        &self,
+        gaps: &[FillGap],
+        holds: &mut HashMap<super::account::ReservationId, Decimal>,
+    ) {
+        use super::account::ReservationId;
+
+        for gap in gaps {
+            let id = self
+                .bindings
+                .get(&gap.venue_order_id)
+                .map_or(ReservationId::Venue(gap.venue_order_id), |id| {
+                    ReservationId::Client(*id)
+                });
+
+            if let Some(amount) = self.ledger.reservation_for(id) {
+                holds
+                    .entry(id)
+                    .and_modify(|hold| *hold = (*hold).max(amount))
+                    .or_insert(amount);
+            }
+        }
+    }
+
     fn notice_order(
         &mut self,
         value: &serde_json::Value,
@@ -1064,6 +1131,7 @@ impl PrivateState {
             .filter(|(_, net)| !net.is_zero())
             .map(|(id, _)| *id)
             .chain(self.notices_positions.keys().copied())
+            .chain(self.provisional_openings.iter().copied())
             .collect()
     }
 
@@ -1097,59 +1165,139 @@ impl PrivateState {
         plans: &[OrderPlan],
         concurrent: &RecoveryNotices,
         cutoff: u64,
-    ) -> anyhow::Result<()> {
+    ) -> NoticeCoverage {
+        let mut covered = HashSet::new();
+
         // A confirmed order version can be superseded while fill coverage catches up
-        let order_coverage = self.check_order_notices(&snapshot.orders, cutoff);
+        let order_coverage = self.check_order_notices(&snapshot.orders, cutoff, &mut covered);
         let fills: HashMap<_, _> = snapshot
             .fills
             .iter()
             .map(|fill| (fill.fill_id.as_str(), fill))
             .collect();
 
+        let orders: HashMap<_, _> = snapshot
+            .orders
+            .iter()
+            .map(|order| (order.order_id.as_str(), order))
+            .collect();
+        let identity_error = "REST recovery does not yet cover received fill identities";
+
+        let mut fill_coverage = Ok(());
+
         for (id, notice) in self
             .notices_fills
             .iter_mut()
             .filter(|(_, notice)| notice.sequence <= cutoff)
         {
-            let fill = fills
-                .get(id.as_str())
-                .context("REST recovery does not yet cover received fill identities")?;
+            let result = (|| {
+                let Some(fill) = fills.get(id.as_str()) else {
+                    // The binding belongs to this notice sequence. The retained trade still
+                    // needs a matching plan or an accounted owner when REST omits the row.
+                    anyhow::ensure!(
+                        notice
+                            .rest_order
+                            .zip(notice.instrument)
+                            .is_some_and(|(venue, market)| {
+                                plans.iter().any(|plan| {
+                                    plan.venue_id == venue
+                                        && notice.client.is_none_or(|client| {
+                                            plan.original.client_order_id() == client
+                                        })
+                                        && plan.fills().any(|fill| {
+                                            fill.trade_id == *id && fill.instrument_id == market
+                                        })
+                                }) || self.accounted_fills.get(id).is_some_and(|client| {
+                                    notice.client.is_none_or(|expected| expected == *client)
+                                        && self.bindings.get(&venue) == Some(client)
+                                        && self.orders.get(client).is_some_and(|context| {
+                                            context.order.instrument_id() == market
+                                        })
+                                })
+                            }),
+                        "{identity_error}"
+                    );
+                    return Ok(());
+                };
 
-            if notice.conflicted && notice.order.is_some() && notice.emitted.is_none() {
-                // REST can resolve conflicting identities when the notice identifies an order
-                notice.instrument = Some(parse_instrument_id(&fill.ticker)?);
-                notice.order = Some(VenueOrderId::new_checked(&fill.order_id)?);
-            } else if let Some(expected) = notice.instrument {
-                let actual = crate::common::parse::parse_instrument_id(&fill.ticker)?;
+                notice.rest_order = None;
+                anyhow::ensure!(!notice.invalid_identity, "{identity_error}");
+                // REST's canonical fill ID is the ID used by the recovery plan. A
+                // different REST trade alias cannot authorize binding another notice.
+                let market = parse_instrument_id(&fill.ticker)?;
+                anyhow::ensure!(fill.market_ticker == fill.ticker, "{identity_error}");
+                let venue = VenueOrderId::new_checked(&fill.order_id)?;
+                // A conflicted sequence is covered only when its OWN supplied
+                // identities match the authoritative REST row (rule (b)): the
+                // row never adopts a conflicting sequence by overwriting its
+                // identities, and coverage never validates a previous
+                // sequence's identity in its place.
                 anyhow::ensure!(
-                    actual == expected,
-                    "REST recovery does not yet cover received fill identities"
+                    (notice.instrument == Some(market)
+                        || notice.instrument.is_none() && notice.order.is_some())
+                        && notice.order.is_none_or(|order| order == venue),
+                    "{identity_error}"
                 );
-            }
+                if let Some(client) = notice.client {
+                    let owner = self.bindings.get(&venue).copied().or_else(|| {
+                        plans.iter().find_map(|plan| {
+                            (plan.venue_id == venue && plan.original.instrument_id() == market)
+                                .then(|| plan.original.client_order_id())
+                        })
+                    });
+                    anyhow::ensure!(
+                        owner.map_or_else(
+                            || orders.get(fill.order_id.as_str()).is_some_and(|order| {
+                                order.ticker == fill.ticker
+                                    && order.client_order_id == client.as_str()
+                            }),
+                            |owner| owner == client,
+                        ),
+                        "{identity_error}"
+                    );
+                }
 
-            if let Some(emitted) = &notice.emitted {
-                anyhow::ensure!(
-                    emitted.venue_order_id.as_str() == fill.order_id
-                        && (self.fills.contains(id)
-                            || self.accounted_fills.get(id) == Some(&emitted.client_order_id)
-                            || plans
-                                .iter()
-                                .any(|plan| plan.accounts_for(emitted.client_order_id, *id))),
-                    "REST recovery has not accounted for the emitted fill"
-                );
-            }
+                if let Some(emitted) = &notice.emitted {
+                    anyhow::ensure!(
+                        emitted.venue_order_id == venue
+                            && (self.fills.contains(id)
+                                || self.accounted_fills.get(id) == Some(&emitted.client_order_id)
+                                || plans
+                                    .iter()
+                                    .any(|plan| plan.accounts_for(emitted.client_order_id, *id))),
+                        "REST recovery has not accounted for the emitted fill"
+                    );
+                }
 
-            notice.ts_event = timestamp(&fill.created_time)?;
+                notice.ts_event = timestamp(&fill.created_time)?;
+                notice.rest_order = Some(venue);
+                Ok(())
+            })();
+
+            if result.is_ok() {
+                covered.insert(notice.sequence);
+            }
+            fill_coverage = fill_coverage.and(result);
         }
 
-        order_coverage?;
-        self.check_position_notices(snapshot, plans, &concurrent.positions, cutoff)
+        let position_coverage = self.check_position_notices(
+            snapshot,
+            plans,
+            &concurrent.positions,
+            cutoff,
+            &mut covered,
+        );
+        NoticeCoverage {
+            covered,
+            result: fill_coverage.and(order_coverage).and(position_coverage),
+        }
     }
 
     pub(super) fn check_order_notices<'a>(
         &mut self,
         orders: impl IntoIterator<Item = &'a VenueOrder>,
         cutoff: u64,
+        covered: &mut HashSet<u64>,
     ) -> anyhow::Result<()> {
         let orders: HashMap<_, _> = orders
             .into_iter()
@@ -1167,6 +1315,9 @@ impl PrivateState {
                 .get(id.as_str())
                 .context("REST recovery lacks a notified order")
                 .and_then(|order| notice.check(order));
+            if result.is_ok() {
+                covered.insert(notice.sequence);
+            }
             coverage = coverage.and(result);
         }
 
@@ -1179,6 +1330,7 @@ impl PrivateState {
         plans: &[OrderPlan],
         concurrent: &HashSet<InstrumentId>,
         cutoff: u64,
+        covered: &mut HashSet<u64>,
     ) -> anyhow::Result<()> {
         if self.notices_positions.is_empty() {
             return Ok(());
@@ -1195,99 +1347,106 @@ impl PrivateState {
             )
             .collect();
 
+        let mut coverage = Ok(());
+
         for (id, notice) in self
             .notices_positions
             .iter()
             .filter(|(_, notice)| notice.sequence <= cutoff)
         {
-            let economics = notice
-                .economics
-                .as_ref()
-                .context("private position notification remains malformed")?;
-            let position = snapshot
-                .positions
-                .iter()
-                .chain(&snapshot.positions_settled)
-                .find(|position| position.ticker == id.symbol.as_str())
-                .context("REST recovery lacks a notified position")?;
-            // WebSocket realized PnL includes fees; REST realized PnL excludes them
-            let net_pnl = position
-                .realized_pnl_dollars
-                .0
-                .checked_sub(position.fees_paid_dollars.0)
-                .context("private position PnL overflow")?;
-            anyhow::ensure!(
-                position.position_fp == economics.position_fp
-                    && net_pnl == economics.realized_pnl_dollars.0
-                    && position.fees_paid_dollars == economics.fees_paid_dollars,
-                "REST position does not yet cover notified economics"
-            );
+            let result = (|| {
+                let economics = notice
+                    .economics
+                    .as_ref()
+                    .context("private position notification remains malformed")?;
+                let position = snapshot
+                    .positions
+                    .iter()
+                    .chain(&snapshot.positions_settled)
+                    .find(|position| position.ticker == id.symbol.as_str())
+                    .context("REST recovery lacks a notified position")?;
+                // WebSocket realized PnL includes fees; REST realized PnL excludes them
+                let net_pnl = position
+                    .realized_pnl_dollars
+                    .0
+                    .checked_sub(position.fees_paid_dollars.0)
+                    .context("private position PnL overflow")?;
+                anyhow::ensure!(
+                    position.position_fp == economics.position_fp
+                        && net_pnl == economics.realized_pnl_dollars.0
+                        && position.fees_paid_dollars == economics.fees_paid_dollars,
+                    "REST position does not yet cover notified economics"
+                );
 
-            let fills_notified = self
-                .notices_fills
-                .values()
-                .any(|notice| notice.sequence <= cutoff && notice.instrument == Some(*id));
+                let fills_notified = self.notices_fills.values().any(|notice| {
+                    covered.contains(&notice.sequence) && notice.instrument == Some(*id)
+                });
 
-            // Only retained coverage is bounded by newer execution evidence
-            if !concurrent.contains(id) && (fills_notified || self.covered_fills.contains_key(id)) {
-                if fills_notified {
-                    continue;
+                // Only retained coverage is bounded by newer execution evidence
+                if !concurrent.contains(id)
+                    && (fills_notified || self.covered_fills.contains_key(id))
+                {
+                    if fills_notified {
+                        return Ok(());
+                    }
+
+                    let latest = self
+                        .covered_fills
+                        .get(id)
+                        .copied()
+                        .into_iter()
+                        .chain(
+                            plans
+                                .iter()
+                                .filter(|plan| plan.result.instrument_id() == *id)
+                                .flat_map(|plan| &plan.fresh)
+                                .map(|(_, fill)| fill.ts_event),
+                        )
+                        .chain(
+                            plans
+                                .iter()
+                                .filter(|plan| plan.result.instrument_id() == *id)
+                                .map(|plan| plan.source_ts),
+                        )
+                        .max();
+                    let updated = timestamp(&Field::Value(position.last_updated_ts))?;
+
+                    if latest.is_some_and(|latest| updated <= latest) {
+                        return Ok(());
+                    }
+
+                    self.start = self
+                        .orders
+                        .values()
+                        .filter(|context| context.order.instrument_id() == *id)
+                        .fold(self.start, |start, context| {
+                            start.min(context.order.ts_init())
+                        });
                 }
 
-                if !self.covered_fills.contains_key(id) {
-                    continue;
-                }
-
-                let latest = self
-                    .covered_fills
-                    .get(id)
-                    .copied()
-                    .into_iter()
-                    .chain(
-                        plans
-                            .iter()
-                            .filter(|plan| plan.result.instrument_id() == *id)
-                            .flat_map(|plan| &plan.fresh)
-                            .map(|(_, fill)| fill.ts_event),
-                    )
-                    .chain(
-                        plans
-                            .iter()
-                            .filter(|plan| plan.result.instrument_id() == *id)
-                            .map(|plan| plan.source_ts),
-                    )
-                    .max();
-                let updated = timestamp(&Field::Value(position.last_updated_ts))?;
-
-                if latest.is_some_and(|latest| updated <= latest) {
-                    continue;
-                }
-
-                self.start = self
-                    .orders
+                let volume = orders
                     .values()
-                    .filter(|context| context.order.instrument_id() == *id)
-                    .fold(self.start, |start, context| {
-                        start.min(context.order.ts_init())
-                    });
+                    .filter(|order| order.instrument_id() == *id)
+                    .try_fold(Decimal::ZERO, |total, order| {
+                        total
+                            .checked_add(order.filled_qty().as_decimal())
+                            .context("private traded volume overflow")
+                    })?;
+
+                anyhow::ensure!(
+                    volume >= notice.volume,
+                    "REST recovery does not yet cover notified traded volume"
+                );
+                Ok(())
+            })();
+
+            if result.is_ok() {
+                covered.insert(notice.sequence);
             }
-
-            let volume = orders
-                .values()
-                .filter(|order| order.instrument_id() == *id)
-                .try_fold(Decimal::ZERO, |total, order| {
-                    total
-                        .checked_add(order.filled_qty().as_decimal())
-                        .context("private traded volume overflow")
-                })?;
-
-            anyhow::ensure!(
-                volume >= notice.volume,
-                "REST recovery does not yet cover notified traded volume"
-            );
+            coverage = coverage.and(result);
         }
 
-        Ok(())
+        coverage
     }
 
     pub(super) fn record_execution(&mut self, plans: &[OrderPlan]) {
@@ -1313,11 +1472,22 @@ impl PrivateState {
                 .any(|notice| notice.instrument == Some(instrument_id))
     }
 
-    pub(super) fn clear_notices(&mut self, cutoff: u64) {
+    pub(super) fn clear_notices(
+        &mut self,
+        cutoff: u64,
+        gaps: &PositionGaps,
+        covered_sequence: impl Fn(u64) -> bool,
+    ) {
+        let covered = |sequence, instrument: Option<InstrumentId>| {
+            sequence <= cutoff
+                && covered_sequence(sequence)
+                && instrument.map_or(gaps.is_empty(), |id| !gaps.contains_key(&id))
+        };
+
         for notice in self
             .notices_fills
             .values()
-            .filter(|notice| notice.sequence <= cutoff)
+            .filter(|notice| covered(notice.sequence, notice.instrument))
         {
             if let Some(instrument) = notice.instrument {
                 self.covered_fills
@@ -1331,30 +1501,38 @@ impl PrivateState {
         for (instrument, _) in self
             .notices_positions
             .iter()
-            .filter(|(_, notice)| notice.sequence <= cutoff)
+            .filter(|(id, notice)| covered(notice.sequence, Some(**id)))
         {
             self.covered_fills.remove(instrument);
         }
 
         self.notices_fills
-            .retain(|_, notice| notice.sequence > cutoff);
+            .retain(|_, notice| !covered(notice.sequence, notice.instrument));
         self.notices_orders
-            .retain(|_, notice| notice.sequence > cutoff);
+            .retain(|_, notice| !covered(notice.sequence, notice.instrument));
         self.notices_positions
-            .retain(|_, notice| notice.sequence > cutoff);
+            .retain(|id, notice| !covered(notice.sequence, Some(*id)));
     }
 
     // A notice without market identity can describe execution on any market
-    pub(super) fn has_market_notice(&self, instrument_id: InstrumentId) -> bool {
-        self.notices_positions.contains_key(&instrument_id)
-            || self
-                .notices_fills
-                .values()
-                .any(|notice| notice.instrument.is_none_or(|id| id == instrument_id))
-            || self
-                .notices_orders
-                .values()
-                .any(|notice| notice.instrument.is_none_or(|id| id == instrument_id))
+    pub(super) fn has_market_notice_after(&self, instrument_id: InstrumentId, cutoff: u64) -> bool {
+        self.has_market_notice_matching(instrument_id, |sequence| sequence > cutoff)
+    }
+
+    pub(super) fn has_market_notice_matching(
+        &self,
+        instrument_id: InstrumentId,
+        matches: impl Fn(u64) -> bool,
+    ) -> bool {
+        self.notices_positions
+            .get(&instrument_id)
+            .is_some_and(|notice| matches(notice.sequence))
+            || self.notices_fills.values().any(|notice| {
+                matches(notice.sequence) && notice.instrument.is_none_or(|id| id == instrument_id)
+            })
+            || self.notices_orders.values().any(|notice| {
+                matches(notice.sequence) && notice.instrument.is_none_or(|id| id == instrument_id)
+            })
     }
 
     pub(super) fn advance_recovery(&mut self, start: UnixNanos) {
@@ -1439,6 +1617,195 @@ impl PrivateState {
         Ok(order.map(|context| context.order.clone()))
     }
 
+    pub(super) fn bound_order(&self, id: VenueOrderId) -> Option<&OrderAny> {
+        self.bindings
+            .get(&id)
+            .and_then(|client_id| self.orders.get(client_id))
+            .map(|context| &context.order)
+    }
+
+    pub(super) fn missing_order_fill_pending(&self, fill: &FillReport) -> anyhow::Result<bool> {
+        let emitted = self.check_emitted_fill(fill)?;
+        let bound = self.bindings.get(&fill.venue_order_id);
+        if let Some(order) = self.bound_order(fill.venue_order_id) {
+            anyhow::ensure!(
+                order.instrument_id() == fill.instrument_id
+                    && order.order_side() == fill.order_side
+                    && order.account_id().is_none_or(|id| id == fill.account_id),
+                "private fill identity or direction mismatch"
+            );
+        }
+
+        if let Some(owner) = self.accounted_fills.get(&fill.trade_id) {
+            anyhow::ensure!(
+                bound == Some(owner),
+                "REST fill order conflicts with accounted trade"
+            );
+            return Ok(false);
+        }
+
+        if self.fills.contains(&fill.trade_id) {
+            return Ok(false);
+        }
+
+        let mut barrier = self.barrier.lock().expect("settlement barrier lock");
+        if !emitted && barrier.sealed(fill.instrument_id) {
+            barrier.block();
+            anyhow::bail!("unapplied execution evidence after settlement");
+        }
+        Ok(true)
+    }
+
+    pub(super) fn has_unattributed_notice(&self) -> bool {
+        self.notices_fills
+            .values()
+            .any(|notice| notice.instrument.is_none())
+            || self
+                .notices_orders
+                .values()
+                .any(|notice| notice.instrument.is_none())
+    }
+
+    pub(super) fn select_recovery_fills(
+        &self,
+        source: &VenueOrder,
+        instrument_id: InstrumentId,
+        order: Option<&OrderAny>,
+        mut fills: Vec<FillReport>,
+    ) -> anyhow::Result<(Vec<FillReport>, FillGap)> {
+        let venue_order_id = VenueOrderId::new_checked(&source.order_id)?;
+        let accepted = timestamp(&source.created_time)?;
+        let reported = Coverage {
+            through: timestamp(&source.last_update_time)?,
+            filled: source.fill_count_fp.0,
+        };
+        anyhow::ensure!(
+            reported.through >= accepted,
+            "private order timestamps out of sequence"
+        );
+        fills.sort_by_key(|fill| (fill.ts_event, fill.trade_id));
+        let mut gap = FillGap {
+            venue_order_id,
+            instrument_id,
+            reported: Some(reported),
+            reason: GapReason::OrderBehind,
+            retry_from: accepted,
+            required: reported,
+            fills: Vec::new(),
+            quantity: Decimal::ZERO,
+            missing_qty: Decimal::ZERO,
+        };
+        let mut required = order.map_or(Decimal::ZERO, |order| order.filled_qty().as_decimal());
+        let mut observed_through_report = order.map_or(Decimal::ZERO, |order| {
+            filled_through(order, reported.through)
+        });
+        let mut supported = Vec::new();
+        let mut candidates = Vec::new();
+
+        for fill in fills {
+            let emitted = self.check_emitted_fill(&fill)?;
+            anyhow::ensure!(
+                fill.ts_event >= accepted
+                    || emitted
+                        && u64::from(fill.ts_event) / NANOSECONDS_IN_SECOND
+                            == u64::from(accepted) / NANOSECONDS_IN_SECOND,
+                "private fill precedes order creation"
+            );
+            let id = order.map(Order::client_order_id).or(fill.client_order_id);
+            if self.fills.contains(&fill.trade_id)
+                || id.is_some_and(|id| self.fill_accounted(id, fill.trade_id))
+            {
+                continue;
+            }
+
+            if order.is_some_and(|order| order.trade_ids().contains(&&fill.trade_id)) {
+                supported.push(fill);
+            } else {
+                candidates.push(fill);
+            }
+        }
+
+        if !candidates.is_empty() {
+            let mut barrier = self.barrier.lock().expect("settlement barrier lock");
+            if barrier.sealed(instrument_id) {
+                barrier.block();
+                anyhow::bail!("unapplied execution evidence after settlement");
+            }
+        }
+
+        for group in candidates.chunk_by(|a, b| a.ts_event == b.ts_event) {
+            let qty = group.iter().try_fold(Decimal::ZERO, |qty, fill| {
+                qty.checked_add(fill.last_qty.as_decimal())
+                    .context("recovery fill count overflow")
+            })?;
+            let previous = required;
+            required = required
+                .checked_add(qty)
+                .context("recovery fill count overflow")?;
+            let through = group[0].ts_event;
+
+            if through <= reported.through {
+                observed_through_report = observed_through_report
+                    .checked_add(qty)
+                    .context("recovery fill count overflow")?;
+
+                if required <= reported.filled {
+                    supported.extend_from_slice(group);
+                    continue;
+                }
+            }
+
+            // A count ending within an eligible group requires a whole-fill match
+            let confirmed = if through <= reported.through
+                && previous < reported.filled
+                && reported.filled < required
+            {
+                Some(
+                    confirmed_fills(
+                        group.iter().map(|fill| fill.last_qty.as_decimal()),
+                        qty,
+                        reported.filled - previous,
+                    )
+                    .context("private order fill coverage is incomplete")?,
+                )
+            } else {
+                None
+            };
+
+            for (index, fill) in group.iter().enumerate() {
+                if confirmed.as_ref().is_some_and(|selected| selected[index]) {
+                    supported.push(fill.clone());
+                    continue;
+                }
+                let qty = fill.last_qty.as_decimal();
+                gap.quantity = gap
+                    .quantity
+                    .checked_add(qty)
+                    .context("deferred fill count overflow")?;
+                gap.fills.push(fill.clone());
+            }
+        }
+
+        if observed_through_report < reported.filled {
+            // Keep the shortfall bound at the earlier report while retaining the later trades
+            gap.reason = GapReason::MissingFills;
+            let missing = reported.filled - observed_through_report;
+            gap.missing_qty =
+                if reports::direction(source.book_side, source.outcome_side)? == OrderSide::Buy {
+                    missing
+                } else {
+                    -missing
+                };
+        } else if let Some((last, earlier)) = gap.fills.split_last() {
+            gap.retry_from = earlier.first().unwrap_or(last).ts_event;
+            gap.required = Coverage {
+                through: last.ts_event.max(reported.through),
+                filled: required.max(reported.filled),
+            };
+        }
+        Ok((supported, gap))
+    }
+
     /// Plans the order and fill events one venue order requires.
     ///
     /// Returns `Ok(None)` when the venue record is already covered. The plan is not emitted until
@@ -1463,9 +1830,12 @@ impl PrivateState {
         let order = self
             .recovery_order(source, instrument, emitter, ts_init)?
             .context("external Kalshi order lacks recoverable quantity")?;
-        self.plan_recovered_order(source, fills, instrument, emitter, ts_init, order)
+        self.plan_recovered_order(
+            source, fills, instrument, emitter, ts_init, order, None, false,
+        )
     }
 
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn plan_recovered_order(
         &self,
         source: &VenueOrder,
@@ -1474,6 +1844,8 @@ impl PrivateState {
         emitter: &ExecutionEventEmitter,
         ts_init: UnixNanos,
         mut order: OrderAny,
+        deferred_qty: Option<Decimal>,
+        missing_fills: bool,
     ) -> anyhow::Result<Option<OrderPlan>> {
         let context = OrderContext::from(&order);
         let mapped =
@@ -1528,8 +1900,13 @@ impl PrivateState {
             return Ok(None);
         }
 
-        let held = source.status == VenueStatus::Canceled
-            && self.order_awaits_fills(venue_id, source, fills);
+        let partial = missing_fills || deferred_qty.is_some_and(|qty| qty > Decimal::ZERO);
+        let cached_ahead =
+            deferred_qty.is_some() && order.filled_qty().as_decimal() > source.fill_count_fp.0;
+        let held = partial
+            || cached_ahead
+            || source.status == VenueStatus::Canceled
+                && self.order_awaits_fills(id, venue_id, source, fills);
         self.check_settled_order(source, fills, &order, instrument.id)?;
 
         let original = order.clone();
@@ -1556,8 +1933,11 @@ impl PrivateState {
             before.push(event);
         }
 
-        if let Some((quantity, price)) =
-            self.recovery_terms(&order, source, instrument, ts_last, mapped)?
+        let terms = self.recovery_terms(&order, source, instrument, ts_last, mapped)?;
+
+        if !cached_ahead
+            && let Some((quantity, price)) = terms
+            && !(partial && quantity < order.quantity())
         {
             let update = OrderUpdated::new(
                 order.trader_id(),
@@ -1602,7 +1982,8 @@ impl PrivateState {
                         || emitted
                             && u64::from(fill.ts_event) / 1_000_000_000
                                 == u64::from(ts_accepted) / 1_000_000_000)
-                    && fill.ts_event <= ts_last,
+                    && (fill.ts_event <= ts_last
+                        || deferred_qty.is_some() && order.trade_ids().contains(&&fill.trade_id)),
                 "private fill identity or fee mismatch"
             );
 
@@ -1623,8 +2004,17 @@ impl PrivateState {
             fresh.push(((!observed).then_some(event), fill.clone()));
         }
 
+        let filled = order.filled_qty().as_decimal();
+        let missing = source
+            .fill_count_fp
+            .0
+            .checked_sub(filled)
+            .context("private order fill difference overflow")?;
         anyhow::ensure!(
-            order.filled_qty().as_decimal() == source.fill_count_fp.0,
+            missing.is_zero()
+                || missing > Decimal::ZERO
+                    && (missing_fills || deferred_qty.is_some_and(|qty| missing <= qty))
+                || cached_ahead && order.filled_qty() == original.filled_qty(),
             "private order fill coverage is incomplete"
         );
 
@@ -1652,10 +2042,11 @@ impl PrivateState {
             after.push(event);
         }
 
-        let external = if order.strategy_id().is_external() {
-            // A held cancellation reports the order as still resting
+        let external = if order.strategy_id().is_external() && !cached_ahead {
+            // Report the order and quantity supported by the fills applied so far
             let open = (held && !order.is_closed()).then(|| VenueOrder {
                 status: VenueStatus::Resting,
+                fill_count_fp: FixedPoint(filled),
                 remaining_count_fp: FixedPoint(order.leaves_qty().as_decimal()),
                 ..source.clone()
             });
@@ -2059,6 +2450,7 @@ impl PrivateState {
     // A canceled order stays open until REST shows the fills notified for it
     fn order_awaits_fills(
         &self,
+        client_id: ClientOrderId,
         venue_id: VenueOrderId,
         source: &VenueOrder,
         fills: &[FillReport],
@@ -2067,7 +2459,9 @@ impl PrivateState {
             .get(&venue_id)
             .is_some_and(|notice| notice.filled > source.fill_count_fp.0)
             || self.notices_fills.iter().any(|(id, notice)| {
-                notice.order == Some(venue_id) && fills.iter().all(|fill| fill.trade_id != *id)
+                notice.order == Some(venue_id)
+                    && !self.fill_accounted(client_id, *id)
+                    && fills.iter().all(|fill| fill.trade_id != *id)
             })
     }
 
@@ -2086,13 +2480,27 @@ impl PrivateState {
         self.fills.contains(&trade_id) || self.accounted_fills.get(&trade_id) == Some(&id)
     }
 
+    pub(super) fn has_verified_opening(&self, id: InstrumentId) -> bool {
+        self.positions.contains_key(&id) && !self.provisional_openings.contains(&id)
+    }
+
+    pub(super) fn has_verified_flat_position(&self, id: InstrumentId) -> bool {
+        self.positions.get(&id).is_some_and(Decimal::is_zero)
+            && !self.provisional_openings.contains(&id)
+    }
+
     pub(super) fn openings(
         &self,
         plans: &[OrderPlan],
         positions: &[MarketPosition],
         settlements: &[Settlement],
-    ) -> anyhow::Result<HashMap<InstrumentId, Decimal>> {
-        let mut openings = self.positions.clone();
+        gaps: &PositionGaps,
+        deferred_settlements: &HashSet<InstrumentId>,
+    ) -> anyhow::Result<PreparedOpenings> {
+        let mut openings = PreparedOpenings {
+            positions: self.positions.clone(),
+            provisional: self.provisional_openings.clone(),
+        };
         let mut deltas = HashMap::new();
 
         for (_, fill) in plans.iter().flat_map(|plan| &plan.fresh) {
@@ -2111,17 +2519,31 @@ impl PrivateState {
         for position in positions {
             let id = crate::common::parse::parse_instrument_id(&position.ticker)?;
             let delta = deltas.remove(&id).unwrap_or(Decimal::ZERO);
-            openings.insert(id, self.opening(id, position.position_fp.0, delta)?);
+            self.reconcile_opening(
+                &mut openings,
+                id,
+                position.position_fp.0,
+                delta,
+                gaps,
+                timestamp(&Field::Value(position.last_updated_ts))?,
+            )?;
         }
 
         for settlement in settlements {
             let id = &settlement.instrument_id;
+            if settlement.net.is_none()
+                && deferred_settlements.contains(id)
+                && !openings.positions.contains_key(id)
+            {
+                continue;
+            }
             let delta = deltas.remove(id).unwrap_or(Decimal::ZERO);
+
             if let Some(net) = settlement.net {
-                openings.insert(*id, self.opening(*id, net, delta)?);
+                self.reconcile_opening(&mut openings, *id, net, delta, gaps, settlement.ts_event)?;
             } else {
                 anyhow::ensure!(
-                    openings.contains_key(id),
+                    openings.positions.contains_key(id),
                     "settlement lacks cached opening authority"
                 );
             }
@@ -2131,21 +2553,46 @@ impl PrivateState {
         Ok(openings)
     }
 
-    fn opening(&self, id: InstrumentId, net: Decimal, delta: Decimal) -> anyhow::Result<Decimal> {
+    fn reconcile_opening(
+        &self,
+        openings: &mut PreparedOpenings,
+        id: InstrumentId,
+        net: Decimal,
+        delta: Decimal,
+        gaps: &PositionGaps,
+        through: UnixNanos,
+    ) -> anyhow::Result<()> {
         let opening = net
             .checked_sub(delta)
             .context("initial position overflow")?;
 
         let prior = self.positions.get(&id);
         if !prior.map_or(opening.is_zero(), |prior| *prior == opening) {
-            if prior.is_none() || !self.positions_ts.contains_key(&id) {
+            let expected = prior.copied().unwrap_or_default();
+            let difference = opening
+                .checked_sub(expected)
+                .context("initial position overflow")?;
+
+            if explains_position(gaps, id, difference, through)? {
+                if prior.is_none() || !self.positions_ts.contains_key(&id) {
+                    openings.provisional.insert(id);
+                }
+                openings.positions.insert(id, expected);
+                return Ok(());
+            }
+
+            if !self.has_verified_opening(id) || !self.positions_ts.contains_key(&id) {
                 return Err(RecoveryContextError::Position.into());
             }
 
             anyhow::bail!("position cycle lacks cached opening authority");
         }
 
-        Ok(opening)
+        if !gaps.contains_key(&id) {
+            openings.provisional.remove(&id);
+        }
+        openings.positions.insert(id, opening);
+        Ok(())
     }
 
     pub(super) fn check_amendments(&self, plans: &[OrderPlan]) -> anyhow::Result<()> {
@@ -2180,31 +2627,52 @@ impl PrivateState {
         &self,
         plans: &[OrderPlan],
         settlements: &[Settlement],
+        gaps: &PositionGaps,
+        deferred: &HashSet<InstrumentId>,
     ) -> anyhow::Result<()> {
         for settlement in settlements {
             let id = settlement.instrument_id;
-            anyhow::ensure!(
-                plans
-                    .iter()
-                    .filter(|plan| plan.result.instrument_id() == id)
-                    .all(|plan| plan.mapped),
-                "settlement has unmapped order evidence"
-            );
-            anyhow::ensure!(
-                self.orders.values().all(|context| {
-                    context.order.is_closed()
-                        || context.order.instrument_id() != id
-                        || plans.iter().any(|plan| {
-                            plan.original.client_order_id() == context.order.client_order_id()
-                                && plan.result.is_closed()
-                        })
-                }),
-                "settlement has unresolved orders"
-            );
             self.barrier
                 .lock()
                 .expect("settlement barrier lock")
                 .check_signature(id, settlement.value, settlement.ts_event)?;
+            if !deferred.contains(&id) {
+                anyhow::ensure!(
+                    plans
+                        .iter()
+                        .filter(|plan| plan.result.instrument_id() == id)
+                        .all(|plan| plan.mapped),
+                    "settlement has unmapped order evidence"
+                );
+                anyhow::ensure!(
+                    self.orders.values().all(|context| {
+                        context.order.is_closed()
+                            || context.order.instrument_id() != id
+                            || plans.iter().any(|plan| {
+                                plan.original.client_order_id() == context.order.client_order_id()
+                                    && plan.result.is_closed()
+                            })
+                    }),
+                    "settlement has unresolved orders"
+                );
+            }
+            anyhow::ensure!(
+                gaps.get(&id)
+                    .and_then(|gap| gap.fills.last_key_value())
+                    .is_none_or(|(last, _)| *last <= settlement.ts_event)
+                    && self
+                        .positions_ts
+                        .get(&id)
+                        .is_none_or(|last| *last <= settlement.ts_event)
+                    && plans.iter().flat_map(|plan| &plan.fresh).all(|(_, fill)| {
+                        fill.instrument_id != id || fill.ts_event <= settlement.ts_event
+                    }),
+                "settlement precedes collected execution evidence"
+            );
+            anyhow::ensure!(
+                (Decimal::ZERO..=Decimal::ONE).contains(&settlement.value),
+                "invalid settlement value"
+            );
         }
 
         Ok(())
@@ -2609,7 +3077,9 @@ struct FillNotice {
     ts_event: UnixNanos,
     sequence: u64,
     conflicted: bool,
+    invalid_identity: bool,
     emitted: Option<Box<OrderFilled>>,
+    rest_order: Option<VenueOrderId>,
 }
 
 #[derive(Debug)]
@@ -2814,6 +3284,18 @@ impl OrderPlan {
                 .any(|(_, report)| report.trade_id == trade)
     }
 
+    pub(super) fn filled_coverage(&self) -> (VenueOrderId, Decimal) {
+        (self.venue_id, self.result.filled_qty().as_decimal())
+    }
+
+    pub(super) fn filled_through(&self, through: UnixNanos) -> Decimal {
+        filled_through(&self.result, through)
+    }
+
+    pub(super) fn fills(&self) -> impl Iterator<Item = &FillReport> {
+        self.fresh.iter().map(|(_, fill)| fill)
+    }
+
     pub(super) fn hold_terms(&self) -> (Decimal, Decimal) {
         (
             self.result.leaves_qty().as_decimal(),
@@ -2831,6 +3313,19 @@ impl OrderPlan {
     pub(super) fn has_events(&self) -> bool {
         !self.before.is_empty() || !self.fresh.is_empty() || !self.after.is_empty()
     }
+}
+
+pub(super) fn filled_through(order: &OrderAny, through: UnixNanos) -> Decimal {
+    order
+        .events_ref()
+        .iter()
+        .filter_map(|event| match event {
+            OrderEventAny::Filled(fill) if fill.ts_event <= through => {
+                Some(fill.last_qty.as_decimal())
+            }
+            _ => None,
+        })
+        .sum()
 }
 
 fn fill_event(order: &OrderAny, fill: &FillReport, ts_init: UnixNanos) -> OrderFilled {
@@ -2939,7 +3434,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        execution::account::ReservationId,
+        execution::{account::ReservationId, gap::PositionGap},
         http::{
             models::{BookSide, Event, Field, Fill, FixedPoint, Market, OutcomeSide},
             parse::parse_instrument,
@@ -3248,7 +3743,7 @@ mod tests {
         assert!(output.try_recv().is_err());
         assert_eq!(
             state.notices_fills[&trade].order,
-            Some(VenueOrderId::from("order-a"))
+            Some(VenueOrderId::from("order-b"))
         );
         assert_eq!(state.notices_fills[&trade].instrument, Some(instrument.id));
         assert!(state.notices_fills[&trade].conflicted);
@@ -3273,6 +3768,41 @@ mod tests {
             ts_init: ts,
         };
         let cutoff = state.begin_recovery();
+        if rest_selects_second {
+            // R2(b): the replay sequence carries its own order-a; the REST row
+            // is order-b, so coverage must fail — a REST row cannot adopt a
+            // notice whose own identities point at a different order.
+            let plan = state
+                .plan_order(
+                    &source,
+                    std::slice::from_ref(&report),
+                    fill_instrument,
+                    &emitter,
+                    ts,
+                )
+                .unwrap()
+                .unwrap();
+            let coverage = state.check_notices(
+                &snapshot,
+                std::slice::from_ref(&plan),
+                &RecoveryNotices::default(),
+                cutoff,
+            );
+            let Err(err) = coverage.result else {
+                panic!("the REST row for order-b must not cover a replay sequence bound to order-a");
+            };
+            assert!(
+                format!("{err:?}").contains("does not yet cover received fill identities"),
+                "unexpected coverage error: {err:?}"
+            );
+            assert!(state.notices_fills.contains_key(&trade));
+            assert_eq!(
+                state.notices_fills[&trade].order,
+                Some(VenueOrderId::from("order-a")),
+                "the replay sequence keeps its own supplied venue order"
+            );
+            return;
+        }
         for _ in 0..2 {
             let plan = state
                 .plan_order(
@@ -3291,9 +3821,10 @@ mod tests {
                     &RecoveryNotices::default(),
                     cutoff,
                 )
+                .result
                 .unwrap();
             state.apply_plans(vec![plan], &emitter).unwrap();
-            state.clear_notices(cutoff);
+            state.clear_notices(cutoff, &PositionGaps::new(), |_| true);
         }
         let fills: Vec<_> = std::iter::from_fn(|| output.try_recv().ok())
             .filter_map(|event| match event {
@@ -3415,82 +3946,50 @@ mod tests {
             ts_init: ts,
         };
         let cutoff = state.begin_recovery();
-        state
-            .check_notices(
-                &snapshot,
-                std::slice::from_ref(&plan),
-                &RecoveryNotices::default(),
-                cutoff,
-            )
-            .unwrap();
-        state.apply_plans(vec![plan], &emitter).unwrap();
-        state.clear_notices(cutoff);
-
-        for i in 0..100_001 {
-            state.fills.add(TradeId::new(format!("other-{i}")));
+        // R2(a)/(b): the replay sequence carries only its own supplied identities
+        // (venue-b, plus its own client), and the REST row is order-a — coverage
+        // must fail. The REST row cannot adopt a notice whose own identities
+        // point at a different order, so the conflict stays pending.
+        let coverage = state.check_notices(
+            &snapshot,
+            std::slice::from_ref(&plan),
+            &RecoveryNotices::default(),
+            cutoff,
+        );
+        let Err(err) = coverage.result else {
+            panic!("the REST row for order-a must not cover a replay sequence bound to venue-b");
+        };
+        assert!(
+            format!("{err:?}").contains("does not yet cover received fill identities"),
+            "unexpected coverage error: {err:?}"
+        );
+        // The notice stays held pending reconciliation, carrying only its own
+        // supplied identities — nothing is inherited from the previous sequence.
+        assert!(state.notices_fills.contains_key(&trade));
+        assert_eq!(
+            state.notices_fills[&trade].order,
+            Some(VenueOrderId::from("venue-b")),
+            "the replay sequence keeps its own supplied venue order"
+        );
+        match replay_client {
+            None => assert_eq!(
+                state.notices_fills[&trade].client, None,
+                "an omitted client stays omitted, never inherited"
+            ),
+            Some(client) => assert_eq!(
+                state.notices_fills[&trade].client,
+                Some(ClientOrderId::from(client)),
+                "the replay sequence keeps its own supplied client"
+            ),
         }
-        assert!(!state.fills.contains(&trade));
-        assert!(state.fill_accounted(a_id, trade));
-
-        let balance = state.ledger.balance().unwrap();
-        state.notice_fill(&replay).unwrap();
-        state
-            .emit_ws_fill(&wire, &instrument, &emitter, ts)
-            .unwrap();
-        let fills: Vec<_> = std::iter::from_fn(|| output.try_recv().ok())
-            .filter_map(|event| match event {
-                ExecutionEvent::Order(OrderEventAny::Filled(fill)) => Some(fill),
-                _ => None,
-            })
-            .collect();
-        let [fill] = fills.as_slice() else {
-            panic!("expected one authoritative fill: {fills:?}");
-        };
-        assert_eq!(fill.client_order_id, a_id);
-        assert_eq!(fill.venue_order_id, VenueOrderId::from("venue-a"));
-        assert_eq!(fill.trade_id, trade);
-        assert_eq!(fill.last_qty, Quantity::from("0.75"));
-        assert_eq!(fill.commission.unwrap().as_decimal(), Decimal::new(1, 2));
-        assert_eq!(state.positions[&instrument.id], Decimal::new(75, 2));
-        assert!(state.fill_accounted(a_id, trade));
-        assert!(state.orders[&b_id].order.trade_ids().is_empty());
-
-        let plan = state
-            .plan_order(&snapshot.orders[0], &[report], &instrument, &emitter, ts)
-            .unwrap()
-            .unwrap();
-        let cutoff = state.begin_recovery();
-        state
-            .check_notices(
-                &snapshot,
-                std::slice::from_ref(&plan),
-                &RecoveryNotices::default(),
-                cutoff,
-            )
-            .unwrap();
-        assert_eq!(state.notices_fills[&trade].order, Some(fill.venue_order_id));
-        state.apply_plans(vec![plan], &emitter).unwrap();
-        state.clear_notices(cutoff);
-        assert!(output.try_recv().is_err());
-        assert_eq!(state.positions[&instrument.id], Decimal::new(75, 2));
-        assert_eq!(state.ledger.balance().unwrap(), balance);
-
-        let fresh_trade = TradeId::from("fresh-b");
-        let fresh = buy_fill_notice(&b, "0.75", fresh_trade, now_ms);
-        state.notice_fill(&fresh).unwrap();
-        state
-            .emit_ws_fill(
-                &reports::WsFill::deserialize(&fresh).unwrap(),
-                &instrument,
-                &emitter,
-                ts,
-            )
-            .unwrap();
-        let ExecutionEvent::Order(OrderEventAny::Filled(fresh)) = output.try_recv().unwrap() else {
-            panic!("expected an immediate fill for the new trade");
-        };
-        assert_eq!((fresh.client_order_id, fresh.trade_id), (b_id, fresh_trade));
-        assert!(output.try_recv().is_err());
+        assert!(
+            state.orders[&a_id].order.trade_ids().is_empty(),
+            "no fill may be applied to order-a while the conflict is pending"
+        );
+        assert!(
+            output.try_recv().is_err(),
+            "no fill may be emitted while the conflict is pending"
+        );
     }
 
     #[rstest]
@@ -4408,7 +4907,9 @@ mod tests {
                             value: Decimal::ONE,
                             ts_event: UnixNanos::from(544),
                             net: None
-                        }]
+                        }],
+                        &PositionGaps::new(),
+                        &HashSet::new(),
                     )
                     .unwrap_err()
                     .to_string(),
@@ -4957,7 +5458,16 @@ mod tests {
             .unwrap();
 
         let plan = state
-            .plan_recovered_order(&source, &[], &instrument, &emitter, collected_at, order)
+            .plan_recovered_order(
+                &source,
+                &[],
+                &instrument,
+                &emitter,
+                collected_at,
+                order,
+                None,
+                false,
+            )
             .unwrap()
             .unwrap();
 
@@ -5319,20 +5829,30 @@ mod tests {
 
         let settlements = [settlement(124)];
 
-        let openings = state.openings(&[], &[], &settlements).unwrap();
+        let openings = state
+            .openings(
+                &[],
+                &[],
+                &settlements,
+                &PositionGaps::new(),
+                &HashSet::new(),
+            )
+            .unwrap();
         assert_eq!(
             state
-                .preview(&[], &openings, &[settlement(122)])
+                .preview(&[], &openings.positions, &[settlement(122)])
                 .unwrap_err()
                 .to_string(),
             "settlement precedes collected execution evidence"
         );
-        assert_eq!(state.positions, openings);
+        assert_eq!(state.positions, openings.positions);
         assert_eq!(state.positions_ts[&instrument.id], UnixNanos::from(123));
-        let projected = state.preview(&[], &openings, &settlements).unwrap();
+        let projected = state
+            .preview(&[], &openings.positions, &settlements)
+            .unwrap();
         assert_eq!(projected[&instrument.id], Decimal::ZERO);
         assert!(state.ledger.total_is_unknown());
-        assert_eq!(state.positions, openings);
+        assert_eq!(state.positions, openings.positions);
     }
 
     #[rstest]
@@ -5836,12 +6356,14 @@ mod tests {
                     &RecoveryNotices::default(),
                     u64::MAX
                 )
+                .result
                 .unwrap_err()
                 .to_string(),
             "REST recovery does not yet cover notified traded volume"
         );
         state
             .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
+            .result
             .unwrap();
         assert_eq!(state.orders.len(), 1);
         state
@@ -5852,6 +6374,7 @@ mod tests {
         assert_eq!(
             state
                 .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
+                .result
                 .unwrap_err()
                 .to_string(),
             "REST recovery does not yet cover notified traded volume"
@@ -5864,6 +6387,7 @@ mod tests {
         state.apply_plans(plans, &emitter).unwrap();
         state
             .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
+            .result
             .unwrap();
         state
             .notices_positions
@@ -5873,6 +6397,7 @@ mod tests {
         assert_eq!(
             state
                 .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
+                .result
                 .unwrap_err()
                 .to_string(),
             "REST recovery does not yet cover notified traded volume"
@@ -5918,6 +6443,7 @@ mod tests {
         assert_eq!(
             state
                 .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
+                .result
                 .unwrap_err()
                 .to_string(),
             "REST recovery does not yet cover received fill identities"
@@ -5995,6 +6521,7 @@ mod tests {
 
         let result = state
             .check_notices(&snapshot, &[], &concurrent, u64::MAX)
+            .result
             .map_err(|e| e.to_string());
 
         assert_eq!(
@@ -6060,6 +6587,7 @@ mod tests {
         assert_eq!(
             state
                 .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
+                .result
                 .unwrap_err()
                 .to_string(),
             "REST order does not yet cover notified order terms",
@@ -6074,6 +6602,7 @@ mod tests {
         assert_eq!(
             state
                 .check_notices(&snapshot, &[], &retry, u64::MAX)
+                .result
                 .unwrap_err()
                 .to_string(),
             "REST order does not yet cover notified order terms",
@@ -6090,6 +6619,7 @@ mod tests {
             assert_eq!(
                 state
                     .check_notices(&snapshot, &[], &retry, u64::MAX)
+                    .result
                     .unwrap_err()
                     .to_string(),
                 "REST order does not yet cover notified order terms",
@@ -6102,6 +6632,7 @@ mod tests {
             assert_eq!(
                 state
                     .check_notices(&snapshot, &[], &retry, u64::MAX)
+                    .result
                     .unwrap_err()
                     .to_string(),
                 "REST order does not yet cover notified update time",
@@ -6111,6 +6642,7 @@ mod tests {
             assert_eq!(
                 state
                     .check_notices(&snapshot, &[], &retry, u64::MAX)
+                    .result
                     .unwrap_err()
                     .to_string(),
                 "REST order does not yet cover notified order terms",
@@ -6126,7 +6658,332 @@ mod tests {
 
         state
             .check_notices(&snapshot, &[], &retry, u64::MAX)
+            .result
             .unwrap();
+    }
+
+
+    #[rstest]
+    #[case::client_conflict("client", false)]
+    #[case::matching_client("client", true)]
+    #[case::alias_conflict("alias", false)]
+    #[case::matching_alias("alias", true)]
+    #[case::numeric_order("numeric_order", false)]
+    fn independent_review_sparse_sequence(#[case] kind: &str, #[case] valid: bool) {
+        let instrument = instrument();
+        let source = source(&instrument, OrderSide::Buy);
+        let (emitter, _events) = emitter();
+        let mut state = state(bound_buy(&instrument, &source), &instrument);
+        let report = report(&source, &instrument, emitter.account_id());
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut fill: Fill = serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
+        fill.ticker.clone_from(&source.ticker);
+        fill.market_ticker.clone_from(&source.ticker);
+        fill.order_id.clone_from(&source.order_id);
+        let trade = report.trade_id;
+        let venue = report.venue_order_id;
+        let mut wire = serde_json::json!({
+            "trade_id": trade.as_str(),
+            "market_ticker": source.ticker,
+        });
+
+        wire["client_order_id"] = source.client_order_id.clone().into();
+        let snapshot = super::super::KalshiExecutionSnapshot {
+            orders: Vec::new(),
+            fills: vec![fill],
+            positions: Vec::new(),
+            positions_settled: Vec::new(),
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+            lookback_start: None,
+            ts_init: report.ts_init,
+        };
+        let notices = RecoveryNotices::default();
+        state.notice_fill(&wire).unwrap();
+        let cutoff = state.begin_recovery();
+        let coverage = state.check_notices(&snapshot, &[], &notices, cutoff);
+
+
+        coverage.result.unwrap();
+        let gaps = PositionGaps::from([(instrument.id, Default::default())]);
+        state.clear_notices(cutoff, &gaps, |seq| coverage.covered.contains(&seq));
+        assert_eq!(state.notices_fills[&trade].rest_order, Some(venue));
+        match (kind, valid) {
+            ("client", false) => wire["client_order_id"] = "wrong-client".into(),
+            ("client", true) => {},
+            ("alias", true) => wire["fill_id"] = trade.as_str().into(),
+            ("alias", false) => wire["fill_id"] = "other-fill".into(),
+            ("numeric_order", false) => wire["order_id"] = 17.into(),
+            _ => unreachable!(),
+        }
+        let ingestion = state.notice_fill(&wire);
+        let new = state.begin_recovery();
+        let observed = state.check_notices(&snapshot, &[], &notices, new);
+        let plan = state.plan_order(&source, &[report], &instrument, &emitter, snapshot.ts_init)
+            .unwrap().unwrap();
+        state.apply_plans(vec![plan], &emitter).unwrap();
+        state.clear_notices(new, &PositionGaps::new(), |seq| observed.covered.contains(&seq));
+        let held = state.notices_fills.contains_key(&trade);
+        assert!(
+            new > cutoff && held != valid && observed.result.is_ok() == valid,
+            "kind={kind} valid={valid} old={cutoff} new={new} ingestion={ingestion:?} coverage={:?} held={held}",
+            observed.result,
+        );
+    }
+// NEW SPEC TESTS — precise R2 rules (2026-12-08 investigation).
+// Insert immediately after `independent_review_sparse_sequence` in
+// crates/adapters/kalshi/src/execution/context.rs `mod tests`.
+// These tests assert the STORED notice fields (not only coverage outcome):
+// rule (a) a new sequence carries only its own supplied identities,
+// rule (b) a conflicting sequence stays pending,
+// rule (c) a present-but-malformed identity is supplied INVALID, not absent,
+// rule (d) a validation error before sequence assignment retains the notice
+// as a pending sequence instead of leaving the previous binding in place.
+
+    #[rstest]
+    #[case::client_conflict_keeps_own_identity("client_conflict")]
+    #[case::venue_order_conflict_keeps_own_identity("venue_order_conflict")]
+    #[case::venue_order_omitted_stays_omitted("venue_order_omitted")]
+    #[case::numeric_order_is_invalid_not_absent("numeric_order")]
+    #[case::alias_error_retains_pending_sequence("alias_error")]
+    fn r2_precise_identity_rules(#[case] kind: &str) {
+        let instrument = instrument();
+        let source = source(&instrument, OrderSide::Buy);
+        let (emitter, _events) = emitter();
+        let mut state = state(bound_buy(&instrument, &source), &instrument);
+        let report = report(&source, &instrument, emitter.account_id());
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut fill: Fill = serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
+        fill.ticker.clone_from(&source.ticker);
+        fill.market_ticker.clone_from(&source.ticker);
+        fill.order_id.clone_from(&source.order_id);
+        let trade = report.trade_id;
+        let venue = report.venue_order_id;
+        // First notice carries the full identity so the previous sequence binds it.
+        let mut wire = serde_json::json!({
+            "trade_id": trade.as_str(),
+            "market_ticker": source.ticker,
+            "order_id": source.order_id,
+            "client_order_id": source.client_order_id,
+        });
+        let snapshot = super::super::KalshiExecutionSnapshot {
+            orders: Vec::new(),
+            fills: vec![fill],
+            positions: Vec::new(),
+            positions_settled: Vec::new(),
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+            lookback_start: None,
+            ts_init: report.ts_init,
+        };
+        let notices = RecoveryNotices::default();
+        state.notice_fill(&wire).unwrap();
+        let cutoff = state.begin_recovery();
+        let coverage = state.check_notices(&snapshot, &[], &notices, cutoff);
+        coverage.result.unwrap();
+        let gaps = PositionGaps::from([(instrument.id, Default::default())]);
+        state.clear_notices(cutoff, &gaps, |seq| coverage.covered.contains(&seq));
+        assert_eq!(state.notices_fills[&trade].rest_order, Some(venue));
+
+        // Second notice for the same trade and ticker.
+        match kind {
+            "client_conflict" => wire["client_order_id"] = "wrong-client".into(),
+            "venue_order_conflict" => wire["order_id"] = "other-order".into(),
+            "venue_order_omitted" => {
+                wire.as_object_mut().unwrap().remove("order_id");
+            }
+            "numeric_order" => wire["order_id"] = 17.into(),
+            "alias_error" => wire["fill_id"] = "other-fill".into(),
+            _ => unreachable!(),
+        }
+        let ingestion = state.notice_fill(&wire);
+        let new = state.begin_recovery();
+
+        match kind {
+            "client_conflict" => {
+                ingestion.unwrap();
+                assert_eq!(
+                    state.notices_fills[&trade].client,
+                    Some(ClientOrderId::from("wrong-client")),
+                    "new sequence must carry its own supplied client, not the previous one"
+                );
+                assert!(state.notices_fills[&trade].conflicted);
+            }
+            "venue_order_conflict" => {
+                ingestion.unwrap();
+                assert_eq!(
+                    state.notices_fills[&trade].order,
+                    Some(VenueOrderId::from("other-order")),
+                    "new sequence must carry its own supplied venue order, not the previous one"
+                );
+                assert!(state.notices_fills[&trade].conflicted);
+            }
+            "venue_order_omitted" => {
+                ingestion.unwrap();
+                assert_eq!(
+                    state.notices_fills[&trade].order, None,
+                    "an omitted venue order stays omitted, never inherited"
+                );
+                assert_eq!(
+                    state.notices_fills[&trade].rest_order, None,
+                    "a new sequence starts with no REST binding"
+                );
+            }
+            "numeric_order" => {
+                ingestion.unwrap();
+                assert!(
+                    state.notices_fills[&trade].invalid_identity,
+                    "a present numeric order_id is a supplied INVALID identity, not absent"
+                );
+            }
+            "alias_error" => {
+                assert!(
+                    ingestion.is_err(),
+                    "a conflicting fill_id alias must error at ingestion"
+                );
+                assert!(
+                    new > cutoff,
+                    "the errored notice must still be retained as a new pending sequence"
+                );
+                assert!(
+                    state.notices_fills[&trade].conflicted,
+                    "the validation result must be recorded on the retained sequence"
+                );
+            }
+            _ => unreachable!(),
+        }
+
+        let observed = state.check_notices(&snapshot, &[], &notices, new);
+        if kind == "venue_order_omitted" {
+            // Omission is coverable: the sparse notice binds on its own evidence.
+            observed.result.unwrap();
+            assert!(observed.covered.contains(&new));
+            assert_eq!(state.notices_fills[&trade].rest_order, Some(venue));
+            state.clear_notices(new, &PositionGaps::new(), |seq| {
+                observed.covered.contains(&seq)
+            });
+            assert!(
+                !state.notices_fills.contains_key(&trade),
+                "a covered sparse notice clears normally"
+            );
+            return;
+        }
+        assert!(
+            observed.result.is_err(),
+            "kind={kind} coverage must fail for the conflicting/invalid sequence"
+        );
+        assert!(
+            !observed.covered.contains(&new),
+            "kind={kind} the new sequence must not be covered"
+        );
+        state.clear_notices(new, &PositionGaps::new(), |seq| {
+            observed.covered.contains(&seq)
+        });
+        assert!(
+            state.notices_fills.contains_key(&trade),
+            "kind={kind} the conflicting/invalid notice must stay held pending"
+        );
+    }
+    #[rstest]
+    #[case::retained_plan(false, None)]
+    #[case::accounted_execution(true, None)]
+    #[case::conflicting_order(false, Some(("order_id", "other-order")))]
+    #[case::conflicting_client(false, Some(("client_order_id", "other-client")))]
+    #[case::conflicting_ticker(false, Some(("market_ticker", "OTHER-MARKET")))]
+    fn sparse_fill_notice_binds_and_covers_its_own_sequence(
+        #[case] accounted: bool,
+        #[case] conflict: Option<(&str, &str)>,
+    ) {
+        let instrument = instrument();
+        let source = source(&instrument, OrderSide::Buy);
+        let (emitter, mut output) = emitter();
+        let mut state = state(bound_buy(&instrument, &source), &instrument);
+        let report = report(&source, &instrument, emitter.account_id());
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut fill: Fill = serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
+        fill.ticker.clone_from(&source.ticker);
+        fill.market_ticker.clone_from(&source.ticker);
+        fill.order_id.clone_from(&source.order_id);
+        let trade = report.trade_id;
+        let venue = report.venue_order_id;
+        let mut wire = serde_json::json!({
+            "trade_id": trade.as_str(),
+            "market_ticker": source.ticker,
+        });
+        if let Some((key, value)) = conflict {
+            wire[key] = value.into();
+        }
+
+        let mut snapshot = super::super::KalshiExecutionSnapshot {
+            orders: Vec::new(),
+            fills: vec![fill],
+            positions: Vec::new(),
+            positions_settled: Vec::new(),
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+            lookback_start: None,
+            ts_init: report.ts_init,
+        };
+        let notices = RecoveryNotices::default();
+        state.notice_fill(&wire).unwrap();
+        let cutoff = state.begin_recovery();
+        let coverage = state.check_notices(&snapshot, &[], &notices, cutoff);
+
+        if conflict.is_some() {
+            assert!(coverage.result.is_err());
+            assert!(!coverage.covered.contains(&cutoff));
+            assert_eq!(state.notices_fills[&trade].rest_order, None);
+            return;
+        }
+
+        coverage.result.unwrap();
+        assert!(coverage.covered.contains(&cutoff));
+        assert_eq!(state.notices_fills[&trade].order, None);
+        assert_eq!(state.notices_fills[&trade].rest_order, Some(venue));
+        let gaps = PositionGaps::from([(instrument.id, Default::default())]);
+        state.clear_notices(cutoff, &gaps, |seq| coverage.covered.contains(&seq));
+        assert_eq!(state.notices_fills[&trade].sequence, cutoff);
+
+        let plan = state
+            .plan_order(&source, &[report], &instrument, &emitter, snapshot.ts_init)
+            .unwrap()
+            .unwrap();
+        let mut plans = vec![plan];
+        if accounted {
+            state
+                .apply_plans(std::mem::take(&mut plans), &emitter)
+                .unwrap();
+        }
+        let rest = std::mem::take(&mut snapshot.fills);
+        let coverage = state.check_notices(&snapshot, &plans, &notices, cutoff);
+        coverage.result.unwrap();
+        assert!(coverage.covered.contains(&cutoff));
+
+        state.notice_fill(&wire).unwrap();
+        let newer = state.begin_recovery();
+        assert!(newer > cutoff);
+        assert_eq!(state.notices_fills[&trade].rest_order, None);
+        state.clear_notices(cutoff, &PositionGaps::new(), |seq| {
+            coverage.covered.contains(&seq)
+        });
+        let uncovered = state.check_notices(&snapshot, &plans, &notices, newer);
+        assert!(uncovered.result.is_err());
+        assert!(!uncovered.covered.contains(&newer));
+
+        snapshot.fills = rest;
+        let coverage = state.check_notices(&snapshot, &plans, &notices, newer);
+        coverage.result.unwrap();
+        state.apply_plans(plans, &emitter).unwrap();
+        state.clear_notices(newer, &PositionGaps::new(), |seq| {
+            coverage.covered.contains(&seq)
+        });
+        assert!(!state.notices_fills.contains_key(&trade));
+        assert_eq!(
+            std::iter::from_fn(|| output.try_recv().ok())
+                .filter(|event| matches!(event, ExecutionEvent::Order(OrderEventAny::Filled(fill)) if fill.trade_id == trade))
+                .count(),
+            1,
+        );
     }
 
     #[rstest]
@@ -6166,6 +7023,7 @@ mod tests {
             assert_eq!(
                 state
                     .check_notices(&snapshot, &[], &notices, u64::MAX)
+                    .result
                     .unwrap_err()
                     .to_string(),
                 "REST recovery does not yet cover received fill identities",
@@ -6174,6 +7032,7 @@ mod tests {
         } else {
             state
                 .check_notices(&snapshot, &[], &notices, u64::MAX)
+                .result
                 .unwrap();
         }
 
@@ -6183,6 +7042,7 @@ mod tests {
         assert_eq!(
             state
                 .check_notices(&snapshot, &[], &notices, u64::MAX)
+                .result
                 .unwrap_err()
                 .to_string(),
             "REST order does not yet cover notified order terms",
@@ -6195,6 +7055,7 @@ mod tests {
         snapshot.orders[0].client_order_id = "amended-client-id".into();
         state
             .check_notices(&snapshot, &[], &notices, u64::MAX)
+            .result
             .unwrap();
         state.invalidate();
 
@@ -6202,6 +7063,7 @@ mod tests {
         assert_eq!(
             state
                 .check_notices(&snapshot, &[], &notices, u64::MAX)
+                .result
                 .unwrap_err()
                 .to_string(),
             "REST order does not yet cover notified update time",
@@ -6212,6 +7074,7 @@ mod tests {
         assert_eq!(
             state
                 .check_notices(&snapshot, &[], &notices, u64::MAX)
+                .result
                 .unwrap_err()
                 .to_string(),
             "REST order does not yet cover notified order terms",
@@ -6278,6 +7141,7 @@ mod tests {
         assert_eq!(
             state
                 .check_notices(&snapshot, &[], &notices, u64::MAX)
+                .result
                 .unwrap_err()
                 .to_string(),
             if partial && !same_millisecond {
@@ -6297,6 +7161,7 @@ mod tests {
         assert_eq!(
             state
                 .check_notices(&snapshot, &[], &notices, u64::MAX)
+                .result
                 .unwrap_err()
                 .to_string(),
             "REST order does not yet cover notified order terms",
@@ -6308,6 +7173,7 @@ mod tests {
         snapshot.orders[0] = amended;
         state
             .check_notices(&snapshot, &[], &notices, u64::MAX)
+            .result
             .unwrap();
     }
 
@@ -6337,7 +7203,7 @@ mod tests {
             .unwrap();
 
         // The failed pass can see an exact match from before either amendment
-        let covered = state.check_order_notices([&latest], u64::MAX);
+        let covered = state.check_order_notices([&latest], u64::MAX, &mut HashSet::new());
 
         if versioned {
             assert_eq!(
@@ -6357,7 +7223,7 @@ mod tests {
             Field::Value(jiff::Timestamp::from_nanosecond(stale_version + 1_000_000).unwrap());
         assert_eq!(
             state
-                .check_order_notices([&intermediate], u64::MAX)
+                .check_order_notices([&intermediate], u64::MAX, &mut HashSet::new())
                 .unwrap_err()
                 .to_string(),
             "REST order does not yet cover notified order terms",
@@ -6365,7 +7231,9 @@ mod tests {
 
         latest.last_update_time =
             Field::Value(jiff::Timestamp::from_nanosecond(stale_version + 2_000_000).unwrap());
-        state.check_order_notices([&latest], u64::MAX).unwrap();
+        state
+            .check_order_notices([&latest], u64::MAX, &mut HashSet::new())
+            .unwrap();
     }
 
     #[rstest]
@@ -6411,6 +7279,7 @@ mod tests {
         assert_eq!(
             state
                 .check_notices(&snapshot, &[], &notices, u64::MAX)
+                .result
                 .unwrap_err()
                 .to_string(),
             "REST order does not yet cover notified fills",
@@ -6424,6 +7293,7 @@ mod tests {
         snapshot.orders[0] = amended;
         state
             .check_notices(&snapshot, &[], &notices, u64::MAX)
+            .result
             .unwrap();
     }
 
@@ -6538,12 +7408,14 @@ mod tests {
         assert_eq!(
             state
                 .check_notices(&snapshot, &plans, &concurrent, u64::MAX)
+                .result
                 .unwrap_err()
                 .to_string(),
             "REST recovery does not yet cover notified traded volume"
         );
         state
             .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
+            .result
             .unwrap();
 
         let mut future =
@@ -6555,6 +7427,7 @@ mod tests {
         state.notice(&future, false).unwrap();
         state
             .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
+            .result
             .unwrap();
         state.record_execution(&plans);
         assert_eq!(
@@ -6566,6 +7439,7 @@ mod tests {
         assert_eq!(
             state
                 .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
+                .result
                 .unwrap_err()
                 .to_string(),
             "REST position does not yet cover notified economics"
@@ -6592,6 +7466,7 @@ mod tests {
         assert_eq!(
             state
                 .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
+                .result
                 .unwrap_err()
                 .to_string(),
             "REST recovery does not yet cover notified traded volume"
@@ -6607,6 +7482,7 @@ mod tests {
         assert_eq!(
             state
                 .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
+                .result
                 .unwrap_err()
                 .to_string(),
             "REST recovery does not yet cover received fill identities"
@@ -6616,8 +7492,9 @@ mod tests {
         state.notices_positions.clear();
         state
             .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
+            .result
             .unwrap();
-        state.clear_notices(u64::MAX);
+        state.clear_notices(u64::MAX, &PositionGaps::new(), |_| true);
         state.notice(&fill_notice, false).unwrap();
         let position_updated = snapshot.positions[0].last_updated_ts;
         snapshot.positions[0].last_updated_ts = "2100-01-01T00:00:00Z".parse().unwrap();
@@ -6646,11 +7523,12 @@ mod tests {
 
         state
             .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
+            .result
             .unwrap();
-        state.clear_notices(u64::MAX);
+        state.clear_notices(u64::MAX, &PositionGaps::new(), |_| true);
         state.notice(&fill_notice, false).unwrap();
         state.notices_positions.clear();
-        state.clear_notices(u64::MAX);
+        state.clear_notices(u64::MAX, &PositionGaps::new(), |_| true);
         assert!(state.has_fill_notice(instrument.id));
         assert_eq!(
             state.covered_fills[&instrument.id],
@@ -6668,6 +7546,7 @@ mod tests {
         assert_eq!(
             state
                 .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
+                .result
                 .unwrap_err()
                 .to_string(),
             "REST recovery does not yet cover notified traded volume"
@@ -6676,8 +7555,9 @@ mod tests {
         snapshot.positions[0].last_updated_ts = position_updated;
         state
             .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
+            .result
             .unwrap();
-        state.clear_notices(u64::MAX);
+        state.clear_notices(u64::MAX, &PositionGaps::new(), |_| true);
         assert!(!state.has_fill_notice(instrument.id));
 
         state.notices_positions.insert(
@@ -6692,6 +7572,7 @@ mod tests {
         assert_eq!(
             state
                 .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
+                .result
                 .unwrap_err()
                 .to_string(),
             "REST recovery does not yet cover notified traded volume"
@@ -6778,18 +7659,21 @@ mod tests {
         assert_eq!(
             state
                 .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
+                .result
                 .unwrap_err()
                 .to_string(),
             "REST recovery does not yet cover notified traded volume"
         );
         state
             .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
+            .result
             .unwrap();
         state.apply_plans(plans, &emitter).unwrap();
         state
             .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
+            .result
             .unwrap();
-        state.clear_notices(u64::MAX);
+        state.clear_notices(u64::MAX, &PositionGaps::new(), |_| true);
         assert_eq!(state.positions[&instrument.id], Decimal::ZERO);
         assert!(
             state
@@ -6962,8 +7846,20 @@ mod tests {
         state.seed_positions([]).unwrap();
 
         let error = state
-            .opening(instrument.id, Decimal::ONE, Decimal::ZERO)
-            .unwrap_err();
+            .openings(
+                &[],
+                &[],
+                &[Settlement {
+                    instrument_id: instrument.id,
+                    value: Decimal::ONE,
+                    ts_event: UnixNanos::default(),
+                    net: Some(Decimal::ONE),
+                }],
+                &PositionGaps::new(),
+                &HashSet::new(),
+            )
+            .err()
+            .unwrap();
         assert!(matches!(
             error.downcast_ref::<RecoveryContextError>(),
             Some(RecoveryContextError::Position)
@@ -6983,8 +7879,20 @@ mod tests {
             .unwrap();
 
         let error = state
-            .opening(instrument.id, Decimal::TWO, Decimal::ZERO)
-            .unwrap_err();
+            .openings(
+                &[],
+                &[],
+                &[Settlement {
+                    instrument_id: instrument.id,
+                    value: Decimal::ONE,
+                    ts_event: UnixNanos::default(),
+                    net: Some(Decimal::TWO),
+                }],
+                &PositionGaps::new(),
+                &HashSet::new(),
+            )
+            .err()
+            .unwrap();
         assert!(error.downcast_ref::<RecoveryContextError>().is_none());
         assert_eq!(
             error.to_string(),
@@ -7011,7 +7919,7 @@ mod tests {
 
         assert_eq!(
             state
-                .check_settlements(&[], &[settlement])
+                .check_settlements(&[], &[settlement], &PositionGaps::new(), &HashSet::new())
                 .unwrap_err()
                 .to_string(),
             "settlement has unresolved orders"
@@ -7245,7 +8153,78 @@ mod tests {
 
         state
             .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
+            .result
             .unwrap();
+    }
+
+    #[rstest]
+    fn notice_clearing_waits_for_gap_coverage_and_respects_the_cutoff() {
+        let mut state = PrivateState::new();
+        let affected = InstrumentId::from("A.KALSHI");
+        let independent = InstrumentId::from("B.KALSHI");
+        let unknown_order = VenueOrderId::from("unattributed");
+        let late_order = VenueOrderId::from("late");
+        let affected_fill = TradeId::from("affected");
+        let independent_fill = TradeId::from("independent");
+        for (trade, instrument) in [(affected_fill, affected), (independent_fill, independent)] {
+            state.notices_fills.insert(
+                trade,
+                FillNotice {
+                    instrument: Some(instrument),
+                    order: None,
+                    client: None,
+                    ts_event: 10.into(),
+                    sequence: 1,
+                    conflicted: false,
+                    invalid_identity: false,
+                    emitted: None,
+                    rest_order: None,
+                },
+            );
+            state.notices_positions.insert(
+                instrument,
+                PositionNotice {
+                    sequence: 1,
+                    ..Default::default()
+                },
+            );
+        }
+        state.notices_orders.insert(
+            unknown_order,
+            OrderNotice {
+                sequence: 1,
+                ..Default::default()
+            },
+        );
+        state.notices_orders.insert(
+            late_order,
+            OrderNotice {
+                sequence: 2,
+                instrument: Some(independent),
+                ..Default::default()
+            },
+        );
+
+        state.clear_notices(
+            1,
+            &PositionGaps::from([(affected, PositionGap::default())]),
+            |_| true,
+        );
+        assert!(state.notices_fills.contains_key(&affected_fill));
+        assert!(!state.notices_fills.contains_key(&independent_fill));
+        assert!(state.notices_positions.contains_key(&affected));
+        assert!(!state.notices_positions.contains_key(&independent));
+        assert!(state.notices_orders.contains_key(&unknown_order));
+        assert!(state.notices_orders.contains_key(&late_order));
+
+        state.clear_notices(1, &PositionGaps::new(), |_| true);
+        assert!(state.notices_fills.is_empty());
+        assert!(state.notices_positions.is_empty());
+        assert!(!state.notices_orders.contains_key(&unknown_order));
+        assert!(state.notices_orders.contains_key(&late_order));
+
+        state.clear_notices(2, &PositionGaps::new(), |_| true);
+        assert!(state.notices_orders.is_empty());
     }
 
     #[rstest]
@@ -7292,6 +8271,7 @@ mod tests {
         let mut fill: Fill = serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
         fill.fill_id = "covered-fill".into();
         fill.ticker = ticker.into();
+        fill.market_ticker = ticker.into();
         let covered_at = timestamp(&fill.created_time).unwrap();
         let next = UnixNanos::from(u64::MAX - 1000);
 
@@ -7308,10 +8288,13 @@ mod tests {
         let concurrent = RecoveryNotices::default();
         let incomplete = state
             .check_notices(&snapshot, &[], &concurrent, u64::MAX)
+            .result
             .unwrap_err()
             .to_string();
-        let covered = state.check_notices(&snapshot, &[], &concurrent, cutoff);
-        state.clear_notices(cutoff);
+        let covered = state
+            .check_notices(&snapshot, &[], &concurrent, cutoff)
+            .result;
+        state.clear_notices(cutoff, &PositionGaps::new(), |_| true);
         state.advance_recovery(next);
 
         assert_eq!(incomplete, error);
@@ -7330,8 +8313,8 @@ mod tests {
                 .contains_key(&TradeId::from("covered-fill"))
         );
         assert_eq!(state.covered_fills.get(&instrument.id), Some(&covered_at));
-        assert!(state.has_market_notice(instrument.id));
-        assert!(!state.has_market_notice(parse_instrument_id("OTHER-MARKET").unwrap()));
+        assert!(state.has_market_notice_after(instrument.id, 0));
+        assert!(!state.has_market_notice_after(parse_instrument_id("OTHER-MARKET").unwrap(), 0));
     }
 
     #[rstest]
@@ -7385,7 +8368,9 @@ mod tests {
             ts_init: updated,
         };
 
-        let result = state.check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX);
+        let result = state
+            .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
+            .result;
         if error.is_empty() {
             result.unwrap();
         } else {
@@ -7607,7 +8592,9 @@ mod tests {
             ts_init: UnixNanos::from(u64::MAX - 1000),
         };
 
-        let result = state.check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX);
+        let result = state
+            .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
+            .result;
         if evidence == "covered" {
             result.unwrap();
         } else {
@@ -7617,9 +8604,10 @@ mod tests {
             );
         }
 
-        state.clear_notices(u64::MAX);
+        state.clear_notices(u64::MAX, &PositionGaps::new(), |_| true);
         state
             .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
+            .result
             .unwrap();
     }
 
@@ -7691,6 +8679,7 @@ mod tests {
         assert_eq!(
             state
                 .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
+                .result
                 .unwrap_err()
                 .to_string(),
             "REST recovery lacks a notified position"
@@ -7773,6 +8762,7 @@ mod tests {
         assert_eq!(
             state
                 .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
+                .result
                 .unwrap_err()
                 .to_string(),
             "private position notification remains malformed"
@@ -7785,6 +8775,7 @@ mod tests {
             .unwrap();
         state
             .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
+            .result
             .unwrap();
         message["msg"]["position_fp"] = "-0.37".into();
         state
@@ -7793,6 +8784,7 @@ mod tests {
         assert_eq!(
             state
                 .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
+                .result
                 .unwrap_err()
                 .to_string(),
             "REST position does not yet cover notified economics"
@@ -7800,8 +8792,9 @@ mod tests {
         snapshot.positions[0].position_fp = FixedPoint(Decimal::new(-37, 2));
         state
             .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
+            .result
             .unwrap();
-        state.clear_notices(u64::MAX);
+        state.clear_notices(u64::MAX, &PositionGaps::new(), |_| true);
         assert!(state.recovery_targets().is_empty());
     }
 
@@ -7870,6 +8863,7 @@ mod tests {
         assert_eq!(
             state
                 .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
+                .result
                 .unwrap_err()
                 .to_string(),
             "REST recovery does not yet cover notified traded volume"

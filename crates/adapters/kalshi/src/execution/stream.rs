@@ -44,15 +44,25 @@ use super::{
     InstrumentDefinitions, KalshiExecutionSnapshot,
     account::ReservationId,
     collect_recovery_snapshot,
-    context::{OrderPlan, PrivateState, RecoveryContextError, RecoveryNotices, Settlement},
-    load_definition, reports, timestamp,
+    context::{
+        OrderPlan, PrivateState, RecoveryContextError, RecoveryNotices, Settlement, filled_through,
+    },
+    gap::{
+        Coverage, FillGap, GapAges, GapReason, PositionGaps, check_fill_evidence, position_gaps,
+    },
+    load_definition, reports,
+    settlement::{DeferredClose, RecoveryCloses},
+    snapshot::FinalizedPositionConflict,
+    timestamp,
 };
 use crate::{
     common::enums::MarketStatus,
     config::KalshiExecutionClientConfig,
     http::{
         client::KalshiHttpClient,
+        error::KalshiHttpError,
         models::{Field, OrderStatus as VenueStatus},
+        parse::Pagination,
         query::{AccountQuery, SettlementsQuery},
     },
     websocket::{
@@ -152,6 +162,7 @@ impl PrivateStream {
         startup: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     ) {
         let mut startup = Some(startup);
+        let mut gap_ages = GapAges::default();
 
         let mut interval = time::interval(Duration::from_secs(1));
         interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -201,7 +212,7 @@ impl PrivateStream {
                 () = deadline.expired(), if startup.is_none() => {
                     Err(anyhow::anyhow!("Kalshi private recovery deadline exceeded"))
                 }
-                result = self.recover(&mut receiver, on_advance) => result,
+                result = self.recover(&mut receiver, on_advance, &mut gap_ages) => result,
             };
 
             match result {
@@ -233,14 +244,19 @@ impl PrivateStream {
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
         on_advance: Option<&(dyn Fn() + Sync)>,
+        gap_ages: &mut GapAges,
     ) -> anyhow::Result<RecoveryOutcome> {
         let epoch = self
             .ws_client
             .connection_epoch()
             .context("private transport is not active")?;
         let mut notices = RecoveryNotices::default();
-        self.receive_during(receiver, &mut notices, self.scope_position_notices(on_advance))
-            .await?;
+        self.receive_during(
+            receiver,
+            &mut notices,
+            self.scope_position_notices(on_advance),
+        )
+        .await?;
 
         let query = self.config.account_query();
         let CollectedRecovery {
@@ -250,8 +266,9 @@ impl PrivateStream {
             snapshot,
             started_at,
             notices_cutoff,
+            closes,
         } = self
-            .collect(receiver, &query, &mut notices, on_advance)
+            .collect(receiver, &query, &mut notices, on_advance, gap_ages)
             .await?;
         anyhow::ensure!(
             balance >= Decimal::ZERO && balance.normalize().scale() <= 4,
@@ -259,27 +276,62 @@ impl PrivateStream {
         );
 
         let prepared = async {
-            let settlements = self
+            let prepared = self
                 .receive_during(
                     receiver,
                     &mut notices,
-                    self.prepare_settlements(&snapshot, on_advance),
+                    self.prepare_settlements(&snapshot, gap_ages, &closes, on_advance),
                 )
                 .await?;
             self.receive_during(
                 receiver,
                 &mut notices,
-                self.load_definitions(&snapshot, &settlements, on_advance),
+                self.load_definitions(&snapshot, &prepared.settlements, on_advance),
             )
             .await?;
             // Plans hold cancellations against every notice received so far
             self.check_preparation(receiver, &mut notices)?;
-            let (plans, holds) = self.prepare_orders(&snapshot, started_at)?;
-            Ok::<_, anyhow::Error>((settlements, plans, holds))
+            let (plans, holds, gaps) = self.prepare_orders(&snapshot, started_at, gap_ages)?;
+            let gap_instruments: HashSet<_> = gaps
+                .iter()
+                .chain(gap_ages.pending())
+                .map(|gap| gap.instrument_id)
+                .collect();
+            let state = self
+                .state
+                .lock()
+                .expect("private state lock is not poisoned");
+
+            for &id in &prepared.requires_flat {
+                anyhow::ensure!(
+                    gap_instruments.contains(&id)
+                        || state.has_market_notice_after(id, notices_cutoff)
+                        || !gap_instruments.is_empty() && state.has_unattributed_notice()
+                        || state.has_verified_flat_position(id),
+                    "final close lacks authoritative flat exposure"
+                );
+            }
+
+            for id in &prepared.missing_counts {
+                anyhow::ensure!(
+                    gap_instruments.contains(id) || state.provisional_openings.contains(id),
+                    "settlement lacks unique contract-count authority for {id}"
+                );
+            }
+            Ok::<_, anyhow::Error>((prepared, plans, holds, gaps))
         }
         .await;
 
-        let (settlements, mut plans, mut holds) = match prepared {
+        let (
+            PreparedSettlements {
+                mut settlements,
+                requires_flat,
+                missing_counts,
+            },
+            mut plans,
+            mut holds,
+            mut gaps,
+        ) = match prepared {
             Ok(prepared) => prepared,
             Err(e) => {
                 self.confirm_orders_after_failed_preparation(
@@ -321,51 +373,186 @@ impl PrivateStream {
             "execution reports were admitted during recovery"
         );
 
+        plans.retain(|plan| state.plan_is_current(plan));
+        let current_positions: HashSet<_> = snapshot
+            .positions
+            .iter()
+            .map(|position| position.ticker.as_str())
+            .collect();
+
+        // Without a current or cached opening, even an order-backed fill needs the close counts
+        for plan in plans.extract_if(.., |plan| {
+            plan.fills().next().is_some_and(|fill| {
+                let id = fill.instrument_id;
+                missing_counts.contains(&id)
+                    && !state.positions.contains_key(&id)
+                    && !current_positions.contains(id.symbol.as_str())
+            })
+        }) {
+            let mut fills: Vec<_> = plan.fills().cloned().collect();
+            fills.sort_unstable_by_key(|fill| fill.ts_event);
+            let first = &fills[0];
+            let (venue_order_id, filled) = plan.filled_coverage();
+            gaps.push(FillGap {
+                venue_order_id,
+                instrument_id: first.instrument_id,
+                reported: None,
+                reason: GapReason::MissingSettlementCounts,
+                retry_from: first.ts_event,
+                required: Coverage {
+                    through: fills.last().unwrap().ts_event,
+                    filled,
+                },
+                quantity: Decimal::ZERO,
+                missing_qty: Decimal::ZERO,
+                fills,
+            });
+        }
+        let planned_orders: HashMap<_, _> = plans
+            .iter()
+            .map(|plan| (plan.filled_coverage().0, plan))
+            .collect();
+        let accounted_through = |id, through| {
+            planned_orders.get(&id).map_or_else(
+                || {
+                    state
+                        .bound_order(id)
+                        .map_or(Decimal::ZERO, |order| filled_through(order, through))
+                },
+                |plan| plan.filled_through(through),
+            )
+        };
+        let mut reported = HashMap::new();
+
         for source in &snapshot.orders {
-            state.source_order(source)?;
+            let cached = state.source_order(source)?;
+            let id = VenueOrderId::new_checked(&source.order_id)?;
+            let through = timestamp(&source.last_update_time)?;
+            let filled = planned_orders
+                .get(&id)
+                .map(|plan| plan.filled_coverage().1)
+                .or_else(|| cached.map(|order| order.filled_qty().as_decimal()))
+                .unwrap_or_default();
+            reported.insert(
+                id,
+                Coverage {
+                    through,
+                    filled: filled.min(source.fill_count_fp.0),
+                },
+            );
         }
 
-        plans.retain(|plan| state.plan_is_current(plan));
+        gap_ages.remember(gaps)?;
+        let planned_trades: HashMap<_, _> = plans
+            .iter()
+            .flat_map(OrderPlan::fills)
+            .map(|fill| (fill.trade_id, fill))
+            .collect();
+        let gaps = gap_ages.unresolved(&reported, accounted_through, |fill| {
+            if let Some(current) = planned_trades.get(&fill.trade_id) {
+                check_fill_evidence(fill, current)?;
+                return Ok(true);
+            }
+            Ok(!state.missing_order_fill_pending(fill)?)
+        })?;
+        gap_ages.observe(&gaps, time::Instant::now());
+        let position_gaps = position_gaps(&gaps, accounted_through, |fill| {
+            state
+                .bound_order(fill.venue_order_id)
+                .is_some_and(|order| order.trade_ids().contains(&&fill.trade_id))
+        })?;
 
         // REST can lack notices received after its reads began; those wait for the next pass
-        let (coverage, pending) = match state.check_notices(&snapshot, &plans, &notices, u64::MAX) {
-            Ok(()) => (Ok(u64::MAX), None),
-            Err(e) => (
-                state
-                    .check_notices(&snapshot, &plans, &notices, notices_cutoff)
-                    .map(|()| notices_cutoff),
+        let mut coverage = state.check_notices(&snapshot, &plans, &notices, u64::MAX);
+        let (covered_cutoff, pending) = if let Err(e) = coverage.result {
+            coverage = state.check_notices(&snapshot, &plans, &notices, notices_cutoff);
+            (
+                notices_cutoff,
                 Some(e.context("REST lacks notices received after its reads began")),
-            ),
+            )
+        } else {
+            (u64::MAX, None)
         };
 
         holds.extend(pending_holds(&state, &snapshot)?);
         state.preserve_fill_holds(&plans, &mut holds);
 
-        let openings = retry_if_active(
-            state.openings(&plans, &snapshot.positions, &settlements),
-            cash_changed || notices.received(),
-        )?;
+        state.preserve_gap_holds(&gaps, &mut holds);
         let amendments = state.check_amendments(&plans);
         let mapped = plans.iter().all(|plan| plan.mapped);
-        state.check_settlements(&plans, &settlements)?;
-        let projected = state.preview(&plans, &openings, &settlements)?;
-        let positions = self.prepare_positions(&snapshot, &projected)?;
+        let notice_covered =
+            |sequence| mapped && sequence <= covered_cutoff && coverage.covered.contains(&sequence);
+        let deferred_settlements: HashSet<_> = settlements
+            .iter()
+            .map(|settlement| settlement.instrument_id)
+            .filter(|id| {
+                missing_counts.contains(id)
+                    || position_gaps.contains_key(id)
+                    || state.has_market_notice_matching(*id, |sequence| !notice_covered(sequence))
+                    || !position_gaps.is_empty() && state.has_unattributed_notice()
+            })
+            .collect();
+
+        for &id in &requires_flat {
+            anyhow::ensure!(
+                deferred_settlements.contains(&id) || state.has_verified_flat_position(id),
+                "final close lacks authoritative flat exposure"
+            );
+        }
+        state.check_settlements(&plans, &settlements, &position_gaps, &deferred_settlements)?;
+        let mut openings = retry_if_active(
+            state.openings(
+                &plans,
+                &snapshot.positions,
+                &settlements,
+                &position_gaps,
+                &deferred_settlements,
+            ),
+            cash_changed || notices.received(),
+        )?;
+        openings.provisional.extend(missing_counts.iter().copied());
+
+        // Keep the validated close until settlement consumes it, including notice-only deferral.
+        {
+            let mut barrier = state.barrier.lock().expect("settlement barrier lock");
+
+            for close in &settlements {
+                let id = close.instrument_id;
+
+                let deferred = if close.net.is_some() || missing_counts.contains(&id) {
+                    DeferredClose::Counts(close.net)
+                } else if requires_flat.contains(&id) {
+                    DeferredClose::Requested
+                } else {
+                    DeferredClose::SettledPosition
+                };
+                barrier.defer_close(id, close.value, close.ts_event, deferred)?;
+            }
+        }
+        settlements.retain(|settlement| !deferred_settlements.contains(&settlement.instrument_id));
+        let projected = state.preview(&plans, &openings.positions, &settlements)?;
+        let positions =
+            self.prepare_positions(&snapshot, &projected, &position_gaps, &deferred_settlements)?;
 
         let exposure_changed =
             projected != state.positions || external_leaves != state.external_leaves;
 
-        if exposure_changed || plans.iter().any(OrderPlan::has_events) || coverage.is_err() {
+        if exposure_changed
+            || plans.iter().any(OrderPlan::has_events)
+            || coverage.result.is_err()
+            || !gaps.is_empty()
+            || !openings.provisional.is_empty()
+        {
             self.ready.store(false, Ordering::Release);
             state.invalidate();
         }
 
         state.ledger.refresh(balance, holds)?;
         state.record_execution(&plans);
-        state.positions = openings;
+        state.positions = openings.positions;
+        state.provisional_openings = openings.provisional;
         state.apply_plans(plans, &self.emitter)?;
-        if mapped && let Ok(covered) = coverage {
-            state.clear_notices(covered);
-        }
+        state.clear_notices(covered_cutoff, &position_gaps, notice_covered);
 
         for Settlement {
             instrument_id: id,
@@ -375,7 +562,7 @@ impl PrivateStream {
         } in settlements
         {
             // Settlement seals the market's exposure, so it waits until REST covers its notices
-            if state.has_market_notice(id) {
+            if state.has_market_notice_after(id, 0) {
                 continue;
             }
 
@@ -396,7 +583,33 @@ impl PrivateStream {
         }
 
         state.external_leaves = external_leaves;
-        if let Err(e) = coverage {
+        let oldest = gaps.iter().map(|gap| gap.retry_from).min();
+        gap_ages.commit(&reported, gaps);
+
+        if oldest.is_some() || !state.provisional_openings.is_empty() {
+            let retry_start = oldest.map_or(state.start, |oldest| state.start.min(oldest));
+            state.advance_recovery(retry_start);
+            let mut reasons = gap_ages
+                .pending()
+                .map(|gap| format!("{} for {}", gap.reason.description(), gap.venue_order_id))
+                .chain(state.provisional_openings.iter().map(|id| {
+                    if missing_counts.contains(id) {
+                        format!("missing settlement contract counts for {id}")
+                    } else {
+                        format!("provisional opening for {id} lacks covering position evidence")
+                    }
+                }))
+                .collect::<Vec<_>>();
+            reasons.sort_unstable();
+            reasons.dedup();
+            let reasons = reasons.join(", ");
+            state.publish_balance(&self.emitter, ts_event)?;
+            return Ok(RecoveryOutcome::Incomplete(anyhow::anyhow!(
+                "Kalshi recovery gaps: {reasons}"
+            )));
+        }
+
+        if let Err(e) = coverage.result {
             state.publish_balance(&self.emitter, ts_event)?;
             return Ok(RecoveryOutcome::Incomplete(e));
         }
@@ -425,8 +638,11 @@ impl PrivateStream {
         &self,
         snapshot: &KalshiExecutionSnapshot,
         projected: &HashMap<InstrumentId, Decimal>,
+        gaps: &PositionGaps,
+        deferred_settlements: &HashSet<InstrumentId>,
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
         let mut positions = Vec::new();
+        let mut deferred_positions = HashSet::new();
 
         for position in &snapshot.positions {
             let id = crate::common::parse::parse_instrument_id(&position.ticker)?;
@@ -439,16 +655,28 @@ impl PrivateStream {
                 self.emitter.account_id(),
                 snapshot.ts_init,
             )?;
-            anyhow::ensure!(
-                projected.get(&id) == Some(&report.signed_decimal_qty),
-                "private position does not yet cover fills"
-            );
+
+            if projected.get(&id) != Some(&report.signed_decimal_qty) {
+                let difference = report
+                    .signed_decimal_qty
+                    .checked_sub(projected.get(&id).copied().unwrap_or_default())
+                    .context("deferred position delta overflow")?;
+                anyhow::ensure!(
+                    super::gap::explains_position(gaps, id, difference, report.ts_last)?,
+                    "private position does not yet cover fills"
+                );
+                deferred_positions.insert(id);
+                continue;
+            }
             positions.push(report);
         }
 
         for (id, net) in projected {
             anyhow::ensure!(
-                net.is_zero() || positions.iter().any(|report| report.instrument_id == *id),
+                net.is_zero()
+                    || deferred_positions.contains(id)
+                    || deferred_settlements.contains(id)
+                    || positions.iter().any(|report| report.instrument_id == *id),
                 "open position lacks current venue evidence"
             );
         }
@@ -493,7 +721,7 @@ impl PrivateStream {
             })
             .collect();
 
-        let _ = state.check_order_notices(orders, u64::MAX);
+        let _ = state.check_order_notices(orders, u64::MAX, &mut HashSet::new());
     }
 
     async fn scope_position_notices(
@@ -660,8 +888,10 @@ impl PrivateStream {
         query: &AccountQuery,
         notices: &mut RecoveryNotices,
         on_advance: Option<&(dyn Fn() + Sync)>,
+        gap_ages: &GapAges,
     ) -> anyhow::Result<CollectedRecovery> {
         let http = self.http.clone();
+        let gap_start = gap_ages.pending().map(|gap| gap.retry_from).min();
         // Startup iff no deadline-extension callback (running recovery passes one)
         let startup = on_advance.is_none();
         let collection = async {
@@ -673,37 +903,51 @@ impl PrivateStream {
             };
             let started_at = get_atomic_clock_realtime().get_time_ns();
 
-            let (notices_cutoff, start, tracked, owned, external, startup_pending): (
-                _,
-                _,
-                Vec<_>,
-                Vec<_>,
-                Vec<_>,
-                _,
-            ) = {
+            let (notices_cutoff, start, tracked, owned, external, startup_pending, closes) = {
                 let mut state = self
                     .state
                     .lock()
                     .expect("private state lock is not poisoned");
 
+                let closes = state
+                    .barrier
+                    .lock()
+                    .expect("settlement barrier lock")
+                    .recovery_closes();
                 (
                     state.begin_recovery(),
-                    state.start,
+                    gap_start.map_or(state.start, |start| start.min(state.start)),
                     state.recovery_targets(),
                     state
                         .orders
                         .values()
                         .filter(|context| !context.order.is_closed())
                         .map(|context| context.order.clone())
-                        .collect(),
+                        .collect::<Vec<_>>(),
                     state.external_order_notices(),
                     state.startup_cash.is_some(),
+                    closes,
                 )
             };
 
-            let mut snapshot =
-                collect_recovery_snapshot(&http, query, start, &tracked, &owned, on_advance)
-                    .await?;
+            let mut snapshot = match collect_recovery_snapshot(
+                &http, query, start, &tracked, &owned, gap_ages, &closes, on_advance,
+            )
+            .await
+            {
+                Err(e) if e.is::<FinalizedPositionConflict>() => {
+                    // A contradiction must fence writes even when collection stops before planning.
+                    self.state
+                        .lock()
+                        .expect("private state lock is not poisoned")
+                        .barrier
+                        .lock()
+                        .expect("settlement barrier lock")
+                        .block();
+                    return Err(e);
+                }
+                result => result?,
+            };
 
             for id in external {
                 if snapshot
@@ -714,13 +958,42 @@ impl PrivateStream {
                     continue;
                 }
 
-                let order = http.get_order(id.as_str()).await?.order;
-                super::validate_order_scope(&order, query, false)?;
-                anyhow::ensure!(
-                    order.order_id == id.as_str(),
-                    "external order lookup identity mismatch"
-                );
-                snapshot.orders.push(order);
+                let order = match http.get_order(id.as_str()).await {
+                    Ok(response) => {
+                        let order = response.order;
+                        super::validate_order_scope(&order, query, false)?;
+                        anyhow::ensure!(
+                            order.order_id == id.as_str()
+                                && snapshot
+                                    .fills
+                                    .iter()
+                                    .filter(|fill| fill.order_id == id.as_str())
+                                    .all(|fill| fill.ticker == order.ticker)
+                                && gap_ages
+                                    .pending()
+                                    .filter(|gap| gap.venue_order_id == id)
+                                    .all(|gap| gap.instrument_id.symbol.as_str() == order.ticker),
+                            "external order lookup identity mismatch"
+                        );
+                        Some(order)
+                    }
+                    Err(
+                        KalshiHttpError::Status(404)
+                        | KalshiHttpError::Http { status: 404, .. }
+                        | KalshiHttpError::Venue { status: 404, .. },
+                    ) if snapshot
+                        .fills
+                        .iter()
+                        .any(|fill| fill.order_id == id.as_str())
+                        || gap_ages
+                            .pending()
+                            .any(|gap| gap.venue_order_id == id && !gap.fills.is_empty()) =>
+                    {
+                        None
+                    }
+                    Err(e) => return Err(e.into()),
+                };
+                snapshot.orders.extend(order);
 
                 if let Some(on_advance) = on_advance {
                     on_advance();
@@ -753,6 +1026,7 @@ impl PrivateStream {
                 snapshot,
                 started_at,
                 notices_cutoff,
+                closes,
             })
         };
 
@@ -788,31 +1062,42 @@ impl PrivateStream {
     async fn prepare_settlements(
         &self,
         snapshot: &KalshiExecutionSnapshot,
+        gap_ages: &GapAges,
+        closes: &RecoveryCloses,
         on_advance: Option<&(dyn Fn() + Sync)>,
-    ) -> anyhow::Result<Vec<Settlement>> {
-        let mut settlement_targets: HashSet<_> = self
-            .state
-            .lock()
-            .expect("private state lock is not poisoned")
-            .positions
-            .keys()
-            .map(|id| id.symbol.to_string())
-            .collect();
-        settlement_targets.extend(
-            self.state
+    ) -> anyhow::Result<PreparedSettlements> {
+        let mut settlement_targets = {
+            let state = self
+                .state
                 .lock()
-                .expect("private state lock is not poisoned")
-                .recovery_targets()
-                .iter()
-                .map(|id| id.symbol.to_string()),
-        );
-        settlement_targets.extend(snapshot.fills.iter().map(|fill| fill.ticker.clone()));
+                .expect("private state lock is not poisoned");
+            state
+                .positions
+                .keys()
+                .copied()
+                .chain(state.recovery_targets())
+                .chain(closes.deferred.iter().map(|(id, ..)| *id))
+                .map(|id| id.symbol.to_string())
+                .collect::<HashSet<_>>()
+        };
+        let fill_tickers: HashSet<_> = snapshot
+            .fills
+            .iter()
+            .map(|fill| fill.ticker.as_str())
+            .chain(
+                gap_ages
+                    .pending()
+                    .map(|gap| gap.instrument_id.symbol.as_str()),
+            )
+            .collect();
+        settlement_targets.extend(fill_tickers.iter().map(|ticker| (*ticker).to_owned()));
         let settled: Vec<_> = snapshot
             .positions_settled
             .iter()
             .filter(|position| settlement_targets.contains(&position.ticker))
             .collect();
         let mut settlements = Vec::new();
+        let mut missing_counts = HashSet::new();
 
         for position in &settled {
             anyhow::ensure!(
@@ -844,59 +1129,36 @@ impl PrivateStream {
                 "settlement predates position evidence"
             );
             let id = crate::common::parse::parse_instrument_id(&position.ticker)?;
-            let needs_opening = !self
-                .state
-                .lock()
-                .expect("private state lock is not poisoned")
-                .positions
-                .contains_key(&id);
-
-            let mut net = None;
-
-            if needs_opening {
-                let page = self
-                    .http
-                    .get_all_settlements_with_progress(
-                        SettlementsQuery {
-                            ticker: Some(position.ticker.clone()),
-                            subaccount: self.config.subaccount,
-                            ..Default::default()
-                        },
-                        100,
-                        on_advance,
-                    )
+            let authority = closes
+                .deferred
+                .iter()
+                .find_map(|(pending, _, _, authority)| (*pending == id).then_some(*authority));
+            let needs_opening = matches!(authority, Some(DeferredClose::Counts(_)))
+                || !self
+                    .state
+                    .lock()
+                    .expect("private state lock is not poisoned")
+                    .has_verified_opening(id);
+            let net = if needs_opening {
+                let mut net = self
+                    .settlement_net(&position.ticker, ts_settled, on_advance)
                     .await?;
 
-                anyhow::ensure!(page.complete, "settlement pagination is incomplete");
+                if let Some(DeferredClose::Counts(Some(previous))) = authority {
+                    anyhow::ensure!(
+                        net.is_none_or(|current| current == previous),
+                        "settlement contract counts changed"
+                    );
+                    net = Some(previous);
+                }
 
-                let records: Vec<_> = page
-                    .records
-                    .iter()
-                    .filter(|record| {
-                        record.ticker == position.ticker
-                            && i64::from(record.exchange_index)
-                                == i64::from(self.config.exchange_index)
-                    })
-                    .collect();
-
-                anyhow::ensure!(
-                    records.len() == 1,
-                    "settlement lacks unique contract-count authority"
-                );
-                let record = records[0];
-                anyhow::ensure!(
-                    record.yes_count_fp.0 >= Decimal::ZERO
-                        && record.no_count_fp.0 >= Decimal::ZERO
-                        && timestamp(&Field::Value(record.settled_time))? == ts_settled,
-                    "settlement counts or timestamp disagree"
-                );
-                let count = record
-                    .yes_count_fp
-                    .0
-                    .checked_sub(record.no_count_fp.0)
-                    .context("settled contract count overflow")?;
-                net = Some(count);
-            }
+                if net.is_none() {
+                    missing_counts.insert(id);
+                }
+                net
+            } else {
+                None
+            };
 
             settlements.push(Settlement {
                 instrument_id: id,
@@ -910,6 +1172,40 @@ impl PrivateStream {
             }
         }
 
+        for &(id, value, ts_event, authority) in &closes.deferred {
+            if authority == DeferredClose::Requested
+                || settlements
+                    .iter()
+                    .any(|settlement| settlement.instrument_id == id)
+            {
+                continue;
+            }
+
+            let net = match authority {
+                DeferredClose::Counts(None) => {
+                    let net = self
+                        .settlement_net(id.symbol.as_str(), ts_event, on_advance)
+                        .await?;
+
+                    if let Some(on_advance) = on_advance {
+                        on_advance();
+                    }
+                    if net.is_none() {
+                        missing_counts.insert(id);
+                    }
+                    net
+                }
+                DeferredClose::Counts(net) => net,
+                DeferredClose::SettledPosition | DeferredClose::Requested => None,
+            };
+            settlements.push(Settlement {
+                instrument_id: id,
+                value,
+                ts_event,
+                net,
+            });
+        }
+
         let requests = self
             .state
             .lock()
@@ -919,11 +1215,25 @@ impl PrivateStream {
             .expect("settlement barrier lock")
             .requested();
 
+        let mut requires_flat = Vec::new();
+
         for (id, value, ts_event) in requests {
             if settlements
                 .iter()
                 .any(|settlement| settlement.instrument_id == id)
             {
+                continue;
+            }
+
+            if closes.sealed.contains(&id) {
+                // A sealed market may still need to re-arm the barrier for this session.
+                requires_flat.push(id);
+                settlements.push(Settlement {
+                    instrument_id: id,
+                    value,
+                    ts_event,
+                    net: None,
+                });
                 continue;
             }
 
@@ -940,19 +1250,32 @@ impl PrivateStream {
                     && timestamp(&market.settlement_ts)? == ts_event,
                 "final close lacks authoritative settlement metadata"
             );
-            let state = self
-                .state
-                .lock()
-                .expect("private state lock is not poisoned");
-            anyhow::ensure!(
-                state.positions.get(&id).is_some_and(Decimal::is_zero),
-                "final close lacks authoritative flat exposure"
-            );
+            let needs_counts = {
+                let state = self
+                    .state
+                    .lock()
+                    .expect("private state lock is not poisoned");
+                state.provisional_openings.contains(&id)
+                    || !state.has_verified_opening(id) && fill_tickers.contains(id.symbol.as_str())
+            };
+            let net = if needs_counts {
+                let net = self
+                    .settlement_net(id.symbol.as_str(), ts_event, on_advance)
+                    .await?;
+
+                if net.is_none() {
+                    missing_counts.insert(id);
+                }
+                net
+            } else {
+                requires_flat.push(id);
+                None
+            };
             settlements.push(Settlement {
                 instrument_id: id,
                 value,
                 ts_event,
-                net: None,
+                net,
             });
 
             if let Some(on_advance) = on_advance {
@@ -960,7 +1283,75 @@ impl PrivateStream {
             }
         }
 
-        Ok(settlements)
+        Ok(PreparedSettlements {
+            settlements,
+            requires_flat,
+            missing_counts,
+        })
+    }
+
+    async fn settlement_net(
+        &self,
+        ticker: &str,
+        ts_settled: UnixNanos,
+        on_advance: Option<&(dyn Fn() + Sync)>,
+    ) -> anyhow::Result<Option<Decimal>> {
+        let mut query = SettlementsQuery {
+            ticker: Some(ticker.to_owned()),
+            subaccount: self.config.subaccount,
+            ..Default::default()
+        };
+        let mut pagination = Pagination::new(None);
+        let mut shards = HashSet::new();
+        let mut net = None;
+
+        // Validate every scoped authority row before pagination can deduplicate it
+        for _ in 0..100 {
+            let page = self.http.get_settlements(&query).await?;
+            let empty = page.settlements.is_empty();
+            let mut advanced = false;
+
+            for record in page.settlements {
+                anyhow::ensure!(
+                    record.ticker == ticker,
+                    "settlement count market identity mismatch"
+                );
+                advanced |= shards.insert(record.exchange_index);
+                if i64::from(record.exchange_index) != i64::from(self.config.exchange_index) {
+                    continue;
+                }
+
+                anyhow::ensure!(
+                    net.is_none(),
+                    "settlement lacks unique contract-count authority"
+                );
+                anyhow::ensure!(
+                    record.yes_count_fp.0 >= Decimal::ZERO
+                        && record.no_count_fp.0 >= Decimal::ZERO
+                        && timestamp(&Field::Value(record.settled_time))? == ts_settled,
+                    "settlement counts or timestamp disagree"
+                );
+                net = Some(
+                    record
+                        .yes_count_fp
+                        .0
+                        .checked_sub(record.no_count_fp.0)
+                        .context("settled contract count overflow")?,
+                );
+            }
+
+            query.cursor = pagination.advance(page.cursor, empty)?;
+            if query.cursor.is_none() {
+                return Ok(net);
+            }
+            anyhow::ensure!(advanced, "settlement pagination contains no new identities");
+
+            if let Some(on_advance) = on_advance {
+                on_advance();
+            }
+        }
+
+        anyhow::bail!("settlement pagination is incomplete")
     }
 
     async fn load_definitions(
@@ -981,6 +1372,7 @@ impl PrivateStream {
         for position in &snapshot.positions {
             needed.insert(position.ticker.clone());
         }
+        needed.extend(snapshot.fills.iter().map(|fill| fill.ticker.clone()));
 
         {
             let state = self
@@ -1059,30 +1451,121 @@ impl PrivateStream {
         &self,
         snapshot: &KalshiExecutionSnapshot,
         started_at: UnixNanos,
-    ) -> anyhow::Result<(Vec<OrderPlan>, HashMap<ReservationId, Decimal>)> {
+        gap_ages: &GapAges,
+    ) -> anyhow::Result<PreparedOrders> {
         let mut holds = HashMap::new();
         let mut plans = Vec::new();
+        let mut gaps = Vec::new();
+        let mut retained: HashMap<_, Vec<_>> = HashMap::new();
+
+        for gap in gap_ages.pending() {
+            retained.entry(gap.venue_order_id).or_default().push(gap);
+        }
+
+        let mut by_order: HashMap<&str, Vec<_>> = HashMap::new();
+
+        for fill in &snapshot.fills {
+            by_order.entry(&fill.order_id).or_default().push(fill);
+        }
+        let mut state = self
+            .state
+            .lock()
+            .expect("private state lock is not poisoned");
 
         for source in &snapshot.orders {
             let id = crate::common::parse::parse_instrument_id(&source.ticker)?;
             let definition = self
                 .instrument_definition(&id)
                 .context("private definition missing")?;
+            anyhow::ensure!(
+                state.source_order(source)?.is_some()
+                    || source.fill_count_fp.0 <= Decimal::ZERO
+                    || self.instruments.contains(&id),
+                "external fill instrument must be loaded before execution connects"
+            );
+            let context = state.recovery_order(source, &definition, &self.emitter, started_at)?;
 
-            let context = {
-                let state = self
-                    .state
-                    .lock()
-                    .expect("private state lock is not poisoned");
+            let mut fills = Vec::new();
+
+            for fill in by_order
+                .remove(source.order_id.as_str())
+                .into_iter()
+                .flatten()
+            {
+                let mut report = reports::recovery_fill(
+                    fill,
+                    &definition,
+                    self.emitter.account_id(),
+                    source,
+                    snapshot.ts_init,
+                )?;
+
+                if let Some(order) = &context {
+                    report.client_order_id = Some(order.client_order_id());
+                }
+                state.note_rest_fill(fill, &report)?;
+                fills.push(report);
+            }
+            let venue_id = VenueOrderId::new_checked(&source.order_id)?;
+            let prior = retained.remove(&venue_id).unwrap_or_default();
+            let mut known: HashMap<_, _> = fills.iter().map(|fill| (fill.trade_id, fill)).collect();
+            let mut carried = Vec::new();
+            let side = reports::direction(source.book_side, source.outcome_side)?;
+            anyhow::ensure!(
+                prior.iter().all(|gap| {
+                    gap.instrument_id == id
+                        && gap.shortfall_side().is_none_or(|pending| pending == side)
+                }),
+                "deferred fill order or instrument identity mismatch"
+            );
+
+            // A later order report must account for trades seen in earlier REST passes.
+            for fill in prior.iter().flat_map(|gap| &gap.fills) {
+                if let Some(current) = known.insert(fill.trade_id, fill) {
+                    check_fill_evidence(fill, current)?;
+                    continue;
+                }
 
                 anyhow::ensure!(
-                    state.source_order(source)?.is_some()
-                        || source.fill_count_fp.0 <= Decimal::ZERO
-                        || self.instruments.contains(&id),
-                    "external fill instrument must be loaded before execution connects"
+                    fill.instrument_id == id && fill.order_side == side,
+                    "fill order or instrument identity mismatch"
                 );
-                state.recovery_order(source, &definition, &self.emitter, started_at)?
-            };
+                let mut fill = fill.clone();
+                fill.client_order_id = context.as_ref().map(Order::client_order_id);
+                carried.push(fill);
+            }
+
+            fills.extend(carried);
+            let (fills, gap) = state.select_recovery_fills(source, id, context.as_ref(), fills)?;
+            let deferred_qty = gap.quantity;
+            let missing_fills = gap.reason == GapReason::MissingFills
+                || prior.iter().any(|pending| {
+                    if pending.missing_qty.is_zero() {
+                        return false;
+                    }
+                    let through = pending.required.through;
+                    let cached = context.as_ref();
+                    let covered =
+                        cached.map_or(Decimal::ZERO, |order| filled_through(order, through));
+                    let fresh: Decimal = fills
+                        .iter()
+                        .filter(|fill| {
+                            fill.ts_event <= through
+                                && !cached.is_some_and(|order| {
+                                    order.trade_ids().contains(&&fill.trade_id)
+                                })
+                        })
+                        .map(|fill| fill.last_qty.as_decimal())
+                        .sum();
+                    covered + fresh < pending.required.filled
+                        || gap
+                            .reported
+                            .is_some_and(|report| !report.covers(pending.required))
+                });
+
+            if gap.reason == GapReason::MissingFills || !gap.fills.is_empty() {
+                gaps.push(gap);
+            }
 
             let Some(context) = context else {
                 reports::order(
@@ -1094,11 +1577,7 @@ impl PrivateStream {
                 )?;
 
                 anyhow::ensure!(
-                    source.fill_count_fp.0.is_zero()
-                        && snapshot
-                            .fills
-                            .iter()
-                            .all(|fill| fill.order_id != source.order_id),
+                    source.fill_count_fp.0.is_zero() && fills.is_empty(),
                     RecoveryContextError::Order
                 );
 
@@ -1106,8 +1585,6 @@ impl PrivateStream {
                     continue;
                 }
 
-                let side = reports::direction(source.book_side, source.outcome_side)?;
-                let venue_id = VenueOrderId::new_checked(&source.order_id)?;
                 holds.insert(
                     ReservationId::Venue(venue_id),
                     super::account::hold(
@@ -1120,29 +1597,6 @@ impl PrivateStream {
                 continue;
             };
 
-            let mut state = self
-                .state
-                .lock()
-                .expect("private state lock is not poisoned");
-            let mut fills = Vec::new();
-
-            for fill in snapshot
-                .fills
-                .iter()
-                .filter(|fill| fill.order_id == source.order_id)
-            {
-                let mut report = reports::fill(
-                    fill,
-                    &definition,
-                    self.emitter.account_id(),
-                    source,
-                    snapshot.ts_init,
-                )?;
-                report.client_order_id = Some(context.client_order_id());
-                state.note_rest_fill(fill, &report)?;
-                fills.push(report);
-            }
-
             let plan = state.plan_recovered_order(
                 source,
                 &fills,
@@ -1150,6 +1604,8 @@ impl PrivateStream {
                 &self.emitter,
                 snapshot.ts_init,
                 context.clone(),
+                Some(deferred_qty),
+                missing_fills,
             )?;
 
             if plan
@@ -1179,7 +1635,61 @@ impl PrivateStream {
             }
         }
 
-        Ok((plans, holds))
+        for (order_id, rows) in by_order {
+            let venue_order_id = VenueOrderId::new_checked(order_id)?;
+            let id = crate::common::parse::parse_instrument_id(&rows[0].ticker)?;
+            let definition = self
+                .instrument_definition(&id)
+                .context("private definition missing")?;
+            let mut validated = Vec::new();
+            let side = reports::direction(rows[0].book_side, rows[0].outcome_side)?;
+            for raw in rows {
+                let fill = reports::recovery_fill_evidence(
+                    raw,
+                    &definition,
+                    self.emitter.account_id(),
+                    snapshot.ts_init,
+                )?;
+                anyhow::ensure!(
+                    fill.order_side == side,
+                    "fill directions disagree for {order_id}"
+                );
+                state.note_rest_fill(raw, &fill)?;
+                if state.missing_order_fill_pending(&fill)? {
+                    validated.push(fill);
+                }
+            }
+            validated.sort_by_key(|fill| (fill.ts_event, fill.trade_id));
+            let Some(first) = validated.first() else {
+                continue;
+            };
+            let retry_from = first.ts_event;
+            let mut required = Coverage {
+                through: retry_from,
+                filled: Decimal::ZERO,
+            };
+
+            for fill in &validated {
+                required.filled = required
+                    .filled
+                    .checked_add(fill.last_qty.as_decimal())
+                    .context("deferred fill count overflow")?;
+                required.through = fill.ts_event;
+            }
+            gaps.push(FillGap {
+                venue_order_id,
+                instrument_id: id,
+                reported: None,
+                reason: GapReason::MissingOrder,
+                retry_from,
+                required,
+                fills: validated,
+                quantity: required.filled,
+                missing_qty: Decimal::ZERO,
+            });
+        }
+        gaps.sort_by_key(|gap| gap.venue_order_id);
+        Ok((plans, holds, gaps))
     }
 
     fn instrument_definition(&self, id: &InstrumentId) -> Option<BinaryOption> {
@@ -1190,6 +1700,18 @@ impl PrivateStream {
             .cloned()
     }
 }
+
+struct PreparedSettlements {
+    settlements: Vec<Settlement>,
+    requires_flat: Vec<InstrumentId>,
+    missing_counts: HashSet<InstrumentId>,
+}
+
+type PreparedOrders = (
+    Vec<OrderPlan>,
+    HashMap<ReservationId, Decimal>,
+    Vec<FillGap>,
+);
 
 #[derive(Debug)]
 enum RecoveryOutcome {
@@ -1204,6 +1726,7 @@ struct CollectedRecovery {
     snapshot: KalshiExecutionSnapshot,
     started_at: UnixNanos,
     notices_cutoff: u64,
+    closes: RecoveryCloses,
 }
 
 // Concurrent execution can explain missing context, so startup retries instead of failing
@@ -1349,8 +1872,7 @@ mod tests {
         let mut fixtures: serde_json::Value =
             serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
         // Direct cash precision is validated (max 4 decimals); the shared fixture has 6.
-        fixtures["balance"]["balance_dollars"] =
-            serde_json::Value::String("123.4567".to_string());
+        fixtures["balance"]["balance_dollars"] = serde_json::Value::String("123.4567".to_string());
 
         let peer = nautilus_common::live::dst::task::spawn(serve_recovery(
             listener,
@@ -1394,6 +1916,7 @@ mod tests {
                 &private.config.account_query(),
                 &mut RecoveryNotices::default(),
                 on_advance,
+                &GapAges::default(),
             ),
         )
         .await
@@ -1576,6 +2099,7 @@ mod tests {
                 .lock()
                 .unwrap()
                 .check_notices(&snapshot, &[], &notices, u64::MAX)
+                .result
                 .unwrap_err()
                 .to_string(),
             "REST recovery lacks a notified order",
@@ -1614,7 +2138,7 @@ mod tests {
     #[case::collected(false)]
     #[case::delayed(true)]
     #[tokio::test]
-    async fn external_recovery_requires_complete_fills(#[case] delayed: bool) {
+    async fn external_recovery_defers_missing_fill_evidence(#[case] delayed: bool) {
         use crate::http::{
             models::{BookSide, Event, Fill, FixedPoint, Market, Order as VenueOrder, OutcomeSide},
             parse::parse_instrument,
@@ -1659,6 +2183,7 @@ mod tests {
             fills.push(fill);
         }
 
+        let complete_fills = fills.clone();
         if delayed {
             fills.clear();
         }
@@ -1671,7 +2196,7 @@ mod tests {
             .unwrap()
             .insert(instrument.id, instrument);
 
-        let snapshot = KalshiExecutionSnapshot {
+        let mut snapshot = KalshiExecutionSnapshot {
             orders,
             fills,
             positions: Vec::new(),
@@ -1683,28 +2208,42 @@ mod tests {
 
         let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
         private.emitter.set_sender(sender);
-        let result = private.prepare_orders(&snapshot, snapshot.ts_init);
-
         if delayed {
-            assert_eq!(
-                result.err().unwrap().to_string(),
-                "private order fill coverage is incomplete"
-            );
-        } else {
-            let (plans, holds) = result.unwrap();
+            let (plans, holds, gaps) = private
+                .prepare_orders(&snapshot, snapshot.ts_init, &GapAges::default())
+                .unwrap();
+            assert_eq!(gaps.len(), 2);
+            assert!(gaps.iter().all(|gap| {
+                gap.reason == GapReason::MissingFills
+                    && gap.quantity.is_zero()
+                    && gap.fills.is_empty()
+            }));
             assert_eq!(plans.len(), 2);
-            assert!(holds.is_empty());
+            assert_eq!(holds.len(), 2);
             assert!(
                 plans
                     .iter()
-                    .all(|plan| !plan.is_open() && plan.has_events())
+                    .all(|plan| plan.is_open() && plan.hold_terms().0 == Decimal::ONE)
             );
+            snapshot.fills = complete_fills;
         }
+
+        let (plans, holds, gaps) = private
+            .prepare_orders(&snapshot, snapshot.ts_init, &GapAges::default())
+            .unwrap();
+        assert_eq!(plans.len(), 2);
+        assert!(holds.is_empty());
+        assert!(gaps.is_empty());
+        assert!(
+            plans
+                .iter()
+                .all(|plan| !plan.is_open() && plan.has_events())
+        );
 
         private.instruments.clear();
         assert_eq!(
             private
-                .prepare_orders(&snapshot, snapshot.ts_init)
+                .prepare_orders(&snapshot, snapshot.ts_init, &GapAges::default())
                 .err()
                 .unwrap()
                 .to_string(),
@@ -1812,7 +2351,9 @@ mod tests {
             ts_init: UnixNanos::from(3),
         };
 
-        let (plans, holds) = private.prepare_orders(&snapshot, snapshot.ts_init).unwrap();
+        let (plans, holds, _) = private
+            .prepare_orders(&snapshot, snapshot.ts_init, &GapAges::default())
+            .unwrap();
 
         assert_eq!(plans.len(), 1);
         assert!(plans[0].mapped);
@@ -1841,7 +2382,9 @@ mod tests {
         next.created_time = Field::Value("2026-10-16T02:02:02.200000002Z".parse().unwrap());
         snapshot.fills.push(next);
 
-        let (plans, holds) = private.prepare_orders(&snapshot, snapshot.ts_init).unwrap();
+        let (plans, holds, _) = private
+            .prepare_orders(&snapshot, snapshot.ts_init, &GapAges::default())
+            .unwrap();
 
         assert_eq!(plans.len(), 1);
         assert!(plans[0].mapped);
@@ -1928,11 +2471,24 @@ mod tests {
             ts_init: UnixNanos::from(u64::MAX - 1000),
         };
 
-        let result = stream.prepare_settlements(&snapshot, None).await;
+        let result = stream
+            .prepare_settlements(
+                &snapshot,
+                &GapAges::default(),
+                &RecoveryCloses::default(),
+                None,
+            )
+            .await;
         server.await.unwrap();
 
         if final_market {
-            let settlements = result.unwrap();
+            let PreparedSettlements {
+                settlements,
+                requires_flat,
+                missing_counts,
+            } = result.unwrap();
+            assert!(missing_counts.is_empty());
+            assert!(requires_flat.is_empty());
             assert_eq!(settlements.len(), 1);
             assert_eq!(settlements[0].instrument_id, id);
             assert_eq!(settlements[0].value, Decimal::ONE);
@@ -2079,6 +2635,8 @@ mod tests {
                 start,
                 &tracked,
                 &owned,
+                &GapAges::default(),
+                &RecoveryCloses::default(),
                 None,
             )
             .await
@@ -2222,6 +2780,20 @@ mod tests {
         observed: Arc<Mutex<Vec<String>>>,
         reply: impl Fn(&str) -> (u16, serde_json::Value) + Send + 'static,
     ) {
+        serve_recovery_with(listener, observed, |target| {
+            std::future::ready(reply(&target))
+        })
+        .await;
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    async fn serve_recovery_with<F>(
+        listener: tokio::net::TcpListener,
+        observed: Arc<Mutex<Vec<String>>>,
+        reply: impl Fn(String) -> F,
+    ) where
+        F: Future<Output = (u16, serde_json::Value)>,
+    {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         loop {
@@ -2240,7 +2812,7 @@ mod tests {
                 .nth(1)
                 .unwrap();
             observed.lock().unwrap().push(target.to_owned());
-            let (status, body) = reply(target);
+            let (status, body) = reply(target.to_owned()).await;
             let body = body.to_string();
             let response = format!(
                 "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -2248,6 +2820,1488 @@ mod tests {
             );
             socket.write_all(response.as_bytes()).await.unwrap();
         }
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::empty("empty", Ok(None))]
+    #[case::net_zero("zero", Ok(Some(Decimal::ZERO)))]
+    #[case::duplicate("duplicate", Err("unique contract-count authority"))]
+    #[case::negative("negative", Err("counts or timestamp disagree"))]
+    #[case::timestamp("timestamp", Err("counts or timestamp disagree"))]
+    #[case::wrong_ticker("ticker", Err("count market identity mismatch"))]
+    #[case::incomplete("incomplete", Err("pagination"))]
+    #[tokio::test]
+    async fn settlement_count_absence_requires_a_complete_scoped_read(
+        #[case] scenario: &str,
+        #[case] expected: Result<Option<Decimal>, &str>,
+    ) {
+        use serde_json::{Value, json};
+
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut row = fixtures["settlements"]["settlements"][0].clone();
+        let settled_at = timestamp(&Field::Value(
+            row["settled_time"].as_str().unwrap().parse().unwrap(),
+        ))
+        .unwrap();
+        row["yes_count_fp"] = "0.00".into();
+        row["no_count_fp"] = "0.00".into();
+        if scenario == "negative" {
+            row["yes_count_fp"] = "-1.00".into();
+        } else if scenario == "timestamp" {
+            row["settled_time"] = "2026-10-16T08:08:09Z".into();
+        } else if scenario == "ticker" {
+            row["ticker"] = "ANOTHER-MARKET".into();
+        }
+        let records = match scenario {
+            "empty" | "incomplete" => vec![],
+            "duplicate" => vec![row.clone(), row],
+            _ => vec![row],
+        };
+        let cursor = if scenario == "incomplete" {
+            "unexpected-next-page"
+        } else {
+            ""
+        };
+        let settlements = json!({"settlements": records, "cursor": cursor});
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = KalshiDataClientConfig {
+            base_url_http: Some(format!("http://{}", listener.local_addr().unwrap()).into()),
+            api_key_id: Some("recovery-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            ..Default::default()
+        };
+        let mut stream = stream(&config);
+        stream.config.exchange_index = 3;
+        stream.http = KalshiHttpClient::new_authenticated(&config).unwrap();
+        let server = serve_recovery(listener, Arc::default(), move |target| {
+            let body = match target.split('?').next().unwrap() {
+                "/account/limits" => &fixtures["limits"],
+                "/account/endpoint_costs" => &fixtures["costs"],
+                "/portfolio/settlements" => &settlements,
+                _ => panic!("unexpected request {target}"),
+            };
+            (200, body.clone())
+        });
+
+        let server = tokio::spawn(server); // tokio-import-ok
+
+        let result = stream.settlement_net("TEST-MARKET", settled_at, None).await;
+        server.abort();
+
+        match expected {
+            Ok(net) => assert_eq!(result.unwrap(), net),
+            Err(message) => {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains(message), "{error}");
+            }
+        }
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::matching_count("0.50", true)]
+    #[case::conflicting_count("1.00", false)]
+    #[tokio::test]
+    async fn settlement_verifies_counts_after_provisional_opening(
+        #[case] count: &str,
+        #[case] covered: bool,
+    ) {
+        use serde_json::{Value, json};
+
+        use crate::http::models::{BookSide, Fill, FixedPoint, MarketPosition, OutcomeSide};
+
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let definitions: Value =
+            serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+        let market = definitions["definitions"]["settled"]["market"].clone();
+        let ticker = market["ticker"].as_str().unwrap().to_owned();
+        let settled = market["settlement_ts"].as_str().unwrap().parse().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let transport = KalshiDataClientConfig {
+            base_url_http: Some(format!("http://{}", listener.local_addr().unwrap()).into()),
+            api_key_id: Some("recovery-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            ..Default::default()
+        };
+        let mut private = stream(&transport);
+        private.config.exchange_index = 2;
+        private.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
+        let definition = crate::http::parse::parse_instrument(
+            &serde_json::from_value(market.clone()).unwrap(),
+            &serde_json::from_value(definitions["definitions"]["settled"]["event"].clone())
+                .unwrap(),
+            1.into(),
+        )
+        .unwrap();
+        let id = definition.id;
+        private.instruments.insert(id);
+        private
+            .definitions
+            .write()
+            .unwrap()
+            .insert(id, definition.clone());
+
+        let mut fill: Fill = serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
+        fill.ticker.clone_from(&ticker);
+        fill.market_ticker.clone_from(&ticker);
+        fill.exchange_index = 2;
+        fill.book_side = BookSide::Bid;
+        fill.outcome_side = OutcomeSide::Yes;
+        fill.count_fp = FixedPoint(Decimal::new(50, 2));
+        let mut position: MarketPosition =
+            serde_json::from_value(fixtures["positions"]["market_positions"][0].clone()).unwrap();
+        position.ticker.clone_from(&ticker);
+        position.exchange_index = 2;
+        position.position_fp = fill.count_fp;
+
+        let mut snapshot = KalshiExecutionSnapshot {
+            positions: vec![position.clone()],
+            positions_settled: Vec::new(),
+            orders: Vec::new(),
+            fills: vec![fill],
+            ts_init: u64::MAX.into(),
+            lookback_start: None,
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+        };
+        let (_, _, gaps) = private
+            .prepare_orders(&snapshot, snapshot.ts_init, &GapAges::default())
+            .unwrap();
+        let position_gaps = position_gaps(&gaps, |_, _| Decimal::ZERO, |_| false).unwrap();
+        {
+            let mut state = private.state.lock().unwrap();
+            let openings = state
+                .openings(
+                    &[],
+                    &snapshot.positions,
+                    &[],
+                    &position_gaps,
+                    &HashSet::new(),
+                )
+                .unwrap();
+            state.positions = openings.positions;
+            state.provisional_openings = openings.provisional;
+            assert_eq!(state.positions[&id], Decimal::ZERO);
+            assert!(!state.has_verified_opening(id));
+        }
+
+        let mut order = fixtures["order"]["order"].clone();
+        order["ticker"] = ticker.clone().into();
+        order["order_id"] = snapshot.fills[0].order_id.clone().into();
+        order["client_order_id"] = "".into();
+        order["book_side"] = "bid".into();
+        order["outcome_side"] = "yes".into();
+        order["exchange_index"] = 2.into();
+        order["initial_count_fp"] = "0.50".into();
+        order["fill_count_fp"] = "0.50".into();
+        order["remaining_count_fp"] = "0.00".into();
+        order["status"] = "executed".into();
+        snapshot.orders.push(serde_json::from_value(order).unwrap());
+        snapshot.positions.clear();
+        position.last_updated_ts = settled;
+        snapshot.positions_settled.push(position);
+
+        let mut record = fixtures["settlements"]["settlements"][0].clone();
+        record["ticker"] = ticker.into();
+        record["exchange_index"] = 2.into();
+        record["yes_count_fp"] = count.into();
+        record["no_count_fp"] = "0.00".into();
+        record["settled_time"] = market["settlement_ts"].clone();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+
+        let peer = tokio::spawn(serve_recovery(
+            // tokio-import-ok
+            listener,
+            Arc::clone(&requests),
+            move |target| {
+                let path = target.split('?').next().unwrap();
+                let response = match path {
+                    "/account/limits" => fixtures["limits"].clone(),
+                    "/account/endpoint_costs" => fixtures["costs"].clone(),
+                    "/portfolio/settlements" => json!({"settlements":[record],"cursor":""}),
+                    _ if path.starts_with("/markets/") => json!({"market": market}),
+                    _ => panic!("unexpected request {target}"),
+                };
+                (200, response)
+            },
+        ));
+
+        let prepared = private
+            .prepare_settlements(
+                &snapshot,
+                &GapAges::default(),
+                &RecoveryCloses::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        peer.abort();
+        assert!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|target| target.starts_with("/portfolio/settlements?"))
+        );
+        assert_eq!(prepared.settlements[0].net, Some(count.parse().unwrap()));
+
+        let mut gap_ages = GapAges::default();
+        gap_ages.remember(gaps).unwrap();
+        snapshot.fills.clear();
+        let (plans, _, gaps) = private
+            .prepare_orders(&snapshot, snapshot.ts_init, &gap_ages)
+            .unwrap();
+        assert_eq!(plans.len(), 1);
+        assert!(gaps.is_empty());
+        let mut state = private.state.lock().unwrap();
+        let openings = state.openings(
+            &plans,
+            &[],
+            &prepared.settlements,
+            &PositionGaps::new(),
+            &HashSet::new(),
+        );
+
+        if covered {
+            let openings = openings.unwrap();
+            assert!(!openings.provisional.contains(&id));
+            let projected = state
+                .preview(&plans, &openings.positions, &prepared.settlements)
+                .unwrap();
+            assert_eq!(projected[&id], Decimal::ZERO);
+            state.positions = openings.positions;
+            state.provisional_openings = openings.provisional;
+            let (sender, _events) = tokio::sync::mpsc::unbounded_channel();
+            private.emitter.set_sender(sender);
+            state.apply_plans(plans, &private.emitter).unwrap();
+            let settlement = &prepared.settlements[0];
+            state
+                .settle(
+                    &definition,
+                    settlement.value,
+                    settlement.ts_event,
+                    snapshot.ts_init,
+                    &private.emitter,
+                )
+                .unwrap();
+        } else {
+            assert!(openings.err().unwrap().is::<RecoveryContextError>());
+            assert!(!state.has_verified_opening(id));
+        }
+        assert_eq!(state.barrier.lock().unwrap().sealed(id), covered);
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum GapScenario {
+        StaleCancel,
+        WebSocketFirst,
+        MissingFill,
+        ExternalNotice,
+        ExternalBehind,
+        LaterFill,
+        LaterFillCovered,
+        RetainedDirect,
+        RetainedDirectWithNewNotice,
+        RetainedHistory,
+        RetainedSettledPosition,
+        MissingSettledCounts,
+        MissingCountsWithoutOpening,
+        MissingRequestedCounts,
+        CountedCloseOmitted,
+        CountedCloseWithStalePosition,
+        FillNoticeWithoutOrder,
+        CountedCloseWithNoticeOnly,
+        CountedCloseWithAliasError,
+        BootstrapGap,
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::orphan_then_stale_cancel(GapScenario::StaleCancel)]
+    #[case::websocket_first(GapScenario::WebSocketFirst)]
+    #[case::order_ahead_of_fills(GapScenario::MissingFill)]
+    #[case::external_notice_after_orphan(GapScenario::ExternalNotice)]
+    #[case::external_notice_after_order_behind(GapScenario::ExternalBehind)]
+    #[case::later_fill_after_missing_fill(GapScenario::LaterFill)]
+    #[case::newer_report_does_not_cover_earlier_shortfall(GapScenario::LaterFillCovered)]
+    #[case::retained_only_direct_hit(GapScenario::RetainedDirect)]
+    #[case::retained_only_with_new_notice(GapScenario::RetainedDirectWithNewNotice)]
+    #[case::retained_only_history_hit(GapScenario::RetainedHistory)]
+    #[case::retained_only_settled_position(GapScenario::RetainedSettledPosition)]
+    #[case::missing_settled_position_counts(GapScenario::MissingSettledCounts)]
+    #[case::filled_order_still_needs_opening_counts(GapScenario::MissingCountsWithoutOpening)]
+    #[case::missing_requested_close_counts(GapScenario::MissingRequestedCounts)]
+    #[case::counted_close_then_omitted(GapScenario::CountedCloseOmitted)]
+    #[case::counted_close_then_stale_position(GapScenario::CountedCloseWithStalePosition)]
+    #[case::fill_notice_without_order(GapScenario::FillNoticeWithoutOrder)]
+    #[case::counted_close_with_notice_only(GapScenario::CountedCloseWithNoticeOnly)]
+    #[case::counted_close_with_alias_error(GapScenario::CountedCloseWithAliasError)]
+    #[case::bootstrap_retries_provisional_opening(GapScenario::BootstrapGap)]
+    #[tokio::test]
+    async fn private_recovery_applies_independent_fill_while_evidence_is_missing(
+        #[case] scenario: GapScenario,
+    ) {
+        use std::sync::atomic::AtomicUsize;
+
+        use futures_util::StreamExt;
+        use nautilus_common::messages::{ExecutionEvent, ExecutionReport};
+        use nautilus_live::{runner::AsyncRunner, testing::ExecutionHarness};
+        use nautilus_model::{
+            data::InstrumentClose,
+            enums::{InstrumentCloseType, OrderSide, OrderStatus, OrderType},
+            events::{OrderAccepted, OrderEventAny, OrderSubmitted},
+            identifiers::{StrategyId, TradeId},
+            orders::builder::OrderTestBuilder,
+            types::{Price, Quantity},
+        };
+        use serde_json::{Value, json};
+
+        let bootstrap = scenario == GapScenario::BootstrapGap;
+        let behind = scenario == GapScenario::ExternalBehind;
+        let external_notice = behind || scenario == GapScenario::ExternalNotice;
+        let later_fill_covered = scenario == GapScenario::LaterFillCovered;
+        let later_fill = later_fill_covered || scenario == GapScenario::LaterFill;
+        let stale_cancel = scenario == GapScenario::StaleCancel;
+        let missing_fills = later_fill || scenario == GapScenario::MissingFill;
+        let notice_only = scenario == GapScenario::CountedCloseWithNoticeOnly;
+        let alias_error = scenario == GapScenario::CountedCloseWithAliasError;
+        let counted_close = matches!(
+            scenario,
+            GapScenario::CountedCloseOmitted
+                | GapScenario::CountedCloseWithStalePosition
+                | GapScenario::CountedCloseWithNoticeOnly
+            | GapScenario::CountedCloseWithAliasError
+        );
+        let settled_lookup = counted_close || scenario == GapScenario::RetainedSettledPosition;
+        let requested_close = scenario == GapScenario::MissingRequestedCounts;
+        let no_opening = scenario == GapScenario::MissingCountsWithoutOpening;
+        let newer_notice = scenario == GapScenario::RetainedDirectWithNewNotice;
+        let sparse_notice = scenario == GapScenario::FillNoticeWithoutOrder;
+        let fill_notice = newer_notice || sparse_notice || scenario == GapScenario::RetainedDirect;
+        let stale_position = scenario == GapScenario::MissingSettledCounts;
+        let missing_counts = requested_close || no_opening || stale_position;
+        let seal_pass = if stale_position {
+            4
+        } else if missing_counts || notice_only || alias_error {
+            3
+        } else {
+            2
+        };
+        let settlement = settled_lookup || missing_counts;
+        let unbound =
+            bootstrap || settlement || fill_notice || scenario == GapScenario::RetainedHistory;
+        let independent_retry = external_notice || unbound;
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let websocket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let transport = KalshiDataClientConfig {
+                api_key_id: Some("recovery-test".into()),
+                private_key: Some(keys::rsa_pkcs8().into()),
+                base_url_http: Some(format!("http://{}", listener.local_addr().unwrap()).into()),
+                base_url_ws: Some(format!("ws://{}/ws", websocket.local_addr().unwrap()).into()),
+                ..Default::default()
+            };
+
+            let sockets = tokio::spawn(async move {
+                // tokio-import-ok
+                let (socket, _) = websocket.accept().await.unwrap();
+                let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+                while ws.next().await.is_some() {}
+            });
+
+            let mut fixtures: Value =
+                serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+            fixtures["balance"]["balance_dollars"] = "123.4500".into();
+            let definitions: Value =
+                serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+
+            let mut private = stream(&transport);
+            private.config.exchange_index = 2;
+            private.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
+            let (ws_client, _transport_events) = KalshiWebSocketClient::new(transport).unwrap();
+            private.ws_client = ws_client.clone();
+
+            let instruments = ["live", "settled"].map(|name| {
+                let value = &definitions["definitions"][name];
+                let market = serde_json::from_value(value["market"].clone()).unwrap();
+                let event = serde_json::from_value(value["event"].clone()).unwrap();
+                crate::http::parse::parse_instrument(&market, &event, UnixNanos::from(1)).unwrap()
+            });
+            let harness = ExecutionHarness::new(
+                private.emitter.trader_id(),
+                "KALSHI".into(),
+                private.emitter.account_id(),
+                InstrumentAny::BinaryOption(instruments[0].clone()),
+            );
+            harness
+                .cache()
+                .borrow_mut()
+                .add_instrument(InstrumentAny::BinaryOption(instruments[1].clone()))
+                .unwrap();
+
+            let mut orders = Vec::new();
+            let mut fills = Vec::new();
+            let mut positions = Vec::new();
+            let mut client_ids = Vec::new();
+            let fill_time = "2026-10-16T02:02:02Z";
+            let fill_ts = timestamp(&Field::Value(fill_time.parse().unwrap())).unwrap();
+
+            let first_instrument = instruments[0].id;
+            let second_instrument = instruments[1].id;
+            let settled_ticker = second_instrument.symbol.to_string();
+            let settled_market = definitions["definitions"]["settled"]["market"].clone();
+            let settled_value = Price::from(settled_market["settlement_value_dollars"]
+                .as_str().unwrap());
+            let settled_ts = timestamp(&Field::Value(
+                settled_market["settlement_ts"].as_str().unwrap().parse().unwrap(),
+            )).unwrap();
+
+            for (index, instrument) in instruments.into_iter().enumerate() {
+                let id = instrument.id;
+                let ticker = id.symbol.as_str();
+                let order_id = format!("recovery-order-{index}");
+                let client_id = ClientOrderId::from(format!("recovery-client-{index}").as_str());
+                client_ids.push(client_id);
+
+                let mut source = fixtures["order"]["order"].clone();
+                source["order_id"] = order_id.clone().into();
+                source["client_order_id"] = client_id.as_str().into();
+                source["ticker"] = ticker.into();
+                source["book_side"] = "bid".into();
+                source["fill_count_fp"] = "0.75".into();
+                source["remaining_count_fp"] = "0.50".into();
+                source["initial_count_fp"] = "1.25".into();
+                source["yes_price_dollars"] = "0.600000".into();
+                source["no_price_dollars"] = "0.400000".into();
+                source["exchange_index"] = 2.into();
+                orders.push(source);
+
+                let mut fill = fixtures["fills"]["fills"][0].clone();
+                fill["fill_id"] = format!("recovered-fill-{index}").into();
+                fill["trade_id"] = fill["fill_id"].clone();
+                fill["order_id"] = order_id.clone().into();
+                fill["ticker"] = ticker.into();
+                fill["market_ticker"] = ticker.into();
+                fill["outcome_side"] = "yes".into();
+                fill["count_fp"] = "0.75".into();
+                fill["exchange_index"] = 2.into();
+                fill["created_time"] = fill_time.into();
+                fills.push(fill);
+
+                let mut position = fixtures["positions"]["market_positions"][0].clone();
+                position["ticker"] = ticker.into();
+                position["exchange_index"] = 2.into();
+                position["position_fp"] = "0.75".into();
+                positions.push(position);
+
+                let mut builder = OrderTestBuilder::new(OrderType::Limit);
+                if (external_notice || unbound) && index == 1 {
+                    builder.strategy_id(StrategyId::external());
+                }
+                let mut order = builder
+                    .trader_id(harness.trader_id())
+                    .instrument_id(id)
+                    .client_order_id(client_id)
+                    .side(OrderSide::Buy)
+                    .quantity(Quantity::from("1.25"))
+                    .price(Price::from("0.700000"))
+                    .build();
+                let now = UnixNanos::from(1);
+                order
+                    .apply(OrderEventAny::Submitted(OrderSubmitted::new(
+                        order.trader_id(),
+                        order.strategy_id(),
+                        id,
+                        client_id,
+                        harness.account_id(),
+                        UUID4::new(),
+                        now,
+                        now,
+                    )))
+                    .unwrap();
+                order
+                    .apply(OrderEventAny::Accepted(OrderAccepted::new(
+                        order.trader_id(),
+                        order.strategy_id(),
+                        id,
+                        client_id,
+                        VenueOrderId::from(order_id.as_str()),
+                        harness.account_id(),
+                        UUID4::new(),
+                        now,
+                        now,
+                        false,
+                    )))
+                    .unwrap();
+                harness
+                    .cache()
+                    .borrow_mut()
+                    .add_order(order.clone(), None, Some(harness.client_id()), false)
+                    .unwrap();
+                if !unbound || index == 0 {
+                    private.state.lock().unwrap().restore(order);
+                }
+                private.definitions.write().unwrap().insert(id, instrument);
+                private.instruments.insert(id);
+            }
+
+            let mut notice = json!({
+                "type": "fill",
+                "sid": 3,
+                "msg": {
+                    "trade_id": fills[1]["trade_id"],
+                    "fill_id": fills[1]["fill_id"],
+                    "order_id": fills[1]["order_id"],
+                    "market_ticker": fills[1]["ticker"],
+                    "exchange_index": 2,
+                    "subaccount": 0,
+                    "ts_ms": u64::from(fill_ts) / 1_000_000,
+                    "book_side": "bid",
+                    "outcome_side": "yes",
+                    "count_fp": fills[1]["count_fp"],
+                    "yes_price_dollars": fills[1]["yes_price_dollars"],
+                    "fee_cost": fills[1]["fee_cost"],
+                    "is_taker": true,
+                }
+            });
+
+            let mut alias_replay_value = notice.clone();
+            alias_replay_value["msg"]["fill_id"] = "other-fill".into();
+            let alias_replay = serde_json::from_value(alias_replay_value).unwrap();
+            if sparse_notice || notice_only || alias_error {
+                notice["msg"] = json!({
+                    "trade_id": fills[1]["trade_id"],
+                    "market_ticker": fills[1]["ticker"],
+                    "exchange_index": 2,
+                    "subaccount": 0,
+                });
+            }
+            let mut replay = notice.clone();
+            replay["msg"]["client_order_id"] = client_ids[1].as_str().into();
+            let matching_replay = serde_json::from_value(replay.clone()).unwrap();
+            replay["msg"]["client_order_id"] = "wrong-client".into();
+            let conflicting_replay = serde_json::from_value(replay).unwrap();
+            let ws_fill = serde_json::from_value(notice).unwrap();
+            let order_notice = serde_json::from_value(json!({
+                "type": "user_order",
+                "sid": 1,
+                "msg": orders[1],
+            }))
+            .unwrap();
+            let independent_notice = serde_json::from_value(json!({
+                "type": "user_order", "sid": 1, "msg": orders[0]
+            })).unwrap();
+            let reservation = Decimal::new(875, 3);
+            {
+                let mut state = private.state.lock().unwrap();
+                state.start = fill_ts;
+                state
+                    .ledger
+                    .refresh(
+                        Decimal::from(100),
+                        HashMap::from([(ReservationId::Client(client_ids[1]), reservation)]),
+                    )
+                    .unwrap();
+            }
+
+            let mut canceled_orders = orders.clone();
+            canceled_orders[1]["status"] = "canceled".into();
+            canceled_orders[1]["remaining_count_fp"] = "0.00".into();
+            let mut stale_orders = canceled_orders.clone();
+            stale_orders[1]["fill_count_fp"] = "0.00".into();
+            // Isolate the stale cancellation from position evidence.
+            let mut flat_positions = positions.clone();
+            flat_positions[1]["position_fp"] = "0.00".into();
+            let mut initial_orders = orders.clone();
+            let mut initial_positions = positions.clone();
+            let mut initial_fills = fills.clone();
+
+            if behind {
+                initial_orders[1]["fill_count_fp"] = "0.00".into();
+                initial_orders[1]["remaining_count_fp"] = "1.25".into();
+            }
+
+            if independent_retry {
+                initial_orders[0]["fill_count_fp"] = "0.50".into();
+                initial_orders[0]["remaining_count_fp"] = "0.75".into();
+                initial_positions[0]["position_fp"] = "0.50".into();
+                fills[0]["count_fp"] = "0.50".into();
+                initial_fills[0] = fills[0].clone();
+                let mut independent = fills[0].clone();
+                independent["fill_id"] = "independent-retry-fill".into();
+                independent["trade_id"] = independent["fill_id"].clone();
+                independent["count_fp"] = "0.25".into();
+                independent["created_time"] = "2026-10-16T02:02:03Z".into();
+                fills.insert(1, independent);
+            }
+
+            let mut more_orders = orders.clone();
+            let mut more_positions = positions.clone();
+            let mut more_fills = fills[..2].to_vec();
+
+            if no_opening || counted_close {
+                more_orders[0]["fill_count_fp"] = "1.00".into();
+                more_orders[0]["remaining_count_fp"] = "0.25".into();
+                more_positions[0]["position_fp"] = "1.00".into();
+                let mut trade = fills[1].clone();
+                trade["fill_id"] = "independent-third-fill".into();
+                trade["trade_id"] = trade["fill_id"].clone();
+                trade["created_time"] = "2026-10-16T02:02:04Z".into();
+                more_fills.push(trade);
+            }
+            let mut replayed_fills = more_fills.clone();
+            replayed_fills.push(fills.last().unwrap().clone());
+            let mut settled_position = positions[1].clone();
+            settled_position["last_updated_ts"] = settled_market["settlement_ts"].clone();
+            let mut settlement_record = fixtures["settlements"]["settlements"][0].clone();
+            settlement_record["ticker"] = settled_ticker.clone().into();
+            settlement_record["settled_time"] = settled_market["settlement_ts"].clone();
+            settlement_record["exchange_index"] = 2.into();
+            settlement_record["yes_count_fp"] = "0.75".into();
+            settlement_record["no_count_fp"] = "0.00".into();
+            if settlement {
+                orders[1]["initial_count_fp"] = "0.75".into();
+                orders[1]["remaining_count_fp"] = "0.00".into();
+                orders[1]["status"] = "executed".into();
+            }
+
+            if later_fill {
+                initial_orders[1]["fill_count_fp"] = "0.50".into();
+                initial_orders[1]["remaining_count_fp"] = "0.75".into();
+                initial_orders[1]["last_update_time"] = fill_time.into();
+                initial_positions[1]["position_fp"] = "0.50".into();
+                initial_positions[1]["last_updated_ts"] = fill_time.into();
+                orders[1]["fill_count_fp"] = "1.00".into();
+                orders[1]["remaining_count_fp"] = "0.25".into();
+                positions[1]["position_fp"] = "1.00".into();
+                fills[1]["count_fp"] = "0.50".into();
+                let late = &mut initial_fills[1];
+                late["fill_id"] = "later-fill".into();
+                late["trade_id"] = late["fill_id"].clone();
+                late["count_fp"] = "0.50".into();
+                late["created_time"] = "2026-10-16T02:02:03Z".into();
+                fills.push(late.clone());
+            }
+
+            let mut newer_orders = initial_orders.clone();
+            let mut newer_positions = initial_positions.clone();
+
+            if later_fill_covered {
+                newer_orders[1]["last_update_time"] = "2026-10-16T02:02:03Z".into();
+                newer_positions[1]["last_updated_ts"] = "2026-10-16T02:02:03Z".into();
+            }
+
+            let recovery_pass = Arc::new(AtomicUsize::new(0));
+            let peer_pass = Arc::clone(&recovery_pass);
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let ticker_query = format!("ticker={settled_ticker}");
+            let peer_ticker_query = ticker_query.clone();
+            let server = serve_recovery(listener, Arc::clone(&requests), move |target| {
+                let path = target.split('?').next().unwrap();
+                let pass = peer_pass.load(Ordering::Acquire);
+                let available = match pass {
+                    1 if stale_cancel => &stale_orders[..],
+                    2.. if stale_cancel => &canceled_orders[..],
+                    2.. if no_opening || counted_close => &more_orders[..1],
+                    0 if behind => &initial_orders[..],
+                    0 if independent_retry => &initial_orders[..1],
+                    1 if independent_retry => &orders[..1],
+                    _ if unbound => &orders[..1],
+                    1 if later_fill_covered => &newer_orders[..],
+                    2 if later_fill_covered => &initial_orders[..],
+                    0..=1 if later_fill => &initial_orders[..],
+                    _ if pass >= 2 || missing_fills => &orders[..],
+                    _ => &orders[..1],
+                };
+                let body = match path {
+                    "/account/limits" => fixtures["limits"].clone(),
+                    "/account/endpoint_costs" => fixtures["costs"].clone(),
+                    "/historical/cutoff" => fixtures["cutoff"].clone(),
+                    "/portfolio/balance" => fixtures["balance"].clone(),
+                    "/portfolio/orders" | "/historical/orders" => {
+                        if scenario == GapScenario::RetainedHistory
+                            && pass >= 2 && path == "/historical/orders"
+                            && target.contains(&peer_ticker_query)
+                        {
+                            return (200, json!({"orders": [&orders[1]], "cursor": ""}));
+                        }
+                        let orders: Vec<_> = available
+                            .iter()
+                            .filter(|order| {
+                                !target.contains("ticker=")
+                                    || target.contains(&format!(
+                                        "ticker={}",
+                                        order["ticker"].as_str().unwrap()
+                                    ))
+                            })
+                            .collect();
+                        json!({"orders": orders, "cursor": ""})
+                    }
+                    "/portfolio/fills" | "/historical/fills" => {
+                        let available = match pass {
+                            3.. if notice_only || alias_error => &replayed_fills[..],
+                            2.. if no_opening || counted_close => &more_fills[..],
+                            0 if independent_retry => &initial_fills[..],
+                            3.. if newer_notice => &fills[..],
+                            _ if unbound => &fills[..2],
+                            _ if pass >= 1 && external_notice => &fills[..2],
+                            0..=1 if later_fill => &initial_fills[..],
+                            0 if missing_fills => &fills[..1],
+                            1 => &fills[..1],
+                            2 if later_fill => &fills[..2],
+                            _ => &fills[..],
+                        };
+                        let fills: Vec<_> = available
+                            .iter()
+                            .filter(|fill| {
+                                !target.contains("order_id=")
+                                    || target.contains(&format!(
+                                        "order_id={}",
+                                        fill["order_id"].as_str().unwrap()
+                                    ))
+                            })
+                            .collect();
+                        json!({"fills": fills, "cursor": ""})
+                    }
+                    "/portfolio/positions" if !target.contains("settlement_status=settled") => {
+                        let positions = match pass {
+                            0..=1 if stale_cancel => &flat_positions[..],
+                            0 if settled_lookup || no_opening => &initial_positions[..1],
+                            2.. if scenario == GapScenario::CountedCloseWithStalePosition => &more_positions[..],
+                            3 if stale_position => &positions[..],
+                            2.. if no_opening || counted_close => &more_positions[..1],
+                            0 if independent_retry => &initial_positions[..],
+                            _ if settlement => &positions[..1],
+                            1 if later_fill_covered => &newer_positions[..],
+                            0..=1 if later_fill => &initial_positions[..],
+                            _ => &positions[..],
+                        };
+                        json!({"market_positions": positions, "event_positions": [], "cursor": ""})
+                    }
+                    "/portfolio/positions" | "/historical/positions" => {
+                        if settlement && !requested_close && pass >= 1
+                            && !(counted_close && pass >= 2)
+                            && !(no_opening && (2..=seal_pass).contains(&pass))
+                            && !(stale_position && (3..=seal_pass).contains(&pass))
+                            && path == "/portfolio/positions"
+                            && target.contains(&peer_ticker_query)
+                        {
+                            return (200, json!({"market_positions": [&settled_position], "event_positions": [], "cursor": ""}));
+                        }
+                        fixtures["empty_positions"].clone()
+                    }
+                    "/portfolio/settlements" if settlement => {
+                        let records = if missing_counts && pass < seal_pass || counted_close && pass >= 2 {
+                            Vec::new()
+                        } else {
+                            vec![&settlement_record]
+                        };
+                        json!({"settlements": records, "cursor": ""})
+                    }
+                    _ if settlement && path == format!("/markets/{settled_ticker}") => {
+                        json!({"market": settled_market})
+                    }
+                    _ if path.starts_with("/portfolio/orders/") => {
+                        let id = path.rsplit('/').next().unwrap();
+
+                        if unbound && (pass >= 2 || pass == 1 && (notice_only || alias_error)) && scenario != GapScenario::RetainedHistory
+                            && id == "recovery-order-1"
+                        {
+                            return (200, json!({"order": &orders[1]}));
+                        }
+                        return available
+                            .iter()
+                            .find(|order| order["order_id"] == id)
+                            .map_or((404, json!({})), |order| (200, json!({"order": order})));
+                    }
+                    _ => panic!("unexpected target {target}"),
+                };
+                (200, body)
+            });
+
+            let http = tokio::spawn(server); // tokio-import-ok
+
+            ws_client.connect().await.unwrap();
+            let (output, mut events) = tokio::sync::mpsc::unbounded_channel();
+            private.emitter.set_sender(output);
+            let (_pending, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+            if bootstrap {
+                private.invalidate();
+                let (sender, requests) = tokio::sync::mpsc::unbounded_channel();
+                let (started, mut startup) = tokio::sync::oneshot::channel();
+                let cancel = CancellationToken::new();
+                let receive = private.receive(receiver, requests, &cancel, started);
+                tokio::pin!(receive);
+
+                for pass in 0..=2 {
+                    recovery_pass.store(pass, Ordering::Release);
+                    sender.send(PrivateStreamCommand::Refresh).unwrap();
+                    let mut pending = Vec::new();
+                    loop {
+                        let event = tokio::select! {
+                            biased;
+                            event = events.recv() => event.unwrap(),
+                            () = &mut receive => panic!("bootstrap stopped on pass {pass}"),
+                        };
+                        if matches!(event, ExecutionEvent::Account(_)) {
+                            AsyncRunner::handle_exec_event(event);
+                            break;
+                        }
+                        pending.push(event);
+                    }
+                    let mut recovered = 0;
+                    for event in pending {
+                        if matches!(&event, ExecutionEvent::Report(ExecutionReport::Fill(fill))
+                            if fill.trade_id == TradeId::from("recovered-fill-1"))
+                        {
+                            recovered += 1;
+                        }
+                        AsyncRunner::handle_exec_event(event);
+                    }
+                    assert_eq!(recovered, usize::from(pass == 2));
+                    assert_eq!(private.ready.load(Ordering::Acquire), pass == 2);
+                    if pass < 2 {
+                        assert!(matches!(startup.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
+                        assert!(private.state.lock().unwrap().provisional_openings.contains(&second_instrument));
+                    } else {
+                        startup.try_recv().unwrap().unwrap();
+                        assert_eq!(
+                            harness.cache().borrow().order(&client_ids[1]).unwrap().filled_qty(),
+                            Quantity::from("0.75"),
+                        );
+                    }
+                }
+                cancel.cancel();
+                receive.await;
+                ws_client.stop().await.unwrap();
+                http.abort();
+                sockets.abort();
+                return;
+            }
+            let mut gap_ages = GapAges::default();
+            let mut fill_count = 0;
+            let mut flat_reports = 0;
+            let (data_sender, _data_events) = tokio::sync::mpsc::unbounded_channel();
+            let data_sender = EventSender::new(data_sender);
+            let barrier = Arc::clone(&private.state.lock().unwrap().barrier);
+            let _registration = requested_close.then(|| {
+                super::super::settlement::Registration::new(data_sender.clone(), &barrier)
+            });
+
+            let covering_pass = if notice_only || alias_error { 1 } else if later_fill_covered { 3 } else { 2 };
+            let last_pass = if settlement { seal_pass } else { covering_pass } + 1;
+            let generation = ws_client.connection_epoch().unwrap().0 - 1;
+
+            for pass in 0..=last_pass {
+                recovery_pass.store(pass, Ordering::Release);
+
+                if unbound {
+                    requests.lock().unwrap().clear();
+                }
+
+                if pass == 1 && requested_close {
+                    barrier.lock().unwrap().track(second_instrument);
+                    let close = InstrumentClose::new(
+                        second_instrument, settled_value, InstrumentCloseType::ContractExpired,
+                        settled_ts, settled_ts,
+                    );
+                    assert!(!super::super::settlement::publish_close(&data_sender, close).unwrap());
+                }
+
+                if pass == 1 && external_notice {
+                    let mut state = private.state.lock().unwrap();
+                    state.notice(&order_notice, false).unwrap();
+                    state.notice(&independent_notice, false).unwrap();
+                    assert!(state.has_market_notice_after(first_instrument, 0));
+                    assert_eq!(state.external_order_notices().len(), 1);
+                    assert_eq!(gap_ages.pending().count(), 1);
+                    requests.lock().unwrap().clear();
+                }
+
+                if fill_notice && pass == 0 || newer_notice && pass == covering_pass || notice_only && pass == 1 || alias_error && pass == 1 {
+                    assert!(private.notice(&ws_fill, generation, None).unwrap());
+                }
+
+                if pass == 2 {
+                    if scenario == GapScenario::WebSocketFirst {
+                        private.notice(&ws_fill, generation, None).unwrap();
+                        assert!(
+                            !events.is_empty(),
+                            "the WS fill should reach the engine before REST recovery"
+                        );
+                    }
+                    requests.lock().unwrap().clear();
+                }
+                if alias_error && pass == seal_pass {
+                    let ingestion = private.notice(&alias_replay, generation, None);
+                    assert!(
+                        ingestion.is_err(),
+                        "a conflicting fill_id alias must error at ingestion"
+                    );
+                }
+                if notice_only && pass == seal_pass {
+                    assert!(private.notice(&matching_replay, generation, None).unwrap());
+                    assert!(private.notice(&conflicting_replay, generation, None).unwrap());
+                }
+                let advance = || {};
+                let on_advance =
+                    (!later_fill || pass > 0).then_some(&advance as &(dyn Fn() + Sync));
+                let outcome = private
+                    .recover(&mut receiver, on_advance, &mut gap_ages)
+                    .await
+                    .unwrap_or_else(|e| panic!("recovery pass {pass} failed: {e:#}"));
+
+                if notice_only && pass == seal_pass {
+                    let state = private.state.lock().unwrap();
+                    let held = state.has_market_notice_after(second_instrument, 0);
+                    let sealed = state.barrier.lock().unwrap().sealed(second_instrument);
+                    let ready = private.ready.load(Ordering::Acquire);
+                    let complete = matches!(outcome, RecoveryOutcome::Complete);
+                    assert!(held && !sealed && !ready && !complete,
+                        "pass={pass} held={held} sealed={sealed} ready={ready} complete={complete}");
+                }
+                if alias_error && pass == seal_pass {
+                    let state = private.state.lock().unwrap();
+                    let held = state.has_market_notice_after(second_instrument, 0);
+                    let sealed = state.barrier.lock().unwrap().sealed(second_instrument);
+                    let ready = private.ready.load(Ordering::Acquire);
+                    let complete = matches!(outcome, RecoveryOutcome::Complete);
+                    assert!(held && !sealed && !ready && !complete,
+                        "pass={pass} held={held} sealed={sealed} ready={ready} complete={complete}");
+                }
+
+
+                if pass == 1 && external_notice {
+                    let state = private.state.lock().unwrap();
+                    assert!(!state.has_market_notice_after(first_instrument, 0));
+                    assert!(state.has_market_notice_after(second_instrument, 0));
+                }
+
+                if fill_notice {
+                    assert_eq!(
+                        private.state.lock().unwrap().has_market_notice_after(second_instrument, 0),
+                        pass < covering_pass || newer_notice && pass == covering_pass
+                    );
+                }
+
+                if unbound && pass == 1 {
+                    let requests = requests.lock().unwrap();
+                    if settlement {
+                        assert!(requests.iter().any(|target| {
+                            target.starts_with("/portfolio/settlements?")
+                                && target.contains(&ticker_query)
+                        }));
+                    }
+
+                    if settled_lookup || no_opening {
+                        assert!(requests.iter().any(|target| {
+                            target.contains("settlement_status=settled")
+                                && target.contains(&ticker_query)
+                        }));
+                    }
+                    assert!(requests.iter().any(|target| {
+                        target.split('?').next() == Some("/portfolio/orders/recovery-order-1")
+                    }));
+                    assert!(notice_only || alias_error || requests.iter().any(|target| {
+                        target.starts_with("/historical/orders?")
+                            && target.contains(&ticker_query)
+                    }));
+                }
+
+                if pass == 1 && external_notice {
+                    let requests = requests.lock().unwrap();
+                    assert_eq!(requests.iter().filter(|target| {
+                        target.split('?').next() == Some("/portfolio/orders/recovery-order-1")
+                    }).count(), 2);
+                    assert!(requests.iter().any(|target| {
+                        target.starts_with("/historical/orders?")
+                            && target.contains(&ticker_query)
+                    }));
+                }
+
+                if pass < covering_pass {
+                    let RecoveryOutcome::Incomplete(reason) = outcome else {
+                        panic!("pass {pass} did not report incomplete evidence");
+                    };
+                    let expected = if behind {
+                        GapReason::OrderBehind.description()
+                    } else if missing_fills {
+                        "missing fill evidence for recovery-order-1"
+                    } else {
+                        "missing order report for recovery-order-1"
+                    };
+                    assert!(reason.to_string().contains(expected), "{reason}");
+
+                    if !independent_retry {
+                        assert_eq!(
+                            private
+                                .state
+                                .lock()
+                                .unwrap()
+                                .ledger
+                                .reservation(client_ids[1]),
+                            Some(reservation)
+                        );
+                    }
+                    assert!(!private.ready.load(Ordering::Acquire));
+                    assert!(private.state.lock().unwrap().start <= fill_ts);
+                } else if notice_only || alias_error {
+                    let RecoveryOutcome::Incomplete(reason) = outcome else {
+                        panic!("uncovered notice did not defer the close on pass {pass}");
+                    };
+                    assert!(reason.to_string().contains("does not yet cover received fill identities"));
+                    assert_eq!(gap_ages.pending().count(), 0, "only the notice can defer the close");
+                    let state = private.state.lock().unwrap();
+                    assert!(!state.provisional_openings.contains(&second_instrument));
+                    assert!(!private.ready.load(Ordering::Acquire));
+                } else if newer_notice && pass == covering_pass {
+                    let RecoveryOutcome::Incomplete(reason) = outcome else {
+                        panic!("an earlier REST observation covered a newer fill notice");
+                    };
+                    assert!(reason.to_string().contains("does not yet cover received fill identities"));
+                    assert_eq!(gap_ages.pending().count(), 0);
+                    assert!(!private.ready.load(Ordering::Acquire));
+                } else if missing_counts && pass < seal_pass {
+                    let RecoveryOutcome::Incomplete(reason) = outcome else {
+                        panic!("readiness advanced before the settlement counts arrived");
+                    };
+                    assert!(reason.to_string().contains("missing settlement contract counts"));
+                    assert_eq!(gap_ages.pending().count() == 0, !no_opening);
+                    assert!(!private.ready.load(Ordering::Acquire));
+                } else {
+                    assert!(matches!(outcome, RecoveryOutcome::Complete));
+                    assert!(private.ready.load(Ordering::Acquire));
+                }
+
+                if settlement {
+                    let state = private.state.lock().unwrap();
+                    assert_eq!(
+                        state.barrier.lock().unwrap().sealed(second_instrument),
+                        pass >= seal_pass && !alias_error && !notice_only
+                    );
+
+                    if counted_close && (1..seal_pass).contains(&pass) {
+                        assert!(state.barrier.lock().unwrap().recovery_closes().deferred.contains(&(
+                            second_instrument,
+                            settled_value.as_decimal(),
+                            settled_ts,
+                            DeferredClose::Counts(Some(Decimal::new(75, 2))),
+                        )));
+                    }
+
+                    if (1..=seal_pass).contains(&pass) {
+                        let queried_counts = requests.lock().unwrap().iter().any(|target| {
+                            target.starts_with("/portfolio/settlements?")
+                                && target.contains(&ticker_query)
+                        });
+                        assert_eq!(queried_counts, !counted_close || pass == 1);
+                    }
+                }
+
+                if pass == 2 {
+                    let requests = requests.lock().unwrap();
+                    let cutoff = u64::from(fill_ts) / 1_000_000_000;
+                    assert!(requests.iter().any(|target| target.contains("/fills?")
+                        && target.split(['?', '&']).any(|param| {
+                            param
+                                .strip_prefix("min_ts=")
+                                .and_then(|value| value.parse::<u64>().ok())
+                                .is_some_and(|start| start <= cutoff)
+                        })));
+                }
+
+                let (accounts, order_events): (Vec<_>, Vec<_>) =
+                    std::iter::from_fn(|| events.try_recv().ok())
+                        .partition(|event| matches!(event, ExecutionEvent::Account(_)));
+                let mut updated = false;
+                let mut fill_ids = Vec::new();
+                let mut terminal = false;
+
+                for event in accounts.into_iter().chain(order_events) {
+                    if let ExecutionEvent::Order(OrderEventAny::Updated(update)) = &event {
+                        updated |= update.client_order_id == client_ids[0];
+                    }
+
+                    if let ExecutionEvent::Order(OrderEventAny::Filled(fill)) = &event {
+                        fill_ids.push(fill.trade_id);
+                        assert_eq!(fill.commission.unwrap().as_decimal(), Decimal::new(1, 6));
+                    }
+
+                    if let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = &event {
+                        assert!(external_notice || unbound);
+                        fill_ids.push(fill.trade_id);
+                        assert_eq!(fill.commission.as_decimal(), Decimal::new(1, 6));
+                    }
+
+                    if let ExecutionEvent::Order(OrderEventAny::Canceled(cancel)) = &event {
+                        assert_eq!(cancel.client_order_id, client_ids[1]);
+                        assert!(fill_ids.contains(&TradeId::from("recovered-fill-1")));
+                        terminal = true;
+                    }
+
+                    if let ExecutionEvent::Report(ExecutionReport::Position(position)) = &event
+                        && position.instrument_id == second_instrument
+                    {
+                        assert!(!missing_fills || pass >= covering_pass || later_fill_covered && pass == 1);
+                        if settlement && position.signed_decimal_qty.is_zero() {
+                            assert_eq!(pass, seal_pass);
+                            flat_reports += 1;
+                        }
+                    }
+
+                    AsyncRunner::handle_exec_event(event);
+                }
+
+                assert_eq!(terminal, stale_cancel && pass == 2);
+
+                if terminal {
+                    assert_eq!(
+                        private
+                            .state
+                            .lock()
+                            .unwrap()
+                            .ledger
+                            .reservation(client_ids[1]),
+                        None
+                    );
+                }
+
+                if pass == 0 {
+                    assert!(updated);
+                }
+                let expected = match pass {
+                    0 => vec![TradeId::from("recovered-fill-0")],
+                    1 if notice_only || alias_error => vec![
+                        TradeId::from("recovered-fill-1"),
+                        TradeId::from("independent-retry-fill"),
+                    ],
+                    1 if independent_retry => vec![TradeId::from("independent-retry-fill")],
+                    1 if later_fill_covered => vec![TradeId::from("later-fill")],
+                    2 if later_fill_covered => Vec::new(),
+                    3 if later_fill_covered => vec![TradeId::from("recovered-fill-1")],
+                    2 if no_opening => vec![TradeId::from("independent-third-fill")],
+                    2 if notice_only || alias_error => vec![TradeId::from("independent-third-fill")],
+                    2 if counted_close => vec![
+                        TradeId::from("recovered-fill-1"),
+                        TradeId::from("independent-third-fill"),
+                    ],
+                    3 if no_opening => vec![TradeId::from("recovered-fill-1")],
+                    2 if later_fill => vec![
+                        TradeId::from("recovered-fill-1"),
+                        TradeId::from("later-fill"),
+                    ],
+                    2 => vec![TradeId::from("recovered-fill-1")],
+                    _ => Vec::new(),
+                };
+                assert_eq!(fill_ids, expected);
+                fill_count += fill_ids.len();
+                let cache = harness.cache().borrow();
+                let first = cache.order(&client_ids[0]).unwrap();
+                assert_eq!(
+                    first.filled_qty(),
+                    Quantity::from(if independent_retry && pass == 0 {
+                        "0.50"
+                    } else if (no_opening || counted_close) && pass >= 2 {
+                        "1.00"
+                    } else {
+                        "0.75"
+                    })
+                );
+                assert_eq!(first.price(), Some(Price::from("0.600000")));
+                let second = cache.order(&client_ids[1]).unwrap();
+
+                if stale_cancel {
+                    let status = if pass < 2 {
+                        OrderStatus::Accepted
+                    } else {
+                        OrderStatus::Canceled
+                    };
+                    assert_eq!(second.status(), status);
+                }
+
+                assert_eq!(
+                    second.filled_qty(),
+                    Quantity::from(if later_fill_covered && (1..covering_pass).contains(&pass) {
+                        "0.50"
+                    } else if pass < 2 && !((notice_only || alias_error) && pass == 1) || no_opening && pass == 2 {
+                        "0.00"
+                    } else if later_fill {
+                        "1.00"
+                    } else {
+                        "0.75"
+                    })
+                );
+            }
+            assert_eq!(
+                fill_count,
+                if no_opening || counted_close { 4 } else if independent_retry || later_fill { 3 } else { 2 }
+            );
+            assert_eq!(flat_reports, usize::from(settlement && !alias_error && !notice_only));
+
+            ws_client.stop().await.unwrap();
+            http.abort();
+            sockets.abort();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::empty_counts(true, true, false)]
+    #[case::late_orphan_404(false, true, false)]
+    #[case::malformed_counts(true, false, false)]
+    #[case::unrecognized_late_404(false, false, false)]
+    #[case::stalled_counts(true, true, true)]
+    #[tokio::test]
+    async fn completed_retained_market_lookups_advance_deadline(
+        #[case] counts: bool,
+        #[case] recognized: bool,
+        #[case] stall: bool,
+    ) {
+        use std::sync::atomic::AtomicUsize;
+
+        use serde_json::{Value, json};
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut fixtures: Value =
+                serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+            fixtures["balance"]["balance_dollars"] = "123.4500".into();
+            let definitions: Value =
+                serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+            let closed = &definitions["definitions"]["settled"];
+            let instrument = crate::http::parse::parse_instrument(
+                &serde_json::from_value(closed["market"].clone()).unwrap(),
+                &serde_json::from_value(closed["event"].clone()).unwrap(),
+                UnixNanos::from(1),
+            )
+            .unwrap();
+            let id = instrument.id;
+            let mut raw: crate::http::models::Fill =
+                serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
+            raw.ticker = id.symbol.to_string();
+            raw.market_ticker.clone_from(&raw.ticker);
+            raw.order_id = "deadline-orphan".into();
+            raw.outcome_side = crate::http::models::OutcomeSide::Yes;
+            let settled_at = timestamp(&Field::Value(
+                closed["market"]["settlement_ts"]
+                    .as_str()
+                    .unwrap()
+                    .parse()
+                    .unwrap(),
+            ))
+            .unwrap();
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let transport = KalshiDataClientConfig {
+                api_key_id: Some("recovery-test".into()),
+                private_key: Some(keys::rsa_pkcs8().into()),
+                base_url_http: Some(format!("http://{}", listener.local_addr().unwrap()).into()),
+                ..Default::default()
+            };
+            let mut private = stream(&transport);
+            private.config.exchange_index = 3;
+            private.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
+            private.invalidate();
+            let query = private.config.account_query();
+            let mut gaps = GapAges::default();
+
+            let fill = reports::recovery_fill_evidence(
+                &raw,
+                &instrument,
+                private.emitter.account_id(),
+                settled_at,
+            )
+            .unwrap();
+            let venue = fill.venue_order_id;
+            if !counts && recognized {
+                gaps.remember(vec![FillGap {
+                    venue_order_id: venue,
+                    instrument_id: id,
+                    reported: None,
+                    reason: GapReason::MissingOrder,
+                    retry_from: fill.ts_event,
+                    required: Coverage {
+                        through: fill.ts_event,
+                        filled: fill.last_qty.as_decimal(),
+                    },
+                    quantity: fill.last_qty.as_decimal(),
+                    missing_qty: Decimal::ZERO,
+                    fills: vec![fill],
+                }])
+                .unwrap();
+            }
+
+            let barrier = Arc::clone(&private.state.lock().unwrap().barrier);
+            if counts {
+                barrier
+                    .lock()
+                    .unwrap()
+                    .defer_close(id, Decimal::ONE, settled_at, DeferredClose::Counts(None))
+                    .unwrap();
+            } else {
+                let mut order = fixtures["order"]["order"].clone();
+                order["order_id"] = venue.as_str().into();
+                order["ticker"] = id.symbol.as_str().into();
+                let notice = serde_json::from_value(json!({
+                    "type": "user_order", "sid": 1, "msg": order,
+                }))
+                .unwrap();
+                let mut state = private.state.lock().unwrap();
+                state
+                    .ledger
+                    .refresh(
+                        Decimal::from(100),
+                        HashMap::from([(ReservationId::Venue(venue), Decimal::ONE)]),
+                    )
+                    .unwrap();
+                state.notice(&notice, false).unwrap();
+                assert_eq!(state.external_order_notices(), vec![venue]);
+            }
+
+            let snapshot = KalshiExecutionSnapshot {
+                orders: Vec::new(),
+                fills: Vec::new(),
+                positions: Vec::new(),
+                positions_settled: Vec::new(),
+                cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+                lookback_start: None,
+                ts_init: settled_at,
+            };
+            let ticks = Arc::new(AtomicUsize::new(0));
+            let request_ticks = Arc::new(Mutex::new(Vec::new()));
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let reached = Arc::new(tokio::sync::Notify::new());
+            let peer_ticks = Arc::clone(&ticks);
+            let peer_request_ticks = Arc::clone(&request_ticks);
+            let peer_reached = Arc::clone(&reached);
+            let server = serve_recovery_with(listener, Arc::clone(&requests), move |target| {
+                let path = target.split('?').next().unwrap();
+                peer_request_ticks
+                    .lock()
+                    .unwrap()
+                    .push((path.to_owned(), peer_ticks.load(Ordering::SeqCst)));
+                let hold = stall && path == "/portfolio/settlements";
+                let (status, body) = match path {
+                    "/account/limits" => (200, fixtures["limits"].clone()),
+                    "/account/endpoint_costs" => (200, fixtures["costs"].clone()),
+                    "/historical/cutoff" => (200, fixtures["cutoff"].clone()),
+                    "/portfolio/orders" | "/historical/orders" => {
+                        (200, fixtures["empty_orders"].clone())
+                    }
+                    "/portfolio/fills" | "/historical/fills" => {
+                        (200, fixtures["empty_fills"].clone())
+                    }
+                    "/portfolio/positions" | "/historical/positions" => {
+                        (200, fixtures["empty_positions"].clone())
+                    }
+                    "/portfolio/balance" => (200, fixtures["balance"].clone()),
+                    "/portfolio/orders/deadline-orphan" => (404, json!({})),
+                    "/portfolio/settlements" => {
+                        assert!(target.contains(&format!("ticker={}", id.symbol)));
+                        peer_reached.notify_one();
+                        if recognized {
+                            (200, json!({"settlements": [], "cursor": ""}))
+                        } else {
+                            (
+                                200,
+                                json!({"settlements": [], "cursor": "invalid-empty-page"}),
+                            )
+                        }
+                    }
+                    _ => panic!("unexpected request {target}"),
+                };
+                async move {
+                    if hold {
+                        std::future::pending::<()>().await;
+                    }
+                    (status, body)
+                }
+            });
+            let server = tokio::spawn(server); // tokio-import-ok
+            let advance = || {
+                ticks.fetch_add(1, Ordering::SeqCst);
+            };
+            let (_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+            let mut notices = RecoveryNotices::default();
+            let passes = if recognized && !stall { 2 } else { 1 };
+            for _ in 0..passes {
+                request_ticks.lock().unwrap().clear();
+                if counts {
+                    let closes = barrier.lock().unwrap().recovery_closes();
+                    let work = private.receive_during(
+                        &mut receiver,
+                        &mut notices,
+                        private.prepare_settlements(&snapshot, &gaps, &closes, Some(&advance)),
+                    );
+                    if stall {
+                        tokio::select! {
+                            _ = reached.notified() => {},
+                            _ = work => panic!("stalled count read completed"),
+                        }
+                    } else {
+                        let result = work.await;
+                        if recognized {
+                            let prepared = result.unwrap();
+                            assert!(prepared.missing_counts.contains(&id));
+                            assert_eq!(prepared.settlements[0].net, None);
+                        } else {
+                            assert!(result.is_err());
+                        }
+                    }
+                    let seen = request_ticks.lock().unwrap();
+                    let before = seen
+                        .iter()
+                        .find(|(path, _)| path == "/portfolio/settlements")
+                        .unwrap()
+                        .1;
+                    assert_eq!(
+                        ticks.load(Ordering::SeqCst) - before,
+                        usize::from(recognized && !stall)
+                    );
+                    assert!(!barrier.lock().unwrap().sealed(id));
+                } else {
+                    let result = private
+                        .collect(&mut receiver, &query, &mut notices, Some(&advance), &gaps)
+                        .await;
+                    let seen = request_ticks.lock().unwrap();
+                    let lookup = "/portfolio/orders/deadline-orphan";
+                    let lookups: Vec<_> = seen.iter().filter(|(path, _)| path == lookup).collect();
+                    if recognized {
+                        let recovered = result.unwrap();
+                        assert!(
+                            recovered.snapshot.orders.is_empty()
+                                && recovered.snapshot.fills.is_empty()
+                        );
+                        assert_eq!(
+                            lookups.len(),
+                            2,
+                            "snapshot direct miss then late orphan miss"
+                        );
+                        let before = lookups[1].1;
+                        let next = seen
+                            .iter()
+                            .find(|(path, _)| path == "/portfolio/balance")
+                            .unwrap()
+                            .1;
+                        assert_eq!(next - before, 1, "the late 404 itself must advance");
+                        assert_eq!(gaps.pending().next().unwrap().venue_order_id, venue);
+                    } else {
+                        assert!(result.is_err());
+                        assert_eq!(lookups.len(), 1);
+                        assert_eq!(ticks.load(Ordering::SeqCst), lookups[0].1);
+                    }
+                }
+                assert!(!private.ready.load(Ordering::Acquire));
+            }
+            server.abort();
+        })
+        .await
+        .unwrap();
     }
 
     #[cfg(not(all(feature = "simulation", madsim)))]
@@ -2360,7 +4414,8 @@ mod tests {
             let (output, mut events) = tokio::sync::mpsc::unbounded_channel();
             private.emitter.set_sender(output);
             let (_pending, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-            let mut recovery = Box::pin(private.recover(&mut receiver, None));
+            let mut gap_ages = GapAges::default();
+            let mut recovery = Box::pin(private.recover(&mut receiver, None, &mut gap_ages));
             tokio::select! {
                 result = &mut recovery => panic!("recovery finished before blocked collection: {result:?}"),
                 () = blocked.notified() => {},
@@ -2390,13 +4445,17 @@ mod tests {
 
     #[cfg(not(all(feature = "simulation", madsim)))]
     #[rstest]
-    #[case::covered_notice(true, false)]
-    #[case::uncovered_notice(false, false)]
-    #[case::report_admitted_during_pass(true, true)]
+    #[case::covered_notice(true, false, false, false)]
+    #[case::uncovered_notice(false, false, false, false)]
+    #[case::report_admitted_during_pass(true, true, false, false)]
+    #[case::notice_during_settlement_read(false, false, true, false)]
+    #[case::unrelated_pending_notice(true, false, false, true)]
     #[tokio::test]
     async fn settlement_waits_for_rest_to_cover_notices_and_reports(
         #[case] covered: bool,
         #[case] admitted: bool,
+        #[case] during_settlement: bool,
+        #[case] unrelated_notice: bool,
     ) {
         use futures_util::StreamExt;
 
@@ -2420,6 +4479,7 @@ mod tests {
                 crate::http::parse::parse_instrument(&market, &event, UnixNanos::from(1))
                     .unwrap();
             let id = instrument.id;
+            let unrelated_id = InstrumentId::from("OTHER-MARKET.KALSHI");
             let mut position = fixtures["positions"]["market_positions"][0].clone();
             position["ticker"] = market.ticker.clone().into();
             position["position_fp"] = "0.00".into();
@@ -2437,6 +4497,19 @@ mod tests {
 
             let mut private = stream(&transport);
             let admission = Arc::clone(&private.state);
+
+            // The cached flat exposure is stale while REST lacks the notified position
+            let messages: serde_json::Value =
+                serde_json::from_str(include_str!("../../test_data/websocket_messages.json"))
+                    .unwrap();
+            let mut notice = messages["position_notice"].clone();
+            notice["msg"]["market_ticker"] = market.ticker.clone().into();
+            notice["msg"]["position_fp"] = if covered { "0.00" } else { "0.75" }.into();
+            notice["msg"]["volume_fp"] = "0.00".into();
+            notice["msg"]["realized_pnl_dollars"] = "-0.070007".into();
+            notice["msg"]["fees_paid_dollars"] = "0.040004".into();
+            let preparation_notice = Mutex::new(during_settlement.then(|| notice.clone()));
+            let (pending, mut receiver) = tokio::sync::mpsc::unbounded_channel();
 
             let server = serve_recovery(listener, Arc::default(), move |target| {
                 let path = target.split('?').next().unwrap();
@@ -2457,7 +4530,15 @@ mod tests {
                     "/portfolio/positions" | "/historical/positions" => {
                         &fixtures["empty_positions"]
                     }
-                    _ if path.starts_with("/markets/") => &market_reply,
+                    _ if path.starts_with("/markets/") => {
+                        if let Some(notice) = preparation_notice.lock().unwrap().take() {
+                            pending.send(KalshiWsEvent::Message {
+                                generation: 0,
+                                message: serde_json::from_value(notice).unwrap(),
+                            }).unwrap();
+                        }
+                        &market_reply
+                    }
                     _ => panic!("unexpected request {target}"),
                 };
 
@@ -2481,30 +4562,35 @@ mod tests {
             private.config.exchange_index = 2;
             private.definitions.write().unwrap().insert(id, instrument);
 
-            // The cached flat exposure is stale while REST lacks the notified position
-            let messages: serde_json::Value =
-                serde_json::from_str(include_str!("../../test_data/websocket_messages.json"))
-                    .unwrap();
-            let mut notice = messages["position_notice"].clone();
-            notice["msg"]["market_ticker"] = market.ticker.clone().into();
-            notice["msg"]["position_fp"] = if covered { "0.00" } else { "0.75" }.into();
-            notice["msg"]["volume_fp"] = "0.00".into();
-            notice["msg"]["realized_pnl_dollars"] = "-0.070007".into();
-            notice["msg"]["fees_paid_dollars"] = "0.040004".into();
-            let notice = serde_json::from_value(notice).unwrap();
-
             {
                 let mut state = private.state.lock().unwrap();
                 state.positions.insert(id, Decimal::ZERO);
-                state.notice(&notice, false).unwrap();
+
+                if during_settlement {
+                    // The prior flat notice makes the settlement market a collection target
+                    notice["msg"]["position_fp"] = "0.00".into();
+                }
+                state.notice(&serde_json::from_value(notice).unwrap(), false).unwrap();
+                if unrelated_notice {
+                    let message = serde_json::json!({
+                        "type": "user_order",
+                        "sid": 1,
+                        "msg": {
+                            "order_id": "uncovered-order",
+                            "ticker": unrelated_id.symbol.as_str(),
+                            "fill_count_fp": "0.50",
+                        }
+                    });
+                    state.notice(&serde_json::from_value(message).unwrap(), false).unwrap();
+                }
                 // Reports admitted before the pass begins its REST reads fall inside its window
                 state.reports_admitted = true;
             }
 
             let (output, _events) = tokio::sync::mpsc::unbounded_channel();
             private.emitter.set_sender(output);
-            let (_pending, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-            let outcome = private.recover(&mut receiver, None).await;
+            let mut gap_ages = GapAges::default();
+            let outcome = private.recover(&mut receiver, None, &mut gap_ages).await;
             let settles = covered && !admitted;
 
             {
@@ -2513,9 +4599,16 @@ mod tests {
                     outcome.as_ref().err().map(ToString::to_string),
                     admitted.then(|| "execution reports were admitted during recovery".to_owned())
                 );
-                assert_eq!(matches!(outcome, Ok(RecoveryOutcome::Complete)), settles);
+                assert_eq!(
+                    matches!(outcome, Ok(RecoveryOutcome::Complete)),
+                    settles && !unrelated_notice
+                );
                 assert_eq!(state.barrier.lock().unwrap().sealed(id), settles);
                 assert_eq!(state.notices_positions.contains_key(&id), !settles);
+                if unrelated_notice {
+                    assert!(state.has_market_notice_after(unrelated_id, 0));
+                    assert!(!private.ready.load(Ordering::Acquire));
+                }
             }
 
             ws_client.stop().await.unwrap();
@@ -2604,12 +4697,26 @@ mod tests {
 
             for _ in 0..3 {
                 barrier.lock().unwrap().invalidate("next session");
-                batches.push(stream.prepare_settlements(&snapshot, None).await.unwrap());
+                batches.push(
+                    stream
+                        .prepare_settlements(
+                            &snapshot,
+                            &GapAges::default(),
+                            &RecoveryCloses::default(),
+                            None,
+                        )
+                        .await
+                        .unwrap(),
+                );
             }
 
             server.abort();
             assert_eq!(reads.load(Ordering::SeqCst), 0);
-            assert!(batches.iter().all(Vec::is_empty));
+            assert!(
+                batches
+                    .iter()
+                    .all(|batch| batch.settlements.is_empty() && batch.requires_flat.is_empty())
+            );
             assert!(barrier.lock().unwrap().sealed(id));
             assert_eq!(
                 barrier
@@ -2791,6 +4898,8 @@ mod tests {
                 recovery_start,
                 &[],
                 &[],
+                &GapAges::default(),
+                &RecoveryCloses::default(),
                 None,
             )
             .await

@@ -16,7 +16,7 @@
 //! Collects scoped REST execution snapshots and recovery evidence.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     future::Future,
 };
 
@@ -27,6 +27,7 @@ use nautilus_core::{
 };
 use nautilus_model::{identifiers::InstrumentId, instruments::BinaryOption, orders::OrderAny};
 
+use super::{gap::GapAges, settlement::RecoveryCloses};
 use crate::{
     common::enums::{OrderStatusFilter, PositionSettlementStatus},
     http::{
@@ -148,7 +149,13 @@ pub(super) async fn collect_snapshot_at(
     )
     .await?;
 
-    let retained_orders = retain_orders(orders, &retained_fills, lookback_start, &[])?;
+    let retained_orders = retain_orders(
+        orders,
+        &retained_fills,
+        lookback_start,
+        &HashSet::new(),
+        false,
+    )?;
 
     let (positions, positions_settled) = collect_positions(http, account, None, max_pages).await?;
     Ok(KalshiExecutionSnapshot {
@@ -166,18 +173,16 @@ fn retain_orders(
     orders: HashMap<String, Order>,
     fills: &[Fill],
     lookback_start: Option<UnixNanos>,
-    owned: &[OrderAny],
+    required_orders: &HashSet<String>,
+    allow_missing_orders: bool,
 ) -> Result<Vec<Order>, KalshiHttpError> {
-    use nautilus_model::orders::Order as _;
-
-    let venue_ids: Vec<_> = owned
-        .iter()
-        .filter_map(|order| order.venue_order_id())
-        .collect();
-    let mut required_orders: HashSet<_> = venue_ids.iter().map(|id| id.as_str()).collect();
+    let mut fill_orders = HashSet::new();
 
     for fill in fills {
         let Some(order) = orders.get(&fill.order_id) else {
+            if allow_missing_orders {
+                continue;
+            }
             return Err(KalshiHttpError::Parse(
                 "fill has no authoritative order evidence".into(),
             ));
@@ -189,14 +194,15 @@ fn retain_orders(
             ));
         }
 
-        required_orders.insert(fill.order_id.as_str());
+        fill_orders.insert(fill.order_id.as_str());
     }
 
     let mut retained_orders = Vec::new();
 
     for order in orders.into_values() {
         let retain = order.status == OrderStatus::Resting
-            || required_orders.contains(order.order_id.as_str());
+            || required_orders.contains(&order.order_id)
+            || fill_orders.contains(order.order_id.as_str());
         if retain || lookback_start.is_none() {
             retained_orders.push(order);
             continue;
@@ -212,14 +218,20 @@ fn retain_orders(
     Ok(retained_orders)
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("current position postdates finalized settlement")]
+pub(super) struct FinalizedPositionConflict;
+
 pub(super) async fn collect_recovery_snapshot(
     http: &KalshiHttpClient,
     account: &AccountQuery,
     start: UnixNanos,
     tracked: &[InstrumentId],
     owned: &[OrderAny],
+    gap_ages: &GapAges,
+    closes: &RecoveryCloses,
     on_advance: Option<&(dyn Fn() + Sync)>,
-) -> Result<KalshiExecutionSnapshot, KalshiHttpError> {
+) -> anyhow::Result<KalshiExecutionSnapshot> {
     use nautilus_model::orders::Order as _;
 
     let max_pages = PageBudget {
@@ -229,9 +241,7 @@ pub(super) async fn collect_recovery_snapshot(
     let cutoff = http.get_historical_cutoff().await?;
 
     if !matches!(cutoff.market_positions_last_updated_ts, Field::Value(_)) {
-        return Err(KalshiHttpError::Parse(
-            "missing position history coverage".into(),
-        ));
+        return Err(KalshiHttpError::Parse("missing position history coverage".into()).into());
     }
 
     let mut orders = collect_orders_window(http, account, None, Some(start), max_pages).await?;
@@ -266,42 +276,78 @@ pub(super) async fn collect_recovery_snapshot(
     )
     .await?;
 
-    for context in owned {
-        if let Some(id) = context.venue_order_id() {
-            recover_order(
-                http,
-                account,
-                id.as_str(),
-                context.instrument_id().symbol.as_str(),
-                max_pages,
-                &mut orders,
+    let mut order_targets = BTreeMap::new();
+    let owned_targets = owned.iter().filter_map(|order| {
+        Some((
+            order.venue_order_id()?.to_string(),
+            order.instrument_id().symbol.to_string(),
+        ))
+    });
+    let fill_targets = fills
+        .iter()
+        .map(|fill| (fill.order_id.clone(), fill.ticker.clone()));
+    let retained_targets = gap_ages.pending().map(|gap| {
+        (
+            gap.venue_order_id.to_string(),
+            gap.instrument_id.symbol.to_string(),
+        )
+    });
+
+    for (id, ticker) in owned_targets.chain(fill_targets).chain(retained_targets) {
+        if order_targets
+            .insert(id, ticker.clone())
+            .is_some_and(|previous| previous != ticker)
+        {
+            return Err(KalshiHttpError::Parse(
+                "recovery order targets disagree on market identity".into(),
             )
-            .await?;
+            .into());
         }
     }
 
-    for fill in &fills {
-        recover_order(
-            http,
-            account,
-            &fill.order_id,
-            &fill.ticker,
-            max_pages,
-            &mut orders,
-        )
-        .await?;
+    for (id, ticker) in &order_targets {
+        recover_order(http, account, id, ticker, max_pages, &mut orders).await?;
     }
 
     recover_order_fills(
         http, account, &orders, owned, &cutoff, &mut fills, max_pages,
     )
     .await?;
-    let orders = retain_orders(orders, &fills, Some(start), owned)?;
-    let positions = collect_positions_current(http, account, None, max_pages).await?;
-    let mut targets: HashSet<_> = tracked.iter().map(|id| id.symbol.to_string()).collect();
+    let required_orders = order_targets.into_keys().collect();
+    let orders = retain_orders(orders, &fills, Some(start), &required_orders, true)?;
+    let mut positions = collect_positions_current(http, account, None, max_pages).await?;
+    for row in &positions {
+        if let Some(&closed_at) = closes.finalized_at.get(&row.ticker)
+            && timestamp(&Field::Value(row.last_updated_ts))? > closed_at
+        {
+            return Err(FinalizedPositionConflict.into());
+        }
+    }
+    positions.retain(|row| !closes.finalized_at.contains_key(&row.ticker));
+
+    let mut targets: HashSet<_> = tracked
+        .iter()
+        .copied()
+        .chain(closes.deferred.iter().map(|(id, ..)| *id))
+        .map(|id| id.symbol.to_string())
+        .collect();
     targets.extend(fills.iter().map(|fill| fill.ticker.clone()));
+    targets.extend(
+        gap_ages
+            .pending()
+            .map(|gap| gap.instrument_id.symbol.to_string()),
+    );
+
     for position in &positions {
         targets.remove(&position.ticker);
+    }
+
+    // A stale current row alone supplies no reason to reload a sealed close. Other
+    // tracked execution evidence can still require signature validation.
+    for id in &closes.sealed {
+        if !tracked.contains(id) {
+            targets.remove(id.symbol.as_str());
+        }
     }
 
     let mut positions_settled = Vec::new();
@@ -331,13 +377,14 @@ async fn recover_order(
     max_pages: PageBudget<'_>,
     orders: &mut HashMap<String, Order>,
 ) -> Result<(), KalshiHttpError> {
-    if orders.contains_key(id) {
-        return Ok(());
+    if let Some(order) = orders.get(id) {
+        return validate_recovery_order(order, id, ticker);
     }
 
     match http.get_order(id).await {
         Ok(response) => {
             validate_order_scope(&response.order, account, false)?;
+            validate_recovery_order(&response.order, id, ticker)?;
             merge(orders, response.order.order_id.clone(), response.order)?;
         }
         Err(
@@ -345,10 +392,12 @@ async fn recover_order(
             | KalshiHttpError::Http { status: 404, .. }
             | KalshiHttpError::Venue { status: 404, .. },
         ) => {
-            for order in collect_orders(http, account, Some(ticker), max_pages)
-                .await?
-                .into_values()
-            {
+            let history = collect_orders(http, account, Some(ticker), max_pages).await?;
+            if let Some(order) = history.get(id) {
+                validate_recovery_order(order, id, ticker)?;
+            }
+
+            for order in history.into_values() {
                 merge(orders, order.order_id.clone(), order)?;
             }
         }
@@ -356,6 +405,15 @@ async fn recover_order(
     }
 
     max_pages.advance();
+    Ok(())
+}
+
+fn validate_recovery_order(order: &Order, id: &str, ticker: &str) -> Result<(), KalshiHttpError> {
+    if order.order_id != id || order.ticker != ticker {
+        return Err(KalshiHttpError::Parse(
+            "recovery order lookup identity mismatch".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -926,6 +984,27 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    #[rstest]
+    fn retains_old_closed_order_required_by_pending_fill_evidence() {
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut order: Order = serde_json::from_value(fixtures["order"]["order"].clone()).unwrap();
+        order.status = OrderStatus::Canceled;
+        let start = Some(UnixNanos::from(u64::MAX));
+        let orders = HashMap::from([(order.order_id.clone(), order.clone())]);
+
+        assert!(
+            retain_orders(orders.clone(), &[], start, &HashSet::new(), true)
+                .unwrap()
+                .is_empty()
+        );
+        let required = HashSet::from([order.order_id.clone()]);
+        assert_eq!(
+            retain_orders(orders, &[], start, &required, true).unwrap(),
+            vec![order]
+        );
+    }
 
     #[tokio::test]
     async fn recovery_pagination_reports_validated_progress_through_the_page_limit() {
