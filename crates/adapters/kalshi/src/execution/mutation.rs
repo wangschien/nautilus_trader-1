@@ -205,30 +205,90 @@ impl Mutation {
         let remaining = remaining
             .map(|qty| reports::quantity(qty, self.definition.size_precision))
             .transpose()?;
+        let ts_event = UnixNanos::from(nanos);
+        let id = self.order.client_order_id();
         let mut state = self
             .state
             .lock()
             .expect("private state lock is not poisoned");
 
+        // Record the acknowledgement whenever the pending mutation matches
+        // this command; recording is coverage, not delivery, so it is not
+        // gated on ordering. The old staleness check compared the venue
+        // timestamp against the runner dispatch time (`pending.started`),
+        // which rejected a valid ACK whenever the venue clock ran behind the
+        // runner clock (#276). The only ordering that governs delivery is
+        // the venue timestamp against the last emitted venue timestamp for
+        // the order.
+        let mut terms = None;
         if let Some(pending) = state
             .mutations
-            .get_mut(&self.order.client_order_id())
+            .get_mut(&id)
             .filter(|pending| pending.command_id == self.command.id())
         {
-            anyhow::ensure!(
-                UnixNanos::from(nanos)
-                    >= UnixNanos::from(
-                        pending.started.as_u64() / NANOSECONDS_IN_MILLISECOND
-                            * NANOSECONDS_IN_MILLISECOND
-                    ),
-                "stale Kalshi change acknowledgement"
-            );
             pending.acknowledgement = Some(Acknowledgement {
-                timestamp: UnixNanos::from(nanos),
+                timestamp: ts_event,
                 remaining,
             });
+            terms = pending.terms;
         }
 
+        // A Cancel ACK carries no new terms, so there is nothing to update.
+        let Some((quantity, price)) = terms else {
+            return Ok(());
+        };
+
+        // Deliver only a strictly newer venue version than the last emitted
+        // one for the order.
+        let emitted = state
+            .orders
+            .get(&id)
+            .and_then(|context| context.emitted_venue_ts);
+        if emitted.is_some_and(|emitted| ts_event <= emitted) {
+            return Ok(());
+        }
+
+        let Some(mut next) = state.orders.get(&id).map(|context| context.order.clone()) else {
+            return Ok(());
+        };
+        if next.quantity() == quantity && next.price() == Some(price) {
+            // Terms already known: record the version, emit nothing.
+            state
+                .orders
+                .get_mut(&id)
+                .expect("bound order exists")
+                .emitted_venue_ts = Some(ts_event);
+            return Ok(());
+        }
+
+        // The venue confirmed the amend; the strategy reads the new terms
+        // now, via the standard event path, instead of after a later full
+        // REST reconciliation pass. `reconciliation=false`, venue timestamp,
+        // and the command as the causation.
+        let mut update = OrderUpdated::new(
+            next.trader_id(),
+            next.strategy_id(),
+            next.instrument_id(),
+            id,
+            quantity,
+            UUID4::new(),
+            ts_event,
+            get_atomic_clock_realtime().get_time_ns(),
+            false,
+            next.venue_order_id(),
+            next.account_id(),
+            Some(price),
+            None,
+            None,
+            false,
+        );
+        update.causation_id = Some(self.command.id());
+        let event = OrderEventAny::Updated(update);
+        next.apply(event.clone())?;
+        self.emitter.try_send_order_event(event)?;
+        let context = state.orders.get_mut(&id).expect("bound order exists");
+        context.order = next;
+        context.emitted_venue_ts = Some(ts_event);
         Ok(())
     }
 

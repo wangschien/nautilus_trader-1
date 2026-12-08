@@ -804,6 +804,11 @@ impl PrivateStream {
             return Ok(false);
         }
 
+        // Direct delivery is live-only (#276): during preparation and
+        // recovery the same frames are recorded for the authoritative pass,
+        // and a direct emit there would double-deliver.
+        let live = recovery.is_none();
+
         let mut state = self
             .state
             .lock()
@@ -837,6 +842,27 @@ impl PrivateStream {
             )
         {
             log::debug!("Kalshi WS fill awaits authoritative recovery: {e}");
+        }
+
+        // Direct order delivery (#276): a reportable `UserOrder` frame
+        // confirms new terms at the venue, so the strategy reads them now
+        // instead of after a later full REST reconciliation pass. There is
+        // no connection-epoch gate here (unlike fills): subaccount / shard
+        // relevance is already governed by `relevant()` above, and venue
+        // timestamp ordering is enforced inside `emit_ws_order`.
+        if live
+            && let KalshiWsMessage::UserOrder(data) = message
+            && let Some(ticker) = data.msg.get("ticker").and_then(serde_json::Value::as_str)
+            && let Ok(id) = crate::common::parse::parse_instrument_id(ticker)
+            && let Some(instrument) = self.instrument_definition(&id)
+            && let Err(e) = state.emit_ws_order(
+                &data.msg,
+                &instrument,
+                &self.emitter,
+                get_atomic_clock_realtime().get_time_ns(),
+            )
+        {
+            log::debug!("Kalshi WS order update awaits authoritative recovery: {e}");
         }
 
         Ok(true)
@@ -3173,7 +3199,7 @@ mod tests {
             GapScenario::CountedCloseOmitted
                 | GapScenario::CountedCloseWithStalePosition
                 | GapScenario::CountedCloseWithNoticeOnly
-            | GapScenario::CountedCloseWithAliasError
+                | GapScenario::CountedCloseWithAliasError
         );
         let settled_lookup = counted_close || scenario == GapScenario::RetainedSettledPosition;
         let requested_close = scenario == GapScenario::MissingRequestedCounts;
