@@ -164,6 +164,11 @@ impl PrivateStream {
     ) {
         let mut startup = Some(startup);
         let mut gap_ages = GapAges::default();
+        // An incomplete pass leaves a named gap (#283); retry it on the
+        // 1s tick until it completes. This is gap-only retry, not the
+        // periodic full snapshot #254 removed: a complete pass clears it
+        // and idle WS stays snapshot-free.
+        let mut retry_pending = false;
 
         let mut interval = time::interval(Duration::from_secs(1));
         interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -222,7 +227,13 @@ impl PrivateStream {
                 // once startup completes, recovery is purely event-driven
                 // (Refresh / Ready / gap notice), like Polymarket, and the
                 // tick no longer triggers a full REST snapshot.
-                _ = interval.tick(), if startup.is_some() => self.ws_client.is_active().then_some(false),
+                _ = interval.tick(), if startup.is_some() || retry_pending => {
+                    if retry_pending {
+                        Some(true)
+                    } else {
+                        self.ws_client.is_active().then_some(false)
+                    }
+                },
             };
 
             let Some(gap_triggered) = recover else {
@@ -244,16 +255,19 @@ impl PrivateStream {
 
             match result {
                 Ok(RecoveryOutcome::Complete) => {
+                    retry_pending = false;
                     if let Some(startup) = startup.take() {
                         let _ = startup.send(Ok(()));
                     }
                 }
                 Ok(RecoveryOutcome::Incomplete(e)) => {
+                    retry_pending = true;
                     log::debug!(
                         "Kalshi private recovery applied venue evidence, readiness pending: {e:#}"
                     );
                 }
                 Err(e) => {
+                    retry_pending = true;
                     let fatal = e.downcast_ref::<RecoveryContextError>().is_some();
                     self.invalidate();
                     log::warn!("Kalshi private recovery remains incomplete: {e}");
