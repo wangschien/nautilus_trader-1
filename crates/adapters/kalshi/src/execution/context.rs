@@ -238,6 +238,7 @@ impl PrivateState {
             return;
         }
 
+        let emitted_venue_ts = prior.as_ref().and_then(|prior| prior.emitted_venue_ts);
         let source_ts = prior.map_or(order.ts_last(), |prior| {
             prior.source_ts.max(order.ts_last())
         });
@@ -261,7 +262,11 @@ impl PrivateState {
         self.orders.remove(&id);
         let venue_id = order.venue_order_id();
 
-        let context = PrivateOrder { order, source_ts };
+        let context = PrivateOrder {
+            order,
+            source_ts,
+            emitted_venue_ts,
+        };
 
         if let Some(venue_id) = venue_id {
             self.bindings.insert(venue_id, id);
@@ -320,6 +325,7 @@ impl PrivateState {
             PrivateOrder {
                 source_ts: next.ts_last(),
                 order: next.clone(),
+                emitted_venue_ts: None,
             },
         );
 
@@ -452,6 +458,7 @@ impl PrivateState {
             PrivateOrder {
                 source_ts: order.ts_last(),
                 order: order.clone(),
+                emitted_venue_ts: None,
             },
         );
 
@@ -533,6 +540,27 @@ impl PrivateState {
         emitter: &ExecutionEventEmitter,
     ) -> anyhow::Result<()> {
         let id = order.client_order_id();
+
+        // A late definitive rejection for a superseded command must still
+        // reach its own command (#276): the OrderManager owns the command
+        // lifecycle and needs the outcome to release it. Build the event
+        // from the superseded command's own order snapshot, send it, and
+        // return WITHOUT removing the mutation and WITHOUT applying the
+        // outcome to the bound order: the pending state belongs to the newer
+        // command, and a rejected old amend must not clear it.
+        if self
+            .mutations
+            .get(&id)
+            .is_some_and(|pending| pending.command_id != command.id())
+        {
+            if let Some(context) = self.orders.get(&id)
+                && !context.order.is_closed()
+            {
+                let event = command.outcome(order, reason, denied, emitter);
+                emitter.try_send_order_event(event)?;
+            }
+            return Ok(());
+        }
 
         if !self
             .mutations
@@ -942,6 +970,140 @@ impl PrivateState {
         notice.client = Some(id);
         notice.emitted = Some(Box::new(filled));
 
+        Ok(())
+    }
+
+    /// Emit an `OrderUpdated` directly from a WS `UserOrder` frame (#276).
+    ///
+    /// The venue already confirmed the new terms; the strategy must be able
+    /// to read them from the cache within 100 ms, not after a later full
+    /// REST reconciliation pass. Emission is governed only by subaccount /
+    /// shard relevance (checked by the caller via `relevant()`) plus venue
+    /// timestamp ordering: only a strictly newer venue version than the last
+    /// emitted one for the order emits. The adapter retains only that last
+    /// emitted venue timestamp per order (`PrivateOrder::emitted_venue_ts`);
+    /// there is no order-state model, no source-precedence table, and no
+    /// parallel order-state tracker. The event is `reconciliation=false`
+    /// with the venue timestamp, and the confirmed terms are applied to the
+    /// bound order so they are readable from the cache.
+    pub(super) fn emit_ws_order(
+        &mut self,
+        value: &serde_json::Value,
+        instrument: &BinaryOption,
+        emitter: &ExecutionEventEmitter,
+        ts_init: UnixNanos,
+    ) -> anyhow::Result<()> {
+        let Some(order_id) = value.get("order_id").and_then(serde_json::Value::as_str) else {
+            return Ok(());
+        };
+        let venue_id = VenueOrderId::new_checked(order_id)?;
+        let Some(&id) = self.bindings.get(&venue_id) else {
+            return Ok(());
+        };
+
+        // Snapshot the venue version, the retained terms for it, and whether
+        // they differ from the bound order, in one borrow scope; the borrows
+        // end before the event is built and applied below.
+        let (ts_event, quantity, price, differs) = {
+            let Some(notice) = self.notices_orders.get(&venue_id) else {
+                return Ok(());
+            };
+            let Some(context) = self.orders.get(&id) else {
+                return Ok(());
+            };
+            let order = &context.order;
+
+            let Some(ts_ms) = value
+                .get("last_updated_ts_ms")
+                .and_then(serde_json::Value::as_u64)
+            else {
+                return Ok(());
+            };
+            let ts_event = UnixNanos::from(
+                ts_ms
+                    .checked_mul(NANOSECONDS_IN_MILLISECOND)
+                    .context("private order notification timestamp overflow")?,
+            );
+            if context
+                .emitted_venue_ts
+                .is_some_and(|emitted| ts_event <= emitted)
+            {
+                return Ok(());
+            }
+
+            let Some(terms) = notice
+                .terms
+                .iter()
+                .rev()
+                .find(|terms| terms.observed.last_updated_ts_ms == Some(ts_ms))
+                .map(|terms| &terms.observed)
+            else {
+                return Ok(());
+            };
+
+            let Ok(direction) = reports::direction(terms.book_side, terms.outcome_side) else {
+                return Ok(());
+            };
+            if !matches!(
+                order.status(),
+                OrderStatus::Accepted
+                    | OrderStatus::PartiallyFilled
+                    | OrderStatus::PendingUpdate
+                    | OrderStatus::PendingCancel
+            ) || order.strategy_id().is_external()
+                || order.venue_order_id() != Some(venue_id)
+                || order.account_id() != Some(emitter.account_id())
+                || order.instrument_id() != instrument.id
+                || notice.instrument != Some(instrument.id)
+                || direction != order.order_side()
+            {
+                return Ok(());
+            }
+
+            let (quantity, price) = direct_terms(terms, instrument)?;
+            let differs = order.quantity() != quantity || order.price() != Some(price);
+            (ts_event, quantity, price, differs)
+        };
+
+        // Record the version even when the terms are already known; the
+        // strategy already has them, so no event is needed.
+        if !differs {
+            self.orders
+                .get_mut(&id)
+                .expect("bound order exists")
+                .emitted_venue_ts = Some(ts_event);
+            return Ok(());
+        }
+
+        let mut next = self
+            .orders
+            .get(&id)
+            .expect("bound order exists")
+            .order
+            .clone();
+        let update = OrderUpdated::new(
+            next.trader_id(),
+            next.strategy_id(),
+            instrument.id,
+            id,
+            quantity,
+            UUID4::new(),
+            ts_event,
+            ts_init,
+            false,
+            Some(venue_id),
+            Some(emitter.account_id()),
+            Some(price),
+            None,
+            None,
+            false,
+        );
+        let event = OrderEventAny::Updated(update);
+        next.apply(event.clone())?;
+        emitter.try_send_order_event(event)?;
+        let context = self.orders.get_mut(&id).expect("bound order exists");
+        context.order = next;
+        context.emitted_venue_ts = Some(ts_event);
         Ok(())
     }
 
@@ -2804,11 +2966,16 @@ impl PrivateState {
             .orders
             .get(&id)
             .map_or(plan.source_ts, |context| context.source_ts);
+        let emitted_venue_ts = self
+            .orders
+            .get(&id)
+            .and_then(|context| context.emitted_venue_ts);
         self.orders.insert(
             id,
             PrivateOrder {
                 order: plan.original.clone(),
                 source_ts,
+                emitted_venue_ts,
             },
         );
 
@@ -3258,6 +3425,10 @@ pub(super) struct Settlement {
 pub(super) struct PrivateOrder {
     pub(super) order: OrderAny,
     source_ts: UnixNanos,
+    /// Last venue timestamp emitted directly for this order (WS or REST ACK).
+    /// Direct emission gate: only a strictly newer venue version emits.
+    /// This is the only per-order direct-delivery state the adapter retains.
+    pub(super) emitted_venue_ts: Option<UnixNanos>,
 }
 
 /// Planned order events for one venue order, before they are emitted.
@@ -3326,6 +3497,27 @@ pub(super) fn filled_through(order: &OrderAny, through: UnixNanos) -> Decimal {
             _ => None,
         })
         .sum()
+}
+
+/// Terms (quantity, price) carried by a WS `UserOrder` frame, from the
+/// `RecoveryOrderTerms` retained for that venue version (#276). The quantity
+/// is the venue total (filled + remaining), the price the confirmed
+/// `yes_price_dollars`; the same computation as `recovery_terms` (without
+/// its recovery-only quantity clamping).
+fn direct_terms(
+    terms: &RecoveryOrderTerms,
+    instrument: &BinaryOption,
+) -> anyhow::Result<(Quantity, Price)> {
+    reports::quantity(terms.fill_count_fp, instrument.size_precision)?;
+    reports::quantity(terms.remaining_count_fp, instrument.size_precision)?;
+    let total = terms
+        .fill_count_fp
+        .0
+        .checked_add(terms.remaining_count_fp.0)
+        .context("private order count overflow")?;
+    let price = crate::data::parse::price(terms.yes_price_dollars, instrument.price_precision)?;
+    let quantity = Quantity::from_decimal_dp(total, instrument.size_precision)?;
+    Ok((quantity, price))
 }
 
 fn fill_event(order: &OrderAny, fill: &FillReport, ts_init: UnixNanos) -> OrderFilled {
@@ -3789,7 +3981,9 @@ mod tests {
                 cutoff,
             );
             let Err(err) = coverage.result else {
-                panic!("the REST row for order-b must not cover a replay sequence bound to order-a");
+                panic!(
+                    "the REST row for order-b must not cover a replay sequence bound to order-a"
+                );
             };
             assert!(
                 format!("{err:?}").contains("does not yet cover received fill identities"),
@@ -6662,7 +6856,6 @@ mod tests {
             .unwrap();
     }
 
-
     #[rstest]
     #[case::client_conflict("client", false)]
     #[case::matching_client("client", true)]
@@ -6703,14 +6896,13 @@ mod tests {
         let cutoff = state.begin_recovery();
         let coverage = state.check_notices(&snapshot, &[], &notices, cutoff);
 
-
         coverage.result.unwrap();
         let gaps = PositionGaps::from([(instrument.id, Default::default())]);
         state.clear_notices(cutoff, &gaps, |seq| coverage.covered.contains(&seq));
         assert_eq!(state.notices_fills[&trade].rest_order, Some(venue));
         match (kind, valid) {
             ("client", false) => wire["client_order_id"] = "wrong-client".into(),
-            ("client", true) => {},
+            ("client", true) => {}
             ("alias", true) => wire["fill_id"] = trade.as_str().into(),
             ("alias", false) => wire["fill_id"] = "other-fill".into(),
             ("numeric_order", false) => wire["order_id"] = 17.into(),
@@ -6719,10 +6911,14 @@ mod tests {
         let ingestion = state.notice_fill(&wire);
         let new = state.begin_recovery();
         let observed = state.check_notices(&snapshot, &[], &notices, new);
-        let plan = state.plan_order(&source, &[report], &instrument, &emitter, snapshot.ts_init)
-            .unwrap().unwrap();
+        let plan = state
+            .plan_order(&source, &[report], &instrument, &emitter, snapshot.ts_init)
+            .unwrap()
+            .unwrap();
         state.apply_plans(vec![plan], &emitter).unwrap();
-        state.clear_notices(new, &PositionGaps::new(), |seq| observed.covered.contains(&seq));
+        state.clear_notices(new, &PositionGaps::new(), |seq| {
+            observed.covered.contains(&seq)
+        });
         let held = state.notices_fills.contains_key(&trade);
         assert!(
             new > cutoff && held != valid && observed.result.is_ok() == valid,
@@ -6730,15 +6926,15 @@ mod tests {
             observed.result,
         );
     }
-// NEW SPEC TESTS — precise R2 rules (2026-12-08 investigation).
-// Insert immediately after `independent_review_sparse_sequence` in
-// crates/adapters/kalshi/src/execution/context.rs `mod tests`.
-// These tests assert the STORED notice fields (not only coverage outcome):
-// rule (a) a new sequence carries only its own supplied identities,
-// rule (b) a conflicting sequence stays pending,
-// rule (c) a present-but-malformed identity is supplied INVALID, not absent,
-// rule (d) a validation error before sequence assignment retains the notice
-// as a pending sequence instead of leaving the previous binding in place.
+    // NEW SPEC TESTS — precise R2 rules (2026-12-08 investigation).
+    // Insert immediately after `independent_review_sparse_sequence` in
+    // crates/adapters/kalshi/src/execution/context.rs `mod tests`.
+    // These tests assert the STORED notice fields (not only coverage outcome):
+    // rule (a) a new sequence carries only its own supplied identities,
+    // rule (b) a conflicting sequence stays pending,
+    // rule (c) a present-but-malformed identity is supplied INVALID, not absent,
+    // rule (d) a validation error before sequence assignment retains the notice
+    // as a pending sequence instead of leaving the previous binding in place.
 
     #[rstest]
     #[case::client_conflict_keeps_own_identity("client_conflict")]
@@ -9355,6 +9551,7 @@ mod tests {
             },
         );
 
+        let old_id = old.command_id;
         private
             .resolve_mutation(
                 &Command::Cancel(old),
@@ -9364,7 +9561,24 @@ mod tests {
                 &emitter,
             )
             .unwrap();
-        assert!(output.try_recv().is_err());
+
+        // #276 spec correction: the late rejection for the superseded
+        // command now routes to its own command instead of dropping
+        // silently. The bound order and the pending mutation (pointing at
+        // `next`) are untouched; only the outcome delivery changed.
+        let ExecutionEvent::Order(OrderEventAny::CancelRejected(event)) =
+            output.try_recv().unwrap()
+        else {
+            panic!("expected cancel rejection for the superseded command")
+        };
+        assert_eq!(event.causation_id, Some(old_id));
+        assert_eq!(event.trader_id, current.trader_id());
+        assert_eq!(event.strategy_id, current.strategy_id());
+        assert_eq!(event.instrument_id, current.instrument_id());
+        assert_eq!(event.client_order_id, current.client_order_id());
+        assert_eq!(event.venue_order_id, current.venue_order_id());
+        assert_eq!(event.account_id, Some(emitter.account_id()));
+        assert_eq!(event.reason.as_str(), "Old failure");
         assert_eq!(private.orders[&order.client_order_id()].order, current);
         assert_eq!(
             private.mutations[&order.client_order_id()].command_id,
@@ -9503,5 +9717,361 @@ mod tests {
             private.ledger.balance().unwrap().locked.as_decimal(),
             Decimal::ZERO
         );
+    }
+
+    // NEW SPEC TESTS — direct OrderUpdated delivery (#276).
+    // The adapter receives WS UserOrders and REST amend acknowledgements but only
+    // emits OrderUpdated from a later full REST reconciliation pass (~1.7s). These
+    // tests pin the required direct-delivery behavior: emit immediately from the
+    // authoritative venue event, order emissions by venue timestamp only (never
+    // by runner wall clock), route a definitive rejection to its own command,
+    // and keep reconciliation as gap-fill only. A test that FAILS today names the
+    // missing behavior in its assertion message; the implementation must make it
+    // pass without weakening the assertion.
+
+    fn live_update(
+        order: &OrderAny,
+        instrument: &BinaryOption,
+        price: &str,
+        ts_event: UnixNanos,
+    ) -> OrderEventAny {
+        OrderEventAny::Updated(nautilus_model::events::OrderUpdated::new(
+            order.trader_id(),
+            order.strategy_id(),
+            instrument.id,
+            order.client_order_id(),
+            order.quantity(),
+            UUID4::new(),
+            ts_event,
+            ts_event,
+            false,
+            order.venue_order_id(),
+            order.account_id(),
+            Some(Price::from(price)),
+            None,
+            None,
+            false,
+        ))
+    }
+
+    #[rstest]
+    fn direct_276_late_rejection_routes_to_own_command() {
+        let definition = instrument();
+        let order = submitted(&definition, OrderSide::Buy, "direct-rejection-a");
+        let mut private = state(order.clone(), &definition);
+        let (emitter, mut output) = emitter();
+        private
+            .acknowledge(
+                order.client_order_id(),
+                "venue-a".into(),
+                UnixNanos::from(3),
+                Decimal::ZERO,
+                &emitter,
+            )
+            .unwrap();
+        output.try_recv().unwrap();
+        let current = private.orders[&order.client_order_id()].order.clone();
+
+        let old = nautilus_common::messages::execution::ModifyOrder::new(
+            order.trader_id(),
+            None,
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            current.venue_order_id(),
+            None,
+            Some(Price::from("0.500000")),
+            None,
+            UUID4::new(),
+            UnixNanos::from(4),
+            None,
+            None,
+        );
+        let mut next = old.clone();
+        next.command_id = UUID4::new();
+        private.mutations.insert(
+            order.client_order_id(),
+            PendingMutation {
+                command_id: next.command_id,
+                started: UnixNanos::from(5),
+                dispatched: true,
+                acknowledgement: None,
+                terms: None,
+            },
+        );
+
+        private
+            .resolve_mutation(
+                &Command::Modify(old.clone()),
+                &current,
+                "Venue rejected the amend",
+                false,
+                &emitter,
+            )
+            .unwrap();
+
+        let ExecutionEvent::Order(OrderEventAny::ModifyRejected(event)) =
+            output.try_recv().unwrap()
+        else {
+            panic!("a definitive rejection must reach Nautilus with its own command id");
+        };
+        assert_eq!(event.causation_id, Some(old.command_id));
+        assert_eq!(event.client_order_id, current.client_order_id());
+        assert!(output.try_recv().is_err());
+        assert_eq!(
+            private.mutations[&order.client_order_id()].command_id,
+            next.command_id,
+            "the newer claim must be retained"
+        );
+        assert_eq!(
+            private.orders[&order.client_order_id()].order.status(),
+            OrderStatus::Accepted
+        );
+    }
+
+    #[rstest]
+    fn direct_276_recovery_skips_live_reported_order() {
+        let instrument = instrument();
+        let mut source = source(&instrument, OrderSide::Buy);
+        source.created_time = Field::Value(jiff::Timestamp::from_nanosecond(2).unwrap());
+        source.last_update_time = Field::Value(jiff::Timestamp::from_nanosecond(4).unwrap());
+        let (emitter, mut output) = emitter();
+        let mut state = state(bound_buy(&instrument, &source), &instrument);
+        let id = ClientOrderId::from(source.client_order_id.as_str());
+
+        // The WS path already reported the live terms (price 0.51 at ts 10).
+        let mut live = state.orders[&id].order.clone();
+        live.apply(live_update(
+            &live,
+            &instrument,
+            "0.510000",
+            UnixNanos::from(10),
+        ))
+        .unwrap();
+        state.orders.get_mut(&id).unwrap().order = live;
+
+        // A recovery snapshot carrying exactly those terms must not re-emit,
+        // even though its own timestamp is newer: the terms are already live.
+        // (plan_order still returns a plan object for the order; the spec is
+        // that applying it emits no OrderUpdated event.)
+        let _cutoff = state.begin_recovery();
+        let mut snapshot = source.clone();
+        snapshot.yes_price_dollars = FixedPoint(Decimal::new(51, 2));
+        snapshot.no_price_dollars = FixedPoint(Decimal::new(49, 2));
+        snapshot.fill_count_fp = FixedPoint(Decimal::ZERO);
+        snapshot.remaining_count_fp = FixedPoint(Decimal::from(2));
+        snapshot.last_update_time = Field::Value(jiff::Timestamp::from_nanosecond(20).unwrap());
+        let plan = state
+            .plan_order(&snapshot, &[], &instrument, &emitter, UnixNanos::from(30))
+            .unwrap()
+            .expect("recovery still plans the order object");
+        state.apply_plans(vec![plan], &emitter).unwrap();
+        assert!(
+            output.try_recv().is_err(),
+            "recovery must not re-emit terms already reported live in this cycle"
+        );
+    }
+
+    #[rstest]
+    fn direct_276_older_snapshot_emits_nothing() {
+        let instrument = instrument();
+        let mut source = source(&instrument, OrderSide::Buy);
+        source.created_time = Field::Value(jiff::Timestamp::from_nanosecond(2).unwrap());
+        source.last_update_time = Field::Value(jiff::Timestamp::from_nanosecond(4).unwrap());
+        let (emitter, _output) = emitter();
+        let mut state = state(bound_buy(&instrument, &source), &instrument);
+        let id = ClientOrderId::from(source.client_order_id.as_str());
+
+        let mut live = state.orders[&id].order.clone();
+        live.apply(live_update(
+            &live,
+            &instrument,
+            "0.510000",
+            UnixNanos::from(10),
+        ))
+        .unwrap();
+        state.orders.get_mut(&id).unwrap().order = live;
+
+        let mut snapshot = source.clone();
+        snapshot.yes_price_dollars = FixedPoint(Decimal::new(55, 2));
+        snapshot.no_price_dollars = FixedPoint(Decimal::new(45, 2));
+        snapshot.fill_count_fp = FixedPoint(Decimal::ZERO);
+        snapshot.remaining_count_fp = FixedPoint(Decimal::from(2));
+        snapshot.last_update_time = Field::Value(jiff::Timestamp::from_nanosecond(6).unwrap());
+        let plan = state
+            .plan_order(&snapshot, &[], &instrument, &emitter, UnixNanos::from(30))
+            .unwrap();
+        assert!(
+            plan.is_none(),
+            "an older snapshot must not overwrite fresher live terms"
+        );
+    }
+
+    #[rstest]
+    fn direct_276_sparse_notice_blocks_nothing() {
+        let instrument = instrument();
+        let source = source(&instrument, OrderSide::Buy);
+        let (emitter, mut output) = emitter();
+        let mut state = state(bound_buy(&instrument, &source), &instrument);
+        let venue = VenueOrderId::from(source.order_id.as_str());
+
+        let sparse = serde_json::json!({"order_id": source.order_id, "fill_count_fp": "0.00"});
+        state.notice_order(&sparse, false).unwrap();
+        assert!(
+            state.notices_orders.contains_key(&venue),
+            "the sparse notice must be retained, not dropped"
+        );
+
+        let mut fresh = source.clone();
+        fresh.yes_price_dollars = FixedPoint(Decimal::new(61, 2));
+        fresh.no_price_dollars = FixedPoint(Decimal::new(39, 2));
+        fresh.fill_count_fp = FixedPoint(Decimal::ZERO);
+        fresh.remaining_count_fp = FixedPoint(Decimal::from(2));
+        let plan = state
+            .plan_order(&fresh, &[], &instrument, &emitter, UnixNanos::from(30))
+            .unwrap()
+            .expect("fresh REST terms must plan after a sparse notice");
+        state.apply_plans(vec![plan], &emitter).unwrap();
+
+        let mut updated = None;
+        while let Ok(event) = output.try_recv() {
+            if let ExecutionEvent::Order(OrderEventAny::Updated(event)) = event {
+                updated = Some(event);
+            }
+        }
+        let updated = updated.expect("fresh REST terms must reach the strategy");
+        assert_eq!(updated.price, Some(Price::from("0.610000")));
+        assert!(updated.reconciliation);
+    }
+
+    #[rstest]
+    fn direct_276_same_ms_tie_accounts_once() {
+        let instrument = instrument();
+        let source = source(&instrument, OrderSide::Buy);
+        let (emitter, mut output) = emitter();
+        let mut state = PrivateState::new();
+        let order = bound_buy(&instrument, &source);
+        let id = order.client_order_id();
+        state.restore(order);
+        state.positions.insert(instrument.id, Decimal::ZERO);
+        state
+            .ledger
+            .refresh(Decimal::new(10, 0), HashMap::new())
+            .unwrap();
+        let venue = VenueOrderId::from(source.order_id.as_str());
+
+        let mut first = serde_json::to_value(&source).unwrap();
+        first["last_updated_ts_ms"] = serde_json::json!(100u64);
+        first["fill_count_fp"] = serde_json::json!("0.00");
+        first["remaining_count_fp"] = serde_json::json!("2.00");
+        state.notice_order(&first, false).unwrap();
+        let mut second = serde_json::to_value(&source).unwrap();
+        second["last_updated_ts_ms"] = serde_json::json!(100u64);
+        second["fill_count_fp"] = serde_json::json!("0.55");
+        second["remaining_count_fp"] = serde_json::json!("1.45");
+        state.notice_order(&second, false).unwrap();
+        assert_eq!(
+            state.notices_orders[&venue].filled,
+            Decimal::new(55, 2),
+            "a tie must retain the maximum cumulative fill, never a sum"
+        );
+
+        let mut snapshot = source.clone();
+        snapshot.fill_count_fp = FixedPoint(Decimal::new(55, 2));
+        snapshot.remaining_count_fp = FixedPoint(Decimal::new(145, 2));
+        let report = report(&snapshot, &instrument, emitter.account_id());
+        let trade_id = report.trade_id;
+        let plan = state
+            .plan_order(
+                &snapshot,
+                &[report.clone()],
+                &instrument,
+                &emitter,
+                UnixNanos::from(30),
+            )
+            .unwrap()
+            .expect("cumulative fill evidence must plan");
+        state.apply_plans(vec![plan], &emitter).unwrap();
+
+        let mut filled_once = false;
+        while let Ok(event) = output.try_recv() {
+            if let ExecutionEvent::Order(OrderEventAny::Filled(event)) = event {
+                assert_eq!(event.trade_id, trade_id);
+                assert!(
+                    !filled_once,
+                    "cumulative fill evidence must be accounted exactly once"
+                );
+                filled_once = true;
+            }
+        }
+        assert!(
+            filled_once,
+            "cumulative fill evidence must reach accounting"
+        );
+        // The adapter ledger is a reservation ledger: its cash total moves only
+        // on a venue balance refresh, so the fill's accounting is the order's
+        // filled quantity plus the single emitted OrderFilled event.
+        let filled_after_first = state.orders[&id].order.filled_qty();
+        assert!(
+            filled_after_first.as_decimal() > Decimal::ZERO,
+            "the fill must reach the order"
+        );
+
+        let replay = state
+            .plan_order(
+                &snapshot,
+                &[report],
+                &instrument,
+                &emitter,
+                UnixNanos::from(30),
+            )
+            .unwrap();
+        if let Some(replay) = replay {
+            state.apply_plans(vec![replay], &emitter).unwrap();
+        }
+        while let Ok(event) = output.try_recv() {
+            assert!(
+                !matches!(event, ExecutionEvent::Order(OrderEventAny::Filled(_))),
+                "replaying the same cumulative evidence must not emit a second fill"
+            );
+        }
+        assert_eq!(
+            state.orders[&id].order.filled_qty(),
+            filled_after_first,
+            "replaying the same cumulative evidence must not fill twice"
+        );
+        let _ = id;
+    }
+
+    #[rstest]
+    fn direct_276_ws_observation_keeps_pending_command() {
+        let instrument = instrument();
+        let source = source(&instrument, OrderSide::Buy);
+        let (emitter, _output) = emitter();
+        let mut state = state(bound_buy(&instrument, &source), &instrument);
+        let id = ClientOrderId::from(source.client_order_id.as_str());
+        let command_id = UUID4::new();
+        state.mutations.insert(
+            id,
+            PendingMutation {
+                command_id,
+                started: UnixNanos::from(1_000_000_000),
+                dispatched: true,
+                acknowledgement: None,
+                terms: Some((Quantity::from("2.00"), Price::from("0.510000"))),
+            },
+        );
+
+        let mut wire = serde_json::to_value(&source).unwrap();
+        wire["last_updated_ts_ms"] = serde_json::json!(1000u64);
+        wire["yes_price_dollars"] = serde_json::json!("0.510000");
+        state.notice_order(&wire, false).unwrap();
+
+        assert_eq!(
+            state.mutations[&id].command_id, command_id,
+            "a WS observation must not retire a pending command on timestamp alone"
+        );
+        assert_eq!(state.orders[&id].order.status(), OrderStatus::Accepted);
+        let _ = emitter;
     }
 }

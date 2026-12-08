@@ -804,6 +804,11 @@ impl PrivateStream {
             return Ok(false);
         }
 
+        // Direct delivery is live-only (#276): during preparation and
+        // recovery the same frames are recorded for the authoritative pass,
+        // and a direct emit there would double-deliver.
+        let live = recovery.is_none();
+
         let mut state = self
             .state
             .lock()
@@ -837,6 +842,27 @@ impl PrivateStream {
             )
         {
             log::debug!("Kalshi WS fill awaits authoritative recovery: {e}");
+        }
+
+        // Direct order delivery (#276): a reportable `UserOrder` frame
+        // confirms new terms at the venue, so the strategy reads them now
+        // instead of after a later full REST reconciliation pass. There is
+        // no connection-epoch gate here (unlike fills): subaccount / shard
+        // relevance is already governed by `relevant()` above, and venue
+        // timestamp ordering is enforced inside `emit_ws_order`.
+        if live
+            && let KalshiWsMessage::UserOrder(data) = message
+            && let Some(ticker) = data.msg.get("ticker").and_then(serde_json::Value::as_str)
+            && let Ok(id) = crate::common::parse::parse_instrument_id(ticker)
+            && let Some(instrument) = self.instrument_definition(&id)
+            && let Err(e) = state.emit_ws_order(
+                &data.msg,
+                &instrument,
+                &self.emitter,
+                get_atomic_clock_realtime().get_time_ns(),
+            )
+        {
+            log::debug!("Kalshi WS order update awaits authoritative recovery: {e}");
         }
 
         Ok(true)
@@ -3173,7 +3199,7 @@ mod tests {
             GapScenario::CountedCloseOmitted
                 | GapScenario::CountedCloseWithStalePosition
                 | GapScenario::CountedCloseWithNoticeOnly
-            | GapScenario::CountedCloseWithAliasError
+                | GapScenario::CountedCloseWithAliasError
         );
         let settled_lookup = counted_close || scenario == GapScenario::RetainedSettledPosition;
         let requested_close = scenario == GapScenario::MissingRequestedCounts;
@@ -4934,5 +4960,251 @@ mod tests {
             assert!(reads.iter().all(|target| target.contains(&min_ts)));
             assert_eq!(requests.len(), 10);
         }
+    }
+
+    // NEW SPEC TESTS — direct OrderUpdated delivery from WS UserOrders (#276).
+    // A reportable UserOrder reaches `PrivateStream::notice` today but only the
+    // Fill branch emits directly; the order terms are recorded for a later full
+    // REST reconciliation pass. These tests pin the required behavior: the WS
+    // frame emits an OrderUpdated immediately (reconciliation=false) with the
+    // venue timestamp, only strictly newer venue versions emit, a foreign
+    // subaccount emits nothing, and a repeated frame emits once. The tests assume
+    // UserOrder emission is governed by subaccount/shard relevance plus venue
+    // timestamp ordering (rule 2), not by the connection-epoch gate used for
+    // fills — the venue timestamp rule is the staleness protection for orders.
+
+    fn direct_update_stream() -> (
+        PrivateStream,
+        tokio::sync::mpsc::UnboundedReceiver<nautilus_common::messages::ExecutionEvent>,
+        BinaryOption,
+        serde_json::Value,
+    ) {
+        let mut private = stream(&KalshiDataClientConfig::default());
+        private.config.exchange_index = 3;
+
+        let definitions: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+        let market =
+            serde_json::from_value(definitions["definitions"]["live"]["market"].clone()).unwrap();
+        let event =
+            serde_json::from_value(definitions["definitions"]["live"]["event"].clone()).unwrap();
+        let instrument =
+            crate::http::parse::parse_instrument(&market, &event, UnixNanos::from(1)).unwrap();
+
+        let rest: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut venue: crate::http::models::Order =
+            serde_json::from_value(rest["order"]["order"].clone()).unwrap();
+        venue.ticker = instrument.id.symbol.to_string();
+        venue.book_side = crate::http::models::BookSide::Bid;
+        venue.outcome_side = crate::http::models::OutcomeSide::Yes;
+        venue.yes_price_dollars = crate::http::models::FixedPoint(Decimal::new(6001, 4));
+        venue.no_price_dollars = crate::http::models::FixedPoint(Decimal::new(3999, 4));
+        venue.fill_count_fp = crate::http::models::FixedPoint(Decimal::new(75, 2));
+        venue.remaining_count_fp = crate::http::models::FixedPoint(Decimal::new(125, 2));
+        venue.initial_count_fp = crate::http::models::FixedPoint(Decimal::from(2));
+        venue.expiration_time = crate::http::models::Field::Null;
+        venue.created_time =
+            crate::http::models::Field::Value(jiff::Timestamp::from_nanosecond(2).unwrap());
+        venue.last_update_time =
+            crate::http::models::Field::Value(jiff::Timestamp::from_nanosecond(4).unwrap());
+
+        let mut order = nautilus_model::orders::builder::OrderTestBuilder::new(
+            nautilus_model::enums::OrderType::Limit,
+        )
+        .instrument_id(instrument.id)
+        .client_order_id(nautilus_model::identifiers::ClientOrderId::from(
+            venue.client_order_id.as_str(),
+        ))
+        .side(nautilus_model::enums::OrderSide::Buy)
+        .quantity(nautilus_model::types::Quantity::from("2.00"))
+        .price(nautilus_model::types::Price::from("0.600000"))
+        .time_in_force(nautilus_model::enums::TimeInForce::Gtc)
+        .build();
+        order
+            .apply(nautilus_model::events::OrderEventAny::Submitted(
+                nautilus_model::events::OrderSubmitted::new(
+                    order.trader_id(),
+                    order.strategy_id(),
+                    instrument.id,
+                    order.client_order_id(),
+                    nautilus_model::identifiers::AccountId::from("KALSHI-001"),
+                    UUID4::new(),
+                    UnixNanos::from(1),
+                    UnixNanos::from(2),
+                ),
+            ))
+            .unwrap();
+        order
+            .apply(nautilus_model::events::OrderEventAny::Accepted(
+                nautilus_model::events::OrderAccepted::new(
+                    order.trader_id(),
+                    order.strategy_id(),
+                    instrument.id,
+                    order.client_order_id(),
+                    nautilus_model::identifiers::VenueOrderId::from(venue.order_id.as_str()),
+                    nautilus_model::identifiers::AccountId::from("KALSHI-001"),
+                    UUID4::new(),
+                    UnixNanos::from(2),
+                    UnixNanos::from(2),
+                    false,
+                ),
+            ))
+            .unwrap();
+
+        {
+            let mut state = private.state.lock().unwrap();
+            state.restore(order);
+            state.positions.insert(instrument.id, Decimal::ZERO);
+            state
+                .ledger
+                .refresh(Decimal::new(1_000_001, 4), std::collections::HashMap::new())
+                .unwrap();
+        }
+        private
+            .definitions
+            .write()
+            .unwrap()
+            .insert(instrument.id, instrument.clone());
+
+        let (sender, output) = tokio::sync::mpsc::unbounded_channel();
+        private.emitter.set_sender(sender);
+
+        (
+            private,
+            output,
+            instrument,
+            serde_json::to_value(&venue).unwrap(),
+        )
+    }
+
+    fn user_order_message(mut msg: serde_json::Value, ts_ms: u64, price: &str) -> KalshiWsMessage {
+        msg["subaccount"] = serde_json::json!(0);
+        msg["exchange_index"] = serde_json::json!(3);
+        msg["last_updated_ts_ms"] = serde_json::json!(ts_ms);
+        msg["yes_price_dollars"] = serde_json::json!(price);
+        serde_json::from_value(serde_json::json!({"type": "user_order", "sid": 1, "msg": msg}))
+            .unwrap()
+    }
+
+    fn drain_order_updates(
+        output: &mut tokio::sync::mpsc::UnboundedReceiver<
+            nautilus_common::messages::ExecutionEvent,
+        >,
+    ) -> Vec<nautilus_model::events::OrderUpdated> {
+        let mut updates = Vec::new();
+        while let Ok(event) = output.try_recv() {
+            if let nautilus_common::messages::ExecutionEvent::Order(
+                nautilus_model::events::OrderEventAny::Updated(event),
+            ) = event
+            {
+                updates.push(event);
+            }
+        }
+        updates
+    }
+
+    #[test]
+    fn direct_276_ws_order_emits_update() {
+        let (private, mut output, _instrument, msg) = direct_update_stream();
+        let message = user_order_message(msg, 100, "0.510000");
+        assert!(private.notice(&message, 0, None).unwrap());
+
+        let updates = drain_order_updates(&mut output);
+        assert_eq!(
+            updates.len(),
+            1,
+            "one direct update must reach the event stream"
+        );
+        let update = &updates[0];
+        assert!(
+            !update.reconciliation,
+            "a direct WS update is not a reconciliation"
+        );
+        assert_eq!(update.ts_event, UnixNanos::from(100_000_000));
+        assert_eq!(
+            update.price,
+            Some(nautilus_model::types::Price::from("0.510000"))
+        );
+        assert_eq!(
+            update.quantity,
+            nautilus_model::types::Quantity::from("2.00")
+        );
+        assert_eq!(
+            update.venue_order_id,
+            Some(nautilus_model::identifiers::VenueOrderId::from("order-a"))
+        );
+        let bound = private.state.lock().unwrap().orders
+            [&nautilus_model::identifiers::ClientOrderId::from("client-a")]
+            .order
+            .clone();
+        assert_eq!(
+            bound.price(),
+            Some(nautilus_model::types::Price::from("0.510000")),
+            "the confirmed terms must be readable from the cache"
+        );
+    }
+
+    #[test]
+    fn direct_276_foreign_subaccount_emits_nothing() {
+        let (private, mut output, _instrument, msg) = direct_update_stream();
+        let mut foreign = msg.clone();
+        foreign["subaccount"] = serde_json::json!(7);
+        foreign["exchange_index"] = serde_json::json!(3);
+        foreign["last_updated_ts_ms"] = serde_json::json!(100u64);
+        let foreign: KalshiWsMessage = serde_json::from_value(
+            serde_json::json!({"type": "user_order", "sid": 1, "msg": foreign}),
+        )
+        .unwrap();
+        assert!(!private.notice(&foreign, 0, None).unwrap());
+        assert!(output.try_recv().is_err());
+
+        let local = user_order_message(msg, 100, "0.510000");
+        assert!(private.notice(&local, 0, None).unwrap());
+        assert_eq!(
+            drain_order_updates(&mut output).len(),
+            1,
+            "a subsequent eligible local frame must still emit"
+        );
+    }
+
+    #[test]
+    fn direct_276_reordered_frames_keep_newer_terms() {
+        let (private, mut output, _instrument, msg) = direct_update_stream();
+        let newer = user_order_message(msg.clone(), 100, "0.510000");
+        assert!(private.notice(&newer, 0, None).unwrap());
+        let older = user_order_message(msg, 90, "0.550000");
+        assert!(private.notice(&older, 0, None).unwrap());
+
+        let updates = drain_order_updates(&mut output);
+        assert_eq!(updates.len(), 1, "only the newer frame may emit");
+        assert_eq!(
+            updates[0].price,
+            Some(nautilus_model::types::Price::from("0.510000"))
+        );
+        assert_eq!(updates[0].ts_event, UnixNanos::from(100_000_000));
+        let bound = private.state.lock().unwrap().orders
+            [&nautilus_model::identifiers::ClientOrderId::from("client-a")]
+            .order
+            .clone();
+        assert_eq!(
+            bound.price(),
+            Some(nautilus_model::types::Price::from("0.510000")),
+            "the older frame must not overwrite the newer cached terms"
+        );
+    }
+
+    #[test]
+    fn direct_276_duplicate_frame_emits_once() {
+        let (private, mut output, _instrument, msg) = direct_update_stream();
+        let frame = user_order_message(msg.clone(), 100, "0.510000");
+        assert!(private.notice(&frame, 0, None).unwrap());
+        let frame = user_order_message(msg, 100, "0.510000");
+        assert!(private.notice(&frame, 0, None).unwrap());
+        assert_eq!(
+            drain_order_updates(&mut output).len(),
+            1,
+            "a repeated frame must not emit twice"
+        );
     }
 }
