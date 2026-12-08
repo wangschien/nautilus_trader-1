@@ -705,6 +705,153 @@ mod tests {
         assert!(output.try_recv().is_err());
     }
 
+    fn issue_281_admitted_pair() -> (
+        [Submission; 2],
+        tokio::sync::mpsc::UnboundedReceiver<nautilus_common::messages::ExecutionEvent>,
+        tokio::sync::mpsc::UnboundedReceiver<nautilus_common::messages::ExecutionEvent>,
+        tokio::sync::mpsc::UnboundedReceiver<PrivateStreamCommand>,
+    ) {
+        let (mut first, first_output, first_refresh) = pending();
+        let (mut second, second_output, _) = pending();
+
+        for submission in [&mut first, &mut second] {
+            {
+                let mut state = submission.state.lock().unwrap();
+                state.ledger.refresh(Decimal::ONE, HashMap::new()).unwrap();
+                state
+                    .submit(
+                        &mut submission.order,
+                        Decimal::new(75, 2),
+                        None,
+                        &submission.emitter,
+                    )
+                    .unwrap();
+                state.epoch = Some(submission.epoch);
+            }
+            submission.ready.store(true, Ordering::Release);
+        }
+
+        ([first, second], first_output, second_output, first_refresh)
+    }
+
+    #[test]
+    fn issue_281_headerless_whole_batch_429_is_ambiguous() {
+        let (chunk, mut first_output, mut second_output, mut first_refresh) =
+            issue_281_admitted_pair();
+
+        assert!(!resolve_submissions(
+            &chunk,
+            Err(KalshiHttpError::Status(429))
+        ));
+        assert!(matches!(
+            first_refresh.try_recv(),
+            Ok(PrivateStreamCommand::Refresh)
+        ));
+        assert!(!chunk[0].ready.load(Ordering::Acquire));
+
+        for (submission, output) in [
+            (&chunk[0], &mut first_output),
+            (&chunk[1], &mut second_output),
+        ] {
+            let id = submission.order.client_order_id();
+            let state = submission.state.lock().unwrap();
+            assert_eq!(state.epoch, None);
+            assert_ne!(state.orders[&id].order.status(), OrderStatus::Rejected);
+            assert!(output.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn issue_281_headered_whole_batch_429_rejects_every_child_and_skips_refresh() {
+        use crate::http::error::ResponseEvidence;
+
+        let (chunk, mut first_output, mut second_output, mut first_refresh) =
+            issue_281_admitted_pair();
+        let error = KalshiHttpError::Http {
+            status: 429,
+            evidence: Box::new(ResponseEvidence {
+                body: "redacted".into(),
+                venue: None,
+                retry_after: Some("1".into()),
+                request_id: None,
+            }),
+        };
+
+        assert!(resolve_submissions(&chunk, Err(error)));
+        assert!(first_refresh.try_recv().is_err());
+
+        for (submission, output) in [
+            (&chunk[0], &mut first_output),
+            (&chunk[1], &mut second_output),
+        ] {
+            let id = submission.order.client_order_id();
+            let state = submission.state.lock().unwrap();
+            assert_eq!(state.epoch, Some(submission.epoch));
+            assert_eq!(state.orders[&id].order.status(), OrderStatus::Rejected);
+            assert_eq!(
+                state.ledger.balance().unwrap().locked.as_decimal(),
+                Decimal::ZERO
+            );
+            let rejected = std::iter::from_fn(|| output.try_recv().ok())
+                .filter(|event| {
+                    matches!(
+                        event,
+                        nautilus_common::messages::ExecutionEvent::Order(
+                            nautilus_model::events::OrderEventAny::Rejected(_)
+                        )
+                    )
+                })
+                .count();
+            assert_eq!(rejected, 1);
+        }
+    }
+
+    #[test]
+    fn issue_281_bare_whole_batch_403_rejects_every_child_without_recovery() {
+        use crate::http::error::ResponseEvidence;
+
+        let (chunk, mut first_output, mut second_output, mut first_refresh) =
+            issue_281_admitted_pair();
+        let error = KalshiHttpError::Http {
+            status: 403,
+            evidence: Box::new(ResponseEvidence {
+                body: "redacted".into(),
+                venue: None,
+                retry_after: None,
+                request_id: None,
+            }),
+        };
+
+        assert!(resolve_submissions(&chunk, Err(error)));
+        assert!(first_refresh.try_recv().is_err());
+        assert!(chunk[0].ready.load(Ordering::Acquire));
+
+        for (submission, output) in [
+            (&chunk[0], &mut first_output),
+            (&chunk[1], &mut second_output),
+        ] {
+            let id = submission.order.client_order_id();
+            let state = submission.state.lock().unwrap();
+            assert_eq!(state.epoch, Some(submission.epoch));
+            assert_eq!(state.orders[&id].order.status(), OrderStatus::Rejected);
+            assert_eq!(
+                state.ledger.balance().unwrap().locked.as_decimal(),
+                Decimal::ZERO
+            );
+            let rejected = std::iter::from_fn(|| output.try_recv().ok())
+                .filter(|event| {
+                    matches!(
+                        event,
+                        nautilus_common::messages::ExecutionEvent::Order(
+                            nautilus_model::events::OrderEventAny::Rejected(_)
+                        )
+                    )
+                })
+                .count();
+            assert_eq!(rejected, 1);
+        }
+    }
+
     #[test]
     fn whole_batch_429_rejects_every_child_and_skips_refresh() {
         use nautilus_common::messages::ExecutionEvent;
