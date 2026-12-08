@@ -18,7 +18,7 @@ use std::{
     future::Future,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -72,6 +72,7 @@ use crate::{
 };
 
 const RECOVERY_TIMEOUT: Duration = Duration::from_secs(30);
+static RECOVERY_PASS_ID: AtomicU64 = AtomicU64::new(1);
 
 struct RecoveryDeadline(Mutex<time::Instant>);
 
@@ -180,20 +181,20 @@ impl PrivateStream {
                             .lock()
                             .expect("private state lock is not poisoned")
                             .recovery_valid = false;
-                        true
+                        Some(false)
                     }
                     None => break,
                 },
                 event = receiver.recv() => match event {
-                    Some(event) if self.ws_client.is_stale_event(&event) => false,
+                    Some(event) if self.ws_client.is_stale_event(&event) => None,
                     Some(KalshiWsEvent::Ready { .. }) => {
                         self.invalidate();
-                        true
+                        Some(false)
                     }
                     Some(KalshiWsEvent::Error { message, .. }) => {
                         self.invalidate();
                         log::warn!("Kalshi private stream requires recovery: {message}");
-                        false
+                        None
                     }
                     Some(KalshiWsEvent::Message { generation, message }) => {
                         // A cleanly applied notice is live evidence, not a
@@ -206,26 +207,26 @@ impl PrivateStream {
                         // relevant and recorded, false = irrelevant, #276);
                         // the recovery decision lives here, not in it.
                         match self.notice(&message, generation, None) {
-                            Ok(_) => false,
+                            Ok(_) => None,
                             Err(e) => {
                                 log::warn!("Kalshi private notification requires authoritative recovery: {e}");
-                                true
+                                Some(true)
                             }
                         }
                     },
-                    Some(_) => false,
+                    Some(_) => None,
                     None => break,
                 },
                 // The 1s tick only bootstraps the startup pass (#254):
                 // once startup completes, recovery is purely event-driven
                 // (Refresh / Ready / gap notice), like Polymarket, and the
                 // tick no longer triggers a full REST snapshot.
-                _ = interval.tick(), if startup.is_some() => self.ws_client.is_active(),
+                _ = interval.tick(), if startup.is_some() => self.ws_client.is_active().then_some(false),
             };
 
-            if !recover {
+            let Some(gap_triggered) = recover else {
                 continue;
-            }
+            };
 
             let deadline = RecoveryDeadline::new();
             // Extend only when a paginated source or a variable-size lookup loop makes progress
@@ -237,7 +238,7 @@ impl PrivateStream {
                 () = deadline.expired(), if startup.is_none() => {
                     Err(anyhow::anyhow!("Kalshi private recovery deadline exceeded"))
                 }
-                result = self.recover(&mut receiver, on_advance, &mut gap_ages) => result,
+                result = self.recover_logged(&mut receiver, on_advance, &mut gap_ages, gap_triggered) => result,
             };
 
             match result {
@@ -294,6 +295,52 @@ impl PrivateStream {
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
         on_advance: Option<&(dyn Fn() + Sync)>,
         gap_ages: &mut GapAges,
+    ) -> anyhow::Result<RecoveryOutcome> {
+        self.recover_logged(receiver, on_advance, gap_ages, false)
+            .await
+    }
+
+    async fn recover_logged(
+        &self,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+        on_advance: Option<&(dyn Fn() + Sync)>,
+        gap_ages: &mut GapAges,
+        gap_triggered: bool,
+    ) -> anyhow::Result<RecoveryOutcome> {
+        let pass_id = RECOVERY_PASS_ID.fetch_add(1, Ordering::Relaxed);
+        let exchange_index = self.config.exchange_index;
+        let subaccount = self.config.subaccount;
+        log::info!(
+            "Kalshi recovery pass started pass_id={pass_id} exchange_index={exchange_index} subaccount={subaccount} ts_ns={}",
+            get_atomic_clock_realtime().get_time_ns()
+        );
+        let started_at = time::Instant::now();
+        let result = self
+            .recover_pass(receiver, on_advance, gap_ages, pass_id)
+            .await;
+        // A pass triggered by a notice that could not be applied locally
+        // is logged incomplete: the triggering evidence remains
+        // unapplied even when the authoritative pass itself completes.
+        let outcome = match &result {
+            Ok(RecoveryOutcome::Complete) if gap_triggered => "incomplete",
+            Ok(RecoveryOutcome::Complete) => "complete",
+            Ok(RecoveryOutcome::Incomplete(_)) => "incomplete",
+            Err(_) => "error",
+        };
+        log::info!(
+            "Kalshi recovery pass completed pass_id={pass_id} exchange_index={exchange_index} subaccount={subaccount} outcome={outcome} ts_ns={} duration_ms={}",
+            get_atomic_clock_realtime().get_time_ns(),
+            started_at.elapsed().as_millis()
+        );
+        result
+    }
+
+    async fn recover_pass(
+        &self,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+        on_advance: Option<&(dyn Fn() + Sync)>,
+        gap_ages: &mut GapAges,
+        pass_id: u64,
     ) -> anyhow::Result<RecoveryOutcome> {
         let epoch = self
             .ws_client
@@ -536,7 +583,8 @@ impl PrivateStream {
         state.preserve_fill_holds(&plans, &mut holds);
 
         state.preserve_gap_holds(&gaps, &mut holds);
-        let amendments = state.check_amendments(&plans);
+        let amendments =
+            state.check_amendments_logged(&plans, Some((pass_id, self.config.exchange_index)));
         let mapped = plans.iter().all(|plan| plan.mapped);
         let notice_covered =
             |sequence| mapped && sequence <= covered_cutoff && coverage.covered.contains(&sequence);

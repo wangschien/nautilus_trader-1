@@ -28,6 +28,7 @@ use nautilus_model::{
     instruments::BinaryOption,
     orders::{Order, OrderAny},
 };
+use nautilus_network::dst::time::Instant;
 use rust_decimal::Decimal;
 use tokio_util::sync::CancellationToken;
 
@@ -106,7 +107,18 @@ impl Submission {
             Some(self.epoch),
             reduction,
         );
+        let client_order_id = self.order.client_order_id();
+        log::info!(
+            "Kalshi mutation REST sent kind=submit client_order_id={client_order_id} ts_ns={}",
+            nautilus_core::time::get_atomic_clock_realtime().get_time_ns()
+        );
+        let sent_at = Instant::now();
         let result = self.http.submit_order(&self.request).await;
+        log::info!(
+            "Kalshi mutation REST received kind=submit client_order_id={client_order_id} ts_ns={} duration_ms={}",
+            nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
+            sent_at.elapsed().as_millis()
+        );
 
         self.resolve(result);
     }

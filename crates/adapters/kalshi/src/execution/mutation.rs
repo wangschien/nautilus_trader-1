@@ -337,8 +337,18 @@ impl Mutation {
             .order
             .venue_order_id()
             .expect("preparation requires a venue identity");
-
-        match prepared {
+        let kind = match prepared {
+            Prepared::Amend { .. } => "amend",
+            Prepared::Decrease { .. } => "decrease",
+            Prepared::Cancel => "cancel",
+        };
+        let client_order_id = self.order.client_order_id();
+        log::info!(
+            "Kalshi mutation REST sent kind={kind} client_order_id={client_order_id} ts_ns={}",
+            get_atomic_clock_realtime().get_time_ns()
+        );
+        let sent_at = Instant::now();
+        let result = match prepared {
             Prepared::Amend { request, .. } => {
                 let amendment = AmendOrderRequest {
                     ticker: request.ticker.clone(),
@@ -404,7 +414,13 @@ impl Mutation {
 
                 Ok((ack.order_id, ack.client_order_id, ack.ts_ms, None))
             }
-        }
+        };
+        log::info!(
+            "Kalshi mutation REST received kind={kind} client_order_id={client_order_id} ts_ns={} duration_ms={}",
+            get_atomic_clock_realtime().get_time_ns(),
+            sent_at.elapsed().as_millis()
+        );
+        result
     }
 
     pub(super) fn reject_validation(&self, reason: &str) {

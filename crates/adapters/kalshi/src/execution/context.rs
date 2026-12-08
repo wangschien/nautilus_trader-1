@@ -2308,14 +2308,28 @@ impl PrivateState {
             (qty, order.price().context("owned limit order lacks price")?)
         };
 
-        if (mapped && source.status == VenueStatus::Canceled)
-            || !self.order_is_current(order, source, ts_last)
-            || order.quantity().as_decimal() == qty && order.price() == Some(price)
-        {
+        let none_reason = if mapped && source.status == VenueStatus::Canceled {
+            Some("mapped_canceled")
+        } else if !self.order_is_current(order, source, ts_last) {
+            Some("stale_source")
+        } else if order.quantity().as_decimal() == qty && order.price() == Some(price) {
+            Some("terms_unchanged")
+        } else {
+            None
+        };
+        if let Some(reason) = none_reason {
+            log::info!(
+                "Kalshi recovery decision client_order_id={} recovery_terms=none reason={reason}",
+                order.client_order_id()
+            );
             return Ok(None);
         }
 
         let quantity = Quantity::from_decimal_dp(qty, instrument.size_precision)?;
+        log::info!(
+            "Kalshi recovery decision client_order_id={} recovery_terms=some reason=terms_changed",
+            order.client_order_id()
+        );
         Ok(Some((quantity, price)))
     }
 
@@ -2766,6 +2780,37 @@ impl PrivateState {
     }
 
     pub(super) fn check_amendments(&self, plans: &[OrderPlan]) -> anyhow::Result<()> {
+        self.check_amendments_logged(plans, None)
+    }
+
+    pub(super) fn check_amendments_logged(
+        &self,
+        plans: &[OrderPlan],
+        pass: Option<(u64, u32)>,
+    ) -> anyhow::Result<()> {
+        if let Some((pass_id, exchange_index)) = pass {
+            let mapped = plans.iter().all(|plan| plan.mapped);
+            for (id, pending) in &self.mutations {
+                if !pending.dispatched {
+                    continue;
+                }
+                let covered = mapped
+                    && plans.iter().any(|plan| {
+                        plan.result.client_order_id() == *id
+                            && pending.covered(&plan.result, plan.source_ts)
+                    });
+                let (decision, reason) = if covered {
+                    ("covered", "definitive_order_evidence")
+                } else if !mapped {
+                    ("uncovered", "unmapped_order_classification")
+                } else {
+                    ("uncovered", "no_definitive_order_evidence")
+                };
+                log::info!(
+                    "Kalshi recovery decision pass_id={pass_id} exchange_index={exchange_index} client_order_id={id} decision={decision} reason={reason}"
+                );
+            }
+        }
         anyhow::ensure!(
             plans.iter().all(|plan| plan.mapped),
             "Kalshi order classification remains unmapped"

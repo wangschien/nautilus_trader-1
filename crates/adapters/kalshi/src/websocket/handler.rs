@@ -30,7 +30,8 @@ use super::{
     client::{KalshiWsEvent, Shared},
     error::KalshiWsError,
     messages::{
-        KalshiCommand, KalshiOperation, KalshiSubscription, KalshiUpdateAction, KalshiWsMessage,
+        KalshiChannel, KalshiCommand, KalshiOperation, KalshiSubscription, KalshiUpdateAction,
+        KalshiWsMessage,
     },
     parse::decode_frame,
 };
@@ -48,6 +49,8 @@ pub(super) struct KalshiWsHandler {
     pending: BTreeMap<u64, PendingCommand>,
     blocked: BTreeMap<String, Option<KalshiSubscription>>,
     sequences: BTreeMap<u64, u64>,
+    arrivals: BTreeMap<(u64, &'static str), u64>,
+    arrivals_window_start: Option<time::Instant>,
 }
 
 impl KalshiWsHandler {
@@ -71,6 +74,8 @@ impl KalshiWsHandler {
             pending: BTreeMap::new(),
             blocked: BTreeMap::new(),
             sequences: BTreeMap::new(),
+            arrivals: BTreeMap::new(),
+            arrivals_window_start: None,
         }
     }
 
@@ -355,6 +360,7 @@ impl KalshiWsHandler {
                 return;
             }
 
+            self.flush_arrivals();
             self.epoch = epoch;
             self.generation = self.shared.generation.fetch_add(1, Ordering::AcqRel);
             self.active.clear();
@@ -389,6 +395,8 @@ impl KalshiWsHandler {
             }
         };
 
+        self.count_arrival(&decoded);
+
         if !self.sequence(&decoded) {
             return;
         }
@@ -406,6 +414,47 @@ impl KalshiWsHandler {
 
             self.reconcile().await;
         }
+    }
+
+    fn count_arrival(&mut self, decoded: &KalshiWsMessage) {
+        let Some((channel, data)) = decoded.data() else {
+            return;
+        };
+        let now = time::Instant::now();
+        if self
+            .arrivals_window_start
+            .is_some_and(|start| now.duration_since(start) >= Duration::from_secs(1))
+        {
+            self.flush_arrivals();
+        }
+        if self.arrivals_window_start.is_none() {
+            self.arrivals_window_start = Some(now);
+        }
+        let channel = match channel {
+            KalshiChannel::OrderbookDelta => "orderbook_delta",
+            KalshiChannel::Ticker => "ticker",
+            KalshiChannel::Trade => "trade",
+            KalshiChannel::Fill => "fill",
+            KalshiChannel::MarketPositions => "market_positions",
+            KalshiChannel::MarketLifecycleV2 => "market_lifecycle_v2",
+            KalshiChannel::UserOrders => "user_orders",
+            KalshiChannel::MultivariateMarketLifecycle => "multivariate_market_lifecycle",
+            KalshiChannel::Communications => "communications",
+            KalshiChannel::OrderGroupUpdates => "order_group_updates",
+            KalshiChannel::CfbenchmarksValue => "cfbenchmarks_value",
+            KalshiChannel::CfbenchmarksValue5hz => "cfbenchmarks_value_5hz",
+            KalshiChannel::PythValue => "pyth_value",
+        };
+        *self.arrivals.entry((data.sid, channel)).or_insert(0) += 1;
+    }
+
+    fn flush_arrivals(&mut self) {
+        for ((sid, channel), count) in std::mem::take(&mut self.arrivals) {
+            log::info!(
+                "Kalshi WS arrivals sid={sid} channel={channel} count={count} window_ms=1000"
+            );
+        }
+        self.arrivals_window_start = None;
     }
 
     async fn dispatch_data(&mut self, decoded: KalshiWsMessage) {
