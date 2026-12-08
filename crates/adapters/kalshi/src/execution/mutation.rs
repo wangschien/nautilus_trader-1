@@ -99,29 +99,56 @@ impl Mutation {
         );
         let result = self.send(&prepared).await;
 
-        match result {
+        // Only ambiguous outcomes require a recovery pass (#289); a
+        // definitive ACK/rejection/not-sent outcome restores readiness
+        // with no Refresh, like Polymarket.
+        let recovery_required = match result {
             Ok((order_id, client_id, ts_ms, remaining)) => {
-                let result = self.acknowledge(&order_id, &client_id, ts_ms, remaining);
-
-                if let Err(e) = result {
-                    log::warn!("Kalshi change requires recovery: {e}");
+                match self.acknowledge(&order_id, &client_id, ts_ms, remaining) {
+                    Ok(()) => {
+                        self.restore_ready_if_idle();
+                        false
+                    }
+                    Err(e) => {
+                        log::warn!("Kalshi change requires recovery: {e}");
+                        true
+                    }
                 }
             }
             Err(e) => match submit::classify_failure(&e) {
                 CommandFailure::NotSent(_) => {
                     self.reject_validation(&submit::rejection_reason(&e));
+                    false
                 }
                 CommandFailure::VenueRejected(_) => {
                     self.reject(&submit::rejection_reason(&e));
+                    false
                 }
-                CommandFailure::Ambiguous(_) => log::warn!("Kalshi change requires recovery: {e}"),
+                CommandFailure::Ambiguous(_) => {
+                    log::warn!("Kalshi change requires recovery: {e}");
+                    true
+                }
             },
-        }
+        };
 
-        if !self.cancellation.is_cancelled()
+        if recovery_required
+            && !self.cancellation.is_cancelled()
             && self.refresh.send(PrivateStreamCommand::Refresh).is_err()
         {
             log::warn!("Kalshi change recovery stopped");
+        }
+    }
+
+    /// Restores readiness after a definitive outcome when no other
+    /// dispatched mutation is still unresolved and the session epoch
+    /// is intact (#289).
+    pub(super) fn restore_ready_if_idle(&self) {
+        let state = self
+            .state
+            .lock()
+            .expect("private state lock is not poisoned");
+        if state.epoch.is_some() && state.mutations.values().all(|pending| !pending.dispatched) {
+            self.ready.store(true, Ordering::Release);
         }
     }
 
@@ -221,6 +248,7 @@ impl Mutation {
         // the venue timestamp against the last emitted venue timestamp for
         // the order.
         let mut terms = None;
+        let mut matched = false;
         if let Some(pending) = state
             .mutations
             .get_mut(&id)
@@ -231,10 +259,22 @@ impl Mutation {
                 remaining,
             });
             terms = pending.terms;
+            matched = true;
         }
+
+        // A definitive ACK resolves this command (#289): the pending
+        // mutation no longer blocks the next change or readiness while
+        // waiting for a recovery pass to cover it. A superseded
+        // command's ACK leaves the newer pending mutation untouched.
+        let resolve_pending = |state: &mut PrivateState| {
+            if matched {
+                state.mutations.remove(&id);
+            }
+        };
 
         // A Cancel ACK carries no new terms, so there is nothing to update.
         let Some((quantity, price)) = terms else {
+            resolve_pending(&mut state);
             return Ok(());
         };
 
@@ -245,10 +285,12 @@ impl Mutation {
             .get(&id)
             .and_then(|context| context.emitted_venue_ts);
         if emitted.is_some_and(|emitted| ts_event <= emitted) {
+            resolve_pending(&mut state);
             return Ok(());
         }
 
         let Some(mut next) = state.orders.get(&id).map(|context| context.order.clone()) else {
+            resolve_pending(&mut state);
             return Ok(());
         };
         if next.quantity() == quantity && next.price() == Some(price) {
@@ -258,6 +300,7 @@ impl Mutation {
                 .get_mut(&id)
                 .expect("bound order exists")
                 .emitted_venue_ts = Some(ts_event);
+            resolve_pending(&mut state);
             return Ok(());
         }
 
@@ -306,6 +349,7 @@ impl Mutation {
         let context = state.orders.get_mut(&id).expect("bound order exists");
         context.order = next;
         context.emitted_venue_ts = Some(ts_event);
+        resolve_pending(&mut state);
         Ok(())
     }
 
@@ -458,7 +502,8 @@ impl Mutation {
             log::warn!("Kalshi change rejection could not be routed: {e}");
         }
 
-        let _ = self.refresh.send(PrivateStreamCommand::Refresh);
+        // Definitive rejection/validation needs no recovery pass (#289).
+        self.restore_ready_if_idle();
     }
 }
 

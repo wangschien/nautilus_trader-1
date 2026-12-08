@@ -153,6 +153,19 @@ impl Submission {
     }
 
     pub(super) fn resolve(&self, result: Result<CreateOrderResponse, KalshiHttpError>) -> bool {
+        self.resolve_outcome(result, true).0
+    }
+
+    /// Returns `(resolved, recovery_required)`. Only ambiguous outcomes
+    /// and ACKs reporting unaccounted fills require a recovery pass; a
+    /// definitive ACK/rejection/not-sent outcome while the WS is healthy
+    /// requests no Refresh (#289). Batch callers aggregate the second
+    /// flag and send at most one Refresh themselves.
+    pub(super) fn resolve_outcome(
+        &self,
+        result: Result<CreateOrderResponse, KalshiHttpError>,
+        send_refresh: bool,
+    ) -> (bool, bool) {
         if let Err(e) = &result
             && is_headered_429(e)
         {
@@ -160,13 +173,17 @@ impl Submission {
             // once; skip the immediate recovery refresh for this response.
             // A headerless 429 stays ambiguous and goes through recovery.
             self.reject("rate limited (HTTP 429)", false);
-            return true;
+            return (true, false);
         }
 
-        self.apply_outcome(result)
+        self.apply_outcome(result, send_refresh)
     }
 
-    fn apply_outcome(&self, result: Result<CreateOrderResponse, KalshiHttpError>) -> bool {
+    fn apply_outcome(
+        &self,
+        result: Result<CreateOrderResponse, KalshiHttpError>,
+        send_refresh: bool,
+    ) -> (bool, bool) {
         let reason = result.as_ref().err().map(rejection_reason);
         let transient = result.as_ref().is_err_and(KalshiHttpError::is_retryable);
 
@@ -183,7 +200,11 @@ impl Submission {
         };
 
         let resolved = !matches!(&outcome, Err(CommandFailure::Ambiguous(_)));
-        let venue_rejected = matches!(&outcome, Err(CommandFailure::VenueRejected(_)));
+        let uncovered_fill = matches!(&outcome, Ok(true));
+        let recovery_required = !resolved || uncovered_fill;
+        if uncovered_fill {
+            self.ready.store(false, Ordering::Release);
+        }
 
         if let Err(failure) = outcome {
             match failure {
@@ -199,15 +220,15 @@ impl Submission {
             }
         }
 
-        // A definitive venue rejection needs no recovery refresh.
-        if !venue_rejected
+        if recovery_required
+            && send_refresh
             && !self.cancellation.is_cancelled()
             && self.refresh.send(PrivateStreamCommand::Refresh).is_err()
         {
             log::warn!("Kalshi submission recovery stopped");
         }
 
-        resolved
+        (resolved, recovery_required)
     }
 
     fn retain_uncertain_quote(&self) -> bool {
@@ -283,7 +304,7 @@ impl Submission {
         }
     }
 
-    fn acknowledge(&self, ack: &CreateOrderResponse) -> anyhow::Result<()> {
+    fn acknowledge(&self, ack: &CreateOrderResponse) -> anyhow::Result<bool> {
         anyhow::ensure!(
             ack.client_order_id == Field::Value(self.order.client_order_id().to_string()),
             "Kalshi acknowledgement client identity mismatch"

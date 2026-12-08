@@ -70,7 +70,9 @@ Evidence: live window 2026-12-08, 19/22 fills via REST recovery
   `apply_plans` neither re-emits nor double-counts (plan selection
   already skips accounted fills). No new tracker; adapter stays
   interface-only, Nautilus owns order state.
+- A WS fill arriving before the REST submit ACK binds by the frame
+  client_order_id to the locally submitted order and emits at once.
 - A cleanly applied notice does not invalidate session/epoch/ready;
-  a gap notice (unaccounted fill, order filled-count ahead of local,
-  position economics disagreeing with local net, ingestion error)
+  a gap notice (unaccounted fill, position economics disagreeing
+  with local net, ingestion error)
   invalidates and requires recovery as before.

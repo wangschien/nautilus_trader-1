@@ -291,6 +291,7 @@ fn resolve_submissions(
                 for child in chunk {
                     child.reject("rate limited (HTTP 429)", false);
                 }
+                restore_batch_ready(first);
                 return true;
             }
 
@@ -299,22 +300,24 @@ fn resolve_submissions(
                     for child in chunk {
                         child.reject(&submit::rejection_reason(&e), false);
                     }
+                    restore_batch_ready(first);
                     return true;
                 }
                 CommandFailure::NotSent(_) => {
                     for child in chunk {
                         child.reject(&submit::rejection_reason(&e), false);
                     }
+                    restore_batch_ready(first);
                 }
                 CommandFailure::Ambiguous(_) => {
                     for child in chunk {
                         child.invalidate();
                     }
                     log::warn!("Kalshi batch submission requires recovery: {e}");
+                    let _ = first.refresh.send(PrivateStreamCommand::Refresh);
                 }
             }
 
-            let _ = first.refresh.send(PrivateStreamCommand::Refresh);
             return false;
         }
     };
@@ -330,6 +333,7 @@ fn resolve_submissions(
     });
 
     let mut complete = true;
+    let mut recovery_required = false;
 
     for child in chunk {
         let id = child.order.client_order_id().to_string();
@@ -342,7 +346,9 @@ fn resolve_submissions(
         let unique = matches!(&item.order_id, Field::Value(id)
             if venue_ids.get(id.as_str()).copied().flatten().is_some());
 
-        complete &= resolve_submission(child, item, unique);
+        let (resolved, needs_recovery) = resolve_submission(child, item, unique);
+        complete &= resolved;
+        recovery_required |= needs_recovery;
     }
 
     if !complete {
@@ -350,18 +356,36 @@ fn resolve_submissions(
         log::warn!("Kalshi batch submission contains unresolved item outcomes");
     }
 
-    let _ = first.refresh.send(PrivateStreamCommand::Refresh);
+    // Definitive batch ACKs request no recovery pass (#289); only
+    // unresolved/ambiguous items or unaccounted fills do.
+    if recovery_required || !complete {
+        let _ = first.refresh.send(PrivateStreamCommand::Refresh);
+    } else {
+        restore_batch_ready(first);
+    }
     complete
 }
 
-fn resolve_submission(child: &Submission, item: &BatchCreateOrder, unique: bool) -> bool {
+fn restore_batch_ready(first: &Submission) {
+    if first
+        .state
+        .lock()
+        .expect("private state lock is not poisoned")
+        .epoch
+        .is_some()
+    {
+        first.ready.store(true, Ordering::Release);
+    }
+}
+
+fn resolve_submission(child: &Submission, item: &BatchCreateOrder, unique: bool) -> (bool, bool) {
     if let Field::Value(error) = &item.error {
         if matches!(&item.order_id, Field::Value(id) if !id.is_empty())
             || matches!(item.ts_ms, Field::Value(_))
             || matches!(item.fill_count, Field::Value(_))
             || matches!(item.remaining_count, Field::Value(_))
         {
-            return false;
+            return (false, true);
         }
 
         let due_post_only = submit::post_only_error(error);
@@ -376,20 +400,20 @@ fn resolve_submission(child: &Submission, item: &BatchCreateOrder, unique: bool)
         };
 
         let Some(reason) = submit::rejection_code(code) else {
-            return false;
+            return (false, true);
         };
 
         child.reject(reason, due_post_only);
-        return true;
+        return (true, false);
     }
 
     if !unique {
-        return false;
+        return (false, true);
     }
 
     match acknowledgement(item) {
-        Ok(ack) => child.resolve(Ok(ack)),
-        Err(_) => false,
+        Ok(ack) => child.resolve_outcome(Ok(ack), false),
+        Err(_) => (false, true),
     }
 }
 
@@ -459,8 +483,12 @@ async fn cancel_orders(chunk: &[Mutation], epoch: Option<(u64, u64)>) -> bool {
     );
 
     let result = http.cancel_batch(&request, false).await;
-    let complete = resolve_cancellations(&chunk, result);
-    let _ = first.refresh.send(PrivateStreamCommand::Refresh);
+    let (complete, recovery_required) = resolve_cancellations(&chunk, result);
+    if recovery_required {
+        let _ = first.refresh.send(PrivateStreamCommand::Refresh);
+    } else {
+        first.restore_ready_if_idle();
+    }
     complete
 }
 
@@ -532,7 +560,7 @@ fn admit_cancellations(
 fn resolve_cancellations(
     chunk: &[&Mutation],
     result: Result<BatchCancelResponse, KalshiHttpError>,
-) -> bool {
+) -> (bool, bool) {
     let response = match result {
         Ok(response) => response,
         Err(e) => match submit::classify_failure(&e) {
@@ -540,17 +568,17 @@ fn resolve_cancellations(
                 for child in chunk {
                     child.reject_validation(&submit::rejection_reason(&e));
                 }
-                return false;
+                return (false, false);
             }
             CommandFailure::VenueRejected(_) => {
                 for child in chunk {
                     child.reject(&submit::rejection_reason(&e));
                 }
-                return true;
+                return (true, false);
             }
             CommandFailure::Ambiguous(_) => {
                 log::warn!("Kalshi batch cancellation requires recovery: {e}");
-                return false;
+                return (false, true);
             }
         },
     };
@@ -576,7 +604,7 @@ fn resolve_cancellations(
         log::warn!("Kalshi batch cancellation contains unresolved item outcomes");
     }
 
-    complete
+    (complete, !complete)
 }
 
 fn resolve_cancellation(child: &Mutation, item: &BatchCancelOrder) -> bool {

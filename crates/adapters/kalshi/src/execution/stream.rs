@@ -926,42 +926,46 @@ impl PrivateStream {
             .map(|(relevant, _)| relevant)
     }
 
-    /// Returns `(relevant, recovery_required)`. A live fill notice that
-    /// cannot be delivered directly (sparse identity-only frame, emit
-    /// failure, unbound/conflicted evidence) is a recorded gap: since
-    /// #254 removed the periodic tick, the notice itself must trigger
-    /// the authoritative recovery pass, or the fill and readiness stay
-    /// stuck until some unrelated event. A fill already accounted
-    /// locally is a duplicate, not a gap.
+    /// Returns `(relevant, recovery_required)`. A WS fill/order is venue
+    /// evidence delivered directly, live and during a recovery pass
+    /// (#289, Polymarket-style): exactly-once comes from the existing
+    /// emit dedup (notice emitted marker, bound order trade ids,
+    /// accounted fills), not from holding the fill for REST. A notice
+    /// that cannot be applied locally (sparse identity-only frame, emit
+    /// failure, unbound/conflicted evidence, filled count or position
+    /// economics ahead of local state) is a recorded gap and triggers
+    /// the authoritative recovery pass. A cleanly applied notice does
+    /// not invalidate session/epoch/readiness.
     fn notice_inner(
         &self,
         message: &KalshiWsMessage,
         generation: u64,
-        recovery: Option<&mut RecoveryNotices>,
+        mut recovery: Option<&mut RecoveryNotices>,
     ) -> anyhow::Result<(bool, bool)> {
         if !relevant(message, &self.config.account_query()) {
             return Ok((false, false));
         }
-
-        // Direct delivery is live-only (#276): during preparation and
-        // recovery the same frames are recorded for the authoritative pass,
-        // and a direct emit there would double-deliver.
-        let live = recovery.is_none();
 
         let mut state = self
             .state
             .lock()
             .expect("private state lock is not poisoned");
 
-        // Serialize notice invalidation with startup account observation
-        self.ready.store(false, Ordering::Release);
-        state.notice(message, recovery.is_some())?;
-        if let Some(notices) = recovery {
-            notices.record(message)?;
+        let recorded =
+            state
+                .record_notice(message, recovery.is_some())
+                .and_then(|()| match recovery.as_deref_mut() {
+                    Some(notices) => notices.record(message),
+                    None => Ok(()),
+                });
+        if let Err(e) = recorded {
+            self.ready.store(false, Ordering::Release);
+            state.invalidate();
+            return Err(e);
         }
 
         let mut recovery_required = false;
-        if live && let KalshiWsMessage::Fill(data) = message {
+        if let KalshiWsMessage::Fill(data) = message {
             let trade_id = data
                 .msg
                 .get("trade_id")
@@ -971,7 +975,7 @@ impl PrivateStream {
                 .as_ref()
                 .is_some_and(|trade_id| state.fill_notice_accounted(trade_id));
             if !accounted {
-                let emitted =
+                let attempted =
                     self.ws_client
                         .connection_epoch()
                         .is_some_and(|(next_generation, _)| {
@@ -1002,7 +1006,9 @@ impl PrivateStream {
                                     }
                                 })
                         });
-                recovery_required = !emitted
+                // Successful emit marks the fill accounted (#289), so it
+                // requires no recovery pass; anything else is a gap.
+                recovery_required = !attempted
                     || trade_id
                         .as_ref()
                         .is_none_or(|trade_id| !state.fill_notice_accounted(trade_id));
@@ -1015,8 +1021,7 @@ impl PrivateStream {
         // no connection-epoch gate here (unlike fills): subaccount / shard
         // relevance is already governed by `relevant()` above, and venue
         // timestamp ordering is enforced inside `emit_ws_order`.
-        if live
-            && let KalshiWsMessage::UserOrder(data) = message
+        if let KalshiWsMessage::UserOrder(data) = message
             && let Some(ticker) = data.msg.get("ticker").and_then(serde_json::Value::as_str)
             && let Ok(id) = crate::common::parse::parse_instrument_id(ticker)
             && let Some(instrument) = self.instrument_definition(&id)
@@ -1029,6 +1034,21 @@ impl PrivateStream {
         {
             log::debug!("Kalshi WS order update awaits authoritative recovery: {e}");
             recovery_required = true;
+        }
+
+        if let KalshiWsMessage::MarketPosition(data) = message {
+            let covered = data
+                .msg
+                .get("market_ticker")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|ticker| crate::common::parse::parse_instrument_id(ticker).ok())
+                .is_some_and(|id| state.position_notice_covered(id));
+            recovery_required = !covered;
+        }
+
+        if recovery_required {
+            self.ready.store(false, Ordering::Release);
+            state.invalidate();
         }
 
         Ok((true, recovery_required))
@@ -5637,11 +5657,67 @@ mod tests {
         );
         assert_eq!(fill_latency_289_filled_count(&mut setup._events_out), 1);
         assert!(setup.private.ready.load(Ordering::Acquire));
-        let state = setup.private.state.lock().unwrap();
-        assert_eq!(state.session, session);
-        assert_eq!(state.epoch, epoch);
-        assert_eq!(state.positions[&instrument.id], Decimal::ONE);
-        drop(state);
+        {
+            let state = setup.private.state.lock().unwrap();
+            assert_eq!(state.session, session);
+            assert_eq!(state.epoch, epoch);
+            assert_eq!(state.positions[&instrument.id], Decimal::ONE);
+        }
+        setup.server.abort();
+        setup.sockets.abort();
+        let _ = setup.ws_client.stop().await;
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test]
+    async fn fill_latency_289_fill_before_submit_ack_emits_immediately() {
+        // A taker fill can arrive over WS before the REST submit ACK
+        // binds the venue order id; the frame's client_order_id is
+        // enough identity to deliver it without a recovery pass.
+        let (mut setup, instrument, generation, _fill) = fill_latency_289_setup().await;
+        let mut order = nautilus_model::orders::builder::OrderTestBuilder::new(
+            nautilus_model::enums::OrderType::Limit,
+        )
+        .instrument_id(instrument.id)
+        .client_order_id(nautilus_model::identifiers::ClientOrderId::from("client-b"))
+        .side(nautilus_model::enums::OrderSide::Buy)
+        .quantity(nautilus_model::types::Quantity::from("1.00"))
+        .price(nautilus_model::types::Price::from("0.600000"))
+        .time_in_force(nautilus_model::enums::TimeInForce::Gtc)
+        .build();
+        order
+            .apply(nautilus_model::events::OrderEventAny::Submitted(
+                nautilus_model::events::OrderSubmitted::new(
+                    order.trader_id(),
+                    order.strategy_id(),
+                    instrument.id,
+                    order.client_order_id(),
+                    nautilus_model::identifiers::AccountId::from("KALSHI-001"),
+                    UUID4::new(),
+                    UnixNanos::from(1),
+                    UnixNanos::from(2),
+                ),
+            ))
+            .unwrap();
+        setup.private.state.lock().unwrap().restore(order);
+        let fill: KalshiWsMessage = serde_json::from_value(serde_json::json!({
+            "type": "fill", "sid": 1,
+            "msg": {
+                "trade_id": "fill-289-preack", "order_id": "order-b",
+                "client_order_id": "client-b",
+                "market_ticker": instrument.id.symbol.as_str(),
+                "exchange_index": 3, "subaccount": 0, "book_side": "bid",
+                "outcome_side": "yes", "count_fp": "1.00",
+                "yes_price_dollars": "0.50", "fee_cost": "0.01",
+                "is_taker": true, "ts_ms": 100
+            }
+        }))
+        .unwrap();
+        let (relevant, recovery_required) =
+            setup.private.notice_inner(&fill, generation, None).unwrap();
+        assert!(relevant && !recovery_required);
+        assert_eq!(fill_latency_289_filled_count(&mut setup._events_out), 1);
+        assert!(setup.private.ready.load(Ordering::Acquire));
         setup.server.abort();
         setup.sockets.abort();
         let _ = setup.ws_client.stop().await;

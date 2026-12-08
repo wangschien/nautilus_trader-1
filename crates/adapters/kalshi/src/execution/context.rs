@@ -471,6 +471,8 @@ impl PrivateState {
         emitter.try_send_order_event(event)
     }
 
+    /// Returns whether the ACK reports fills not yet accounted locally
+    /// (a gap that still requires authoritative recovery, #289).
     pub(super) fn acknowledge(
         &mut self,
         id: ClientOrderId,
@@ -478,7 +480,7 @@ impl PrivateState {
         ts_event: UnixNanos,
         filled: Decimal,
         emitter: &ExecutionEventEmitter,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         anyhow::ensure!(
             self.bindings
                 .get(&venue_id)
@@ -534,7 +536,7 @@ impl PrivateState {
             self.invalidate();
         }
 
-        Ok(())
+        Ok(uncovered_fill)
     }
 
     pub(super) fn resolve_mutation(
@@ -695,6 +697,19 @@ impl PrivateState {
         require_order_terms: bool,
     ) -> anyhow::Result<()> {
         self.invalidate();
+        self.record_notice(message, require_order_terms)
+    }
+
+    /// Records a notice without invalidating session/epoch/readiness.
+    /// The caller decides whether the notice is a gap: a cleanly applied
+    /// WS fill/order/position is live evidence, not a reason to tear
+    /// down readiness until a REST pass completes (#289).
+    pub(super) fn record_notice(
+        &mut self,
+        message: &KalshiWsMessage,
+        require_order_terms: bool,
+    ) -> anyhow::Result<()> {
+        self.recovery_valid = false;
 
         match message {
             KalshiWsMessage::Fill(data) => self.notice_fill(&data.msg),
@@ -898,6 +913,16 @@ impl PrivateState {
                 .any(|context| context.order.trade_ids().contains(&trade_id))
     }
 
+    /// Whether a recorded position notice agrees with the local net, so
+    /// it needs no authoritative recovery pass (#289).
+    pub(super) fn position_notice_covered(&self, id: InstrumentId) -> bool {
+        self.notices_positions.get(&id).is_some_and(|notice| {
+            notice.economics.as_ref().is_some_and(|economics| {
+                economics.position_fp.0 == self.positions.get(&id).copied().unwrap_or(Decimal::ZERO)
+            })
+        })
+    }
+
     pub(super) fn emit_ws_fill(
         &mut self,
         fill: &reports::WsFill,
@@ -907,8 +932,33 @@ impl PrivateState {
     ) -> anyhow::Result<()> {
         let venue_id = VenueOrderId::new_checked(&fill.order_id)?;
         let trade_id = TradeId::new_checked(&fill.trade_id)?;
-        let Some(&id) = self.bindings.get(&venue_id) else {
-            return Ok(());
+        let id = match self.bindings.get(&venue_id) {
+            Some(&id) => id,
+            None => {
+                // A WS fill can beat the REST submit ACK that binds the
+                // venue id (#289); the frame's client_order_id naming a
+                // locally submitted order is enough identity to bind
+                // and deliver now instead of holding for recovery.
+                let Some(client) = fill
+                    .client_order_id
+                    .as_deref()
+                    .and_then(|raw| ClientOrderId::new_checked(raw).ok())
+                    .filter(|client| {
+                        self.orders.get(client).is_some_and(|context| {
+                            context.order.instrument_id() == instrument.id
+                                && context
+                                    .order
+                                    .venue_order_id()
+                                    .is_none_or(|known| known == venue_id)
+                                && context.order.account_id() == Some(emitter.account_id())
+                        })
+                    })
+                else {
+                    return Ok(());
+                };
+                self.bindings.insert(venue_id, client);
+                client
+            }
         };
         let Some(notice) = self.notices_fills.get(&trade_id) else {
             return Ok(());
@@ -1032,6 +1082,7 @@ impl PrivateState {
             barrier.receipt(&updated);
             barrier.account_fill(trade_id);
         }
+        let closed = updated.is_closed();
         self.orders.get_mut(&id).expect("bound order exists").order = updated;
         let notice = self
             .notices_fills
@@ -1039,6 +1090,28 @@ impl PrivateState {
             .expect("fill notice exists");
         notice.client = Some(id);
         notice.emitted = Some(Box::new(filled));
+        // Account the fill exactly once here (#289): a later recovery
+        // plan skips accounted fills, so apply_plans neither re-emits
+        // nor double-counts the position, and reduce-only admission
+        // sees the updated net without waiting for a REST pass.
+        self.accounted_fills.entry(trade_id).or_insert(id);
+        self.fills.add(trade_id);
+        let signed = if report.order_side == OrderSide::Buy {
+            report.last_qty.as_decimal()
+        } else {
+            -report.last_qty.as_decimal()
+        };
+        let net = self.positions.entry(instrument.id).or_insert(Decimal::ZERO);
+        *net = net
+            .checked_add(signed)
+            .context("private position overflow")?;
+        self.positions_ts
+            .entry(instrument.id)
+            .and_modify(|ts| *ts = (*ts).max(report.ts_event))
+            .or_insert(report.ts_event);
+        if closed {
+            self.ledger.release(id);
+        }
 
         Ok(())
     }
@@ -1442,27 +1515,36 @@ impl PrivateState {
                 let Some(fill) = fills.get(id.as_str()) else {
                     // The binding belongs to this notice sequence. The retained trade still
                     // needs a matching plan or an accounted owner when REST omits the row.
+                    let emitted_accounted = !notice.invalid_identity
+                        && !notice.conflicted
+                        && notice.emitted.as_ref().is_some_and(|emitted| {
+                            self.accounted_fills.get(id) == Some(&emitted.client_order_id)
+                                && notice.instrument == Some(emitted.instrument_id)
+                                && notice
+                                    .order
+                                    .is_none_or(|venue| venue == emitted.venue_order_id)
+                        });
                     anyhow::ensure!(
-                        notice
-                            .rest_order
-                            .zip(notice.instrument)
-                            .is_some_and(|(venue, market)| {
-                                plans.iter().any(|plan| {
-                                    plan.venue_id == venue
-                                        && notice.client.is_none_or(|client| {
-                                            plan.original.client_order_id() == client
-                                        })
-                                        && plan.fills().any(|fill| {
-                                            fill.trade_id == *id && fill.instrument_id == market
-                                        })
-                                }) || self.accounted_fills.get(id).is_some_and(|client| {
-                                    notice.client.is_none_or(|expected| expected == *client)
-                                        && self.bindings.get(&venue) == Some(client)
-                                        && self.orders.get(client).is_some_and(|context| {
-                                            context.order.instrument_id() == market
-                                        })
-                                })
-                            }),
+                        emitted_accounted
+                            || notice.rest_order.zip(notice.instrument).is_some_and(
+                                |(venue, market)| {
+                                    plans.iter().any(|plan| {
+                                        plan.venue_id == venue
+                                            && notice.client.is_none_or(|client| {
+                                                plan.original.client_order_id() == client
+                                            })
+                                            && plan.fills().any(|fill| {
+                                                fill.trade_id == *id && fill.instrument_id == market
+                                            })
+                                    }) || self.accounted_fills.get(id).is_some_and(|client| {
+                                        notice.client.is_none_or(|expected| expected == *client)
+                                            && self.bindings.get(&venue) == Some(client)
+                                            && self.orders.get(client).is_some_and(|context| {
+                                                context.order.instrument_id() == market
+                                            })
+                                    })
+                                }
+                            ),
                         "{identity_error}"
                     );
                     return Ok(());
@@ -4708,7 +4790,7 @@ mod tests {
     #[rstest]
     #[case::buy(OrderSide::Buy, "bid", "yes", true, Decimal::ONE)]
     #[case::sell(OrderSide::Sell, "ask", "no", false, -Decimal::ONE)]
-    fn ws_fill_retries_failed_send_and_leaves_each_trade_for_rest_accounting(
+    fn ws_fill_retries_failed_send_and_accounts_each_trade_once(
         #[case] side: OrderSide,
         #[case] book: &str,
         #[case] outcome: &str,
@@ -4806,7 +4888,10 @@ mod tests {
                 .emit_ws_fill(&wire, &instrument, &emitter, ts_event)
                 .unwrap();
             assert!(output.try_recv().is_err());
-            assert!(!state.fill_accounted(id, fill.trade_id));
+            // #289: a successful WS emit accounts the fill exactly once
+            // (position updated, accounted marker set), so a later REST
+            // plan neither re-emits nor double-counts it.
+            assert!(state.fill_accounted(id, fill.trade_id));
             reports.push(
                 wire.report(
                     &instrument,
@@ -4819,13 +4904,13 @@ mod tests {
         }
 
         assert_eq!(state.orders[&id].order.status(), OrderStatus::Filled);
-        assert_eq!(state.positions[&instrument.id], Decimal::ZERO);
+        assert_eq!(
+            state.positions[&instrument.id],
+            signed_qty * Decimal::from(2)
+        );
         let mut holds = HashMap::new();
         state.preserve_fill_holds(&[], &mut holds);
-        assert_eq!(
-            holds[&super::super::account::ReservationId::Client(id)],
-            hold
-        );
+        assert!(holds.is_empty());
 
         source.status = VenueStatus::Executed;
         source.fill_count_fp = FixedPoint(Decimal::from(2));
@@ -4843,7 +4928,7 @@ mod tests {
             .unwrap()
             .unwrap();
         state.apply_plans(vec![uncovered], &emitter).unwrap();
-        assert_eq!(state.ledger.reservation(id), Some(hold));
+        assert_eq!(state.ledger.reservation(id), None);
         let mut conflict = reports.clone();
         conflict[0].last_px = Price::from("0.51");
         assert!(
@@ -4856,7 +4941,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(plan.fresh.iter().all(|(event, _)| event.is_none()));
-        assert_eq!(plan.fresh.len(), 2);
+        assert_eq!(plan.fresh.len(), 0);
         let mut holds = HashMap::new();
         state.preserve_fill_holds(std::slice::from_ref(&plan), &mut holds);
         assert!(holds.is_empty());
