@@ -1031,4 +1031,41 @@ mod tests {
                 .is_definitely_not_sent()
         );
     }
+
+    #[rstest]
+    fn migration_5842_discovered_advanced_limits_cap_batch_at_30() {
+        // Discovered Advanced limits carry a 900-token burst budget; at 10
+        // tokens per order that would admit 90 orders, but Kalshi caps
+        // Advanced batch creates at 30 orders per request. The venue item cap
+        // must bound batch_size, mirroring Polymarket's
+        // min(burst, CLOB_CANCEL_BATCH_LIMIT).
+        let quota = KalshiQuota::new();
+        quota
+            .set_costs(EndpointCosts {
+                default_cost: 10,
+                endpoint_costs: Vec::new(),
+            })
+            .unwrap();
+        quota
+            .set_limits(&predictions_limits(&ApiUsageTier::Advanced).unwrap(), 0)
+            .unwrap();
+        let charge = charge(Bucket::Write(3), 1);
+        assert_eq!(quota.batch_size(&charge).unwrap(), 30);
+    }
+
+    #[rstest]
+    fn migration_5842_basic_tier_batch_unchanged_by_venue_cap() {
+        // Basic has no venue per-request item cap; its token budget alone
+        // bounds the batch.
+        let quota = KalshiQuota::new();
+        quota.set_basic_limits().unwrap();
+        quota
+            .set_costs(EndpointCosts {
+                default_cost: 10,
+                endpoint_costs: Vec::new(),
+            })
+            .unwrap();
+        let charge = charge(Bucket::Write(3), 1);
+        assert_eq!(quota.batch_size(&charge).unwrap(), 10);
+    }
 }
