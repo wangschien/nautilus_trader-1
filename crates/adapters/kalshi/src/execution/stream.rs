@@ -172,7 +172,16 @@ impl PrivateStream {
                 biased;
                 () = cancellation.cancelled() => break,
                 request = PrivateStreamCommand::next_refresh(&mut requests) => match request {
-                    Some(PrivateStreamCommand::Refresh) => true,
+                    Some(PrivateStreamCommand::Refresh) => {
+                        // An explicit refresh re-reads the venue even when
+                        // state looks valid (#254): discard the current
+                        // validation so the pass below is not short-circuited.
+                        self.state
+                            .lock()
+                            .expect("private state lock is not poisoned")
+                            .recovery_valid = false;
+                        true
+                    }
                     None => break,
                 },
                 event = receiver.recv() => match event {
@@ -187,15 +196,31 @@ impl PrivateStream {
                         false
                     }
                     Some(KalshiWsEvent::Message { generation, message }) => {
-                        self.notice(&message, generation, None).unwrap_or_else(|e| {
-                            log::warn!("Kalshi private notification requires authoritative recovery: {e}");
-                            true
-                        })
+                        // A cleanly applied notice is live evidence, not a
+                        // gap (#254): `notice()` records it and (for fills
+                        // and orders) delivers it directly, so no REST
+                        // snapshot is needed. Only an ingestion error —
+                        // the notice could not be applied locally — is a
+                        // gap that requires authoritative recovery.
+                        // `notice()` keeps its return contract (true =
+                        // relevant and recorded, false = irrelevant, #276);
+                        // the recovery decision lives here, not in it.
+                        match self.notice(&message, generation, None) {
+                            Ok(_) => false,
+                            Err(e) => {
+                                log::warn!("Kalshi private notification requires authoritative recovery: {e}");
+                                true
+                            }
+                        }
                     },
                     Some(_) => false,
                     None => break,
                 },
-                _ = interval.tick() => self.ws_client.is_active(),
+                // The 1s tick only bootstraps the startup pass (#254):
+                // once startup completes, recovery is purely event-driven
+                // (Refresh / Ready / gap notice), like Polymarket, and the
+                // tick no longer triggers a full REST snapshot.
+                _ = interval.tick(), if startup.is_some() => self.ws_client.is_active(),
             };
 
             if !recover {
@@ -240,6 +265,30 @@ impl PrivateStream {
         }
     }
 
+    /// Whether a previous recovery pass already validated this connection
+    /// epoch with nothing changing since (#254). Only a completed pass
+    /// sets `recovery_valid`; any notice, reconnect, or explicit refresh
+    /// clears it, so this is true only when a full snapshot would re-read
+    /// exactly what is already known.
+    fn is_recovery_current(
+        &self,
+        epoch: &(u64, u64),
+        notices: &RecoveryNotices,
+        gap_ages: &GapAges,
+    ) -> bool {
+        if notices.received() || gap_ages.pending().next().is_some() {
+            return false;
+        }
+        let state = self
+            .state
+            .lock()
+            .expect("private state lock is not poisoned");
+        state.recovery_valid
+            && state.epoch == Some(*epoch)
+            && state.provisional_openings.is_empty()
+            && state.mutations.values().all(|pending| !pending.dispatched)
+    }
+
     async fn recover(
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
@@ -257,6 +306,15 @@ impl PrivateStream {
             self.scope_position_notices(on_advance),
         )
         .await?;
+
+        // Already-valid short-circuit (#254): when a previous pass
+        // validated this connection epoch and nothing has changed since —
+        // no gaps, no new notices, no provisional openings, no pending
+        // mutation — there is nothing to re-read, so return without a
+        // REST snapshot.
+        if self.is_recovery_current(&epoch, &notices, gap_ages) {
+            return Ok(RecoveryOutcome::Complete);
+        }
 
         let query = self.config.account_query();
         let CollectedRecovery {
@@ -624,6 +682,7 @@ impl PrivateStream {
         }
 
         state.epoch = Some(epoch);
+        state.recovery_valid = true;
         state.publish_balance(&self.emitter, ts_event)?;
 
         if let Err(e) = &amendments {
@@ -5206,5 +5265,533 @@ mod tests {
             1,
             "a repeated frame must not emit twice"
         );
+    }
+    // #254: the private stream must not run a periodic full REST recovery
+    // while the venue WebSocket is live. Today `receive()` arms a
+    // 1-second interval and, while `ws_client.is_active()`, every tick
+    // runs `recover()`, which pulls a full snapshot (balance + orders +
+    // fills + positions) even when idle -- roughly 25k requests/hour
+    // for no benefit. Polymarket runs no periodic full snapshot: a 5s
+    // heartbeat posts one lightweight heartbeat, and reconciliation
+    // runs only on startup, resync, or a detected gap
+    // (`crates/adapters/polymarket/src/execution/lifecycle.rs`,
+    // `run_heartbeats`; `reconciliation.rs`). These tests pin Kalshi to
+    // the same shape: recovery only on a gap, reconnect, startup, or an
+    // explicit refresh -- never on a timer -- and a short-circuit when
+    // state is already valid. Time is paused, so ticks are driven
+    // deterministically with `tokio::time::advance`.
+
+    /// Routes that belong to one full recovery snapshot pass. Quota
+    /// discovery (`/account/*`) is excluded: it is read once, not once
+    /// per pass.
+    fn snapshot_request(target: &str) -> bool {
+        let path = target.split('?').next().unwrap_or(target);
+        path.starts_with("/portfolio/") || path.starts_with("/historical/")
+    }
+
+    fn count_snapshot(observed: &[String]) -> usize {
+        observed.iter().filter(|t| snapshot_request(t)).count()
+    }
+
+    fn count_balance(observed: &[String]) -> usize {
+        observed
+            .iter()
+            .filter(|t| t.starts_with("/portfolio/balance"))
+            .count()
+    }
+
+    struct PeriodicHarness {
+        observed: Arc<Mutex<Vec<String>>>,
+        events: tokio::sync::mpsc::UnboundedSender<KalshiWsEvent>,
+        requests: tokio::sync::mpsc::UnboundedSender<PrivateStreamCommand>,
+        cancel: Arc<CancellationToken>,
+        startup: Option<tokio::sync::oneshot::Receiver<anyhow::Result<()>>>,
+        handle: Option<tokio::task::JoinHandle<()>>,
+        server: tokio::task::JoinHandle<()>,
+        sockets: tokio::task::JoinHandle<()>,
+        _events_out:
+            tokio::sync::mpsc::UnboundedReceiver<nautilus_common::messages::ExecutionEvent>,
+        ws_probe: KalshiWebSocketClient,
+        // Kept alive: dropping the transport events receiver closes
+        // `shared.events`, which stops the WS handler and disconnects.
+        _transport_events: tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+    }
+
+    impl PeriodicHarness {
+        fn snapshot_count(&self) -> usize {
+            count_snapshot(&self.observed.lock().unwrap())
+        }
+
+        fn balance_count(&self) -> usize {
+            count_balance(&self.observed.lock().unwrap())
+        }
+
+        fn ws_active(&self) -> bool {
+            self.ws_probe.is_active()
+        }
+
+        async fn settle(&self, yields: usize) {
+            for _ in 0..yields {
+                tokio::task::yield_now().await;
+            }
+        }
+
+        async fn wait_until<F: Fn() -> bool>(&self, cond: F, max_steps: usize) -> bool {
+            for _ in 0..max_steps {
+                if cond() {
+                    return true;
+                }
+                // Advance a little so quota sleeps elapse; returns early as
+                // soon as the condition holds, well before a 1s tick fires.
+                tokio::time::advance(Duration::from_millis(100)).await;
+                for _ in 0..5 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            cond()
+        }
+
+        /// Advance time in small steps until two consecutive count readings
+        /// agree (quiescence). The steps let an in-flight pass finish (quota
+        /// sleeps elapse) without waiting a full second for a new tick.
+        async fn settle_counts(&self) {
+            for _ in 0..10 {
+                let before = (self.snapshot_count(), self.balance_count());
+                tokio::time::advance(Duration::from_millis(100)).await;
+                self.settle(50).await;
+                if before == (self.snapshot_count(), self.balance_count()) {
+                    return;
+                }
+            }
+        }
+
+        /// Advance paused time one second at a time so each 1s tick fires.
+        async fn advance_seconds(&self, secs: u64) {
+            for _ in 0..secs {
+                tokio::time::advance(Duration::from_secs(1)).await;
+                self.settle(50).await;
+            }
+        }
+
+        async fn wait_startup(&mut self) -> anyhow::Result<()> {
+            let mut receiver = self.startup.take().expect("startup receiver");
+            for _ in 0..1000 {
+                match receiver.try_recv() {
+                    Ok(result) => return result,
+                    Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                        tokio::time::advance(Duration::from_millis(100)).await;
+                        tokio::task::yield_now().await;
+                    }
+                    Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                        anyhow::bail!("startup sender dropped before signalling")
+                    }
+                }
+            }
+            anyhow::bail!("startup recovery did not complete")
+        }
+
+        async fn shutdown(mut self) {
+            self.cancel.cancel();
+            self.settle(20).await;
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.await;
+            }
+            self.server.abort();
+            self.sockets.abort();
+        }
+    }
+
+    /// Live transport + HTTP fixture server + connected WS client, without
+    /// spawning the `receive()` loop (so no 1s interval ticks). Used by the
+    /// direct-`recover()` test, where the interval would confound the count.
+    struct PeriodicSetup {
+        private: Arc<PrivateStream>,
+        observed: Arc<Mutex<Vec<String>>>,
+        server: tokio::task::JoinHandle<()>,
+        sockets: tokio::task::JoinHandle<()>,
+        transport_events: tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+        ws_client: KalshiWebSocketClient,
+        _events_out:
+            tokio::sync::mpsc::UnboundedReceiver<nautilus_common::messages::ExecutionEvent>,
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    async fn periodic_setup(connect_ws: bool) -> PeriodicSetup {
+        use futures_util::StreamExt;
+        use nautilus_common::messages::ExecutionEvent;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let websocket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let transport = KalshiDataClientConfig {
+            api_key_id: Some("periodic-recovery-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            base_url_http: Some(format!("http://{}", listener.local_addr().unwrap()).into()),
+            base_url_ws: Some(format!("ws://{}/ws", websocket.local_addr().unwrap()).into()),
+            ..Default::default()
+        };
+
+        let sockets = tokio::spawn(async move {
+            // tokio-import-ok
+            let (socket, _) = websocket.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            while ws.next().await.is_some() {}
+        });
+
+        let mut fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        fixtures["balance"]["balance_dollars"] = serde_json::Value::String("123.4500".to_string());
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let server = nautilus_common::live::dst::task::spawn(serve_recovery(
+            listener,
+            Arc::clone(&observed),
+            move |target| {
+                let route = target.split('?').next().unwrap();
+                let key = match route {
+                    "/account/limits" => "limits",
+                    "/account/endpoint_costs" => "costs",
+                    "/portfolio/balance" => "balance",
+                    "/historical/cutoff" => "cutoff",
+                    "/portfolio/orders" | "/historical/orders" => "empty_orders",
+                    "/portfolio/fills" | "/historical/fills" => "empty_fills",
+                    "/portfolio/positions" | "/historical/positions" => "empty_positions",
+                    "/portfolio/settlements" => "empty_settlements",
+                    _ if route.starts_with("/portfolio/orders/") => {
+                        return (404, serde_json::json!({}));
+                    }
+                    _ => panic!("unexpected request {target}"),
+                };
+                (200, fixtures[key].clone())
+            },
+        ));
+
+        let mut private = stream(&transport);
+        private.config.exchange_index = 3;
+        private.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
+        let (ws_client, transport_events) = KalshiWebSocketClient::new(transport).unwrap();
+        private.ws_client = ws_client.clone();
+        if connect_ws {
+            ws_client.connect().await.unwrap();
+            assert!(
+                private.ws_client.is_active(),
+                "the harness WS client must be active"
+            );
+        }
+
+        let (output, events_out) = tokio::sync::mpsc::unbounded_channel::<ExecutionEvent>();
+        private.emitter.set_sender(output);
+
+        PeriodicSetup {
+            private: Arc::new(private),
+            observed,
+            server,
+            sockets,
+            transport_events,
+            ws_client,
+            _events_out: events_out,
+        }
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    async fn periodic_harness(connect_ws: bool) -> PeriodicHarness {
+        let setup = periodic_setup(connect_ws).await;
+        let PeriodicSetup {
+            private,
+            observed,
+            server,
+            sockets,
+            transport_events,
+            ws_client,
+            _events_out: events_out,
+        } = setup;
+
+        let (event_sender, event_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (request_sender, request_receiver) = tokio::sync::mpsc::unbounded_channel();
+        let cancel = Arc::new(CancellationToken::new());
+        let (startup_sender, startup_receiver) = tokio::sync::oneshot::channel();
+        let runner = Arc::clone(&private);
+        let runner_cancel = Arc::clone(&cancel);
+        let handle = tokio::spawn(async move {
+            runner
+                .receive(
+                    event_receiver,
+                    request_receiver,
+                    &runner_cancel,
+                    startup_sender,
+                )
+                .await;
+        });
+
+        PeriodicHarness {
+            observed,
+            events: event_sender,
+            requests: request_sender,
+            cancel,
+            startup: Some(startup_receiver),
+            handle: Some(handle),
+            server,
+            sockets,
+            _events_out: events_out,
+            ws_probe: ws_client,
+            _transport_events: transport_events,
+        }
+    }
+
+    /// Drive one direct `recover()` call while advancing paused time so the
+    /// quota sleeps elapse. No `receive()` loop runs, so no interval tick
+    /// can fire during the call.
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    async fn drive_recover(
+        private: &Arc<PrivateStream>,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+        gap_ages: &mut GapAges,
+    ) -> anyhow::Result<RecoveryOutcome> {
+        let driver = tokio::spawn(async {
+            for _ in 0..200 {
+                tokio::time::advance(Duration::from_millis(100)).await;
+                tokio::task::yield_now().await;
+            }
+        });
+        let result = private.recover(receiver, None, gap_ages).await;
+        driver.abort();
+        result
+    }
+
+    fn user_order_notice() -> KalshiWsMessage {
+        let msg = serde_json::json!({
+            "order_id": "order-a",
+            "ticker": "TEST-MARKET",
+            "fill_count_fp": "0.5",
+            "last_updated_ts_ms": 1000u64,
+            "subaccount": 0u64,
+            "exchange_index": 3u64,
+        });
+        serde_json::from_value(serde_json::json!({"type": "user_order", "sid": 1, "msg": msg}))
+            .unwrap()
+    }
+
+    fn gap_fill_notice() -> KalshiWsMessage {
+        // A fill without a stable identity cannot be applied locally, so
+        // it forces authoritative recovery: this is a detected gap.
+        let msg = serde_json::json!({
+            "market_ticker": "TEST-MARKET",
+            "ts_ms": 1000u64,
+            "subaccount": 0u64,
+            "exchange_index": 3u64,
+        });
+        serde_json::from_value(serde_json::json!({"type": "fill", "sid": 1, "msg": msg})).unwrap()
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test(start_paused = true)]
+    async fn periodic_tick_with_active_ws_issues_no_snapshot_when_idle() {
+        let mut harness = periodic_harness(true).await;
+        harness.wait_startup().await.unwrap();
+        let (snapshots, balances) = (harness.snapshot_count(), harness.balance_count());
+        assert!(snapshots >= 1, "startup must run one snapshot pass");
+        harness.advance_seconds(10).await;
+        harness.settle_counts().await;
+        assert!(
+            harness.ws_active(),
+            "the WS client must stay active for the idle window to be meaningful"
+        );
+        assert_eq!(
+            harness.snapshot_count(),
+            snapshots,
+            "no periodic snapshot may run while WS is live and idle"
+        );
+        assert_eq!(
+            harness.balance_count(),
+            balances,
+            "no periodic balance read may run while WS is live and idle"
+        );
+        harness.shutdown().await;
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test(start_paused = true)]
+    async fn periodic_tick_with_inactive_ws_issues_no_snapshot() {
+        let harness = periodic_harness(false).await;
+        harness.advance_seconds(10).await;
+        harness.settle_counts().await;
+        assert_eq!(
+            harness.snapshot_count(),
+            0,
+            "an inactive transport must not recover"
+        );
+        assert_eq!(harness.balance_count(), 0);
+        harness.shutdown().await;
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test(start_paused = true)]
+    async fn refresh_command_still_triggers_recovery() {
+        let mut harness = periodic_harness(true).await;
+        harness.wait_startup().await.unwrap();
+        let (snapshots, balances) = (harness.snapshot_count(), harness.balance_count());
+        harness
+            .requests
+            .send(PrivateStreamCommand::Refresh)
+            .unwrap();
+        assert!(
+            harness
+                .wait_until(|| harness.balance_count() >= balances + 1, 500)
+                .await,
+            "one refresh must run a recovery pass"
+        );
+        harness.settle_counts().await;
+        assert_eq!(
+            harness.balance_count(),
+            balances + 1,
+            "one refresh must run exactly one recovery pass"
+        );
+        assert!(
+            harness.snapshot_count() > snapshots,
+            "the refresh pass must read a snapshot"
+        );
+        harness.shutdown().await;
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test(start_paused = true)]
+    async fn ws_ready_event_still_triggers_recovery() {
+        let mut harness = periodic_harness(true).await;
+        harness.wait_startup().await.unwrap();
+        let balances = harness.balance_count();
+        harness
+            .events
+            .send(KalshiWsEvent::Ready { generation: 0 })
+            .unwrap();
+        assert!(
+            harness
+                .wait_until(|| harness.balance_count() >= balances + 1, 500)
+                .await,
+            "a reconnect ready event must run a recovery pass"
+        );
+        harness.settle_counts().await;
+        assert_eq!(
+            harness.balance_count(),
+            balances + 1,
+            "one ready event must run exactly one recovery pass"
+        );
+        harness.shutdown().await;
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test(start_paused = true)]
+    async fn second_refresh_with_no_changes_issues_no_snapshot() {
+        // Call `recover()` directly (no `receive()` loop, so no 1s interval
+        // tick can fire and confound the count): a second recovery with no
+        // changes must short-circuit instead of re-reading the snapshot.
+        let setup = periodic_setup(true).await;
+        let PeriodicSetup {
+            private,
+            observed,
+            server,
+            sockets,
+            transport_events,
+            ws_client,
+            _events_out: events_out,
+        } = setup;
+        // Keep the transport events receiver and the WS client alive:
+        // dropping the receiver stops the WS handler and disconnects.
+        let _transport_events = transport_events;
+        let _ws_client = ws_client;
+        let _events_out = events_out;
+        let (tx, mut receiver) = tokio::sync::mpsc::unbounded_channel::<KalshiWsEvent>();
+        let _tx = tx;
+        let mut gap_ages = GapAges::default();
+        let outcome = drive_recover(&private, &mut receiver, &mut gap_ages)
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, RecoveryOutcome::Complete),
+            "the first direct recovery must complete"
+        );
+        let snapshots = count_snapshot(&observed.lock().unwrap());
+        assert!(
+            snapshots >= 1,
+            "the first direct recovery must read the snapshot"
+        );
+        let outcome = drive_recover(&private, &mut receiver, &mut gap_ages)
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, RecoveryOutcome::Complete),
+            "the second direct recovery must complete"
+        );
+        assert_eq!(
+            count_snapshot(&observed.lock().unwrap()),
+            snapshots,
+            "a recovery with no changes must short-circuit instead of re-reading the snapshot"
+        );
+        server.abort();
+        sockets.abort();
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test(start_paused = true)]
+    async fn ws_user_order_applies_without_a_rest_snapshot() {
+        let mut harness = periodic_harness(true).await;
+        harness.wait_startup().await.unwrap();
+        let (snapshots, balances) = (harness.snapshot_count(), harness.balance_count());
+        harness
+            .events
+            .send(KalshiWsEvent::Message {
+                generation: 0,
+                message: user_order_notice(),
+            })
+            .unwrap();
+        harness.settle_counts().await;
+        assert_eq!(
+            harness.snapshot_count(),
+            snapshots,
+            "a cleanly applied WS order update is not a gap and must not trigger a REST snapshot"
+        );
+        assert_eq!(harness.balance_count(), balances);
+        harness.shutdown().await;
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test(start_paused = true)]
+    async fn gap_notice_still_triggers_recovery() {
+        let mut harness = periodic_harness(true).await;
+        harness.wait_startup().await.unwrap();
+        let balances = harness.balance_count();
+        harness
+            .events
+            .send(KalshiWsEvent::Message {
+                generation: 0,
+                message: gap_fill_notice(),
+            })
+            .unwrap();
+        assert!(
+            harness
+                .wait_until(|| harness.balance_count() >= balances + 1, 500)
+                .await,
+            "a notice that cannot be applied locally must run one recovery pass"
+        );
+        harness.settle_counts().await;
+        assert_eq!(
+            harness.balance_count(),
+            balances + 1,
+            "one gap notice must run exactly one recovery pass"
+        );
+        harness.shutdown().await;
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test(start_paused = true)]
+    async fn startup_recovery_runs_before_readiness() {
+        let mut harness = periodic_harness(true).await;
+        harness.wait_startup().await.unwrap();
+        assert!(
+            harness.snapshot_count() >= 1,
+            "startup must reconcile with one snapshot pass"
+        );
+        assert!(
+            harness.balance_count() >= 1,
+            "startup must read the balance"
+        );
+        harness.shutdown().await;
     }
 }
