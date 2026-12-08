@@ -1509,6 +1509,14 @@ impl OrderCore {
             self.ts_closed = Some(event.ts_event);
         }
 
+        // A venue-confirmed quantity raise above the filled quantity
+        // reopens the order (e.g. an in-place increase confirmed after a
+        // fill exhausted the old leaves); it is working again, not filled.
+        if self.status == OrderStatus::Filled && event.quantity > self.filled_qty {
+            self.status = OrderStatus::PartiallyFilled;
+            self.ts_closed = None;
+        }
+
         if let Some(venue_order_id) = &event.venue_order_id
             && (self.venue_order_id.is_none()
                 || venue_order_id != self.venue_order_id.as_ref().unwrap())
@@ -6323,6 +6331,34 @@ mod tests {
         assert_eq!(order.status(), OrderStatus::PartiallyFilled);
         assert_eq!(order.quantity(), Quantity::from(80_000));
         assert_eq!(order.leaves_qty(), Quantity::from(40_000)); // 80k - 40k filled
+    }
+
+    #[rstest]
+    fn test_filled_order_reopens_on_quantity_raise_above_filled() {
+        let init = OrderInitializedSpec::builder()
+            .quantity(Quantity::from(100_000))
+            .build();
+        let submitted = OrderSubmittedSpec::builder().build();
+        let accepted = OrderAcceptedSpec::builder().build();
+        let fill = OrderFilledSpec::builder()
+            .last_qty(Quantity::from(100_000))
+            .build();
+        let updated = OrderUpdatedSpec::builder()
+            .quantity(Quantity::from(120_000))
+            .build();
+
+        let mut order: MarketOrder = init.try_into().unwrap();
+        order.apply(OrderEventAny::Submitted(submitted)).unwrap();
+        order.apply(OrderEventAny::Accepted(accepted)).unwrap();
+        order.apply(OrderEventAny::Filled(fill)).unwrap();
+        assert_eq!(order.status(), OrderStatus::Filled);
+
+        order.apply(OrderEventAny::Updated(updated)).unwrap();
+
+        assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+        assert_eq!(order.quantity(), Quantity::from(120_000));
+        assert_eq!(order.leaves_qty(), Quantity::from(20_000));
+        assert!(order.ts_closed().is_none());
     }
 
     #[rstest]
