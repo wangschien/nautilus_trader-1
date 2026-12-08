@@ -961,4 +961,155 @@ mod tests {
         assert_eq!(state.orders[&id].order.status(), OrderStatus::Accepted);
         assert!(state.mutations.is_empty());
     }
+
+    // NEW SPEC TESTS — direct OrderUpdated delivery from the REST amend acknowledgement (#276).
+    // The acknowledgement is validated and recorded privately today; no OrderUpdated
+    // is emitted and a venue timestamp behind the runner dispatch is rejected as
+    // "stale". These tests pin the required behavior: a valid clock-skewed ACK is
+    // accepted (venue time is compared only against the last emitted venue time,
+    // never against the runner wall clock) and the ACK emits an OrderUpdated with
+    // its own command causation immediately.
+
+    fn ack_mutation(
+        started: UnixNanos,
+    ) -> (
+        Mutation,
+        tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+        UUID4,
+    ) {
+        let (mut submission, output, _) = submit::tests::pending();
+        let order = &mut submission.order;
+
+        let submitted = OrderSubmitted::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            "KALSHI-007".into(),
+            UUID4::new(),
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        );
+        order.apply(OrderEventAny::Submitted(submitted)).unwrap();
+
+        let accepted = OrderAccepted::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            VenueOrderId::from("venue-order"),
+            "KALSHI-007".into(),
+            UUID4::new(),
+            UnixNanos::from(2),
+            UnixNanos::from(2),
+            false,
+        );
+        order.apply(OrderEventAny::Accepted(accepted)).unwrap();
+        let order = submission.order.clone();
+        let id = order.client_order_id();
+
+        let command = ModifyOrder::new(
+            order.trader_id(),
+            None,
+            order.strategy_id(),
+            order.instrument_id(),
+            id,
+            order.venue_order_id(),
+            None,
+            Some(Price::from("0.500000")),
+            None,
+            UUID4::new(),
+            UnixNanos::from(3),
+            None,
+            None,
+        );
+        let command_id = command.command_id;
+
+        {
+            let mut state = submission.state.lock().unwrap();
+            state.restore(order.clone());
+            state.mutations.insert(
+                id,
+                PendingMutation {
+                    command_id,
+                    started,
+                    dispatched: true,
+                    acknowledgement: None,
+                    terms: Some((Quantity::from("1.25"), Price::from("0.500000"))),
+                },
+            );
+        }
+
+        let (refresh, _) = tokio::sync::mpsc::unbounded_channel();
+        let mutation = Mutation {
+            command: Command::Modify(command),
+            order: order.clone(),
+            definition: submission.definition.clone(),
+            shard: 3,
+            subaccount: 0,
+            http: submission.http.clone(),
+            state: Arc::clone(&submission.state),
+            emitter: submission.emitter.clone(),
+            ready: Arc::clone(&submission.ready),
+            ws_client: submission.ws_client.clone(),
+            epoch: (0, 0),
+            deadline: Instant::now() + ADMISSION_TIMEOUT,
+            refresh,
+            cancellation: CancellationToken::new(),
+        };
+
+        (mutation, output, command_id)
+    }
+
+    #[rstest]
+    fn direct_276_clock_skewed_ack_accepted() {
+        // Probe 4: runner dispatch stamped 1010 ms, last emitted venue version
+        // 999 ms, ACK venue time 1000 ms. The venue clock runs ~10 ms behind
+        // the runner; the ACK must be accepted, not rejected as stale.
+        let (mutation, _output, _command_id) = ack_mutation(UnixNanos::from(1_010_000_000));
+        let result = mutation.acknowledge(
+            "venue-order",
+            &Field::Value("drop-before-send".to_string()),
+            1000,
+            None,
+        );
+        assert!(
+            result.is_ok(),
+            "a valid ACK behind the runner wall clock must not be rejected as stale: {result:?}"
+        );
+    }
+
+    #[rstest]
+    fn direct_276_ack_emits_update_with_causation() {
+        let (mutation, mut output, command_id) = ack_mutation(UnixNanos::from(999_000_000));
+        mutation
+            .acknowledge(
+                "venue-order",
+                &Field::Value("drop-before-send".to_string()),
+                1000,
+                None,
+            )
+            .unwrap();
+
+        let ExecutionEvent::Order(OrderEventAny::Updated(event)) = output.try_recv().unwrap()
+        else {
+            panic!("the amend acknowledgement must emit an OrderUpdated immediately");
+        };
+        assert_eq!(event.ts_event, UnixNanos::from(1_000_000_000));
+        assert!(
+            !event.reconciliation,
+            "a direct ACK update is not a reconciliation"
+        );
+        assert_eq!(event.causation_id, Some(command_id));
+        assert_eq!(event.price, Some(Price::from("0.500000")));
+        assert_eq!(event.quantity, Quantity::from("1.25"));
+        assert_eq!(
+            event.venue_order_id,
+            Some(VenueOrderId::from("venue-order"))
+        );
+        assert!(
+            output.try_recv().is_err(),
+            "exactly one update per acknowledgement"
+        );
+    }
 }
