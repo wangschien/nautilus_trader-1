@@ -71,6 +71,11 @@ pub struct PrivateState {
     pub(super) orders: HashMap<ClientOrderId, PrivateOrder>,
     pub(super) session: String,
     pub(super) epoch: Option<(u64, u64)>,
+    /// Set only when a recovery pass completes against the current
+    /// connection epoch; cleared by any invalidation or explicit refresh,
+    /// so a later pass can tell already-valid state from unvalidated
+    /// state without re-reading the venue (#254).
+    pub(super) recovery_valid: bool,
     pub(super) start: UnixNanos,
     pub(super) startup_cash: Option<StartupCash>,
     pub(super) submissions: HashSet<ClientOrderId>,
@@ -126,6 +131,7 @@ impl PrivateState {
             orders: HashMap::new(),
             session: UUID4::new().to_string(),
             epoch: None,
+            recovery_valid: false,
             start: get_atomic_clock_realtime().get_time_ns(),
             startup_cash: None,
             submissions: HashSet::new(),
@@ -676,6 +682,7 @@ impl PrivateState {
     pub(super) fn invalidate(&mut self) {
         self.session = UUID4::new().to_string();
         self.epoch = None;
+        self.recovery_valid = false;
         self.barrier
             .lock()
             .expect("settlement barrier lock")
@@ -2472,6 +2479,7 @@ impl PrivateState {
         if changed {
             self.session = UUID4::new().to_string();
             self.epoch = None;
+            self.recovery_valid = false;
             self.reports_admitted = true;
             barrier.invalidate(&self.session);
         }

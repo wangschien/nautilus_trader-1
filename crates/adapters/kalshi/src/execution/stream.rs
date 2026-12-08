@@ -172,7 +172,16 @@ impl PrivateStream {
                 biased;
                 () = cancellation.cancelled() => break,
                 request = PrivateStreamCommand::next_refresh(&mut requests) => match request {
-                    Some(PrivateStreamCommand::Refresh) => true,
+                    Some(PrivateStreamCommand::Refresh) => {
+                        // An explicit refresh re-reads the venue even when
+                        // state looks valid (#254): discard the current
+                        // validation so the pass below is not short-circuited.
+                        self.state
+                            .lock()
+                            .expect("private state lock is not poisoned")
+                            .recovery_valid = false;
+                        true
+                    }
                     None => break,
                 },
                 event = receiver.recv() => match event {
@@ -187,15 +196,31 @@ impl PrivateStream {
                         false
                     }
                     Some(KalshiWsEvent::Message { generation, message }) => {
-                        self.notice(&message, generation, None).unwrap_or_else(|e| {
-                            log::warn!("Kalshi private notification requires authoritative recovery: {e}");
-                            true
-                        })
+                        // A cleanly applied notice is live evidence, not a
+                        // gap (#254): `notice()` records it and (for fills
+                        // and orders) delivers it directly, so no REST
+                        // snapshot is needed. Only an ingestion error —
+                        // the notice could not be applied locally — is a
+                        // gap that requires authoritative recovery.
+                        // `notice()` keeps its return contract (true =
+                        // relevant and recorded, false = irrelevant, #276);
+                        // the recovery decision lives here, not in it.
+                        match self.notice(&message, generation, None) {
+                            Ok(_) => false,
+                            Err(e) => {
+                                log::warn!("Kalshi private notification requires authoritative recovery: {e}");
+                                true
+                            }
+                        }
                     },
                     Some(_) => false,
                     None => break,
                 },
-                _ = interval.tick() => self.ws_client.is_active(),
+                // The 1s tick only bootstraps the startup pass (#254):
+                // once startup completes, recovery is purely event-driven
+                // (Refresh / Ready / gap notice), like Polymarket, and the
+                // tick no longer triggers a full REST snapshot.
+                _ = interval.tick(), if startup.is_some() => self.ws_client.is_active(),
             };
 
             if !recover {
@@ -240,6 +265,30 @@ impl PrivateStream {
         }
     }
 
+    /// Whether a previous recovery pass already validated this connection
+    /// epoch with nothing changing since (#254). Only a completed pass
+    /// sets `recovery_valid`; any notice, reconnect, or explicit refresh
+    /// clears it, so this is true only when a full snapshot would re-read
+    /// exactly what is already known.
+    fn is_recovery_current(
+        &self,
+        epoch: &(u64, u64),
+        notices: &RecoveryNotices,
+        gap_ages: &GapAges,
+    ) -> bool {
+        if notices.received() || gap_ages.pending().next().is_some() {
+            return false;
+        }
+        let state = self
+            .state
+            .lock()
+            .expect("private state lock is not poisoned");
+        state.recovery_valid
+            && state.epoch == Some(*epoch)
+            && state.provisional_openings.is_empty()
+            && state.mutations.values().all(|pending| !pending.dispatched)
+    }
+
     async fn recover(
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
@@ -257,6 +306,15 @@ impl PrivateStream {
             self.scope_position_notices(on_advance),
         )
         .await?;
+
+        // Already-valid short-circuit (#254): when a previous pass
+        // validated this connection epoch and nothing has changed since —
+        // no gaps, no new notices, no provisional openings, no pending
+        // mutation — there is nothing to re-read, so return without a
+        // REST snapshot.
+        if self.is_recovery_current(&epoch, &notices, gap_ages) {
+            return Ok(RecoveryOutcome::Complete);
+        }
 
         let query = self.config.account_query();
         let CollectedRecovery {
@@ -624,6 +682,7 @@ impl PrivateStream {
         }
 
         state.epoch = Some(epoch);
+        state.recovery_valid = true;
         state.publish_balance(&self.emitter, ts_event)?;
 
         if let Err(e) = &amendments {
