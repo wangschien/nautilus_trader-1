@@ -914,12 +914,15 @@ impl PrivateState {
             || order.strategy_id().is_external()
             || !matches!(
                 order.status(),
-                OrderStatus::Accepted
+                OrderStatus::Submitted
+                    | OrderStatus::Accepted
                     | OrderStatus::PartiallyFilled
                     | OrderStatus::PendingUpdate
                     | OrderStatus::PendingCancel
             )
-            || order.venue_order_id() != Some(venue_id)
+            || order
+                .venue_order_id()
+                .is_some_and(|known| known != venue_id)
             || notice.order != Some(venue_id)
             || order.account_id() != Some(emitter.account_id())
             || order.instrument_id() != instrument.id
@@ -932,43 +935,88 @@ impl PrivateState {
             return Ok(());
         }
 
-        let mut barrier = self.barrier.lock().expect("settlement barrier lock");
-        if barrier.is_blocked()
-            || barrier.sealed(instrument.id)
-            || barrier.has_pending_report(order, trade_id)
+        // #280: a valid WS fill is venue evidence, not a hint for REST to
+        // confirm. Settlement-barrier state, an admitted-but-unreceived REST
+        // report, pending-update terms, overfill, and fill-timestamp ordering
+        // must not hold it. The one barrier check retained is duplicate
+        // protection: a fill already observed in the engine cache must not
+        // be emitted a second time.
+        if self
+            .barrier
+            .lock()
+            .expect("settlement barrier lock")
+            .fill_observed(venue_id, trade_id)
         {
             return Ok(());
         }
 
         let report = fill.report(instrument, order, emitter.account_id(), ts_init)?;
         anyhow::ensure!(
-            report.order_side == order.order_side()
-                && report.last_qty <= order.leaves_qty()
-                && order
-                    .ts_accepted()
-                    .is_some_and(|accepted| u64::from(report.ts_event)
-                        / NANOSECONDS_IN_MILLISECOND
-                        >= u64::from(accepted) / NANOSECONDS_IN_MILLISECOND),
+            report.order_side == order.order_side(),
             "private WS fill disagrees with locally bound order"
         );
 
-        // The venue may have increased the quantity before we confirm the new terms.
-        // A restored pending update can lack its mutation record and requested quantity.
-        if report.last_qty == order.leaves_qty()
-            && (self.has_dispatched_increase(order)
-                || order.has_pending_update_command() && !self.mutations.contains_key(&id))
-        {
-            return Ok(());
+        // Build every event first and apply them to a clone, so a failed
+        // send leaves the bound order and fill notice untouched and the
+        // fill retryable (failed-send atomicity).
+        let mut events = Vec::new();
+        let mut updated = order.clone();
+        if updated.status() == OrderStatus::Submitted {
+            // A venue fill implies acceptance (Polymarket ensure_accepted).
+            let accepted = OrderEventAny::Accepted(OrderAccepted::new(
+                updated.trader_id(),
+                updated.strategy_id(),
+                instrument.id,
+                id,
+                venue_id,
+                emitter.account_id(),
+                UUID4::new(),
+                report.ts_event,
+                ts_init,
+                false,
+            ));
+            updated.apply(accepted.clone())?;
+            events.push(accepted);
+        }
+        if report.last_qty > updated.leaves_qty() {
+            // Overfill (e.g. an unconfirmed increase): raise quantity to
+            // filled + last before the fill (Polymarket buy_overfill_bump)
+            // instead of erroring into recovery.
+            let quantity = updated.filled_qty() + report.last_qty;
+            let bump = OrderEventAny::Updated(OrderUpdated::new(
+                updated.trader_id(),
+                updated.strategy_id(),
+                instrument.id,
+                id,
+                quantity,
+                UUID4::new(),
+                report.ts_event,
+                ts_init,
+                false,
+                Some(venue_id),
+                Some(emitter.account_id()),
+                updated.price(),
+                None,
+                None,
+                false,
+            ));
+            updated.apply(bump.clone())?;
+            events.push(bump);
+        }
+        let filled = fill_event(&updated, &report, ts_init);
+        let event = OrderEventAny::Filled(filled.clone());
+        updated.apply(event.clone())?;
+        events.push(event);
+
+        for event in events {
+            emitter.try_send_order_event(event)?;
         }
 
-        let filled = fill_event(order, &report, ts_init);
-        let event = OrderEventAny::Filled(filled.clone());
-        let mut updated = order.clone();
-        updated.apply(event.clone())?;
-        emitter.try_send_order_event(event)?;
-
-        barrier.receipt(&updated);
-        drop(barrier);
+        {
+            let mut barrier = self.barrier.lock().expect("settlement barrier lock");
+            barrier.receipt(&updated);
+            barrier.account_fill(trade_id);
+        }
         self.orders.get_mut(&id).expect("bound order exists").order = updated;
         let notice = self
             .notices_fills
@@ -2308,9 +2356,17 @@ impl PrivateState {
             (qty, order.price().context("owned limit order lacks price")?)
         };
 
+        // #280: a fill may close the order locally before an in-place
+        // increase is confirmed. A resting venue source with leaves and a
+        // larger quantity is current evidence that reopens it, not stale.
+        let reopen = order.status() == OrderStatus::Filled
+            && source.status == VenueStatus::Resting
+            && source.remaining_count_fp.0 > Decimal::ZERO
+            && qty > order.quantity().as_decimal()
+            && ts_last >= order.ts_last();
         let none_reason = if mapped && source.status == VenueStatus::Canceled {
             Some("mapped_canceled")
-        } else if !self.order_is_current(order, source, ts_last) {
+        } else if !self.order_is_current(order, source, ts_last) && !reopen {
             Some("stale_source")
         } else if order.quantity().as_decimal() == qty && order.price() == Some(price) {
             Some("terms_unchanged")
@@ -3822,14 +3878,393 @@ mod tests {
         })
     }
 
+    // #280 tests-as-spec: a valid subaccount WS fill is venue evidence, not a
+    // hint to be confirmed by REST. It must emit OrderFilled synchronously
+    // through ExecutionEventEmitter -> ExecutionEngine -> Cache/OrderManager
+    // -> on_order_filled. Only identity/scope/duplicate/stale-connection
+    // checks may stop it; settlement, pending-report, pending-update,
+    // acceptance-lag, overfill, and fill-timestamp state must not hold it.
+    fn fill_280_setup() -> (
+        BinaryOption,
+        VenueOrder,
+        PrivateState,
+        ExecutionEventEmitter,
+        tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+        ClientOrderId,
+        UnixNanos,
+        u64,
+    ) {
+        let instrument = instrument();
+        let source = source(&instrument, OrderSide::Buy);
+        let order = bound_buy(&instrument, &source);
+        let id = order.client_order_id();
+        let accepted = order.ts_accepted().unwrap();
+        let now_ms = accepted.as_u64() / 1_000_000 + 4;
+        let ts = UnixNanos::from(now_ms * 1_000_000);
+        let (emitter, output) = emitter();
+        let state = state(order, &instrument);
+        (instrument, source, state, emitter, output, id, ts, now_ms)
+    }
+
+    fn emit_280(
+        state: &mut PrivateState,
+        source: &VenueOrder,
+        instrument: &BinaryOption,
+        emitter: &ExecutionEventEmitter,
+        qty: &str,
+        trade: &str,
+        ts_ms: u64,
+        ts: UnixNanos,
+    ) -> anyhow::Result<()> {
+        let value = buy_fill_notice(source, qty, TradeId::from(trade), ts_ms);
+        state.notice_fill(&value)?;
+        let wire = reports::WsFill::deserialize(&value)?;
+        state.emit_ws_fill(&wire, instrument, emitter, ts)
+    }
+
+    fn drain_280_fills(
+        output: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    ) -> Vec<nautilus_model::events::OrderFilled> {
+        std::iter::from_fn(|| output.try_recv().ok())
+            .filter_map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Filled(fill)) => Some(fill),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ws_fill_280_valid_fill_emits_immediately() {
+        let (instrument, source, mut state, emitter, mut output, id, ts, now_ms) = fill_280_setup();
+        emit_280(
+            &mut state,
+            &source,
+            &instrument,
+            &emitter,
+            "1.00",
+            "fill-280-valid",
+            now_ms,
+            ts,
+        )
+        .unwrap();
+        let fills = drain_280_fills(&mut output);
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].client_order_id, id);
+        assert!(!fills[0].reconciliation);
+    }
+
+    #[test]
+    fn ws_fill_280_pending_increase_full_fill_emits_immediately() {
+        let (instrument, source, mut state, emitter, mut output, id, ts, now_ms) = fill_280_setup();
+        state.mutations.insert(
+            id,
+            PendingMutation {
+                command_id: UUID4::new(),
+                started: ts,
+                dispatched: true,
+                acknowledgement: None,
+                terms: Some((Quantity::from("3.00"), Price::from("0.60"))),
+            },
+        );
+        emit_280(
+            &mut state,
+            &source,
+            &instrument,
+            &emitter,
+            "2.00",
+            "fill-280-increase",
+            now_ms,
+            ts,
+        )
+        .unwrap();
+        assert_eq!(
+            drain_280_fills(&mut output).len(),
+            1,
+            "pending increase must not hold a venue fill"
+        );
+    }
+
+    #[test]
+    fn ws_fill_280_restored_pending_update_full_fill_emits_immediately() {
+        let instrument = instrument();
+        let source = source(&instrument, OrderSide::Buy);
+        let mut order = bound_buy(&instrument, &source);
+        let id = order.client_order_id();
+        let accepted = order.ts_accepted().unwrap();
+        order
+            .apply(OrderEventAny::PendingUpdate(OrderPendingUpdate::new(
+                order.trader_id(),
+                order.strategy_id(),
+                instrument.id,
+                id,
+                order.account_id(),
+                UUID4::new(),
+                accepted,
+                accepted,
+                false,
+                order.venue_order_id(),
+            )))
+            .unwrap();
+        let now_ms = accepted.as_u64() / 1_000_000 + 4;
+        let ts = UnixNanos::from(now_ms * 1_000_000);
+        let (emitter, mut output) = emitter();
+        let mut state = state(order, &instrument);
+        emit_280(
+            &mut state,
+            &source,
+            &instrument,
+            &emitter,
+            "2.00",
+            "fill-280-restored",
+            now_ms,
+            ts,
+        )
+        .unwrap();
+        assert_eq!(
+            drain_280_fills(&mut output).len(),
+            1,
+            "restored pending update must not hold a venue fill"
+        );
+    }
+
+    #[test]
+    fn ws_fill_280_blocked_settlement_barrier_emits_immediately() {
+        let (instrument, source, mut state, emitter, mut output, _id, ts, now_ms) =
+            fill_280_setup();
+        state.barrier.lock().unwrap().block();
+        emit_280(
+            &mut state,
+            &source,
+            &instrument,
+            &emitter,
+            "1.00",
+            "fill-280-blocked",
+            now_ms,
+            ts,
+        )
+        .unwrap();
+        assert_eq!(
+            drain_280_fills(&mut output).len(),
+            1,
+            "settlement barrier must not gate live fills"
+        );
+    }
+
+    #[test]
+    fn ws_fill_280_sealed_settlement_barrier_emits_immediately() {
+        let (instrument, source, mut state, emitter, mut output, _id, ts, now_ms) =
+            fill_280_setup();
+        state
+            .barrier
+            .lock()
+            .unwrap()
+            .prepare(instrument.id, Decimal::ZERO, ts, Decimal::ONE)
+            .unwrap();
+        emit_280(
+            &mut state,
+            &source,
+            &instrument,
+            &emitter,
+            "1.00",
+            "fill-280-sealed",
+            now_ms,
+            ts,
+        )
+        .unwrap();
+        assert_eq!(
+            drain_280_fills(&mut output).len(),
+            1,
+            "sealed settlement state must receipt, not hold, a live fill"
+        );
+    }
+
+    #[test]
+    fn ws_fill_280_pending_rest_report_does_not_hold_ws_fill() {
+        let (instrument, source, mut state, emitter, mut output, _id, ts, now_ms) =
+            fill_280_setup();
+        let mut pending = report(&source, &instrument, emitter.account_id());
+        pending.trade_id = TradeId::from("fill-280-pending-report");
+        pending.last_qty = Quantity::from("1.00");
+        let cache = Cache::default();
+        state
+            .admit_reports(&cache, &[], std::slice::from_ref(&pending), None)
+            .unwrap();
+        emit_280(
+            &mut state,
+            &source,
+            &instrument,
+            &emitter,
+            "1.00",
+            "fill-280-pending-report",
+            now_ms,
+            ts,
+        )
+        .unwrap();
+        assert_eq!(
+            drain_280_fills(&mut output).len(),
+            1,
+            "an admitted REST report must not delay the same WS fill; later accounting must dedupe"
+        );
+    }
+
+    #[test]
+    fn ws_fill_280_submitted_order_synthesizes_acceptance_then_fill() {
+        let instrument = instrument();
+        let source = source(&instrument, OrderSide::Buy);
+        let order = submitted(&instrument, OrderSide::Buy, &source.client_order_id);
+        let id = order.client_order_id();
+        let (emitter, mut output) = emitter();
+        let mut state = state(order, &instrument);
+        state
+            .bindings
+            .insert(VenueOrderId::from(source.order_id.as_str()), id);
+        let accepted_ms = timestamp(&source.created_time).unwrap().as_u64() / 1_000_000;
+        let now_ms = accepted_ms + 4;
+        let ts = UnixNanos::from(now_ms * 1_000_000);
+        emit_280(
+            &mut state,
+            &source,
+            &instrument,
+            &emitter,
+            "1.00",
+            "fill-280-submitted",
+            now_ms,
+            ts,
+        )
+        .unwrap();
+        let events: Vec<_> = std::iter::from_fn(|| output.try_recv().ok()).collect();
+        assert!(
+            matches!(
+                events.first(),
+                Some(ExecutionEvent::Order(OrderEventAny::Accepted(_)))
+            ),
+            "venue fill implies acceptance; emit OrderAccepted first: {events:?}"
+        );
+        assert!(
+            matches!(
+                events.get(1),
+                Some(ExecutionEvent::Order(OrderEventAny::Filled(_)))
+            ),
+            "fill must follow synthesized acceptance immediately: {events:?}"
+        );
+    }
+
+    #[test]
+    fn ws_fill_280_overfill_bumps_quantity_then_emits() {
+        let (instrument, source, mut state, emitter, mut output, id, ts, now_ms) = fill_280_setup();
+        emit_280(
+            &mut state,
+            &source,
+            &instrument,
+            &emitter,
+            "3.00",
+            "fill-280-overfill",
+            now_ms,
+            ts,
+        )
+        .unwrap();
+        let events: Vec<_> = std::iter::from_fn(|| output.try_recv().ok()).collect();
+        assert!(
+            matches!(
+                events.first(),
+                Some(ExecutionEvent::Order(OrderEventAny::Updated(_)))
+            ),
+            "overfill must first raise quantity like Polymarket buy_overfill_bump: {events:?}"
+        );
+        assert!(
+            matches!(
+                events.get(1),
+                Some(ExecutionEvent::Order(OrderEventAny::Filled(_)))
+            ),
+            "overfill must then emit OrderFilled: {events:?}"
+        );
+        assert_eq!(state.orders[&id].order.filled_qty(), Quantity::from("3.00"));
+    }
+
+    #[test]
+    fn ws_fill_280_fill_timestamp_before_acceptance_emits() {
+        let (instrument, source, mut state, emitter, mut output, _id, ts, now_ms) =
+            fill_280_setup();
+        emit_280(
+            &mut state,
+            &source,
+            &instrument,
+            &emitter,
+            "1.00",
+            "fill-280-early-ts",
+            now_ms - 10,
+            ts,
+        )
+        .unwrap();
+        assert_eq!(
+            drain_280_fills(&mut output).len(),
+            1,
+            "venue fill timestamp ordering must not hold the fill for REST"
+        );
+    }
+
+    #[test]
+    fn ws_fill_280_duplicate_replay_emits_once() {
+        let (instrument, source, mut state, emitter, mut output, _id, ts, now_ms) =
+            fill_280_setup();
+        emit_280(
+            &mut state,
+            &source,
+            &instrument,
+            &emitter,
+            "1.00",
+            "fill-280-duplicate",
+            now_ms,
+            ts,
+        )
+        .unwrap();
+        emit_280(
+            &mut state,
+            &source,
+            &instrument,
+            &emitter,
+            "1.00",
+            "fill-280-duplicate",
+            now_ms,
+            ts,
+        )
+        .unwrap();
+        assert_eq!(drain_280_fills(&mut output).len(), 1);
+    }
+
+    #[test]
+    fn ws_fill_280_conflicting_client_identity_emits_nothing() {
+        let (instrument, mut source, mut state, emitter, mut output, _id, ts, now_ms) =
+            fill_280_setup();
+        source.client_order_id = "foreign-client".into();
+        emit_280(
+            &mut state,
+            &source,
+            &instrument,
+            &emitter,
+            "1.00",
+            "fill-280-foreign",
+            now_ms,
+            ts,
+        )
+        .unwrap();
+        assert!(
+            drain_280_fills(&mut output).is_empty(),
+            "identity conflict is a justified gate; release only on matching identity/reconciliation"
+        );
+    }
+
+    // Spec correction (#280): unconfirmed increase terms no longer defer a
+    // venue fill, even when it exhausts the old leaves. The fill emits
+    // immediately; later REST planning reconciles the confirmed terms and
+    // must not emit the fill a second time.
     #[rstest]
-    #[case::exhausts_old_leaves("2.00", false, false)]
-    #[case::leaves_order_open("1.00", false, true)]
-    #[case::restored_pending_update("2.00", true, false)]
-    fn ws_fill_only_defers_a_potential_close_with_unconfirmed_terms(
+    #[case::exhausts_old_leaves("2.00", false)]
+    #[case::leaves_order_open("1.00", false)]
+    #[case::restored_pending_update("2.00", true)]
+    fn ws_fill_emits_immediately_with_unconfirmed_terms_and_rest_reconciles(
         #[case] qty: &str,
         #[case] restored: bool,
-        #[case] early: bool,
     ) {
         let instrument = instrument();
         let mut source = source(&instrument, OrderSide::Buy);
@@ -3878,11 +4313,11 @@ mod tests {
         state
             .emit_ws_fill(&wire, &instrument, &emitter, ts)
             .unwrap();
-        assert_eq!(state.orders[&id].order.trade_ids().contains(&&trade), early);
+        assert!(state.orders[&id].order.trade_ids().contains(&&trade));
         let early_events = std::iter::from_fn(|| output.try_recv().ok())
             .filter(|event| matches!(event, ExecutionEvent::Order(OrderEventAny::Filled(_))))
             .count();
-        assert_eq!(early_events, usize::from(early));
+        assert_eq!(early_events, 1);
 
         let filled = Quantity::from(qty);
         let leaves = Decimal::from(3) - filled.as_decimal();
@@ -4407,10 +4842,15 @@ mod tests {
         );
     }
 
+    // Spec correction (#280): an admitted REST report no longer holds the
+    // same WS fill. If the engine cache already received the fill, the WS
+    // copy is a duplicate and emits nothing; otherwise the WS fill emits
+    // immediately and later REST planning dedupes. Exactly one fill
+    // reaches the engine in each flow.
     #[rstest]
     #[case::received(true)]
     #[case::discarded(false)]
-    fn ws_defers_to_a_report_and_rest_recovers_even_if_it_was_discarded(#[case] received: bool) {
+    fn ws_fill_not_held_by_pending_report_and_rest_dedupes(#[case] received: bool) {
         let instrument = instrument();
         let source = source(&instrument, OrderSide::Buy);
         let (emitter, mut output) = emitter();
@@ -4462,7 +4902,17 @@ mod tests {
         state
             .emit_ws_fill(&wire, &instrument, &emitter, fill.ts_event)
             .unwrap();
-        assert!(output.try_recv().is_err());
+        let ws_events = std::iter::from_fn(|| output.try_recv().ok())
+            .filter(|event| matches!(event, ExecutionEvent::Order(OrderEventAny::Filled(_))))
+            .count();
+        assert_eq!(ws_events, usize::from(!received));
+        assert_eq!(
+            state.orders[&id]
+                .order
+                .trade_ids()
+                .contains(&&fill.trade_id),
+            !received
+        );
 
         let plan = state
             .plan_order(
@@ -4478,10 +4928,12 @@ mod tests {
         assert_eq!(state.orders[&id].order.trade_ids(), [&fill.trade_id]);
         assert!(state.fill_accounted(id, fill.trade_id));
         assert_eq!(state.positions[&instrument.id], fill.last_qty.as_decimal());
-        let events = std::iter::from_fn(|| output.try_recv().ok())
+        let rest_events = std::iter::from_fn(|| output.try_recv().ok())
             .filter(|event| matches!(event, ExecutionEvent::Order(OrderEventAny::Filled(_))))
             .count();
-        assert_eq!(events, usize::from(!received));
+        // Adapter-emitted fills plus the cache-received fill in the
+        // `received` case total exactly one engine delivery.
+        assert_eq!(ws_events + rest_events, usize::from(!received));
         // A late historical query must not re-register a fill already covered by the plan
         state
             .admit_reports(&cache, &[], std::slice::from_ref(&fill), None)

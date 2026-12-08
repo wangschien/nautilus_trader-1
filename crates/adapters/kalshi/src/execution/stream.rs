@@ -5314,6 +5314,44 @@ mod tests {
             "a repeated frame must not emit twice"
         );
     }
+    #[test]
+    fn ws_fill_280_stale_or_inactive_epoch_and_foreign_scope_emit_nothing() {
+        // Necessity gate: the epoch check is stale-connection protection.
+        // Handler generation is fetch_add's old value, so the current
+        // connection satisfies connection_epoch().0 == generation + 1.
+        // An inactive/stale epoch, or a foreign subaccount, must not emit;
+        // release is a current-epoch, in-scope frame (existing WebSocketFirst
+        // recovery test covers current-epoch delivery before REST).
+        let (private, mut output, instrument, msg) = direct_update_stream();
+        let fill = serde_json::json!({
+            "type": "fill", "sid": 1,
+            "msg": {
+                "trade_id": "fill-280-epoch", "order_id": msg["order_id"],
+                "client_order_id": msg["client_order_id"],
+                "market_ticker": instrument.id.symbol.as_str(),
+                "exchange_index": 3, "subaccount": 0, "book_side": "bid",
+                "outcome_side": "yes", "count_fp": "1.00",
+                "yes_price_dollars": "0.50", "fee_cost": "0.01",
+                "is_taker": true, "ts_ms": 100
+            }
+        });
+        let message: KalshiWsMessage = serde_json::from_value(fill.clone()).unwrap();
+        assert!(private.notice(&message, 0, None).unwrap());
+        assert!(
+            output.try_recv().is_err(),
+            "inactive/stale epoch must not emit a fill"
+        );
+
+        let mut foreign = fill;
+        foreign["msg"]["subaccount"] = serde_json::json!(7);
+        foreign["msg"]["trade_id"] = serde_json::json!("fill-280-foreign-scope");
+        let foreign: KalshiWsMessage = serde_json::from_value(foreign).unwrap();
+        assert!(!private.notice(&foreign, 0, None).unwrap());
+        assert!(
+            output.try_recv().is_err(),
+            "foreign subaccount fill must not emit"
+        );
+    }
     // #254: the private stream must not run a periodic full REST recovery
     // while the venue WebSocket is live. Today `receive()` arms a
     // 1-second interval and, while `ws_client.is_active()`, every tick
