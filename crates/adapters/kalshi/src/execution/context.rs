@@ -1154,8 +1154,24 @@ impl PrivateState {
             false,
         );
         let event = OrderEventAny::Updated(update);
+        let previous_price = next.price();
+        let previous_quantity = next.quantity();
         next.apply(event.clone())?;
         emitter.try_send_order_event(event)?;
+        // A venue-confirmed price change or quantity increase re-queues the
+        // order at the back of its price level (#282). Nautilus has no queue
+        // field, so record the reset explicitly alongside the standard
+        // OrderUpdated; the emitted_venue_ts gate above makes it exactly
+        // once per re-queue. A same-price decrease keeps queue position.
+        if previous_price != Some(price) || quantity > previous_quantity {
+            let previous_price = previous_price
+                .map(|price| price.to_string())
+                .unwrap_or_else(|| "none".to_string());
+            log::info!(
+                "Kalshi queue position reset client_order_id={id} venue_order_id={venue_id} previous_price={previous_price} price={price} previous_quantity={previous_quantity} quantity={quantity} ts_event={} source=ws_user_order",
+                ts_event.as_u64()
+            );
+        }
         let context = self.orders.get_mut(&id).expect("bound order exists");
         context.order = next;
         context.emitted_venue_ts = Some(ts_event);
