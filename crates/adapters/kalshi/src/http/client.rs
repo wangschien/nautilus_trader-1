@@ -156,17 +156,23 @@ impl KalshiHttpClient {
             return Ok(());
         }
 
-        let limits = if self.quota.has_override() {
-            Ok(())
-        } else {
-            match self.get_account_limits().await {
-                Ok(_) => Ok(()),
-                Err(e) if e.is_subaccount_restricted() => {
+        // Discovery always runs first. The configured tier is a fallback only:
+        // it applies when `/account/limits` fails with a subaccount-restriction
+        // 403. When discovery succeeds, the limits Kalshi reports are used.
+        let limits = match self.get_account_limits().await {
+            Ok(_) => Ok(()),
+            Err(e) if e.is_subaccount_restricted() => {
+                if self.quota.has_fallback_tier() {
+                    log::debug!(
+                        "Kalshi restricted API key: applying configured quota tier fallback"
+                    );
+                    self.quota.apply_fallback()
+                } else {
                     log::debug!("Kalshi restricted API key uses conservative Basic quota limits");
                     self.quota.set_basic_limits()
                 }
-                Err(e) => Err(e),
             }
+            Err(e) => Err(e),
         };
 
         let costs = self.get_endpoint_costs().await.map(|_| ());
@@ -671,6 +677,27 @@ impl KalshiHttpClient {
                     "duplicate batch client order identity",
                 ));
             }
+        }
+
+        // Enforce the venue per-request batch limit on admission. A REST
+        // client sharing the quota could otherwise send a batch larger than
+        // the venue allows in one request: the token budget alone admits it
+        // (an Advanced 900-token burst covers 31 orders at 10 tokens each),
+        // although Kalshi caps Advanced batch creates at 30 orders per
+        // request. The execution layer already chunks by this limit; the
+        // check here closes the same gap for direct REST callers. Only the
+        // venue item cap is enforced here: a batch whose token cost exceeds
+        // the bucket is still rejected by token admission below, with its
+        // own error. The cap is read from the active tier of the last
+        // loaded limits (the execution layer refreshes them through
+        // `batch_size` before submitting); a direct caller that needs a
+        // fresh tier can call `batch_size` first.
+        if let Some(limit) = self.quota.batch_create_limit()
+            && request.orders.len() > limit
+        {
+            return Err(KalshiHttpError::Quota(
+                "batch create exceeds the per-request order limit",
+            ));
         }
 
         let raw = self
@@ -1516,7 +1543,7 @@ impl KalshiHttpClient {
             .clone();
 
         if let Some(tier) = tier {
-            quota.bind_override(tier)?;
+            quota.set_fallback_tier(tier)?;
         }
         drop(owners);
         client.credential = Some(Arc::new(credential));
