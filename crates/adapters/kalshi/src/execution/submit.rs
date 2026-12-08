@@ -1397,6 +1397,35 @@ pub(super) mod tests {
     }
 
     #[rstest]
+    fn fill_latency_289_definitive_submit_ack_requests_no_recovery() {
+        let (submission, mut output, mut refresh_rx) = issue_281_admitted_submission();
+        let id = submission.order.client_order_id();
+        let ack = CreateOrderResponse {
+            order_id: "venue-order".into(),
+            fill_count: FixedPoint(Decimal::ZERO),
+            remaining_count: FixedPoint(Decimal::new(125, 2)),
+            ts_ms: 1_792_800_001_000,
+            client_order_id: Field::Value(id.to_string()),
+            average_fill_price: Field::Missing,
+            average_fee_paid: Field::Missing,
+        };
+        assert!(submission.resolve(Ok(ack)));
+        assert!(
+            refresh_rx.try_recv().is_err(),
+            "a definitive submit ACK must not start a recovery pass (#289)"
+        );
+        assert!(submission.ready.load(Ordering::Acquire));
+        assert_eq!(
+            submission.state.lock().unwrap().epoch,
+            Some(submission.epoch)
+        );
+        assert!(matches!(
+            output.try_recv(),
+            Ok(ExecutionEvent::Order(OrderEventAny::Accepted(_)))
+        ));
+    }
+
+    #[rstest]
     #[case(TimeInForce::Gtc, "good_till_canceled", None)]
     #[case(TimeInForce::Ioc, "immediate_or_cancel", None)]
     #[case(TimeInForce::Fok, "fill_or_kill", None)]

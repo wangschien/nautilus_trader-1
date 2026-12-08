@@ -1457,4 +1457,52 @@ mod tests {
             "a same-price decrease keeps queue position and must not log a reset: {lines:?}"
         );
     }
+
+    #[tokio::test]
+    async fn fill_latency_289_definitive_amend_ack_no_recovery_ready_restored() {
+        use futures_util::StreamExt;
+
+        let (mut mutation, mut output, _command_id) = ack_mutation(UnixNanos::from(999_000_000));
+        let (http, server) = mutation_fixture_http("drop-before-send").await;
+        mutation.http = http;
+        let (refresh, mut refresh_rx) = tokio::sync::mpsc::unbounded_channel();
+        mutation.refresh = refresh;
+        let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_address = ws_listener.local_addr().unwrap();
+        let peer = nautilus_common::live::dst::task::spawn(async move {
+            let (socket, _) = ws_listener.accept().await.unwrap();
+            let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            while websocket.next().await.is_some() {}
+        });
+        let transport = crate::config::KalshiDataClientConfig {
+            api_key_id: Some("fill-latency-289-test".into()),
+            private_key: Some(keys_278::rsa_pkcs8().into()),
+            base_url_ws: Some(format!("ws://{ws_address}/ws").into()),
+            ..Default::default()
+        };
+        let (socket, _events) = KalshiWebSocketClient::new(transport).unwrap();
+        socket.connect().await.unwrap();
+        mutation.epoch = socket.connection_epoch().unwrap();
+        mutation.ws_client = socket.clone();
+        mutation.state.lock().unwrap().epoch = Some(mutation.epoch);
+        mutation.ready.store(true, Ordering::Release);
+        let state = Arc::clone(&mutation.state);
+        let ready = Arc::clone(&mutation.ready);
+
+        mutation.run().await;
+        server.abort();
+        peer.abort();
+
+        assert!(
+            refresh_rx.try_recv().is_err(),
+            "a definitive amend ACK must not start a recovery pass (#289)"
+        );
+        assert!(ready.load(Ordering::Acquire));
+        assert!(state.lock().unwrap().mutations.is_empty());
+        assert!(matches!(
+            output.try_recv(),
+            Ok(ExecutionEvent::Order(OrderEventAny::Updated(_)))
+        ));
+        let _ = socket.stop().await;
+    }
 }

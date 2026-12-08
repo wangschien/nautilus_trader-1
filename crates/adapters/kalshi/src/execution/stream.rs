@@ -5464,6 +5464,212 @@ mod tests {
             "foreign subaccount fill must not emit"
         );
     }
+
+    // #289 fill-latency spec: a WS fill is venue evidence delivered
+    // immediately, live or during a recovery pass, with no recovery pass
+    // after a successful emit and readiness/session preserved. A sparse
+    // gap notice still requires recovery.
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    async fn fill_latency_289_setup() -> (PeriodicSetup, BinaryOption, u64, KalshiWsMessage) {
+        let setup = periodic_setup(true).await;
+        let definitions: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+        let market =
+            serde_json::from_value(definitions["definitions"]["live"]["market"].clone()).unwrap();
+        let event =
+            serde_json::from_value(definitions["definitions"]["live"]["event"].clone()).unwrap();
+        let instrument =
+            crate::http::parse::parse_instrument(&market, &event, UnixNanos::from(1)).unwrap();
+        let mut order = nautilus_model::orders::builder::OrderTestBuilder::new(
+            nautilus_model::enums::OrderType::Limit,
+        )
+        .instrument_id(instrument.id)
+        .client_order_id(nautilus_model::identifiers::ClientOrderId::from("client-a"))
+        .side(nautilus_model::enums::OrderSide::Buy)
+        .quantity(nautilus_model::types::Quantity::from("2.00"))
+        .price(nautilus_model::types::Price::from("0.600000"))
+        .time_in_force(nautilus_model::enums::TimeInForce::Gtc)
+        .build();
+        order
+            .apply(nautilus_model::events::OrderEventAny::Submitted(
+                nautilus_model::events::OrderSubmitted::new(
+                    order.trader_id(),
+                    order.strategy_id(),
+                    instrument.id,
+                    order.client_order_id(),
+                    nautilus_model::identifiers::AccountId::from("KALSHI-001"),
+                    UUID4::new(),
+                    UnixNanos::from(1),
+                    UnixNanos::from(2),
+                ),
+            ))
+            .unwrap();
+        order
+            .apply(nautilus_model::events::OrderEventAny::Accepted(
+                nautilus_model::events::OrderAccepted::new(
+                    order.trader_id(),
+                    order.strategy_id(),
+                    instrument.id,
+                    order.client_order_id(),
+                    nautilus_model::identifiers::VenueOrderId::from("order-a"),
+                    nautilus_model::identifiers::AccountId::from("KALSHI-001"),
+                    UUID4::new(),
+                    UnixNanos::from(2),
+                    UnixNanos::from(2),
+                    false,
+                ),
+            ))
+            .unwrap();
+        {
+            let mut state = setup.private.state.lock().unwrap();
+            state.restore(order);
+            state.positions.insert(instrument.id, Decimal::ZERO);
+            state
+                .ledger
+                .refresh(Decimal::new(1_000_001, 4), std::collections::HashMap::new())
+                .unwrap();
+            state.epoch = setup.ws_client.connection_epoch();
+        }
+        setup
+            .private
+            .definitions
+            .write()
+            .unwrap()
+            .insert(instrument.id, instrument.clone());
+        setup.private.ready.store(true, Ordering::Release);
+        let generation = setup.ws_client.connection_epoch().unwrap().0 - 1;
+        let fill: KalshiWsMessage = serde_json::from_value(serde_json::json!({
+            "type": "fill", "sid": 1,
+            "msg": {
+                "trade_id": "fill-289", "order_id": "order-a",
+                "client_order_id": "client-a",
+                "market_ticker": instrument.id.symbol.as_str(),
+                "exchange_index": 3, "subaccount": 0, "book_side": "bid",
+                "outcome_side": "yes", "count_fp": "1.00",
+                "yes_price_dollars": "0.50", "fee_cost": "0.01",
+                "is_taker": true, "ts_ms": 100
+            }
+        }))
+        .unwrap();
+        (setup, instrument, generation, fill)
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    fn fill_latency_289_filled_count(
+        output: &mut tokio::sync::mpsc::UnboundedReceiver<
+            nautilus_common::messages::ExecutionEvent,
+        >,
+    ) -> usize {
+        let mut count = 0;
+        while let Ok(event) = output.try_recv() {
+            if matches!(
+                event,
+                nautilus_common::messages::ExecutionEvent::Order(
+                    nautilus_model::events::OrderEventAny::Filled(_)
+                )
+            ) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test]
+    async fn fill_latency_289_fill_during_recovery_emits_immediately() {
+        let (mut setup, _instrument, generation, fill) = fill_latency_289_setup().await;
+        let private = Arc::clone(&setup.private);
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        sender
+            .send(KalshiWsEvent::Message {
+                generation,
+                message: fill.clone(),
+            })
+            .unwrap();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let task = nautilus_common::live::dst::task::spawn(async move {
+            let mut notices = RecoveryNotices::default();
+            private
+                .receive_during(&mut receiver, &mut notices, async move {
+                    let _ = released.await;
+                    Ok::<(), anyhow::Error>(())
+                })
+                .await
+        });
+        // Bounded yield assertion (no wall clock): the fill must arrive
+        // while the recovery work is still blocked.
+        let mut filled = 0;
+        for _ in 0..200 {
+            tokio::task::yield_now().await;
+            filled += fill_latency_289_filled_count(&mut setup._events_out);
+            if filled > 0 {
+                break;
+            }
+        }
+        assert_eq!(
+            filled, 1,
+            "fill during a recovery pass must be delivered before the pass completes"
+        );
+        release.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        // Duplicate after the pass: accounted, no second emit, no recovery.
+        let (relevant, recovery_required) =
+            setup.private.notice_inner(&fill, generation, None).unwrap();
+        assert!(relevant && !recovery_required);
+        assert_eq!(fill_latency_289_filled_count(&mut setup._events_out), 0);
+        setup.server.abort();
+        setup.sockets.abort();
+        let _ = setup.ws_client.stop().await;
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test]
+    async fn fill_latency_289_ws_emit_needs_no_recovery_and_preserves_readiness() {
+        let (mut setup, instrument, generation, fill) = fill_latency_289_setup().await;
+        let session = setup.private.state.lock().unwrap().session.clone();
+        let epoch = setup.private.state.lock().unwrap().epoch;
+        let (relevant, recovery_required) =
+            setup.private.notice_inner(&fill, generation, None).unwrap();
+        assert!(relevant);
+        assert!(
+            !recovery_required,
+            "a successful WS fill emit must not trigger a recovery pass"
+        );
+        assert_eq!(fill_latency_289_filled_count(&mut setup._events_out), 1);
+        assert!(setup.private.ready.load(Ordering::Acquire));
+        let state = setup.private.state.lock().unwrap();
+        assert_eq!(state.session, session);
+        assert_eq!(state.epoch, epoch);
+        assert_eq!(state.positions[&instrument.id], Decimal::ONE);
+        drop(state);
+        setup.server.abort();
+        setup.sockets.abort();
+        let _ = setup.ws_client.stop().await;
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test]
+    async fn fill_latency_289_sparse_gap_fill_still_requires_recovery() {
+        let (mut setup, instrument, generation, _fill) = fill_latency_289_setup().await;
+        let gap: KalshiWsMessage = serde_json::from_value(serde_json::json!({
+            "type": "fill", "sid": 1,
+            "msg": {
+                "trade_id": "fill-289-gap",
+                "market_ticker": instrument.id.symbol.as_str(),
+                "exchange_index": 3, "subaccount": 0, "ts_ms": 100
+            }
+        }))
+        .unwrap();
+        let (relevant, recovery_required) =
+            setup.private.notice_inner(&gap, generation, None).unwrap();
+        assert!(relevant && recovery_required);
+        assert!(!setup.private.ready.load(Ordering::Acquire));
+        assert_eq!(fill_latency_289_filled_count(&mut setup._events_out), 0);
+        setup.server.abort();
+        setup.sockets.abort();
+        let _ = setup.ws_client.stop().await;
+    }
+
     // #254: the private stream must not run a periodic full REST recovery
     // while the venue WebSocket is live. Today `receive()` arms a
     // 1-second interval and, while `ws_client.is_active()`, every tick
