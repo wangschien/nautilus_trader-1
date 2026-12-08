@@ -2321,12 +2321,10 @@ mod tests {
 
     #[cfg(not(all(feature = "simulation", madsim)))]
     #[rstest::rstest]
-    #[case::new_owner(false)]
-    #[case::basic_owner(true)]
+    #[case::discovery_ok(false)]
+    #[case::discovery_403(true)]
     #[tokio::test]
-    async fn execution_tier_override_refreshes_shared_costs_without_discovering_limits(
-        #[case] preload_basic: bool,
-    ) {
+    async fn execution_tier_fallback_applies_only_on_restricted_discovery(#[case] force_403: bool) {
         use std::{sync::atomic::AtomicUsize, time::Duration};
 
         use axum::{
@@ -2349,10 +2347,11 @@ mod tests {
         let fixture: serde_json::Value =
             serde_json::from_str(include_str!("../test_data/quota_responses.json")).unwrap();
         let restricted = fixture["subaccount_restricted"].clone();
-        let mut limits: serde_json::Value =
+        let limits: serde_json::Value =
             serde_json::from_str(include_str!("../test_data/rest_responses.json")).unwrap();
-        limits["limits"]["write"]["refill_rate"] = 0.into();
-        let invalid = limits["limits"].clone();
+        // Discovery-success limits: use the fixture limits as reported (write
+        // refill 303, capacity 404). The 403 case returns the restricted error.
+        let discovered = limits["limits"].clone();
 
         let create = limits["create"].clone();
         let routes = Router::new()
@@ -2372,11 +2371,11 @@ mod tests {
                 get({
                     let reads = Arc::clone(&limits_reads);
                     move || {
-                        let count = reads.fetch_add(1, Ordering::SeqCst);
-                        let response = if preload_basic && count == 0 {
+                        let _ = reads.fetch_add(1, Ordering::SeqCst);
+                        let response = if force_403 {
                             (StatusCode::FORBIDDEN, Json(restricted.clone()))
                         } else {
-                            (StatusCode::OK, Json(invalid.clone()))
+                            (StatusCode::OK, Json(discovered.clone()))
                         };
                         async move { response }
                     }
@@ -2407,9 +2406,6 @@ mod tests {
             ..Default::default()
         };
         let data = KalshiHttpClient::new_authenticated(&transport).unwrap();
-        if preload_basic {
-            assert_eq!(data.batch_size(Method::POST).await.unwrap(), 10);
-        }
 
         let config = KalshiExecutionClientConfig {
             api_key_id: transport.api_key_id,
@@ -2433,16 +2429,22 @@ mod tests {
             data.batch_size(Method::POST),
             execution.http.batch_size(Method::POST)
         );
-        assert_eq!(data_batch.unwrap(), 90);
-        assert_eq!(execution_batch.unwrap(), 90);
-        assert_eq!(
-            limits_reads.load(Ordering::SeqCst),
-            usize::from(preload_basic)
-        );
-        assert_eq!(
-            costs_reads.load(Ordering::SeqCst),
-            1 + usize::from(preload_basic)
-        );
+        // Discovery is always attempted now, so /account/limits is called.
+        assert!(limits_reads.load(Ordering::SeqCst) >= 1);
+
+        if force_403 {
+            // Restricted key: the configured Advanced fallback applies
+            // (900-token budget, capped at the venue's 30-order limit).
+            assert_eq!(data_batch.unwrap(), 30);
+            assert_eq!(execution_batch.unwrap(), 30);
+        } else {
+            // Discovery succeeded: the limits Kalshi reports win over the
+            // configured fallback. Both clients share the discovered limits
+            // (write capacity 404 / cost 10 = 40).
+            assert_eq!(data_batch.unwrap(), 40);
+            assert_eq!(execution_batch.unwrap(), 40);
+        }
+        assert_eq!(costs_reads.load(Ordering::SeqCst), 1);
         let request = CreateOrderRequest {
             ticker: "QUOTA-TEST".into(),
             side: BookSide::Bid,
@@ -2469,10 +2471,7 @@ mod tests {
         advance(60).await;
         execution.http.create_order(&request).await.unwrap();
         assert_eq!(writes.load(Ordering::SeqCst), 2);
-        assert_eq!(
-            costs_reads.load(Ordering::SeqCst),
-            2 + usize::from(preload_basic)
-        );
+        assert_eq!(costs_reads.load(Ordering::SeqCst), 2);
 
         advance(60).await;
         valid_costs.store(false, Ordering::SeqCst);
@@ -2480,27 +2479,676 @@ mod tests {
         assert!(e.is_definitely_not_sent());
         assert!(execution.http.create_order(&request).await.is_err());
         assert_eq!(writes.load(Ordering::SeqCst), 2);
-        assert_eq!(
-            costs_reads.load(Ordering::SeqCst),
-            3 + usize::from(preload_basic)
-        );
+        assert_eq!(costs_reads.load(Ordering::SeqCst), 3);
 
         valid_costs.store(true, Ordering::SeqCst);
         advance(5).await;
         execution.http.create_order(&request).await.unwrap();
         assert_eq!(writes.load(Ordering::SeqCst), 3);
-        assert_eq!(
-            costs_reads.load(Ordering::SeqCst),
-            4 + usize::from(preload_basic)
-        );
-        assert_eq!(
-            limits_reads.load(Ordering::SeqCst),
-            usize::from(preload_basic)
-        );
+        assert_eq!(costs_reads.load(Ordering::SeqCst), 4);
+        // Discovery was attempted on every refresh, so /account/limits was
+        // called at least once in both cases.
+        assert!(limits_reads.load(Ordering::SeqCst) >= 1);
+        server.abort();
+    }
 
-        let e = execution.http.get_account_limits().await.unwrap_err();
-        assert!(e.to_string().contains("nonpositive venue token limit"));
-        assert_eq!(execution.http.batch_size(Method::POST).await.unwrap(), 90);
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test]
+    async fn migration_5842_discovery_runs_first_despite_configured_tier() {
+        use std::sync::atomic::AtomicUsize;
+
+        use axum::{Json, Router, routing::get};
+        use nautilus_core::string::secret::SecretString;
+        use nautilus_network::http::Method;
+
+        let limits_reads = Arc::new(AtomicUsize::new(0));
+        let costs_reads = Arc::new(AtomicUsize::new(0));
+        let limits: serde_json::Value =
+            serde_json::from_str(include_str!("../test_data/rest_responses.json")).unwrap();
+        let discovered = limits["limits"].clone();
+
+        let routes = Router::new()
+            .route(
+                "/account/limits",
+                get({
+                    let reads = Arc::clone(&limits_reads);
+                    move || {
+                        let _ = reads.fetch_add(1, Ordering::SeqCst);
+                        let discovered = discovered.clone();
+                        async move { Json(discovered) }
+                    }
+                }),
+            )
+            .route(
+                "/account/endpoint_costs",
+                get({
+                    let reads = Arc::clone(&costs_reads);
+                    move || {
+                        let _ = reads.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            Json(serde_json::json!({"default_cost": 10, "endpoint_costs": []}))
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: SecretString = format!("http://{}", listener.local_addr().unwrap()).into();
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let transport = KalshiDataClientConfig {
+            api_key_id: Some("explicit-quota-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            base_url_http: Some(url.clone()),
+            ..Default::default()
+        };
+        let data = KalshiHttpClient::new_authenticated(&transport).unwrap();
+
+        let config = KalshiExecutionClientConfig {
+            api_key_id: transport.api_key_id,
+            private_key: transport.private_key,
+            base_url_http: Some(url),
+            quota_tier_override: Some("advanced".into()),
+            ..Default::default()
+        };
+        let core = ExecutionClientCore::new(
+            "TRADER-001".into(),
+            "KALSHI".into(),
+            *KALSHI_VENUE,
+            OmsType::Netting,
+            config.account_id,
+            AccountType::Cash,
+            Some(Currency::USD()),
+            Rc::new(RefCell::new(Cache::default())),
+        );
+        let execution = KalshiExecutionClient::new(core, config).unwrap();
+
+        // Discovery always runs first even with a configured tier, and the
+        // limits Kalshi reports win: write capacity 404 / cost 10 = 40, not
+        // the configured Advanced tier's 900-token budget (90).
+        let (data_batch, execution_batch) = tokio::join!(
+            data.batch_size(Method::POST),
+            execution.http.batch_size(Method::POST)
+        );
+        assert!(limits_reads.load(Ordering::SeqCst) >= 1);
+        assert_eq!(data_batch.unwrap(), 40);
+        assert_eq!(execution_batch.unwrap(), 40);
+        server.abort();
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test]
+    async fn migration_5842_restricted_403_applies_configured_tier_capped_at_30() {
+        use std::sync::atomic::AtomicUsize;
+
+        use axum::{Json, Router, http::StatusCode, routing::get};
+        use nautilus_core::string::secret::SecretString;
+        use nautilus_network::http::Method;
+
+        let limits_reads = Arc::new(AtomicUsize::new(0));
+        let costs_reads = Arc::new(AtomicUsize::new(0));
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../test_data/quota_responses.json")).unwrap();
+        let restricted = fixture["subaccount_restricted"].clone();
+
+        let routes = Router::new()
+            .route(
+                "/account/limits",
+                get({
+                    let reads = Arc::clone(&limits_reads);
+                    move || {
+                        let _ = reads.fetch_add(1, Ordering::SeqCst);
+                        let restricted = restricted.clone();
+                        async move { (StatusCode::FORBIDDEN, Json(restricted)) }
+                    }
+                }),
+            )
+            .route(
+                "/account/endpoint_costs",
+                get({
+                    let reads = Arc::clone(&costs_reads);
+                    move || {
+                        let _ = reads.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            Json(serde_json::json!({"default_cost": 10, "endpoint_costs": []}))
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: SecretString = format!("http://{}", listener.local_addr().unwrap()).into();
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let transport = KalshiDataClientConfig {
+            api_key_id: Some("explicit-quota-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            base_url_http: Some(url.clone()),
+            ..Default::default()
+        };
+        let data = KalshiHttpClient::new_authenticated(&transport).unwrap();
+
+        let config = KalshiExecutionClientConfig {
+            api_key_id: transport.api_key_id,
+            private_key: transport.private_key,
+            base_url_http: Some(url),
+            quota_tier_override: Some("advanced".into()),
+            ..Default::default()
+        };
+        let core = ExecutionClientCore::new(
+            "TRADER-001".into(),
+            "KALSHI".into(),
+            *KALSHI_VENUE,
+            OmsType::Netting,
+            config.account_id,
+            AccountType::Cash,
+            Some(Currency::USD()),
+            Rc::new(RefCell::new(Cache::default())),
+        );
+        let execution = KalshiExecutionClient::new(core, config).unwrap();
+
+        // The restricted-key 403 applies the configured Advanced fallback,
+        // and the venue's 30-order per-request cap bounds the 900-token
+        // burst budget: batch_size is 30, not 90.
+        let (data_batch, execution_batch) = tokio::join!(
+            data.batch_size(Method::POST),
+            execution.http.batch_size(Method::POST)
+        );
+        assert!(limits_reads.load(Ordering::SeqCst) >= 1);
+        assert_eq!(data_batch.unwrap(), 30);
+        assert_eq!(execution_batch.unwrap(), 30);
+        server.abort();
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test]
+    async fn migration_5842_oversized_batch_stays_local_under_advanced_fallback() {
+        use std::sync::atomic::AtomicUsize;
+
+        use axum::{Json, Router, http::StatusCode, routing::{get, post}};
+        use nautilus_core::string::secret::SecretString;
+        use nautilus_network::http::Method;
+
+        use crate::http::{
+            error::KalshiHttpError,
+            models::{BookSide, FixedPoint, SelfTradePrevention, TimeInForce as VenueTimeInForce},
+            query::{BatchCreateRequest, CreateOrderRequest},
+        };
+
+        let limits_reads = Arc::new(AtomicUsize::new(0));
+        let costs_reads = Arc::new(AtomicUsize::new(0));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../test_data/quota_responses.json")).unwrap();
+        let restricted = fixture["subaccount_restricted"].clone();
+
+        let routes = Router::new()
+            .route(
+                "/portfolio/events/orders/batched",
+                post({
+                    let writes = Arc::clone(&writes);
+                    move |Json(body): Json<serde_json::Value>| {
+                        writes.fetch_add(1, Ordering::SeqCst);
+                        let echoed: Vec<serde_json::Value> = body["orders"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|order| {
+                                serde_json::json!({
+                                    "client_order_id": order["client_order_id"]
+                                })
+                            })
+                            .collect();
+                        async move { Json(serde_json::json!({ "orders": echoed })) }
+                    }
+                }),
+            )
+            .route(
+                "/account/limits",
+                get({
+                    let reads = Arc::clone(&limits_reads);
+                    move || {
+                        let _ = reads.fetch_add(1, Ordering::SeqCst);
+                        let restricted = restricted.clone();
+                        async move { (StatusCode::FORBIDDEN, Json(restricted)) }
+                    }
+                }),
+            )
+            .route(
+                "/account/endpoint_costs",
+                get({
+                    let reads = Arc::clone(&costs_reads);
+                    move || {
+                        let _ = reads.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            Json(serde_json::json!({"default_cost": 10, "endpoint_costs": []}))
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: SecretString = format!("http://{}", listener.local_addr().unwrap()).into();
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let transport = KalshiDataClientConfig {
+            api_key_id: Some("explicit-quota-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            base_url_http: Some(url.clone()),
+            ..Default::default()
+        };
+        let data = KalshiHttpClient::new_authenticated(&transport).unwrap();
+
+        let config = KalshiExecutionClientConfig {
+            api_key_id: transport.api_key_id,
+            private_key: transport.private_key,
+            base_url_http: Some(url),
+            quota_tier_override: Some("advanced".into()),
+            ..Default::default()
+        };
+        let core = ExecutionClientCore::new(
+            "TRADER-001".into(),
+            "KALSHI".into(),
+            *KALSHI_VENUE,
+            OmsType::Netting,
+            config.account_id,
+            AccountType::Cash,
+            Some(Currency::USD()),
+            Rc::new(RefCell::new(Cache::default())),
+        );
+        let execution = KalshiExecutionClient::new(core, config).unwrap();
+
+        // The restricted-key 403 applies the configured Advanced fallback:
+        // the 900-token burst budget is capped at the venue's 30-order
+        // per-request limit.
+        assert_eq!(data.batch_size(Method::POST).await.unwrap(), 30);
+        assert_eq!(execution.http.batch_size(Method::POST).await.unwrap(), 30);
+
+        let make_batch = |count: usize| {
+            let orders = (0..count)
+                .map(|i| CreateOrderRequest {
+                    ticker: "QUOTA-TEST".into(),
+                    side: BookSide::Bid,
+                    count: FixedPoint(Decimal::ONE),
+                    price: FixedPoint(Decimal::new(50, 2)),
+                    time_in_force: VenueTimeInForce::GoodTillCanceled,
+                    self_trade_prevention_type: SelfTradePrevention::Maker,
+                    subaccount: 0,
+                    exchange_index: 3,
+                    client_order_id: Some(format!("batch-{i:02}")),
+                    expiration_time: None,
+                    post_only: None,
+                    cancel_order_on_pause: None,
+                    reduce_only: None,
+                })
+                .collect();
+            BatchCreateRequest { orders }
+        };
+
+        // 31 orders exceed the venue's 30-order cap: the request stays local.
+        let error = execution
+            .http
+            .batch_create_orders(&make_batch(31))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            KalshiHttpError::Quota("batch create exceeds the per-request order limit")
+        ));
+        assert!(error.is_definitely_not_sent());
+        assert_eq!(writes.load(Ordering::SeqCst), 0);
+        server.abort();
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test]
+    async fn migration_5842_thirty_order_batch_admitted_under_advanced_fallback() {
+        use std::sync::atomic::AtomicUsize;
+
+        use axum::{Json, Router, http::StatusCode, routing::{get, post}};
+        use nautilus_core::string::secret::SecretString;
+        use nautilus_network::http::Method;
+
+        use crate::http::{
+            models::{BookSide, FixedPoint, SelfTradePrevention, TimeInForce as VenueTimeInForce},
+            query::{BatchCreateRequest, CreateOrderRequest},
+        };
+
+        let limits_reads = Arc::new(AtomicUsize::new(0));
+        let costs_reads = Arc::new(AtomicUsize::new(0));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../test_data/quota_responses.json")).unwrap();
+        let restricted = fixture["subaccount_restricted"].clone();
+
+        let routes = Router::new()
+            .route(
+                "/portfolio/events/orders/batched",
+                post({
+                    let writes = Arc::clone(&writes);
+                    move |Json(body): Json<serde_json::Value>| {
+                        writes.fetch_add(1, Ordering::SeqCst);
+                        let echoed: Vec<serde_json::Value> = body["orders"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default()
+                            .iter()
+                            .map(|order| {
+                                serde_json::json!({
+                                    "client_order_id": order["client_order_id"]
+                                })
+                            })
+                            .collect();
+                        async move { Json(serde_json::json!({ "orders": echoed })) }
+                    }
+                }),
+            )
+            .route(
+                "/account/limits",
+                get({
+                    let reads = Arc::clone(&limits_reads);
+                    move || {
+                        let _ = reads.fetch_add(1, Ordering::SeqCst);
+                        let restricted = restricted.clone();
+                        async move { (StatusCode::FORBIDDEN, Json(restricted)) }
+                    }
+                }),
+            )
+            .route(
+                "/account/endpoint_costs",
+                get({
+                    let reads = Arc::clone(&costs_reads);
+                    move || {
+                        let _ = reads.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            Json(serde_json::json!({"default_cost": 10, "endpoint_costs": []}))
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: SecretString = format!("http://{}", listener.local_addr().unwrap()).into();
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let transport = KalshiDataClientConfig {
+            api_key_id: Some("explicit-quota-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            base_url_http: Some(url.clone()),
+            ..Default::default()
+        };
+        let data = KalshiHttpClient::new_authenticated(&transport).unwrap();
+
+        let config = KalshiExecutionClientConfig {
+            api_key_id: transport.api_key_id,
+            private_key: transport.private_key,
+            base_url_http: Some(url),
+            quota_tier_override: Some("advanced".into()),
+            ..Default::default()
+        };
+        let core = ExecutionClientCore::new(
+            "TRADER-001".into(),
+            "KALSHI".into(),
+            *KALSHI_VENUE,
+            OmsType::Netting,
+            config.account_id,
+            AccountType::Cash,
+            Some(Currency::USD()),
+            Rc::new(RefCell::new(Cache::default())),
+        );
+        let execution = KalshiExecutionClient::new(core, config).unwrap();
+
+        assert_eq!(data.batch_size(Method::POST).await.unwrap(), 30);
+        assert_eq!(execution.http.batch_size(Method::POST).await.unwrap(), 30);
+
+        let make_batch = |count: usize| {
+            let orders = (0..count)
+                .map(|i| CreateOrderRequest {
+                    ticker: "QUOTA-TEST".into(),
+                    side: BookSide::Bid,
+                    count: FixedPoint(Decimal::ONE),
+                    price: FixedPoint(Decimal::new(50, 2)),
+                    time_in_force: VenueTimeInForce::GoodTillCanceled,
+                    self_trade_prevention_type: SelfTradePrevention::Maker,
+                    subaccount: 0,
+                    exchange_index: 3,
+                    client_order_id: Some(format!("batch-{i:02}")),
+                    expiration_time: None,
+                    post_only: None,
+                    cancel_order_on_pause: None,
+                    reduce_only: None,
+                })
+                .collect();
+            BatchCreateRequest { orders }
+        };
+
+        // Exactly 30 orders are admitted and sent as one request.
+        let response = execution
+            .http
+            .batch_create_orders(&make_batch(30))
+            .await
+            .unwrap();
+        assert_eq!(response.orders.len(), 30);
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        server.abort();
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test]
+    async fn migration_5842_unrelated_limits_error_blocks_writes_despite_fallback() {
+        use std::{sync::atomic::AtomicUsize, time::Duration};
+
+        use axum::{Json, Router, http::StatusCode, routing::{get, post}};
+        use nautilus_core::string::secret::SecretString;
+        use nautilus_network::http::Method;
+
+        use crate::http::{
+            models::{BookSide, FixedPoint, SelfTradePrevention, TimeInForce as VenueTimeInForce},
+            query::CreateOrderRequest,
+        };
+
+        let limits_reads = Arc::new(AtomicUsize::new(0));
+        let costs_reads = Arc::new(AtomicUsize::new(0));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../test_data/quota_responses.json")).unwrap();
+        let restricted = fixture["subaccount_restricted"].clone();
+        let mut limits: serde_json::Value =
+            serde_json::from_str(include_str!("../test_data/rest_responses.json")).unwrap();
+        limits["limits"]["write"]["refill_rate"] = 0.into();
+        let invalid = limits["limits"].clone();
+
+        let create = limits["create"].clone();
+        let routes = Router::new()
+            .route(
+                "/portfolio/events/orders",
+                post({
+                    let writes = Arc::clone(&writes);
+                    move || {
+                        writes.fetch_add(1, Ordering::SeqCst);
+                        let create = create.clone();
+                        async move { Json(create) }
+                    }
+                }),
+            )
+            .route(
+                "/account/limits",
+                get({
+                    let reads = Arc::clone(&limits_reads);
+                    move || {
+                        let count = reads.fetch_add(1, Ordering::SeqCst);
+                        let response = if count == 0 {
+                            (StatusCode::FORBIDDEN, Json(restricted.clone()))
+                        } else {
+                            (StatusCode::OK, Json(invalid.clone()))
+                        };
+                        async move { response }
+                    }
+                }),
+            )
+            .route(
+                "/account/endpoint_costs",
+                get({
+                    let reads = Arc::clone(&costs_reads);
+                    move || {
+                        let _ = reads.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            Json(serde_json::json!({"default_cost": 10, "endpoint_costs": []}))
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: SecretString = format!("http://{}", listener.local_addr().unwrap()).into();
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let transport = KalshiDataClientConfig {
+            api_key_id: Some("explicit-quota-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            base_url_http: Some(url.clone()),
+            ..Default::default()
+        };
+
+        let config = KalshiExecutionClientConfig {
+            api_key_id: transport.api_key_id,
+            private_key: transport.private_key,
+            base_url_http: Some(url),
+            quota_tier_override: Some("advanced".into()),
+            ..Default::default()
+        };
+        let core = ExecutionClientCore::new(
+            "TRADER-001".into(),
+            "KALSHI".into(),
+            *KALSHI_VENUE,
+            OmsType::Netting,
+            config.account_id,
+            AccountType::Cash,
+            Some(Currency::USD()),
+            Rc::new(RefCell::new(Cache::default())),
+        );
+        let execution = KalshiExecutionClient::new(core, config).unwrap();
+
+        // First refresh: the 403 applies the configured Advanced fallback.
+        assert_eq!(execution.http.batch_size(Method::POST).await.unwrap(), 30);
+
+        let request = CreateOrderRequest {
+            ticker: "QUOTA-TEST".into(),
+            side: BookSide::Bid,
+            count: FixedPoint(Decimal::ONE),
+            price: FixedPoint(Decimal::new(50, 2)),
+            time_in_force: VenueTimeInForce::GoodTillCanceled,
+            self_trade_prevention_type: SelfTradePrevention::Maker,
+            subaccount: 0,
+            exchange_index: 3,
+            client_order_id: Some("quota-order".into()),
+            expiration_time: None,
+            post_only: None,
+            cancel_order_on_pause: None,
+            reduce_only: None,
+        };
+
+        let advance = |secs| async move {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(secs)).await;
+            tokio::time::resume();
+        };
+
+        // After the TTL expires the refresh sees an unrelated limits error
+        // (invalid limits, not a 403). It must fail the refresh instead of
+        // passing silently on the stored fallback limits: writes stay blocked.
+        advance(60).await;
+        let error = execution.http.create_order(&request).await.unwrap_err();
+        assert!(error.is_definitely_not_sent());
+        assert_eq!(writes.load(Ordering::SeqCst), 0);
+        server.abort();
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test]
+    async fn migration_5842_discovery_success_clears_fallback() {
+        use std::{sync::atomic::AtomicUsize, time::Duration};
+
+        use axum::{Json, Router, http::StatusCode, routing::get};
+        use nautilus_core::string::secret::SecretString;
+        use nautilus_network::http::Method;
+
+        let limits_reads = Arc::new(AtomicUsize::new(0));
+        let costs_reads = Arc::new(AtomicUsize::new(0));
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../test_data/quota_responses.json")).unwrap();
+        let restricted = fixture["subaccount_restricted"].clone();
+        let limits: serde_json::Value =
+            serde_json::from_str(include_str!("../test_data/rest_responses.json")).unwrap();
+        let discovered = limits["limits"].clone();
+
+        let routes = Router::new()
+            .route(
+                "/account/limits",
+                get({
+                    let reads = Arc::clone(&limits_reads);
+                    move || {
+                        let count = reads.fetch_add(1, Ordering::SeqCst);
+                        let response = if count == 0 {
+                            (StatusCode::FORBIDDEN, Json(restricted.clone()))
+                        } else {
+                            (StatusCode::OK, Json(discovered.clone()))
+                        };
+                        async move { response }
+                    }
+                }),
+            )
+            .route(
+                "/account/endpoint_costs",
+                get({
+                    let reads = Arc::clone(&costs_reads);
+                    move || {
+                        let _ = reads.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            Json(serde_json::json!({"default_cost": 10, "endpoint_costs": []}))
+                        }
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: SecretString = format!("http://{}", listener.local_addr().unwrap()).into();
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        let transport = KalshiDataClientConfig {
+            api_key_id: Some("explicit-quota-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            base_url_http: Some(url.clone()),
+            ..Default::default()
+        };
+
+        let config = KalshiExecutionClientConfig {
+            api_key_id: transport.api_key_id,
+            private_key: transport.private_key,
+            base_url_http: Some(url),
+            quota_tier_override: Some("advanced".into()),
+            ..Default::default()
+        };
+        let core = ExecutionClientCore::new(
+            "TRADER-001".into(),
+            "KALSHI".into(),
+            *KALSHI_VENUE,
+            OmsType::Netting,
+            config.account_id,
+            AccountType::Cash,
+            Some(Currency::USD()),
+            Rc::new(RefCell::new(Cache::default())),
+        );
+        let execution = KalshiExecutionClient::new(core, config).unwrap();
+
+        // First refresh: the 403 applies the configured Advanced fallback.
+        assert_eq!(execution.http.batch_size(Method::POST).await.unwrap(), 30);
+
+        let advance = |secs| async move {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(secs)).await;
+            tokio::time::resume();
+        };
+
+        // After the TTL expires, discovery succeeds and the limits Kalshi
+        // reports win over the fallback: write capacity 404 / cost 10 = 40.
+        advance(60).await;
+        assert_eq!(execution.http.batch_size(Method::POST).await.unwrap(), 40);
         server.abort();
     }
 
