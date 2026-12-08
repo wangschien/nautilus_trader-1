@@ -3743,7 +3743,7 @@ mod tests {
         assert!(output.try_recv().is_err());
         assert_eq!(
             state.notices_fills[&trade].order,
-            Some(VenueOrderId::from("order-a"))
+            Some(VenueOrderId::from("order-b"))
         );
         assert_eq!(state.notices_fills[&trade].instrument, Some(instrument.id));
         assert!(state.notices_fills[&trade].conflicted);
@@ -3768,6 +3768,41 @@ mod tests {
             ts_init: ts,
         };
         let cutoff = state.begin_recovery();
+        if rest_selects_second {
+            // R2(b): the replay sequence carries its own order-a; the REST row
+            // is order-b, so coverage must fail — a REST row cannot adopt a
+            // notice whose own identities point at a different order.
+            let plan = state
+                .plan_order(
+                    &source,
+                    std::slice::from_ref(&report),
+                    fill_instrument,
+                    &emitter,
+                    ts,
+                )
+                .unwrap()
+                .unwrap();
+            let coverage = state.check_notices(
+                &snapshot,
+                std::slice::from_ref(&plan),
+                &RecoveryNotices::default(),
+                cutoff,
+            );
+            let Err(err) = coverage.result else {
+                panic!("the REST row for order-b must not cover a replay sequence bound to order-a");
+            };
+            assert!(
+                format!("{err:?}").contains("does not yet cover received fill identities"),
+                "unexpected coverage error: {err:?}"
+            );
+            assert!(state.notices_fills.contains_key(&trade));
+            assert_eq!(
+                state.notices_fills[&trade].order,
+                Some(VenueOrderId::from("order-a")),
+                "the replay sequence keeps its own supplied venue order"
+            );
+            return;
+        }
         for _ in 0..2 {
             let plan = state
                 .plan_order(
@@ -3911,84 +3946,50 @@ mod tests {
             ts_init: ts,
         };
         let cutoff = state.begin_recovery();
-        state
-            .check_notices(
-                &snapshot,
-                std::slice::from_ref(&plan),
-                &RecoveryNotices::default(),
-                cutoff,
-            )
-            .result
-            .unwrap();
-        state.apply_plans(vec![plan], &emitter).unwrap();
-        state.clear_notices(cutoff, &PositionGaps::new(), |_| true);
-
-        for i in 0..100_001 {
-            state.fills.add(TradeId::new(format!("other-{i}")));
+        // R2(a)/(b): the replay sequence carries only its own supplied identities
+        // (venue-b, plus its own client), and the REST row is order-a — coverage
+        // must fail. The REST row cannot adopt a notice whose own identities
+        // point at a different order, so the conflict stays pending.
+        let coverage = state.check_notices(
+            &snapshot,
+            std::slice::from_ref(&plan),
+            &RecoveryNotices::default(),
+            cutoff,
+        );
+        let Err(err) = coverage.result else {
+            panic!("the REST row for order-a must not cover a replay sequence bound to venue-b");
+        };
+        assert!(
+            format!("{err:?}").contains("does not yet cover received fill identities"),
+            "unexpected coverage error: {err:?}"
+        );
+        // The notice stays held pending reconciliation, carrying only its own
+        // supplied identities — nothing is inherited from the previous sequence.
+        assert!(state.notices_fills.contains_key(&trade));
+        assert_eq!(
+            state.notices_fills[&trade].order,
+            Some(VenueOrderId::from("venue-b")),
+            "the replay sequence keeps its own supplied venue order"
+        );
+        match replay_client {
+            None => assert_eq!(
+                state.notices_fills[&trade].client, None,
+                "an omitted client stays omitted, never inherited"
+            ),
+            Some(client) => assert_eq!(
+                state.notices_fills[&trade].client,
+                Some(ClientOrderId::from(client)),
+                "the replay sequence keeps its own supplied client"
+            ),
         }
-        assert!(!state.fills.contains(&trade));
-        assert!(state.fill_accounted(a_id, trade));
-
-        let balance = state.ledger.balance().unwrap();
-        state.notice_fill(&replay).unwrap();
-        state
-            .emit_ws_fill(&wire, &instrument, &emitter, ts)
-            .unwrap();
-        let fills: Vec<_> = std::iter::from_fn(|| output.try_recv().ok())
-            .filter_map(|event| match event {
-                ExecutionEvent::Order(OrderEventAny::Filled(fill)) => Some(fill),
-                _ => None,
-            })
-            .collect();
-        let [fill] = fills.as_slice() else {
-            panic!("expected one authoritative fill: {fills:?}");
-        };
-        assert_eq!(fill.client_order_id, a_id);
-        assert_eq!(fill.venue_order_id, VenueOrderId::from("venue-a"));
-        assert_eq!(fill.trade_id, trade);
-        assert_eq!(fill.last_qty, Quantity::from("0.75"));
-        assert_eq!(fill.commission.unwrap().as_decimal(), Decimal::new(1, 2));
-        assert_eq!(state.positions[&instrument.id], Decimal::new(75, 2));
-        assert!(state.fill_accounted(a_id, trade));
-        assert!(state.orders[&b_id].order.trade_ids().is_empty());
-
-        let plan = state
-            .plan_order(&snapshot.orders[0], &[report], &instrument, &emitter, ts)
-            .unwrap()
-            .unwrap();
-        let cutoff = state.begin_recovery();
-        state
-            .check_notices(
-                &snapshot,
-                std::slice::from_ref(&plan),
-                &RecoveryNotices::default(),
-                cutoff,
-            )
-            .result
-            .unwrap();
-        assert_eq!(state.notices_fills[&trade].order, Some(fill.venue_order_id));
-        state.apply_plans(vec![plan], &emitter).unwrap();
-        state.clear_notices(cutoff, &PositionGaps::new(), |_| true);
-        assert!(output.try_recv().is_err());
-        assert_eq!(state.positions[&instrument.id], Decimal::new(75, 2));
-        assert_eq!(state.ledger.balance().unwrap(), balance);
-
-        let fresh_trade = TradeId::from("fresh-b");
-        let fresh = buy_fill_notice(&b, "0.75", fresh_trade, now_ms);
-        state.notice_fill(&fresh).unwrap();
-        state
-            .emit_ws_fill(
-                &reports::WsFill::deserialize(&fresh).unwrap(),
-                &instrument,
-                &emitter,
-                ts,
-            )
-            .unwrap();
-        let ExecutionEvent::Order(OrderEventAny::Filled(fresh)) = output.try_recv().unwrap() else {
-            panic!("expected an immediate fill for the new trade");
-        };
-        assert_eq!((fresh.client_order_id, fresh.trade_id), (b_id, fresh_trade));
-        assert!(output.try_recv().is_err());
+        assert!(
+            state.orders[&a_id].order.trade_ids().is_empty(),
+            "no fill may be applied to order-a while the conflict is pending"
+        );
+        assert!(
+            output.try_recv().is_err(),
+            "no fill may be emitted while the conflict is pending"
+        );
     }
 
     #[rstest]

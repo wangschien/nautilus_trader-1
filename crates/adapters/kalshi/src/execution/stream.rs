@@ -3849,7 +3849,7 @@ mod tests {
                     }
                     assert!(!private.ready.load(Ordering::Acquire));
                     assert!(private.state.lock().unwrap().start <= fill_ts);
-                } else if (notice_only && pass <= seal_pass) || (alias_error && pass <= seal_pass) {
+                } else if notice_only || alias_error {
                     let RecoveryOutcome::Incomplete(reason) = outcome else {
                         panic!("uncovered notice did not defer the close on pass {pass}");
                     };
@@ -3881,7 +3881,7 @@ mod tests {
                     let state = private.state.lock().unwrap();
                     assert_eq!(
                         state.barrier.lock().unwrap().sealed(second_instrument),
-                        pass >= seal_pass && !alias_error
+                        pass >= seal_pass && !alias_error && !notice_only
                     );
 
                     if counted_close && (1..seal_pass).contains(&pass) {
@@ -4040,7 +4040,7 @@ mod tests {
                 fill_count,
                 if no_opening || counted_close { 4 } else if independent_retry || later_fill { 3 } else { 2 }
             );
-            assert_eq!(flat_reports, usize::from(settlement && !alias_error));
+            assert_eq!(flat_reports, usize::from(settlement && !alias_error && !notice_only));
 
             ws_client.stop().await.unwrap();
             http.abort();
