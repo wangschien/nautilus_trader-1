@@ -10082,4 +10082,70 @@ mod tests {
         assert_eq!(state.orders[&id].order.status(), OrderStatus::Accepted);
         let _ = emitter;
     }
+
+    // #278: whether recovery_terms() returned a plan or None (and why)
+    // must be readable from INFO logs; today both paths are silent, so a
+    // duplicate second OrderUpdated cannot be explained from the log.
+    #[tokio::test]
+    async fn logging_278_recovery_terms_plan_and_none_decisions_logged() {
+        let _guard = crate::common::test_support::log_test_guard().await;
+        let instrument = instrument();
+        let (emitter, _output) = emitter();
+
+        // Changed terms: recovery_terms returns Some((quantity, price)).
+        let mut changed = source(&instrument, OrderSide::Buy);
+        changed.order_id = "logging-278-terms-some-venue".into();
+        changed.client_order_id = "logging-278-terms-some".into();
+        changed.status = VenueStatus::Resting;
+        changed.fill_count_fp = FixedPoint(Decimal::ZERO);
+        changed.remaining_count_fp = FixedPoint(Decimal::from(2));
+        let changed_state = state(bound_buy(&instrument, &changed), &instrument);
+        let mark = crate::common::test_support::log_mark();
+        let plan = changed_state
+            .plan_order(&changed, &[], &instrument, &emitter, UnixNanos::from(543))
+            .unwrap()
+            .unwrap();
+        assert!(plan.has_events());
+        let logs = crate::common::test_support::logs_since(mark);
+        assert!(
+            logs.iter().any(|line| {
+                let line = line.to_ascii_lowercase();
+                line.starts_with("info ")
+                    && line.contains("recovery")
+                    && line.contains("decision")
+                    && line.contains("logging-278-terms-some")
+                    && (line.contains("recovery_terms=some") || line.contains("plan=some"))
+                    && line.contains("reason=")
+            }),
+            "missing INFO recovery_terms=some decision log; logs: {logs:?}"
+        );
+
+        // Unchanged terms: recovery_terms returns None.
+        let mut unchanged = source(&instrument, OrderSide::Buy);
+        unchanged.order_id = "logging-278-terms-none-venue".into();
+        unchanged.client_order_id = "logging-278-terms-none".into();
+        unchanged.status = VenueStatus::Resting;
+        unchanged.yes_price_dollars = FixedPoint(Decimal::new(6, 1));
+        unchanged.no_price_dollars = FixedPoint(Decimal::new(4, 1));
+        unchanged.fill_count_fp = FixedPoint(Decimal::ZERO);
+        unchanged.remaining_count_fp = FixedPoint(Decimal::from(2));
+        let unchanged_state = state(bound_buy(&instrument, &unchanged), &instrument);
+        let mark = crate::common::test_support::log_mark();
+        let _plan = unchanged_state
+            .plan_order(&unchanged, &[], &instrument, &emitter, UnixNanos::from(543))
+            .unwrap();
+        let logs = crate::common::test_support::logs_since(mark);
+        assert!(
+            logs.iter().any(|line| {
+                let line = line.to_ascii_lowercase();
+                line.starts_with("info ")
+                    && line.contains("recovery")
+                    && line.contains("decision")
+                    && line.contains("logging-278-terms-none")
+                    && (line.contains("recovery_terms=none") || line.contains("plan=none"))
+                    && line.contains("reason=")
+            }),
+            "missing INFO recovery_terms=none decision log; logs: {logs:?}"
+        );
+    }
 }
