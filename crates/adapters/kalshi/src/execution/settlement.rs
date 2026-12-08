@@ -99,14 +99,36 @@ struct Receipt {
     terminal: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Seal {
     value: Decimal,
     timestamp: UnixNanos,
     exposure: Option<Decimal>,
-    prepared: bool,
+    preparation: SealPreparation,
     received: bool,
     released: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SealPreparation {
+    #[default]
+    Unprepared,
+    Deferred(DeferredClose),
+    Prepared,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DeferredClose {
+    SettledPosition,
+    Counts(Option<Decimal>),
+    Requested,
+}
+
+#[derive(Default)]
+pub(super) struct RecoveryCloses {
+    pub(super) deferred: Vec<(InstrumentId, Decimal, UnixNanos, DeferredClose)>,
+    pub(super) sealed: HashSet<InstrumentId>,
+    pub(super) finalized_at: HashMap<String, UnixNanos>,
 }
 
 impl SettlementBarrier {
@@ -115,7 +137,9 @@ impl SettlementBarrier {
         self.observed = false;
 
         for seal in self.seals.values_mut() {
-            seal.prepared = false;
+            if seal.preparation == SealPreparation::Prepared {
+                seal.preparation = SealPreparation::Unprepared;
+            }
             seal.received = false;
         }
     }
@@ -199,6 +223,70 @@ impl SettlementBarrier {
             .collect()
     }
 
+    pub(super) fn recovery_closes(&self) -> RecoveryCloses {
+        let mut closes = RecoveryCloses::default();
+        for (&id, seal) in &self.seals {
+            if seal.exposure.is_some() || seal.released {
+                closes.sealed.insert(id);
+            } else if let SealPreparation::Deferred(authority) = seal.preparation {
+                closes
+                    .deferred
+                    .push((id, seal.value, seal.timestamp, authority));
+            }
+            if closes.sealed.contains(&id)
+                || matches!(
+                    seal.preparation,
+                    SealPreparation::Deferred(
+                        DeferredClose::SettledPosition | DeferredClose::Counts(_)
+                    )
+                )
+            {
+                closes
+                    .finalized_at
+                    .insert(id.symbol.to_string(), seal.timestamp);
+            }
+        }
+        closes
+    }
+
+    pub(super) fn defer_close(
+        &mut self,
+        id: InstrumentId,
+        value: Decimal,
+        timestamp: UnixNanos,
+        authority: DeferredClose,
+    ) -> anyhow::Result<()> {
+        self.check_signature(id, value, timestamp)?;
+        if self.sealed(id) {
+            return Ok(());
+        }
+        self.track(id);
+        let seal = self.seals.entry(id).or_insert(Seal {
+            value,
+            timestamp,
+            ..Seal::default()
+        });
+        let authority = match (seal.preparation, authority) {
+            (SealPreparation::Deferred(DeferredClose::Counts(Some(previous))), current) => {
+                if let DeferredClose::Counts(Some(net)) = current {
+                    anyhow::ensure!(net == previous, "settlement contract counts changed");
+                }
+                DeferredClose::Counts(Some(previous))
+            }
+            (
+                SealPreparation::Deferred(DeferredClose::Counts(None)),
+                DeferredClose::SettledPosition | DeferredClose::Requested,
+            ) => DeferredClose::Counts(None),
+            (
+                SealPreparation::Deferred(DeferredClose::SettledPosition),
+                DeferredClose::Requested,
+            ) => DeferredClose::SettledPosition,
+            (_, current) => current,
+        };
+        seal.preparation = SealPreparation::Deferred(authority);
+        Ok(())
+    }
+
     pub(super) fn check_signature(
         &mut self,
         id: InstrumentId,
@@ -229,17 +317,14 @@ impl SettlementBarrier {
         let seal = self.seals.entry(id).or_insert(Seal {
             value,
             timestamp,
-            exposure: None,
-            prepared: false,
-            received: false,
-            released: false,
+            ..Seal::default()
         });
 
         if seal.exposure.is_none() {
             seal.exposure = Some(exposure);
         }
 
-        seal.prepared = true;
+        seal.preparation = SealPreparation::Prepared;
         Ok(())
     }
 
@@ -250,9 +335,8 @@ impl SettlementBarrier {
                     value: close.close_price.as_decimal(),
                     timestamp: close.ts_event,
                     exposure: Some(Decimal::ZERO),
-                    prepared: false,
-                    received: false,
                     released: true,
+                    ..Seal::default()
                 });
             }
         }
@@ -358,10 +442,7 @@ impl SettlementBarrier {
         let seal = self.seals.entry(close.instrument_id).or_insert(Seal {
             value: close.close_price.as_decimal(),
             timestamp: close.ts_event,
-            exposure: None,
-            prepared: false,
-            received: false,
-            released: false,
+            ..Seal::default()
         });
 
         anyhow::ensure!(
@@ -371,7 +452,8 @@ impl SettlementBarrier {
         Ok(!self.blocked
             && self.observed
             && (!self.tracked.contains(&close.instrument_id)
-                || (seal.prepared || seal.released) && seal.received))
+                || (seal.preparation == SealPreparation::Prepared || seal.released)
+                    && seal.received))
     }
 }
 
@@ -440,6 +522,47 @@ mod tests {
             UnixNanos::from(123),
             UnixNanos::from(456),
         )
+    }
+
+    #[rstest]
+    #[case::zero(Decimal::ZERO)]
+    #[case::nonzero(Decimal::ONE)]
+    fn unsealed_close_keeps_validated_counts_until_prepared(#[case] net: Decimal) {
+        let mut barrier = SettlementBarrier::default();
+        let close = close();
+        let id = close.instrument_id;
+        let value = close.close_price.as_decimal();
+        let at = close.ts_event;
+        for evidence in [
+            DeferredClose::Counts(None),
+            DeferredClose::Counts(Some(net)),
+            DeferredClose::Requested,
+            DeferredClose::Counts(None),
+            DeferredClose::SettledPosition,
+        ] {
+            barrier.defer_close(id, value, at, evidence).unwrap();
+        }
+        let retained = barrier.recovery_closes();
+        assert_eq!(
+            retained.deferred,
+            vec![(id, value, at, DeferredClose::Counts(Some(net)))]
+        );
+        assert_eq!(retained.finalized_at.get(id.symbol.as_str()), Some(&at));
+        assert!(
+            barrier
+                .defer_close(
+                    id,
+                    value,
+                    at,
+                    DeferredClose::Counts(Some(net + Decimal::ONE))
+                )
+                .is_err()
+        );
+        barrier.prepare(id, value, at, net).unwrap();
+        let sealed = barrier.recovery_closes();
+        assert!(sealed.deferred.is_empty());
+        assert!(sealed.sealed.contains(&id));
+        assert_eq!(sealed.finalized_at.get(id.symbol.as_str()), Some(&at));
     }
 
     #[rstest]

@@ -42,6 +42,7 @@ pub(super) enum GapReason {
     MissingOrder,
     OrderBehind,
     MissingFills,
+    MissingSettlementCounts,
 }
 
 impl GapReason {
@@ -50,6 +51,7 @@ impl GapReason {
             Self::MissingOrder => "missing order report",
             Self::OrderBehind => "order report does not cover fill timestamp or cumulative count",
             Self::MissingFills => "missing fill evidence",
+            Self::MissingSettlementCounts => "missing settlement contract counts",
         }
     }
 }
@@ -66,6 +68,28 @@ pub(super) struct FillGap {
     pub(super) quantity: Decimal,
     // The order count can make a position difference retryable, but cannot supply a fill
     pub(super) missing_qty: Decimal,
+}
+
+impl FillGap {
+    fn key(&self) -> (VenueOrderId, GapReason, Decimal) {
+        // A later cumulative count can coexist with an earlier unresolved shortfall
+        let count = if self.reason == GapReason::MissingFills {
+            self.required.filled
+        } else {
+            Decimal::ZERO
+        };
+        (self.venue_order_id, self.reason, count)
+    }
+
+    pub(super) fn shortfall_side(&self) -> Option<OrderSide> {
+        if self.missing_qty.is_zero() {
+            None
+        } else if self.missing_qty.is_sign_negative() {
+            Some(OrderSide::Sell)
+        } else {
+            Some(OrderSide::Buy)
+        }
+    }
 }
 
 pub(super) fn check_fill_evidence(
@@ -97,7 +121,7 @@ pub(super) struct PositionGap {
 
 pub(super) fn position_gaps(
     gaps: &[FillGap],
-    filled_qty: impl Fn(VenueOrderId) -> Decimal,
+    filled_through: impl Fn(VenueOrderId, UnixNanos) -> Decimal,
     in_filled_qty: impl Fn(&FillReport) -> bool,
 ) -> anyhow::Result<PositionGaps> {
     let mut positions = PositionGaps::new();
@@ -131,7 +155,14 @@ pub(super) fn position_gaps(
         }
     }
 
-    for gap in gaps.iter().filter(|gap| !gap.missing_qty.is_zero()) {
+    let mut shortfalls: Vec<_> = gaps
+        .iter()
+        .filter(|gap| !gap.missing_qty.is_zero())
+        .collect();
+    shortfalls.sort_unstable_by_key(|gap| (gap.retry_from, gap.required.through));
+    let mut remaining_by_order = HashMap::new();
+
+    for gap in shortfalls {
         // A trade observed after the shortage was recorded can cover part of that
         // order's old cumulative count. Count it only as whole-fill evidence.
         let filled = observed
@@ -139,17 +170,25 @@ pub(super) fn position_gaps(
             .into_iter()
             .flatten()
             .filter(|(ts, _)| *ts <= gap.required.through)
-            .try_fold(filled_qty(gap.venue_order_id), |sum, (_, qty)| {
-                sum.checked_add(*qty)
-                    .context("deferred order count overflow")
-            })?;
+            .try_fold(
+                filled_through(gap.venue_order_id, gap.required.through),
+                |sum, (_, qty)| {
+                    sum.checked_add(*qty)
+                        .context("deferred order count overflow")
+                },
+            )?;
         let remaining = (gap.required.filled - filled)
             .max(Decimal::ZERO)
             .min(gap.missing_qty.abs());
+        let previous = remaining_by_order
+            .entry(gap.venue_order_id)
+            .or_insert(Decimal::ZERO);
+        let additional = (remaining - *previous).max(Decimal::ZERO);
+        *previous = (*previous).max(remaining);
         let signed = if gap.missing_qty.is_sign_negative() {
-            -remaining
+            -additional
         } else {
-            remaining
+            additional
         };
         positions
             .entry(gap.instrument_id)
@@ -356,7 +395,7 @@ type GapObservations = HashMap<(VenueOrderId, GapReason), Vec<(Coverage, Instant
 #[derive(Default)]
 pub(super) struct GapAges {
     observations: GapObservations,
-    pending: HashMap<(VenueOrderId, GapReason), FillGap>,
+    pending: HashMap<(VenueOrderId, GapReason, Decimal), FillGap>,
 }
 
 impl GapAges {
@@ -376,12 +415,18 @@ impl GapAges {
                 "deferred fills disagree on the instrument for {id}"
             );
 
-            for fill in &gap.fills {
+            for side in gap
+                .shortfall_side()
+                .into_iter()
+                .chain(gap.fills.iter().map(|fill| fill.order_side))
+            {
                 anyhow::ensure!(
-                    *sides.entry(id).or_insert(fill.order_side) == fill.order_side,
+                    *sides.entry(id).or_insert(side) == side,
                     "deferred fills disagree on the side for {id}"
                 );
+            }
 
+            for fill in &gap.fills {
                 if let Some(previous) = trades.insert(fill.trade_id, fill) {
                     check_fill_evidence(previous, fill)?;
                 }
@@ -389,15 +434,19 @@ impl GapAges {
         }
 
         for mut gap in gaps {
-            let key = (gap.venue_order_id, gap.reason);
+            let key = gap.key();
             if let Some(previous) = self.pending.remove(&key) {
-                if previous.required.filled > gap.required.filled {
-                    gap.missing_qty = previous.missing_qty;
+                if gap.reason == GapReason::MissingFills {
+                    if previous.required.through <= gap.required.through {
+                        gap.required = previous.required;
+                        gap.missing_qty = previous.missing_qty;
+                    }
+                } else {
+                    gap.required.through = gap.required.through.max(previous.required.through);
+                    gap.required.filled = gap.required.filled.max(previous.required.filled);
                 }
 
                 gap.retry_from = gap.retry_from.min(previous.retry_from);
-                gap.required.through = gap.required.through.max(previous.required.through);
-                gap.required.filled = gap.required.filled.max(previous.required.filled);
                 let seen: HashSet<_> = gap.fills.iter().map(|fill| fill.trade_id).collect();
                 gap.fills.extend(
                     previous
@@ -414,6 +463,7 @@ impl GapAges {
     pub(super) fn unresolved(
         &self,
         reported: &HashMap<VenueOrderId, Coverage>,
+        filled_through: impl Fn(VenueOrderId, UnixNanos) -> Decimal,
         mut fill_covered: impl FnMut(&FillReport) -> anyhow::Result<bool>,
     ) -> anyhow::Result<Vec<FillGap>> {
         let mut unresolved = Vec::new();
@@ -424,6 +474,7 @@ impl GapAges {
             if gap
                 .reported
                 .is_some_and(|evidence| evidence.covers(gap.required))
+                && filled_through(gap.venue_order_id, gap.required.through) >= gap.required.filled
             {
                 gap.missing_qty = Decimal::ZERO;
             }
@@ -438,7 +489,7 @@ impl GapAges {
                 unresolved.push(gap);
             }
         }
-        unresolved.sort_by_key(|gap| (gap.venue_order_id, gap.reason));
+        unresolved.sort_by_key(FillGap::key);
         Ok(unresolved)
     }
 
@@ -472,20 +523,22 @@ impl GapAges {
         reported: &HashMap<VenueOrderId, Coverage>,
         gaps: Vec<FillGap>,
     ) {
-        self.pending = gaps
-            .into_iter()
-            .map(|gap| ((gap.venue_order_id, gap.reason), gap))
-            .collect();
+        self.pending = gaps.into_iter().map(|gap| (gap.key(), gap)).collect();
         self.clear_covered(reported);
-        self.observations
-            .retain(|key, _| self.pending.contains_key(key));
+        self.observations.retain(|key, _| {
+            self.pending
+                .keys()
+                .any(|(id, reason, _)| (*id, *reason) == *key)
+        });
     }
 
     fn clear_covered(&mut self, reported: &HashMap<VenueOrderId, Coverage>) {
         self.observations.retain(|key, observations| {
             // A cumulative count can clear a diagnostic bound only after its specific fills clear
-            if self.pending.get(key).is_none_or(|gap| gap.fills.is_empty())
-                && let Some(evidence) = reported.get(&key.0)
+            if self.pending.values().all(|gap| {
+                (gap.venue_order_id, gap.reason) != *key
+                    || gap.fills.is_empty() && gap.missing_qty.is_zero()
+            }) && let Some(evidence) = reported.get(&key.0)
             {
                 observations.retain(|(required, _)| !evidence.covers(*required));
             }
@@ -582,10 +635,12 @@ mod tests {
         assert_eq!(ages.remember(vec![next]).is_ok(), consistent);
         ages.remember(vec![first]).unwrap();
 
-        let gaps = ages.unresolved(&HashMap::new(), |_| Ok(false)).unwrap();
+        let gaps = ages
+            .unresolved(&HashMap::new(), |_, _| Decimal::ZERO, |_| Ok(false))
+            .unwrap();
         assert_eq!(gaps.len(), 1);
         assert_eq!(gaps[0].fills.len(), if consistent { 2 } else { 1 });
-        let positions = position_gaps(&gaps, |_| Decimal::ZERO, |_| false).unwrap();
+        let positions = position_gaps(&gaps, |_, _| Decimal::ZERO, |_| false).unwrap();
         assert_eq!(positions.len(), 1);
         assert!(explains_position(&positions, first_market, half, 1.into()).unwrap());
         assert_eq!(
@@ -678,7 +733,7 @@ mod tests {
             };
             let gaps = position_gaps(
                 &[observed.clone(), observed.clone(), shortage.clone()],
-                |_| filled,
+                |_, _| filled,
                 |_| already_counted,
             )
             .unwrap();
