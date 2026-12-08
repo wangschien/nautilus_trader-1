@@ -283,28 +283,35 @@ fn resolve_submissions(
     let response = match result {
         Ok(response) => response,
         Err(e) => {
-            // A definitive whole-batch 429 rejection releases every hold
-            // at once; skip the recovery refresh (mirrors the single-order
-            // 429 fix in `Submission::resolve`).
-            if matches!(
-                &e,
-                KalshiHttpError::Venue { status: 429, .. }
-                    | KalshiHttpError::Http { status: 429, .. }
-                    | KalshiHttpError::Status(429)
-            ) {
+            // A definitive (Retry-After) whole-batch 429 rejection releases
+            // every hold at once; skip the recovery refresh (mirrors the
+            // single-order 429 handling in `Submission::resolve`). A
+            // headerless 429 stays ambiguous and goes through recovery.
+            if submit::is_headered_429(&e) {
                 for child in chunk {
                     child.reject("rate limited (HTTP 429)", false);
                 }
                 return true;
             }
 
-            if matches!(submit::classify_failure(&e), CommandFailure::NotSent(_)) {
-                for child in chunk {
-                    child.reject(&submit::rejection_reason(&e), false);
+            match submit::classify_failure(&e) {
+                CommandFailure::VenueRejected(_) => {
+                    for child in chunk {
+                        child.reject(&submit::rejection_reason(&e), false);
+                    }
+                    return true;
                 }
-            } else {
-                first.invalidate();
-                log::warn!("Kalshi batch submission requires recovery: {e}");
+                CommandFailure::NotSent(_) => {
+                    for child in chunk {
+                        child.reject(&submit::rejection_reason(&e), false);
+                    }
+                }
+                CommandFailure::Ambiguous(_) => {
+                    for child in chunk {
+                        child.invalidate();
+                    }
+                    log::warn!("Kalshi batch submission requires recovery: {e}");
+                }
             }
 
             let _ = first.refresh.send(PrivateStreamCommand::Refresh);
@@ -528,17 +535,24 @@ fn resolve_cancellations(
 ) -> bool {
     let response = match result {
         Ok(response) => response,
-        Err(e) => {
-            if matches!(submit::classify_failure(&e), CommandFailure::NotSent(_)) {
+        Err(e) => match submit::classify_failure(&e) {
+            CommandFailure::NotSent(_) => {
                 for child in chunk {
                     child.reject_validation(&submit::rejection_reason(&e));
                 }
-            } else {
-                log::warn!("Kalshi batch cancellation requires recovery: {e}");
+                return false;
             }
-
-            return false;
-        }
+            CommandFailure::VenueRejected(_) => {
+                for child in chunk {
+                    child.reject(&submit::rejection_reason(&e));
+                }
+                return true;
+            }
+            CommandFailure::Ambiguous(_) => {
+                log::warn!("Kalshi batch cancellation requires recovery: {e}");
+                return false;
+            }
+        },
     };
 
     let identities = correlate(&response.orders, |item| Some(item.order_id.as_str()));
@@ -705,8 +719,159 @@ mod tests {
         assert!(output.try_recv().is_err());
     }
 
+    fn issue_281_admitted_pair() -> (
+        [Submission; 2],
+        tokio::sync::mpsc::UnboundedReceiver<nautilus_common::messages::ExecutionEvent>,
+        tokio::sync::mpsc::UnboundedReceiver<nautilus_common::messages::ExecutionEvent>,
+        tokio::sync::mpsc::UnboundedReceiver<PrivateStreamCommand>,
+    ) {
+        let (mut first, mut first_output, first_refresh) = pending();
+        let (mut second, mut second_output, _) = pending();
+
+        for submission in [&mut first, &mut second] {
+            {
+                let mut state = submission.state.lock().unwrap();
+                state.ledger.refresh(Decimal::ONE, HashMap::new()).unwrap();
+                state
+                    .submit(
+                        &mut submission.order,
+                        Decimal::new(75, 2),
+                        None,
+                        &submission.emitter,
+                    )
+                    .unwrap();
+                state.epoch = Some(submission.epoch);
+            }
+            submission.ready.store(true, Ordering::Release);
+        }
+        // Drain admission Submitted/balance events so assertions see only
+        // events emitted by resolve_submissions.
+        while first_output.try_recv().is_ok() {}
+        while second_output.try_recv().is_ok() {}
+
+        ([first, second], first_output, second_output, first_refresh)
+    }
+
     #[test]
-    fn whole_batch_429_rejects_every_child_and_skips_refresh() {
+    fn issue_281_headerless_whole_batch_429_is_ambiguous() {
+        let (chunk, mut first_output, mut second_output, mut first_refresh) =
+            issue_281_admitted_pair();
+
+        assert!(!resolve_submissions(
+            &chunk,
+            Err(KalshiHttpError::Status(429))
+        ));
+        assert!(matches!(
+            first_refresh.try_recv(),
+            Ok(PrivateStreamCommand::Refresh)
+        ));
+        assert!(!chunk[0].ready.load(Ordering::Acquire));
+
+        for (submission, output) in [
+            (&chunk[0], &mut first_output),
+            (&chunk[1], &mut second_output),
+        ] {
+            let id = submission.order.client_order_id();
+            let state = submission.state.lock().unwrap();
+            assert_eq!(state.epoch, None);
+            assert_ne!(state.orders[&id].order.status(), OrderStatus::Rejected);
+            assert!(output.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn issue_281_headered_whole_batch_429_rejects_every_child_and_skips_refresh() {
+        use crate::http::error::ResponseEvidence;
+
+        let (chunk, mut first_output, mut second_output, mut first_refresh) =
+            issue_281_admitted_pair();
+        let error = KalshiHttpError::Http {
+            status: 429,
+            evidence: Box::new(ResponseEvidence {
+                body: "redacted".into(),
+                venue: None,
+                retry_after: Some("1".into()),
+                request_id: None,
+            }),
+        };
+
+        assert!(resolve_submissions(&chunk, Err(error)));
+        assert!(first_refresh.try_recv().is_err());
+
+        for (submission, output) in [
+            (&chunk[0], &mut first_output),
+            (&chunk[1], &mut second_output),
+        ] {
+            let id = submission.order.client_order_id();
+            let state = submission.state.lock().unwrap();
+            assert_eq!(state.epoch, Some(submission.epoch));
+            assert_eq!(state.orders[&id].order.status(), OrderStatus::Rejected);
+            assert_eq!(
+                state.ledger.balance().unwrap().locked.as_decimal(),
+                Decimal::ZERO
+            );
+            let rejected = std::iter::from_fn(|| output.try_recv().ok())
+                .filter(|event| {
+                    matches!(
+                        event,
+                        nautilus_common::messages::ExecutionEvent::Order(
+                            nautilus_model::events::OrderEventAny::Rejected(_)
+                        )
+                    )
+                })
+                .count();
+            assert_eq!(rejected, 1);
+        }
+    }
+
+    #[test]
+    fn issue_281_bare_whole_batch_403_rejects_every_child_without_recovery() {
+        use crate::http::error::ResponseEvidence;
+
+        let (chunk, mut first_output, mut second_output, mut first_refresh) =
+            issue_281_admitted_pair();
+        let error = KalshiHttpError::Http {
+            status: 403,
+            evidence: Box::new(ResponseEvidence {
+                body: "redacted".into(),
+                venue: None,
+                retry_after: None,
+                request_id: None,
+            }),
+        };
+
+        assert!(resolve_submissions(&chunk, Err(error)));
+        assert!(first_refresh.try_recv().is_err());
+        assert!(chunk[0].ready.load(Ordering::Acquire));
+
+        for (submission, output) in [
+            (&chunk[0], &mut first_output),
+            (&chunk[1], &mut second_output),
+        ] {
+            let id = submission.order.client_order_id();
+            let state = submission.state.lock().unwrap();
+            assert_eq!(state.epoch, Some(submission.epoch));
+            assert_eq!(state.orders[&id].order.status(), OrderStatus::Rejected);
+            assert_eq!(
+                state.ledger.balance().unwrap().locked.as_decimal(),
+                Decimal::ZERO
+            );
+            let rejected = std::iter::from_fn(|| output.try_recv().ok())
+                .filter(|event| {
+                    matches!(
+                        event,
+                        nautilus_common::messages::ExecutionEvent::Order(
+                            nautilus_model::events::OrderEventAny::Rejected(_)
+                        )
+                    )
+                })
+                .count();
+            assert_eq!(rejected, 1);
+        }
+    }
+
+    #[test]
+    fn headered_whole_batch_429_rejects_every_child_and_skips_refresh() {
         use nautilus_common::messages::ExecutionEvent;
         use nautilus_model::events::OrderEventAny;
 
@@ -733,7 +898,15 @@ mod tests {
         let chunk = [first, second];
         assert!(resolve_submissions(
             &chunk,
-            Err(KalshiHttpError::Status(429))
+            Err(KalshiHttpError::Http {
+                status: 429,
+                evidence: Box::new(crate::http::error::ResponseEvidence {
+                    body: "redacted".into(),
+                    venue: None,
+                    retry_after: Some("1".into()),
+                    request_id: None,
+                }),
+            })
         ));
 
         // A definitive whole-batch 429 rejection skips the recovery refresh.

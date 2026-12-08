@@ -153,19 +153,17 @@ impl Submission {
     }
 
     pub(super) fn resolve(&self, result: Result<CreateOrderResponse, KalshiHttpError>) -> bool {
-        match result {
-            Err(
-                KalshiHttpError::Venue { status: 429, .. }
-                | KalshiHttpError::Http { status: 429, .. }
-                | KalshiHttpError::Status(429),
-            ) => {
-                // A definitive 429 rejection releases the hold at once; skip
-                // the immediate recovery refresh for this response.
-                self.reject("rate limited (HTTP 429)", false);
-                true
-            }
-            result => self.apply_outcome(result),
+        if let Err(e) = &result
+            && is_headered_429(e)
+        {
+            // A definitive (Retry-After) 429 rejection releases the hold at
+            // once; skip the immediate recovery refresh for this response.
+            // A headerless 429 stays ambiguous and goes through recovery.
+            self.reject("rate limited (HTTP 429)", false);
+            return true;
         }
+
+        self.apply_outcome(result)
     }
 
     fn apply_outcome(&self, result: Result<CreateOrderResponse, KalshiHttpError>) -> bool {
@@ -185,6 +183,7 @@ impl Submission {
         };
 
         let resolved = !matches!(&outcome, Err(CommandFailure::Ambiguous(_)));
+        let venue_rejected = matches!(&outcome, Err(CommandFailure::VenueRejected(_)));
 
         if let Err(failure) = outcome {
             match failure {
@@ -200,7 +199,9 @@ impl Submission {
             }
         }
 
-        if !self.cancellation.is_cancelled()
+        // A definitive venue rejection needs no recovery refresh.
+        if !venue_rejected
+            && !self.cancellation.is_cancelled()
             && self.refresh.send(PrivateStreamCommand::Refresh).is_err()
         {
             log::warn!("Kalshi submission recovery stopped");
@@ -575,16 +576,41 @@ fn flags(params: Option<&Params>) -> anyhow::Result<(SelfTradePrevention, bool)>
     Ok((stp, cancel_on_pause))
 }
 
+/// A 429 is definitive only with `Retry-After` response evidence; a
+/// headerless 429 (including request-id-only evidence) stays ambiguous.
+pub(super) fn is_headered_429(error: &KalshiHttpError) -> bool {
+    matches!(
+        error,
+        KalshiHttpError::Http {
+            status: 429,
+            evidence,
+        } | KalshiHttpError::Venue {
+            status: 429,
+            evidence,
+        } if evidence.retry_after.is_some()
+    )
+}
+
 pub(super) fn classify_failure(error: &KalshiHttpError) -> CommandFailure {
     let reason = error.to_string();
-    if error.is_definitely_not_sent() {
-        CommandFailure::not_sent(reason)
-    } else if matches!(
-        venue_code(error),
-        // Kalshi answers operations on a closed or settled market with HTTP 409
-        Some((400 | 401 | 403 | 409, code)) if rejection_code(code).is_some()
-    ) {
+    if matches!(error, KalshiHttpError::Authentication(_))
+        || is_headered_429(error)
+        || matches!(
+            error,
+            KalshiHttpError::Http {
+                status: 400 | 401 | 403,
+                ..
+            } | KalshiHttpError::Status(400 | 401 | 403)
+        )
+        || matches!(
+            venue_code(error),
+            // Kalshi answers operations on a closed or settled market with HTTP 409
+            Some((400 | 401 | 403 | 409, code)) if rejection_code(code).is_some()
+        )
+    {
         CommandFailure::venue_rejected(reason)
+    } else if error.is_definitely_not_sent() {
+        CommandFailure::not_sent(reason)
     } else {
         CommandFailure::ambiguous(reason)
     }
@@ -632,8 +658,16 @@ pub(super) fn rejection_reason(error: &KalshiHttpError) -> String {
         return "Post-only order would cross".into();
     }
 
+    if matches!(error, KalshiHttpError::Authentication(_)) {
+        return "Authentication failed".into();
+    }
+
     let Some((_, code)) = venue_code(error) else {
-        return NOT_SENT_REASON.into();
+        return if matches!(classify_failure(error), CommandFailure::NotSent(_)) {
+            NOT_SENT_REASON.into()
+        } else {
+            "Order rejected".into()
+        };
     };
 
     rejection_code(code).unwrap_or("Order rejected").into()
@@ -865,7 +899,7 @@ pub(super) mod tests {
     }
 
     #[rstest]
-    fn status_only_429_rejects_submission_and_releases_reservation() {
+    fn headered_429_rejects_submission_and_releases_reservation() {
         let (mut submission, mut output, mut refresh_rx) = pending();
         let id = submission.order.client_order_id();
         {
@@ -883,7 +917,15 @@ pub(super) mod tests {
         }
         submission.ready.store(true, Ordering::Release);
 
-        assert!(submission.resolve(Err(KalshiHttpError::Status(429))));
+        assert!(submission.resolve(Err(KalshiHttpError::Http {
+            status: 429,
+            evidence: Box::new(ResponseEvidence {
+                body: "redacted".into(),
+                venue: None,
+                retry_after: Some("1".into()),
+                request_id: None,
+            }),
+        })));
         // A definitive 429 rejection skips the immediate recovery refresh.
         assert!(refresh_rx.try_recv().is_err());
         assert!(submission.ready.load(Ordering::Acquire));
@@ -1141,6 +1183,217 @@ pub(super) mod tests {
         };
 
         assert_eq!(classify_failure(&error), expected);
+    }
+
+    fn issue_281_evidence(
+        retry_after: Option<&str>,
+        request_id: Option<&str>,
+        code: Option<&str>,
+    ) -> Box<ResponseEvidence> {
+        Box::new(ResponseEvidence {
+            body: "redacted".into(),
+            venue: code.map(|code| VenueError {
+                code: Field::Value(code.into()),
+                message: Field::Missing,
+                details: Field::Missing,
+            }),
+            retry_after: retry_after.map(Into::into),
+            request_id: request_id.map(Into::into),
+        })
+    }
+
+    #[rstest]
+    #[case::bare_http_400(KalshiHttpError::Http {
+        status: 400,
+        evidence: issue_281_evidence(None, None, None),
+    })]
+    #[case::bare_http_401(KalshiHttpError::Http {
+        status: 401,
+        evidence: issue_281_evidence(None, None, None),
+    })]
+    #[case::bare_http_403(KalshiHttpError::Http {
+        status: 403,
+        evidence: issue_281_evidence(None, None, None),
+    })]
+    #[case::bare_status_400(KalshiHttpError::Status(400))]
+    #[case::bare_status_401(KalshiHttpError::Status(401))]
+    #[case::bare_status_403(KalshiHttpError::Status(403))]
+    #[case::authentication(KalshiHttpError::Authentication(
+        nautilus_common::config::ConfigError::invalid_value(
+            "credentials",
+            "authenticated client required",
+        ),
+    ))]
+    fn issue_281_bare_4xx_and_authentication_are_venue_rejected(#[case] error: KalshiHttpError) {
+        assert_eq!(
+            classify_failure(&error),
+            CommandFailure::venue_rejected(error.to_string())
+        );
+    }
+
+    #[rstest]
+    #[case::status_only(KalshiHttpError::Status(429))]
+    #[case::http_without_headers(KalshiHttpError::Http {
+        status: 429,
+        evidence: issue_281_evidence(None, None, None),
+    })]
+    #[case::venue_code_without_headers(KalshiHttpError::Venue {
+        status: 429,
+        evidence: issue_281_evidence(None, None, Some("too_many_requests")),
+    })]
+    #[case::request_id_is_not_a_rate_limit_header(KalshiHttpError::Http {
+        status: 429,
+        evidence: issue_281_evidence(None, Some("request-281"), None),
+    })]
+    fn issue_281_headerless_429_is_ambiguous(#[case] error: KalshiHttpError) {
+        assert_eq!(
+            classify_failure(&error),
+            CommandFailure::ambiguous(error.to_string())
+        );
+    }
+
+    #[rstest]
+    #[case::http_retry_after(KalshiHttpError::Http {
+        status: 429,
+        evidence: issue_281_evidence(Some("1"), None, None),
+    })]
+    #[case::venue_retry_after(KalshiHttpError::Venue {
+        status: 429,
+        evidence: issue_281_evidence(Some("1"), None, Some("too_many_requests")),
+    })]
+    fn issue_281_headered_429_is_venue_rejected(#[case] error: KalshiHttpError) {
+        assert_eq!(
+            classify_failure(&error),
+            CommandFailure::venue_rejected(error.to_string())
+        );
+    }
+
+    #[rstest]
+    #[case::network(KalshiHttpError::Network("connection reset".into()), false)]
+    #[case::transport_timeout(
+        KalshiHttpError::Transport(
+            nautilus_network::http::HttpClientError::TimeoutError("peer timed out".into()),
+        ),
+        false
+    )]
+    #[case::status_503(KalshiHttpError::Status(503), false)]
+    #[case::canceled_after_dispatch(KalshiHttpError::Canceled { dispatched: true }, false)]
+    #[case::quota(KalshiHttpError::Quota("local quota"), true)]
+    #[case::validation(KalshiHttpError::Validation("local validation"), true)]
+    #[case::canceled_before_dispatch(KalshiHttpError::Canceled { dispatched: false }, true)]
+    fn issue_281_network_and_not_sent_classification_is_unchanged(
+        #[case] error: KalshiHttpError,
+        #[case] not_sent: bool,
+    ) {
+        let reason = error.to_string();
+        let expected = if not_sent {
+            CommandFailure::not_sent(reason)
+        } else {
+            CommandFailure::ambiguous(reason)
+        };
+
+        assert_eq!(classify_failure(&error), expected);
+    }
+
+    fn issue_281_admitted_submission() -> (
+        Submission,
+        tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+        tokio::sync::mpsc::UnboundedReceiver<PrivateStreamCommand>,
+    ) {
+        let (mut submission, mut output, refresh_rx) = pending();
+        {
+            let mut state = submission.state.lock().unwrap();
+            state.ledger.refresh(Decimal::ONE, HashMap::new()).unwrap();
+            state
+                .submit(
+                    &mut submission.order,
+                    Decimal::new(75, 2),
+                    None,
+                    &submission.emitter,
+                )
+                .unwrap();
+            state.epoch = Some(submission.epoch);
+        }
+        submission.ready.store(true, Ordering::Release);
+        // Drain admission Submitted/balance events so assertions see only
+        // events emitted by resolve.
+        while output.try_recv().is_ok() {}
+        (submission, output, refresh_rx)
+    }
+
+    #[rstest]
+    fn issue_281_headerless_429_keeps_submission_uncertain_and_requests_recovery() {
+        let (submission, mut output, mut refresh_rx) = issue_281_admitted_submission();
+        let id = submission.order.client_order_id();
+
+        assert!(!submission.resolve(Err(KalshiHttpError::Status(429))));
+        assert!(matches!(
+            refresh_rx.try_recv(),
+            Ok(PrivateStreamCommand::Refresh)
+        ));
+        assert!(!submission.ready.load(Ordering::Acquire));
+        let state = submission.state.lock().unwrap();
+        assert_eq!(state.epoch, None);
+        assert_ne!(state.orders[&id].order.status(), OrderStatus::Rejected);
+        assert!(output.try_recv().is_err());
+    }
+
+    #[rstest]
+    fn issue_281_headered_429_rejects_submission_and_skips_recovery() {
+        let (submission, mut output, mut refresh_rx) = issue_281_admitted_submission();
+        let id = submission.order.client_order_id();
+        let error = KalshiHttpError::Http {
+            status: 429,
+            evidence: issue_281_evidence(Some("1"), None, None),
+        };
+
+        assert!(submission.resolve(Err(error)));
+        assert!(refresh_rx.try_recv().is_err());
+        assert!(submission.ready.load(Ordering::Acquire));
+        let state = submission.state.lock().unwrap();
+        assert_eq!(state.epoch, Some(submission.epoch));
+        assert_eq!(state.orders[&id].order.status(), OrderStatus::Rejected);
+        assert_eq!(
+            state.ledger.balance().unwrap().locked.as_decimal(),
+            Decimal::ZERO
+        );
+        let rejected: Vec<_> = std::iter::from_fn(|| output.try_recv().ok())
+            .filter_map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Rejected(event)) => Some(event),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].reason.as_str(), "rate limited (HTTP 429)");
+    }
+
+    #[rstest]
+    fn issue_281_bare_403_rejects_submission_without_recovery() {
+        let (submission, mut output, mut refresh_rx) = issue_281_admitted_submission();
+        let id = submission.order.client_order_id();
+        let error = KalshiHttpError::Http {
+            status: 403,
+            evidence: issue_281_evidence(None, None, None),
+        };
+
+        assert!(submission.resolve(Err(error)));
+        assert!(refresh_rx.try_recv().is_err());
+        assert!(submission.ready.load(Ordering::Acquire));
+        let state = submission.state.lock().unwrap();
+        assert_eq!(state.epoch, Some(submission.epoch));
+        assert_eq!(state.orders[&id].order.status(), OrderStatus::Rejected);
+        assert_eq!(
+            state.ledger.balance().unwrap().locked.as_decimal(),
+            Decimal::ZERO
+        );
+        let rejected: Vec<_> = std::iter::from_fn(|| output.try_recv().ok())
+            .filter_map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Rejected(event)) => Some(event),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rejected.len(), 1);
+        assert_ne!(rejected[0].reason.as_str(), NOT_SENT_REASON);
     }
 
     #[rstest]
