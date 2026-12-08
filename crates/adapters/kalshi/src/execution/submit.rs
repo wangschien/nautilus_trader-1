@@ -153,19 +153,17 @@ impl Submission {
     }
 
     pub(super) fn resolve(&self, result: Result<CreateOrderResponse, KalshiHttpError>) -> bool {
-        match result {
-            Err(
-                KalshiHttpError::Venue { status: 429, .. }
-                | KalshiHttpError::Http { status: 429, .. }
-                | KalshiHttpError::Status(429),
-            ) => {
-                // A definitive 429 rejection releases the hold at once; skip
-                // the immediate recovery refresh for this response.
-                self.reject("rate limited (HTTP 429)", false);
-                true
-            }
-            result => self.apply_outcome(result),
+        if let Err(e) = &result
+            && is_headered_429(e)
+        {
+            // A definitive (Retry-After) 429 rejection releases the hold at
+            // once; skip the immediate recovery refresh for this response.
+            // A headerless 429 stays ambiguous and goes through recovery.
+            self.reject("rate limited (HTTP 429)", false);
+            return true;
         }
+
+        self.apply_outcome(result)
     }
 
     fn apply_outcome(&self, result: Result<CreateOrderResponse, KalshiHttpError>) -> bool {
@@ -185,6 +183,7 @@ impl Submission {
         };
 
         let resolved = !matches!(&outcome, Err(CommandFailure::Ambiguous(_)));
+        let venue_rejected = matches!(&outcome, Err(CommandFailure::VenueRejected(_)));
 
         if let Err(failure) = outcome {
             match failure {
@@ -200,7 +199,9 @@ impl Submission {
             }
         }
 
-        if !self.cancellation.is_cancelled()
+        // A definitive venue rejection needs no recovery refresh.
+        if !venue_rejected
+            && !self.cancellation.is_cancelled()
             && self.refresh.send(PrivateStreamCommand::Refresh).is_err()
         {
             log::warn!("Kalshi submission recovery stopped");
@@ -575,16 +576,41 @@ fn flags(params: Option<&Params>) -> anyhow::Result<(SelfTradePrevention, bool)>
     Ok((stp, cancel_on_pause))
 }
 
+/// A 429 is definitive only with `Retry-After` response evidence; a
+/// headerless 429 (including request-id-only evidence) stays ambiguous.
+pub(super) fn is_headered_429(error: &KalshiHttpError) -> bool {
+    matches!(
+        error,
+        KalshiHttpError::Http {
+            status: 429,
+            evidence,
+        } | KalshiHttpError::Venue {
+            status: 429,
+            evidence,
+        } if evidence.retry_after.is_some()
+    )
+}
+
 pub(super) fn classify_failure(error: &KalshiHttpError) -> CommandFailure {
     let reason = error.to_string();
-    if error.is_definitely_not_sent() {
-        CommandFailure::not_sent(reason)
-    } else if matches!(
-        venue_code(error),
-        // Kalshi answers operations on a closed or settled market with HTTP 409
-        Some((400 | 401 | 403 | 409, code)) if rejection_code(code).is_some()
-    ) {
+    if matches!(error, KalshiHttpError::Authentication(_))
+        || is_headered_429(error)
+        || matches!(
+            error,
+            KalshiHttpError::Http {
+                status: 400 | 401 | 403,
+                ..
+            } | KalshiHttpError::Status(400 | 401 | 403)
+        )
+        || matches!(
+            venue_code(error),
+            // Kalshi answers operations on a closed or settled market with HTTP 409
+            Some((400 | 401 | 403 | 409, code)) if rejection_code(code).is_some()
+        )
+    {
         CommandFailure::venue_rejected(reason)
+    } else if error.is_definitely_not_sent() {
+        CommandFailure::not_sent(reason)
     } else {
         CommandFailure::ambiguous(reason)
     }
@@ -632,8 +658,16 @@ pub(super) fn rejection_reason(error: &KalshiHttpError) -> String {
         return "Post-only order would cross".into();
     }
 
+    if matches!(error, KalshiHttpError::Authentication(_)) {
+        return "Authentication failed".into();
+    }
+
     let Some((_, code)) = venue_code(error) else {
-        return NOT_SENT_REASON.into();
+        return if matches!(classify_failure(error), CommandFailure::NotSent(_)) {
+            NOT_SENT_REASON.into()
+        } else {
+            "Order rejected".into()
+        };
     };
 
     rejection_code(code).unwrap_or("Order rejected").into()
@@ -865,7 +899,7 @@ pub(super) mod tests {
     }
 
     #[rstest]
-    fn status_only_429_rejects_submission_and_releases_reservation() {
+    fn headered_429_rejects_submission_and_releases_reservation() {
         let (mut submission, mut output, mut refresh_rx) = pending();
         let id = submission.order.client_order_id();
         {
@@ -883,7 +917,15 @@ pub(super) mod tests {
         }
         submission.ready.store(true, Ordering::Release);
 
-        assert!(submission.resolve(Err(KalshiHttpError::Status(429))));
+        assert!(submission.resolve(Err(KalshiHttpError::Http {
+            status: 429,
+            evidence: Box::new(ResponseEvidence {
+                body: "redacted".into(),
+                venue: None,
+                retry_after: Some("1".into()),
+                request_id: None,
+            }),
+        })));
         // A definitive 429 rejection skips the immediate recovery refresh.
         assert!(refresh_rx.try_recv().is_err());
         assert!(submission.ready.load(Ordering::Acquire));
@@ -1258,7 +1300,7 @@ pub(super) mod tests {
         tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
         tokio::sync::mpsc::UnboundedReceiver<PrivateStreamCommand>,
     ) {
-        let (mut submission, output, refresh_rx) = pending();
+        let (mut submission, mut output, refresh_rx) = pending();
         {
             let mut state = submission.state.lock().unwrap();
             state.ledger.refresh(Decimal::ONE, HashMap::new()).unwrap();
@@ -1273,6 +1315,9 @@ pub(super) mod tests {
             state.epoch = Some(submission.epoch);
         }
         submission.ready.store(true, Ordering::Release);
+        // Drain admission Submitted/balance events so assertions see only
+        // events emitted by resolve.
+        while output.try_recv().is_ok() {}
         (submission, output, refresh_rx)
     }
 
