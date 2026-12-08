@@ -5314,6 +5314,59 @@ mod tests {
             "a repeated frame must not emit twice"
         );
     }
+    // NEW SPEC TESTS — queue-position reset signal from WS confirmation
+    // (#282). When the WS UserOrder frame is the first venue confirmation of
+    // a price amend, the re-queue must be signalled on that path too, once,
+    // alongside the direct OrderUpdated (#276); a duplicate frame must not
+    // duplicate the record.
+
+    #[tokio::test]
+    async fn queue_282_ws_price_update_logs_queue_reset() {
+        let _guard = crate::common::test_support::log_test_guard().await;
+        let (private, mut output, _instrument, msg) = direct_update_stream();
+        let mark = crate::common::test_support::log_mark();
+        let message = user_order_message(msg, 282_000, "0.510000");
+        assert!(private.notice(&message, 0, None).unwrap());
+        assert_eq!(drain_order_updates(&mut output).len(), 1);
+
+        let lines = crate::common::test_support::queue_reset_lines(
+            &crate::common::test_support::logs_since(mark),
+            &["client_order_id=client-a", "ts_event=282000000000"],
+        );
+        assert_eq!(
+            lines.len(),
+            1,
+            "a WS-confirmed price amend must log exactly one queue reset: {lines:?}"
+        );
+        let line = &lines[0];
+        assert!(line.contains("venue_order_id=order-a"), "{line}");
+        assert!(line.contains("previous_price=0.6"), "{line}");
+        assert!(line.contains("price=0.51"), "{line}");
+        assert!(line.contains("source=ws_user_order"), "{line}");
+    }
+
+    #[tokio::test]
+    async fn queue_282_ws_duplicate_frame_logs_one_queue_reset() {
+        let _guard = crate::common::test_support::log_test_guard().await;
+        let (private, mut output, _instrument, msg) = direct_update_stream();
+        let mark = crate::common::test_support::log_mark();
+        for _ in 0..2 {
+            let message = user_order_message(msg.clone(), 282_000, "0.510000");
+            assert!(private.notice(&message, 0, None).unwrap());
+        }
+        assert_eq!(drain_order_updates(&mut output).len(), 1);
+
+        let lines = crate::common::test_support::queue_reset_lines(
+            &crate::common::test_support::logs_since(mark),
+            &["client_order_id=client-a", "ts_event=282000000000"],
+        );
+        assert_eq!(
+            lines.len(),
+            1,
+            "a duplicate WS frame must not duplicate the queue reset record: {lines:?}"
+        );
+    }
+
     #[test]
     fn ws_fill_280_stale_or_inactive_epoch_and_foreign_scope_emit_nothing() {
         // Necessity gate: the epoch check is stale-connection protection.

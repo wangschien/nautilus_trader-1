@@ -222,3 +222,19 @@ pub(crate) fn assert_mutation_rest_logs(logs: &[String], kind: &str, client_ids:
         "missing INFO mutation REST received log for kind={kind} client_ids={client_ids:?}; logs: {logs:?}"
     );
 }
+
+/// Returns captured INFO queue-position-reset records (#282) whose line
+/// contains every marker (client order ID, causation ID, venue timestamp),
+/// so parallel tests cannot satisfy or break a #282 assertion.
+pub(crate) fn queue_reset_lines(logs: &[String], markers: &[&str]) -> Vec<String> {
+    logs.iter()
+        .map(|line| line.to_ascii_lowercase())
+        .filter(|line| {
+            line.starts_with("info ")
+                && line.contains("queue position reset")
+                && markers
+                    .iter()
+                    .all(|marker| line.contains(&marker.to_ascii_lowercase()))
+        })
+        .collect()
+}

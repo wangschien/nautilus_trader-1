@@ -284,8 +284,25 @@ impl Mutation {
         );
         update.causation_id = Some(self.command.id());
         let event = OrderEventAny::Updated(update);
+        let previous_price = next.price();
+        let previous_quantity = next.quantity();
         next.apply(event.clone())?;
         self.emitter.try_send_order_event(event)?;
+        // A venue-confirmed price change or quantity increase re-queues the
+        // order at the back of its price level (#282). Nautilus has no queue
+        // field, so record the reset explicitly alongside the standard
+        // OrderUpdated; the emitted_venue_ts gate above makes it exactly
+        // once per re-queue. A same-price decrease keeps queue position.
+        if previous_price != Some(price) || quantity > previous_quantity {
+            let previous_price = previous_price
+                .map(|price| price.to_string())
+                .unwrap_or_else(|| "none".to_string());
+            log::info!(
+                "Kalshi queue position reset client_order_id={id} venue_order_id={order_id} previous_price={previous_price} price={price} previous_quantity={previous_quantity} quantity={quantity} causation_id={} ts_event={} source=rest_ack",
+                self.command.id(),
+                ts_event.as_u64()
+            );
+        }
         let context = state.orders.get_mut(&id).expect("bound order exists");
         context.order = next;
         context.emitted_venue_ts = Some(ts_event);
@@ -1288,6 +1305,156 @@ mod tests {
             &crate::common::test_support::logs_since(mark),
             "cancel",
             &[client_id, "drop-before-send"],
+        );
+    }
+
+    // NEW SPEC TESTS — queue-position reset signal on in-place amend (#282).
+    // A confirmed price amend re-queues the order at the back of its price
+    // level, but nothing records or surfaces that loss: the OrderUpdated
+    // carries only the new terms, with no queue field anywhere in the
+    // Nautilus model. These tests pin the smallest explicit signal: one
+    // INFO record per venue-confirmed re-queue, emitted with the standard
+    // OrderUpdated delivery, naming the order, the previous and new terms,
+    // and the amend command causation. No record on a failed confirmation,
+    // none for a same-price decrease (which keeps queue position), and a
+    // duplicate acknowledgement must not duplicate the record.
+
+    #[tokio::test]
+    async fn queue_282_rest_ack_price_amend_logs_queue_reset() {
+        let _guard = crate::common::test_support::log_test_guard().await;
+        let (mutation, mut output, command_id) = ack_mutation(UnixNanos::from(999_000_000));
+        let mark = crate::common::test_support::log_mark();
+        mutation
+            .acknowledge(
+                "venue-order",
+                &Field::Value("drop-before-send".to_string()),
+                1000,
+                None,
+            )
+            .unwrap();
+
+        // The standard event path still delivers the confirmed terms (#276).
+        let ExecutionEvent::Order(OrderEventAny::Updated(event)) = output.try_recv().unwrap()
+        else {
+            panic!("the amend acknowledgement must emit an OrderUpdated immediately");
+        };
+        assert_eq!(event.price, Some(Price::from("0.500000")));
+        assert_eq!(event.causation_id, Some(command_id));
+
+        let causation = format!("causation_id={command_id}");
+        let lines = crate::common::test_support::queue_reset_lines(
+            &crate::common::test_support::logs_since(mark),
+            &["client_order_id=drop-before-send", &causation],
+        );
+        assert_eq!(
+            lines.len(),
+            1,
+            "a confirmed price amend must log exactly one queue reset: {lines:?}"
+        );
+        let line = &lines[0];
+        assert!(line.contains("venue_order_id=venue-order"), "{line}");
+        assert!(line.contains("previous_price=0.6"), "{line}");
+        assert!(line.contains("price=0.5"), "{line}");
+        assert!(line.contains("source=rest_ack"), "{line}");
+    }
+
+    #[tokio::test]
+    async fn queue_282_duplicate_ack_logs_one_queue_reset() {
+        let _guard = crate::common::test_support::log_test_guard().await;
+        let (mutation, mut output, command_id) = ack_mutation(UnixNanos::from(999_000_000));
+        let mark = crate::common::test_support::log_mark();
+        for _ in 0..2 {
+            mutation
+                .acknowledge(
+                    "venue-order",
+                    &Field::Value("drop-before-send".to_string()),
+                    1000,
+                    None,
+                )
+                .unwrap();
+        }
+
+        let mut updates = 0;
+        while let Ok(ExecutionEvent::Order(OrderEventAny::Updated(_))) = output.try_recv() {
+            updates += 1;
+        }
+        assert_eq!(updates, 1, "a duplicate ACK must not re-emit the update");
+
+        let causation = format!("causation_id={command_id}");
+        let lines = crate::common::test_support::queue_reset_lines(
+            &crate::common::test_support::logs_since(mark),
+            &["client_order_id=drop-before-send", &causation],
+        );
+        assert_eq!(
+            lines.len(),
+            1,
+            "a duplicate ACK must not duplicate the queue reset record: {lines:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn queue_282_failed_ack_logs_no_queue_reset() {
+        let _guard = crate::common::test_support::log_test_guard().await;
+        let (mutation, mut output, command_id) = ack_mutation(UnixNanos::from(999_000_000));
+        let mark = crate::common::test_support::log_mark();
+        // Venue confirmation for a different order: the amend is not
+        // confirmed, so no re-queue may be signalled.
+        let result = mutation.acknowledge(
+            "someone-elses-order",
+            &Field::Value("drop-before-send".to_string()),
+            1000,
+            None,
+        );
+        assert!(result.is_err(), "a mismatched ACK must not be accepted");
+        assert!(output.try_recv().is_err(), "no update without confirmation");
+
+        let causation = format!("causation_id={command_id}");
+        let lines = crate::common::test_support::queue_reset_lines(
+            &crate::common::test_support::logs_since(mark),
+            &[&causation],
+        );
+        assert!(
+            lines.is_empty(),
+            "no queue reset record before venue confirmation: {lines:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn queue_282_decrease_same_price_logs_no_queue_reset() {
+        let _guard = crate::common::test_support::log_test_guard().await;
+        let (mutation, mut output, command_id) = ack_mutation(UnixNanos::from(999_000_000));
+        // Same price, smaller quantity: a decrease keeps queue position.
+        {
+            let id = mutation.order.client_order_id();
+            let mut state = mutation.state.lock().unwrap();
+            state.mutations.get_mut(&id).unwrap().terms =
+                Some((Quantity::from("0.50"), Price::from("0.600000")));
+        }
+        let mark = crate::common::test_support::log_mark();
+        mutation
+            .acknowledge(
+                "venue-order",
+                &Field::Value("drop-before-send".to_string()),
+                1000,
+                None,
+            )
+            .unwrap();
+
+        let ExecutionEvent::Order(OrderEventAny::Updated(event)) = output.try_recv().unwrap()
+        else {
+            panic!("the decrease acknowledgement must emit an OrderUpdated");
+        };
+        assert_eq!(event.quantity, Quantity::from("0.50"));
+        assert_eq!(event.price, Some(Price::from("0.600000")));
+
+        let causation = format!("causation_id={command_id}");
+        let lines = crate::common::test_support::queue_reset_lines(
+            &crate::common::test_support::logs_since(mark),
+            &[&causation],
+        );
+        assert!(
+            lines.is_empty(),
+            "a same-price decrease keeps queue position and must not log a reset: {lines:?}"
         );
     }
 }
