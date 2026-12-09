@@ -691,15 +691,6 @@ impl PrivateState {
             .invalidate(&self.session);
     }
 
-    pub(super) fn notice(
-        &mut self,
-        message: &KalshiWsMessage,
-        require_order_terms: bool,
-    ) -> anyhow::Result<()> {
-        self.invalidate();
-        self.record_notice(message, require_order_terms)
-    }
-
     /// Records a notice without invalidating session/epoch/readiness.
     /// The caller decides whether the notice is a gap: a cleanly applied
     /// WS fill/order/position is live evidence, not a reason to tear
@@ -2948,10 +2939,6 @@ impl PrivateState {
         Ok(())
     }
 
-    pub(super) fn check_amendments(&self, plans: &[OrderPlan]) -> anyhow::Result<()> {
-        self.check_amendments_logged(plans, None)
-    }
-
     pub(super) fn check_amendments_logged(
         &self,
         plans: &[OrderPlan],
@@ -3855,6 +3842,21 @@ mod tests {
         },
         websocket::messages::KalshiDataMessage,
     };
+
+    impl PrivateState {
+        pub(in crate::execution) fn notice(
+            &mut self,
+            message: &KalshiWsMessage,
+            require_order_terms: bool,
+        ) -> anyhow::Result<()> {
+            self.invalidate();
+            self.record_notice(message, require_order_terms)
+        }
+
+        fn check_amendments(&self, plans: &[OrderPlan]) -> anyhow::Result<()> {
+            self.check_amendments_logged(plans, None)
+        }
+    }
 
     fn instrument() -> BinaryOption {
         let f: Value =

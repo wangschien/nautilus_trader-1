@@ -162,17 +162,6 @@ impl SettlementBarrier {
         );
     }
 
-    pub(super) fn has_pending_report(&self, order: &OrderAny, trade: TradeId) -> bool {
-        self.reports.contains_key(&trade)
-            || self.observed_fills.contains_key(&trade)
-            || self
-                .receipts
-                .get(&order.client_order_id())
-                .is_some_and(|receipt| {
-                    receipt.filled > order.filled_qty() || receipt.terminal && !order.is_closed()
-                })
-    }
-
     pub(super) fn fill_observed(&self, venue: VenueOrderId, trade: TradeId) -> bool {
         self.observed_fills.get(&trade) == Some(&venue)
     }
@@ -513,6 +502,24 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    impl SettlementBarrier {
+        pub(in crate::execution) fn has_pending_report(
+            &self,
+            order: &OrderAny,
+            trade: TradeId,
+        ) -> bool {
+            self.reports.contains_key(&trade)
+                || self.observed_fills.contains_key(&trade)
+                || self
+                    .receipts
+                    .get(&order.client_order_id())
+                    .is_some_and(|receipt| {
+                        receipt.filled > order.filled_qty()
+                            || receipt.terminal && !order.is_closed()
+                    })
+        }
+    }
 
     fn close() -> InstrumentClose {
         InstrumentClose::new(

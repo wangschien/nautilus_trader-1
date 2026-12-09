@@ -305,16 +305,6 @@ impl PrivateStream {
             && state.mutations.values().all(|pending| !pending.dispatched)
     }
 
-    async fn recover(
-        &self,
-        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
-        on_advance: Option<&(dyn Fn() + Sync)>,
-        gap_ages: &mut GapAges,
-    ) -> anyhow::Result<RecoveryOutcome> {
-        self.recover_logged(receiver, on_advance, gap_ages, false)
-            .await
-    }
-
     async fn recover_logged(
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
@@ -2031,6 +2021,19 @@ mod tests {
 
     use super::*;
     use crate::config::KalshiDataClientConfig;
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    impl PrivateStream {
+        async fn recover(
+            &self,
+            receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+            on_advance: Option<&(dyn Fn() + Sync)>,
+            gap_ages: &mut GapAges,
+        ) -> anyhow::Result<RecoveryOutcome> {
+            self.recover_logged(receiver, on_advance, gap_ages, false)
+                .await
+        }
+    }
 
     #[cfg(not(all(feature = "simulation", madsim)))]
     #[rstest]
