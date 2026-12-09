@@ -27,7 +27,9 @@ use nautilus_common::{
 use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::{ExecutionEventEmitter, execution::context::OrderContext};
 use nautilus_model::{
-    enums::{AccountType, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
+    enums::{
+        AccountType, LiquiditySide, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce,
+    },
     events::{
         AccountState, OrderAccepted, OrderCanceled, OrderDenied, OrderEventAny, OrderFilled,
         OrderRejected, OrderSubmitted, OrderUpdated,
@@ -655,6 +657,13 @@ impl PrivateState {
             .and_then(serde_json::Value::as_str)
             .context("private fill notification lacks stable identity")?;
         let id = TradeId::new_checked(raw)?;
+        if self
+            .notices_fills
+            .get(&id)
+            .is_some_and(|notice| notice.routed)
+        {
+            return Ok(());
+        }
 
         if let Some(alias) = value.get("fill_id").and_then(serde_json::Value::as_str) {
             anyhow::ensure!(
@@ -696,6 +705,7 @@ impl PrivateState {
             order: order.as_ref().ok().copied().flatten(),
             ts_event: start,
             sequence,
+            routed: false,
         };
 
         self.notices_fills.insert(id, notice);
@@ -726,6 +736,191 @@ impl PrivateState {
             anyhow::bail!("Kalshi startup balance predates a recovered fill");
         }
 
+        Ok(())
+    }
+
+    pub(super) fn awaits_fill_replay(&self, order: &OrderAny) -> bool {
+        order.venue_order_id().is_some_and(|id| {
+            self.notices_fills
+                .values()
+                .any(|notice| notice.order == Some(id) && notice.routed)
+        })
+    }
+
+    pub(super) fn check_fill_replay(
+        &self,
+        snapshot: &KalshiExecutionSnapshot,
+        cash_timestamp: UnixNanos,
+    ) -> anyhow::Result<()> {
+        for (trade, notice) in self
+            .notices_fills
+            .iter()
+            .filter(|(_, notice)| notice.routed)
+        {
+            let ws = notice
+                .order
+                .and_then(|venue| self.bindings.get(&venue))
+                .and_then(|client| self.orders.get(client))
+                .and_then(|context| {
+                    context
+                        .order
+                        .events_ref()
+                        .iter()
+                        .find_map(|event| match event {
+                            OrderEventAny::Filled(fill) if fill.trade_id == *trade => Some(fill),
+                            _ => None,
+                        })
+                })
+                .context("routed WebSocket fill lacks its order event")?;
+            let fill = snapshot
+                .fills
+                .iter()
+                .find(|fill| fill.fill_id == ws.trade_id.as_str())
+                .context("REST lacks the routed WebSocket fill")?;
+            let ts = timestamp(&fill.created_time)?;
+            anyhow::ensure!(
+                fill.trade_id == fill.fill_id
+                    && fill.order_id == ws.venue_order_id.as_str()
+                    && fill.ticker == ws.instrument_id.symbol.as_str()
+                    && fill.market_ticker == fill.ticker
+                    && reports::direction(fill.book_side, fill.outcome_side)? == ws.order_side
+                    && fill.count_fp.0 == ws.last_qty.as_decimal()
+                    && fill.yes_price_dollars.0 == ws.last_px.as_decimal()
+                    && Some(fill.fee_cost.0) == ws.commission.map(|fee| fee.as_decimal())
+                    && fill.is_taker == (ws.liquidity_side == LiquiditySide::Taker)
+                    && ts.as_millis() == ws.ts_event.as_millis(),
+                "REST disagrees with the routed WebSocket fill"
+            );
+            reports::complementary(fill.yes_price_dollars, fill.no_price_dollars)?;
+            anyhow::ensure!(
+                cash_timestamp.as_seconds() >= ts.as_seconds(),
+                "Kalshi balance predates the routed WebSocket fill"
+            );
+        }
+        Ok(())
+    }
+
+    // Only move a terminal execution ahead of REST when its position cycle is isolated
+    pub(super) fn route_websocket_fill(
+        &mut self,
+        source: &VenueOrder,
+        fill: FillReport,
+        snapshot: &KalshiExecutionSnapshot,
+        instrument: &BinaryOption,
+        emitter: &ExecutionEventEmitter,
+    ) -> anyhow::Result<()> {
+        let Some(order) = self.source_order(source)? else {
+            return Ok(());
+        };
+        let id = order.client_order_id();
+        let market = instrument.id;
+        let trade = fill.trade_id;
+        if self.reports_admitted
+            || source.status != VenueStatus::Executed
+            || source.order_type != VenueOrderType::Limit
+            || !source.remaining_count_fp.0.is_zero()
+            || source.fill_count_fp.0 != order.quantity().as_decimal()
+            || order.price().map(|price| price.as_decimal()) != Some(source.yes_price_dollars.0)
+            || !matches!(
+                order.status(),
+                OrderStatus::Accepted | OrderStatus::PartiallyFilled
+            )
+            || order.venue_order_id() != Some(fill.venue_order_id)
+            || order.strategy_id().is_external()
+            || self.mutations.contains_key(&id)
+            || self.fill_accounted(id, trade)
+            || snapshot
+                .fills
+                .iter()
+                .any(|row| row.fill_id == trade.as_str())
+            || self.orders.values().any(|other| {
+                other.order.client_order_id() != id
+                    && other.order.instrument_id() == market
+                    && !other.order.is_closed()
+            })
+            || self.notices_fills.iter().any(|(other, notice)| {
+                *other != trade
+                    && notice
+                        .instrument
+                        .is_none_or(|instrument| instrument == market)
+            })
+            || snapshot.orders.iter().any(|row| {
+                row.ticker == source.ticker
+                    && row.order_id != source.order_id
+                    && (row.status == VenueStatus::Resting
+                        || !row.fill_count_fp.0.is_zero()
+                            && self.source_order(row).ok().flatten().is_none_or(|other| {
+                                row.fill_count_fp.0 != other.filled_qty().as_decimal()
+                                    || other.trade_ids().iter().any(|trade| {
+                                        !self.fill_accounted(other.client_order_id(), **trade)
+                                    })
+                            }))
+            })
+            || snapshot.fills.iter().any(|row| {
+                row.ticker == source.ticker
+                    && VenueOrderId::new_checked(&row.order_id)
+                        .ok()
+                        .and_then(|venue| self.bindings.get(&venue))
+                        .zip(TradeId::new_checked(&row.fill_id).ok())
+                        .is_none_or(|(owner, trade)| !self.fill_accounted(*owner, trade))
+            })
+            || order
+                .trade_ids()
+                .iter()
+                .any(|trade| !self.fill_accounted(id, **trade))
+            || self
+                .positions_ts
+                .get(&market)
+                .is_some_and(|ts| ts.as_millis() >= fill.ts_event.as_millis())
+        {
+            return Ok(());
+        }
+        self.check_order_notices(&snapshot.orders, u64::MAX)?;
+        let Some(plan) = self.plan_recovered_order(
+            source,
+            std::slice::from_ref(&fill),
+            instrument,
+            emitter,
+            fill.ts_init,
+            order,
+        )?
+        else {
+            return Ok(());
+        };
+        anyhow::ensure!(
+            plan.before.is_empty()
+                && plan.after.is_empty()
+                && plan.fresh.len() == 1
+                && plan.result.is_closed(),
+            "WebSocket fill requires additional order evidence"
+        );
+        let position = snapshot
+            .positions
+            .iter()
+            .find(|row| row.ticker == source.ticker)
+            .context("WebSocket fill lacks independent position evidence")?;
+        let plans = vec![plan];
+        let openings = self.openings(&plans, std::slice::from_ref(position), &[])?;
+        let barrier = Arc::clone(&self.barrier);
+        let mut barrier = barrier.lock().expect("settlement barrier lock");
+        anyhow::ensure!(
+            !barrier.is_blocked()
+                && !barrier.sealed(market)
+                && !barrier
+                    .requested()
+                    .iter()
+                    .any(|(instrument, _, _)| *instrument == market),
+            "settlement is pending for the WebSocket fill market"
+        );
+        let positions = std::mem::replace(&mut self.positions, openings);
+        if let Err(e) = self.apply_plans_with_barrier(plans, emitter, &mut barrier, true) {
+            self.positions = positions;
+            return Err(e);
+        }
+        self.notices_fills
+            .get_mut(&trade)
+            .expect("received fill notice")
+            .routed = true;
         Ok(())
     }
 
@@ -1994,6 +2189,18 @@ impl PrivateState {
         plans: Vec<OrderPlan>,
         emitter: &ExecutionEventEmitter,
     ) -> anyhow::Result<()> {
+        let barrier = Arc::clone(&self.barrier);
+        let mut barrier = barrier.lock().expect("settlement barrier lock");
+        self.apply_plans_with_barrier(plans, emitter, &mut barrier, false)
+    }
+
+    fn apply_plans_with_barrier(
+        &mut self,
+        plans: Vec<OrderPlan>,
+        emitter: &ExecutionEventEmitter,
+        barrier: &mut SettlementBarrier,
+        early: bool,
+    ) -> anyhow::Result<()> {
         let fills = ordered_fills(&plans);
 
         let mut positions = self.positions.clone();
@@ -2002,6 +2209,9 @@ impl PrivateState {
         }
 
         for plan in &plans {
+            if !early && plan.has_events() {
+                barrier.receipt(&plan.result);
+            }
             self.begin_plan(plan, emitter)?;
         }
 
@@ -2038,7 +2248,11 @@ impl PrivateState {
         }
 
         for plan in plans {
-            self.finish_plan(plan, emitter)?;
+            if early {
+                barrier.receipt(&plan.result);
+            }
+            // An early fill retains its existing hold until REST verifies the trade and cash
+            self.finish_plan(plan, emitter, !early)?;
         }
 
         Ok(())
@@ -2050,13 +2264,6 @@ impl PrivateState {
         emitter: &ExecutionEventEmitter,
     ) -> anyhow::Result<()> {
         let id = plan.original.client_order_id();
-        if plan.has_events() {
-            self.barrier
-                .lock()
-                .expect("settlement barrier lock")
-                .receipt(&plan.result);
-        }
-
         self.bindings.insert(plan.venue_id, id);
         let accounted = self
             .orders
@@ -2101,6 +2308,7 @@ impl PrivateState {
         &mut self,
         plan: OrderPlan,
         emitter: &ExecutionEventEmitter,
+        release_hold: bool,
     ) -> anyhow::Result<()> {
         let id = plan.original.client_order_id();
         if plan.mapped
@@ -2140,7 +2348,7 @@ impl PrivateState {
             context.source_ts = context.source_ts.max(plan.source_ts);
         }
 
-        if plan.mapped && plan.result.is_closed() {
+        if release_hold && plan.mapped && plan.result.is_closed() {
             self.ledger.release(id);
         }
 
@@ -2329,6 +2537,7 @@ struct FillNotice {
     order: Option<VenueOrderId>,
     ts_event: UnixNanos,
     sequence: u64,
+    routed: bool,
 }
 
 #[derive(Debug)]
@@ -2738,6 +2947,139 @@ mod tests {
 
         emitter.set_sender(sender);
         (emitter, receiver)
+    }
+
+    #[rstest]
+    #[case::covered_order_notice("covered_order")]
+    #[case::newer_unmapped_order_notice("unmapped_order")]
+    #[case::earlier_sibling("sibling")]
+    #[case::pending_increase("increase")]
+    #[case::concurrent_report("report")]
+    #[case::settlement_request("settlement")]
+    #[case::send_failure("send_failure")]
+    fn websocket_fill_requires_current_isolated_execution_evidence(#[case] mode: &str) {
+        use nautilus_common::live::sender::EventSender;
+
+        use super::super::settlement::{Registration, publish_close};
+
+        let instrument = instrument();
+        let mut source = source(&instrument, OrderSide::Buy);
+        source.status = VenueStatus::Executed;
+        source.fill_count_fp = FixedPoint(Decimal::TWO);
+        source.remaining_count_fp = FixedPoint(Decimal::ZERO);
+        source.yes_price_dollars = FixedPoint(Decimal::new(60, 2));
+        source.no_price_dollars = FixedPoint(Decimal::new(40, 2));
+        let order = submitted(&instrument, OrderSide::Buy, &source.client_order_id);
+        let id = order.client_order_id();
+        let venue = VenueOrderId::from(source.order_id.as_str());
+        let mut state = state(order, &instrument);
+        let (emitter, mut output) = emitter();
+        let created = timestamp(&source.created_time).unwrap();
+        state
+            .acknowledge(id, venue, created, Decimal::ZERO, &emitter)
+            .unwrap();
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Accepted(_))
+        ));
+        let fill = report(&source, &instrument, emitter.account_id());
+        state
+            .notice_fill(&serde_json::json!({
+                "trade_id": fill.trade_id.as_str(), "order_id": source.order_id,
+                "market_ticker": source.ticker, "ts_ms": fill.ts_event.as_millis()
+            }))
+            .unwrap();
+
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut position: MarketPosition =
+            serde_json::from_value(fixtures["positions"]["market_positions"][0].clone()).unwrap();
+        position.ticker = source.ticker.clone();
+        position.position_fp = FixedPoint(Decimal::TWO);
+        let mut snapshot = KalshiExecutionSnapshot {
+            orders: vec![source.clone()],
+            fills: Vec::new(),
+            positions: vec![position],
+            positions_settled: Vec::new(),
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+            lookback_start: None,
+            ts_init: UnixNanos::from(543),
+        };
+        let (sender, _close_output) = tokio::sync::mpsc::unbounded_channel();
+        let sender: EventSender<_> = sender.into();
+        let _registration = Registration::new(sender.clone(), &state.barrier);
+
+        match mode {
+            "covered_order" | "unmapped_order" => {
+                let mut notice = serde_json::to_value(&source).unwrap();
+                if mode == "unmapped_order" {
+                    notice["status"] = "new-venue-status".into();
+                    notice["last_updated_ts_ms"] =
+                        (timestamp(&source.last_update_time).unwrap().as_millis() + 1).into();
+                }
+                state.notice_order(&notice, true).unwrap();
+            }
+            "sibling" => {
+                let mut sibling = source.clone();
+                sibling.order_id = "earlier-venue-order".into();
+                sibling.client_order_id = "earlier-client-order".into();
+                snapshot.orders.push(sibling);
+            }
+            "increase" => {
+                state.mutations.insert(
+                    id,
+                    PendingMutation {
+                        command_id: UUID4::new(),
+                        started: created,
+                        dispatched: true,
+                        acknowledgement: None,
+                        terms: Some((Quantity::from("3.00"), Price::from("0.60"))),
+                    },
+                );
+            }
+            "report" => state.reports_admitted = true,
+            "settlement" => {
+                let close = InstrumentClose::new(
+                    instrument.id,
+                    Price::from("1.00"),
+                    InstrumentCloseType::ContractExpired,
+                    timestamp(&source.last_update_time).unwrap(),
+                    snapshot.ts_init,
+                );
+                assert!(!publish_close(&sender, close).unwrap());
+            }
+            "send_failure" => output.close(),
+            _ => unreachable!(),
+        }
+
+        let result =
+            state.route_websocket_fill(&source, fill.clone(), &snapshot, &instrument, &emitter);
+        if mode == "covered_order" {
+            result.unwrap();
+            assert!(matches!(
+                output.try_recv().unwrap(),
+                ExecutionEvent::Order(OrderEventAny::Filled(_))
+            ));
+            assert!(state.fill_accounted(id, fill.trade_id));
+        } else {
+            assert!(output.try_recv().is_err());
+            assert_eq!(state.orders[&id].order.status(), OrderStatus::Accepted);
+            assert_eq!(state.positions[&instrument.id], Decimal::ZERO);
+            assert!(!state.fill_accounted(id, fill.trade_id));
+            if mode == "send_failure" {
+                assert!(result.is_err());
+                let (emitter, mut output) = self::emitter();
+                let plan = state
+                    .plan_order(&source, &[fill], &instrument, &emitter, snapshot.ts_init)
+                    .unwrap()
+                    .unwrap();
+                state.apply_plans(vec![plan], &emitter).unwrap();
+                assert!(matches!(
+                    output.try_recv().unwrap(),
+                    ExecutionEvent::Order(OrderEventAny::Filled(_))
+                ));
+            }
+        }
     }
 
     #[rstest]

@@ -308,6 +308,55 @@ pub fn fill(
     Ok(report)
 }
 
+pub(super) fn websocket_fill(
+    value: &serde_json::Value,
+    instrument: &BinaryOption,
+    account_id: AccountId,
+    order: &VenueOrder,
+    ts_init: UnixNanos,
+) -> anyhow::Result<FillReport> {
+    let trade = &value["trade_id"];
+    let ts_ms = value["ts_ms"]
+        .as_i64()
+        .context("missing WebSocket fill timestamp")?;
+    anyhow::ensure!(
+        ts_ms > 0
+            && value.get("fill_id").is_none_or(|id| id == trade)
+            && value
+                .get("ticker")
+                .is_none_or(|ticker| ticker == &value["market_ticker"])
+            && value
+                .get("client_order_id")
+                .is_none_or(|id| id == &order.client_order_id)
+            && matches!(order.exchange_index, Field::Value(shard) if value["exchange_index"] == shard),
+        "WebSocket fill identity or timestamp mismatch"
+    );
+    let mut normalized = value.clone();
+    normalized["fill_id"] = trade.clone();
+    normalized["ticker"] = value["market_ticker"].clone();
+    normalized["created_time"] = jiff::Timestamp::from_millisecond(ts_ms)?.to_string().into();
+    if value.get("no_price_dollars").is_none() {
+        let yes: FixedPoint = serde_json::from_value(value["yes_price_dollars"].clone())?;
+        let no = Decimal::ONE
+            .checked_sub(yes.0)
+            .context("WebSocket fill price overflow")?;
+        normalized["no_price_dollars"] = no.to_string().into();
+    }
+    let value: Fill = serde_json::from_value(normalized)?;
+    let report = fill(&value, instrument, account_id, order, ts_init)?;
+    let limit = order.yes_price_dollars.0;
+    let execution = report.last_px.as_decimal();
+    anyhow::ensure!(
+        if report.order_side == OrderSide::Buy {
+            execution <= limit
+        } else {
+            execution >= limit
+        },
+        "WebSocket fill price violates accepted limit"
+    );
+    Ok(report)
+}
+
 pub(super) fn position(
     value: &MarketPosition,
     instrument: &BinaryOption,

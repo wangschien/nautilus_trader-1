@@ -110,6 +110,9 @@ struct Peer {
     order_lookup: Arc<Mutex<Option<Value>>>,
     orders_archive: Arc<Mutex<Option<Value>>>,
     fills: Arc<Mutex<Value>>,
+    targeted_fills: Arc<Mutex<Option<Value>>>,
+    targeted_fills_gate: Arc<tokio::sync::Semaphore>,
+    targeted_fills_read: Arc<tokio::sync::Notify>,
     positions: Arc<Mutex<Value>>,
     positions_settled: Arc<Mutex<Value>>,
     subscriptions: Arc<Mutex<Vec<String>>>,
@@ -209,6 +212,12 @@ impl Peer {
         let archive_http = Arc::clone(&orders_archive);
         let fills = Arc::new(Mutex::new(f["empty_fills"].clone()));
         let fills_http = Arc::clone(&fills);
+        let targeted_fills = Arc::new(Mutex::new(None::<Value>));
+        let targeted_fills_http = Arc::clone(&targeted_fills);
+        let targeted_fills_gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let gate_targeted_fills = Arc::clone(&targeted_fills_gate);
+        let targeted_fills_read = Arc::new(tokio::sync::Notify::new());
+        let read_targeted_fills = Arc::clone(&targeted_fills_read);
         let positions = Arc::new(Mutex::new(f["empty_positions"].clone()));
         let positions_http = Arc::clone(&positions);
         let positions_settled = Arc::new(Mutex::new(f["empty_positions"].clone()));
@@ -321,7 +330,11 @@ impl Peer {
                     );
                 }
 
-                let body = match path {
+                let targeted = (path == "/portfolio/fills" && target.contains("order_id="))
+                    .then(|| targeted_fills_http.lock().unwrap().clone())
+                    .flatten();
+                let hold_targeted = targeted.is_some();
+                let body = targeted.unwrap_or_else(|| match path {
                     "/account/limits" => limits_http.lock().unwrap().clone(),
                     "/account/endpoint_costs" => costs_http.lock().unwrap().clone(),
                     "/portfolio/balance" => {
@@ -384,7 +397,7 @@ impl Peer {
                     }
                     _ if path.starts_with("/series/") => definitions["series"].clone(),
                     _ => panic!("unexpected request {target}"),
-                };
+                });
 
                 let status = if fail == Some(path) { 403 } else { 200 };
                 let body = body.to_string();
@@ -392,6 +405,17 @@ impl Peer {
                     "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
+
+                if hold_targeted {
+                    let gate = Arc::clone(&gate_targeted_fills);
+                    read_targeted_fills.notify_one();
+                    tokio::spawn(async move {
+                        let permit = gate.acquire().await.unwrap();
+                        permit.forget();
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    });
+                    continue;
+                }
 
                 if let Some(gate) = response_gates.get(path) {
                     let gate = Arc::clone(gate);
@@ -456,6 +480,9 @@ impl Peer {
             order_lookup,
             orders_archive,
             fills,
+            targeted_fills,
+            targeted_fills_gate,
+            targeted_fills_read,
             positions,
             positions_settled,
             subscriptions,
@@ -5638,6 +5665,223 @@ async fn native_limit_fill_before_ack_and_duplicate_delivery_apply_once(
             vec![&TradeId::from("fill-a")]
         );
         assert_eq!(peer.submissions.writes.lock().unwrap().len(), 1);
+        native_disconnect(&harness).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[case::websocket_first("valid", true)]
+#[case::rest_first("none", false)]
+#[case::rest_already_has_trade("rest_already_has_trade", false)]
+#[case::wrong_binding("wrong_binding", false)]
+#[case::invalid_fee("invalid_fee", false)]
+#[case::partial_order("partial_order", false)]
+#[case::omitted_replay("omitted_replay", true)]
+#[case::conflicting_replay("conflicting_replay", true)]
+#[case::stale_cash("stale_cash", true)]
+#[tokio::test]
+async fn native_ws_fill_precedes_blocked_order_fills_response(
+    #[case] notice: &str,
+    #[case] early: bool,
+) {
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        seed_flat_native_position(&peer);
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+        let order = native_order_builder(&harness, "ws-blocked-rest", OrderSide::Buy)
+            .quantity(Quantity::from("1.00"))
+            .build();
+        let id = order.client_order_id();
+        peer.submissions.ack_gate.add_permits(1);
+        native_submit(&harness, &order, None);
+        native_wait(&mut output, || {
+            native_status(&harness, id) == OrderStatus::Accepted
+        })
+        .await;
+        assert_eq!(native_balance(&harness).locked.as_decimal(), dec("0.60"));
+
+        let partial = notice == "partial_order";
+        let quantity = if partial { "0.50" } else { "1.00" };
+        let status = if partial {
+            OrderStatus::PartiallyFilled
+        } else {
+            OrderStatus::Filled
+        };
+        let cash = native_fill(&peer, quantity, !partial);
+        let mut response = std::mem::replace(
+            &mut *peer.fills.lock().unwrap(),
+            json!({"fills": [], "cursor": ""}),
+        );
+        response["fills"][0]["trade_id"] = response["fills"][0]["fill_id"].clone();
+        let fill = &mut response["fills"][0];
+        let now: jiff::Timestamp = fill["created_time"].as_str().unwrap().parse().unwrap();
+        // Give the fill a venue millisecond distinct from order acceptance
+        let timestamp = jiff::Timestamp::from_millisecond(now.as_millisecond() + 1).unwrap();
+        fill["created_time"] = timestamp.to_string().into();
+        peer.orders.lock().unwrap()["orders"][0]["last_update_time"] = fill["created_time"].clone();
+        peer.positions.lock().unwrap()["market_positions"][0]["last_updated_ts"] =
+            fill["created_time"].clone();
+        peer.balance.lock().unwrap()["updated_ts"] = (timestamp.as_second() + 1).into();
+        let mut first = response.clone();
+        match notice {
+            "rest_already_has_trade" => *peer.fills.lock().unwrap() = response.clone(),
+            "omitted_replay" => first["fills"] = json!([]),
+            "conflicting_replay" => first["fills"][0]["fee_cost"] = "0.000200".into(),
+            "stale_cash" => {
+                let mut balance = peer.balance.lock().unwrap();
+                balance["updated_ts"] = (timestamp.as_second() - 100).into();
+                balance["balance_dollars"] = "1.0001".into();
+            }
+            _ => {}
+        }
+        *peer.targeted_fills.lock().unwrap() = Some(first);
+        peer.targeted_fills_read.notified().await;
+
+        let fill = &response["fills"][0];
+        let mut ws = json!({
+            "type": "fill", "sid": 3,
+            "msg": {
+                "trade_id": fill["fill_id"], "order_id": fill["order_id"],
+                "client_order_id": id.as_str(), "market_ticker": fill["ticker"],
+                "book_side": fill["book_side"], "outcome_side": fill["outcome_side"],
+                "yes_price_dollars": fill["yes_price_dollars"], "exchange_index": 3,
+                "count_fp": fill["count_fp"], "fee_cost": fill["fee_cost"],
+                "is_taker": fill["is_taker"], "ts_ms": timestamp.as_millisecond()
+            }
+        });
+        match notice {
+            "wrong_binding" => ws["msg"]["client_order_id"] = "different-client".into(),
+            "invalid_fee" => ws["msg"]["fee_cost"] = "-0.000100".into(),
+            _ => {}
+        }
+        if notice != "none" {
+            *peer.notification.lock().unwrap() = Some(ws.clone());
+            peer.notification_ready.notify_one();
+        }
+
+        let mut events = Vec::new();
+        if early {
+            events.extend(
+                tokio::time::timeout(
+                    Duration::from_secs(3),
+                    native_wait(&mut output, || {
+                        native_status(&harness, id) == OrderStatus::Filled
+                    }),
+                )
+                .await
+                .expect("native fill must arrive while the REST response is held"),
+            );
+            let cache = harness.cache().borrow();
+            let positions = cache.positions_open(
+                None,
+                Some(&order.instrument_id()),
+                None,
+                Some(&harness.account_id()),
+                None,
+            );
+            assert_eq!(positions.len(), 1);
+            assert_eq!(positions[0].signed_decimal_qty(), Decimal::ONE);
+            drop(positions);
+            drop(cache);
+            assert_eq!(native_balance(&harness).locked.as_decimal(), dec("0.60"));
+            *peer.notification.lock().unwrap() = Some(ws);
+            peer.notification_ready.notify_one();
+        } else {
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_millis(250),
+                    native_wait(&mut output, || { native_status(&harness, id) == status })
+                )
+                .await
+                .is_err()
+            );
+        }
+
+        let sibling_hold = if notice == "stale_cash" {
+            let sibling = native_order_builder(&harness, "ws-cash-sibling", OrderSide::Buy)
+                .quantity(Quantity::from("0.10"))
+                .build();
+            peer.submissions.ack_gate.add_permits(1);
+            native_submit(&harness, &sibling, None);
+            events.extend(
+                native_wait(&mut output, || {
+                    native_status(&harness, sibling.client_order_id()) == OrderStatus::Accepted
+                })
+                .await,
+            );
+            assert_eq!(native_balance(&harness).locked.as_decimal(), dec("0.66"));
+            dec("0.06")
+        } else {
+            Decimal::ZERO
+        };
+        let retry = matches!(
+            notice,
+            "omitted_replay" | "conflicting_replay" | "stale_cash"
+        );
+        *peer.targeted_fills.lock().unwrap() = Some(response.clone());
+        peer.targeted_fills_gate.add_permits(1);
+        if retry {
+            tokio::time::timeout(Duration::from_secs(7), peer.targeted_fills_read.notified())
+                .await
+                .expect("must reread the fill for an already closed order");
+            assert_eq!(
+                native_balance(&harness).locked.as_decimal(),
+                dec("0.60") + sibling_hold
+            );
+            let mut balance = peer.balance.lock().unwrap();
+            balance["updated_ts"] = (timestamp.as_second() + 1).into();
+            balance["balance_dollars"] = cash.to_string().into();
+            peer.targeted_fills_gate.add_permits(1);
+        }
+        *peer.fills.lock().unwrap() = response;
+        let locked = sibling_hold + if partial { dec("0.30") } else { Decimal::ZERO };
+        events.extend(
+            native_wait(&mut output, || {
+                native_status(&harness, id) == status
+                    && native_balance(&harness).free.as_decimal() == cash - locked
+            })
+            .await,
+        );
+        events.extend(native_dispatch(std::iter::from_fn(|| {
+            output.try_recv().ok()
+        })));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, OrderEventAny::Filled(_)))
+                .count(),
+            1
+        );
+        {
+            let cache = harness.cache().borrow();
+            let actual = cache.order(&id).unwrap();
+            assert_eq!(actual.trade_ids(), vec![&TradeId::from("fill-a")]);
+            assert_eq!(
+                actual.leaves_qty().as_decimal(),
+                Decimal::ONE - dec(quantity)
+            );
+            let positions = cache.positions_open(
+                None,
+                Some(&order.instrument_id()),
+                None,
+                Some(&harness.account_id()),
+                None,
+            );
+            assert_eq!(positions.len(), 1);
+            assert_eq!(positions[0].signed_decimal_qty(), dec(quantity));
+            assert_eq!(positions[0].avg_px_open, dec("0.60"));
+            assert_eq!(positions[0].cost_open, dec("0.60") * dec(quantity));
+            assert_eq!(
+                positions[0].realized_pnl.unwrap().as_decimal(),
+                dec("-0.000100")
+            );
+            assert_eq!(positions[0].commissions()[0].as_decimal(), dec("0.000100"));
+        }
+        let balance = native_balance(&harness);
+        assert_eq!(balance.total.as_decimal(), cash);
+        assert_eq!(balance.locked.as_decimal(), locked);
         native_disconnect(&harness).await;
     })
     .await

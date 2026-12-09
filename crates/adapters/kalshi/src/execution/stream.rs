@@ -15,6 +15,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -43,7 +44,9 @@ use super::{
     account::ReservationId,
     collect_recovery_snapshot,
     context::{OrderPlan, PrivateState, RecoveryContextError, RecoveryNotices, Settlement},
-    load_definition, reports, timestamp,
+    load_definition, reports,
+    snapshot::{merge_recovery_fills, recovery_fill_order, reread_order_fills},
+    timestamp,
 };
 use crate::{
     common::enums::MarketStatus,
@@ -192,7 +195,7 @@ impl PrivateStream {
             snapshot,
             started_at,
             notices_cutoff,
-        } = self.collect(receiver, &query, &mut notices).await?;
+        } = self.collect(receiver, &query, &mut notices, epoch).await?;
 
         let prepared = async {
             let settlements = self.prepare_settlements(&snapshot).await?;
@@ -245,6 +248,7 @@ impl PrivateStream {
             !state.reports_admitted,
             "execution reports were admitted during recovery"
         );
+        state.check_fill_replay(&snapshot, ts_event)?;
 
         for source in &snapshot.orders {
             state.source_order(source)?;
@@ -546,37 +550,33 @@ impl PrivateStream {
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
         query: &AccountQuery,
         notices: &mut RecoveryNotices,
+        epoch: (u64, u64),
     ) -> anyhow::Result<CollectedRecovery> {
         let http = self.http.clone();
         let collection = async {
             let before = http.get_account_balance(query).await?;
             let started_at = get_atomic_clock_realtime().get_time_ns();
 
-            let (notices_cutoff, start, tracked, owned, external, startup_pending): (
-                _,
-                _,
-                Vec<_>,
-                Vec<_>,
-                Vec<_>,
-                _,
-            ) = {
+            let (recovered, notices_cutoff, start, tracked, owned, external) = {
                 let mut state = self
                     .state
                     .lock()
                     .expect("private state lock is not poisoned");
 
                 (
+                    state.epoch == Some(epoch) && state.startup_cash.is_none(),
                     state.begin_recovery(),
                     state.start,
                     state.recovery_targets(),
                     state
                         .orders
                         .values()
-                        .filter(|context| !context.order.is_closed())
+                        .filter(|context| {
+                            !context.order.is_closed() || state.awaits_fill_replay(&context.order)
+                        })
                         .map(|context| context.order.clone())
-                        .collect(),
+                        .collect::<Vec<_>>(),
                     state.external_order_notices(),
-                    state.startup_cash.is_some(),
                 )
             };
 
@@ -601,6 +601,74 @@ impl PrivateStream {
                 snapshot.orders.push(order);
             }
 
+            Ok((
+                before,
+                started_at,
+                notices_cutoff,
+                snapshot,
+                owned,
+                recovered,
+            ))
+        };
+
+        let (before, started_at, notices_cutoff, mut snapshot, owned, recovered) = self
+            .collect_notices(receiver, notices, collection, |_| {})
+            .await?;
+        for order in owned {
+            let confirm = order.is_closed();
+            let Some(source) = recovery_fill_order(&snapshot.orders, &order, confirm) else {
+                continue;
+            };
+            let reread =
+                reread_order_fills(&http, query, source, order.ts_init(), &snapshot.cutoff);
+            let fills = self
+                .collect_notices(
+                    receiver,
+                    notices,
+                    async { reread.await.map_err(Into::into) },
+                    |message| {
+                        if recovered
+                            && !confirm
+                            && let KalshiWsMessage::Fill(data) = message
+                            && data.msg["order_id"].as_str() == Some(source.order_id.as_str())
+                            && let Some(definition) =
+                                self.instrument_definition(&order.instrument_id())
+                        {
+                            let result = reports::websocket_fill(
+                                &data.msg,
+                                &definition,
+                                self.emitter.account_id(),
+                                source,
+                                get_atomic_clock_realtime().get_time_ns(),
+                            )
+                            .and_then(|fill| {
+                                let mut state = self
+                                    .state
+                                    .lock()
+                                    .expect("private state lock is not poisoned");
+                                if self.ws_client.connection_epoch() == Some(epoch) {
+                                    state.route_websocket_fill(
+                                        source,
+                                        fill,
+                                        &snapshot,
+                                        &definition,
+                                        &self.emitter,
+                                    )?;
+                                }
+                                Ok(())
+                            });
+                            if let Err(e) = result {
+                                log::debug!("Kalshi WebSocket fill awaits REST recovery: {e:#}");
+                            }
+                        }
+                    },
+                )
+                .await?;
+            merge_recovery_fills(&mut snapshot.fills, fills)?;
+        }
+        snapshot.ts_init = get_atomic_clock_realtime().get_time_ns();
+
+        let collection = async {
             let balance = http.get_account_balance(query).await?;
             let total = balance.balance_dollars.0;
             anyhow::ensure!(
@@ -613,12 +681,10 @@ impl PrivateStream {
                 .checked_mul(1_000_000_000)
                 .context("account timestamp overflow")?;
 
-            if startup_pending {
-                self.state
-                    .lock()
-                    .expect("private state lock is not poisoned")
-                    .check_startup_cash(seconds, &snapshot.fills)?;
-            }
+            self.state
+                .lock()
+                .expect("private state lock is not poisoned")
+                .check_startup_cash(seconds, &snapshot.fills)?;
 
             Ok(CollectedRecovery {
                 cash_changed: before.balance_dollars != balance.balance_dollars,
@@ -630,22 +696,33 @@ impl PrivateStream {
             })
         };
 
-        tokio::pin!(collection);
+        self.collect_notices(receiver, notices, collection, |_| {})
+            .await
+    }
 
+    async fn collect_notices<T>(
+        &self,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+        notices: &mut RecoveryNotices,
+        collection: impl Future<Output = anyhow::Result<T>>,
+        mut on_message: impl FnMut(&KalshiWsMessage),
+    ) -> anyhow::Result<T> {
+        tokio::pin!(collection);
         loop {
             tokio::select! {
                 biased;
+                result = &mut collection => return result,
                 event = receiver.recv() => match event {
                     Some(KalshiWsEvent::Error { .. } | KalshiWsEvent::Ready { .. }) | None => {
                         anyhow::bail!("private transport changed during recovery");
                     }
                     Some(KalshiWsEvent::Message { message, .. }) => {
-                        self.notice(&message, Some(notices))?;
+                        if self.notice(&message, Some(notices))? {
+                            on_message(&message);
+                        }
                     }
                     Some(_) => {},
                 },
-                result = &mut collection => return result,
-
             }
         }
     }
@@ -1804,18 +1881,27 @@ mod tests {
 
             let tracked = if canceled_empty { Vec::new() } else { vec![id] };
 
-            let snapshot = collect_recovery_snapshot(
-                &http,
-                &AccountQuery {
-                    subaccount: 0,
-                    exchange_index: 3,
-                },
-                start,
-                &tracked,
-                &owned,
-            )
-            .await
-            .unwrap();
+            let account = AccountQuery {
+                subaccount: 0,
+                exchange_index: 3,
+            };
+            let mut snapshot = collect_recovery_snapshot(&http, &account, start, &tracked, &owned)
+                .await
+                .unwrap();
+            for order in &owned {
+                if let Some(source) = recovery_fill_order(&snapshot.orders, order, false) {
+                    let fills = reread_order_fills(
+                        &http,
+                        &account,
+                        source,
+                        order.ts_init(),
+                        &snapshot.cutoff,
+                    )
+                    .await
+                    .unwrap();
+                    merge_recovery_fills(&mut snapshot.fills, fills).unwrap();
+                }
+            }
 
             server.abort();
             assert_eq!(snapshot.orders, vec![expected_order]);
