@@ -68,6 +68,7 @@ pub struct PrivateState {
     pub(super) orders: HashMap<ClientOrderId, PrivateOrder>,
     pub(super) session: String,
     pub(super) epoch: Option<(u64, u64)>,
+    epoch_before_order_notice: Option<(u64, u64)>,
     pub(super) start: UnixNanos,
     pub(super) startup_cash: Option<StartupCash>,
     pub(super) submissions: HashSet<ClientOrderId>,
@@ -108,6 +109,7 @@ impl PrivateState {
             orders: HashMap::new(),
             session: UUID4::new().to_string(),
             epoch: None,
+            epoch_before_order_notice: None,
             start: get_atomic_clock_realtime().get_time_ns(),
             startup_cash: None,
             submissions: HashSet::new(),
@@ -630,10 +632,15 @@ impl PrivateState {
     pub(super) fn invalidate(&mut self) {
         self.session = UUID4::new().to_string();
         self.epoch = None;
+        self.epoch_before_order_notice = None;
         self.barrier
             .lock()
             .expect("settlement barrier lock")
             .invalidate(&self.session);
+    }
+
+    pub(super) fn can_route_recovery_fill(&self, epoch: (u64, u64)) -> bool {
+        self.startup_cash.is_none() && self.epoch.or(self.epoch_before_order_notice) == Some(epoch)
     }
 
     pub(super) fn notice(
@@ -641,11 +648,17 @@ impl PrivateState {
         message: &KalshiWsMessage,
         require_order_terms: bool,
     ) -> anyhow::Result<()> {
+        let recovered_epoch = self.epoch.or(self.epoch_before_order_notice);
         self.invalidate();
 
         match message {
             KalshiWsMessage::Fill(data) => self.notice_fill(&data.msg),
-            KalshiWsMessage::UserOrder(data) => self.notice_order(&data.msg, require_order_terms),
+            KalshiWsMessage::UserOrder(data) => {
+                self.notice_order(&data.msg, require_order_terms)?;
+                // Early fill routing still requires REST to cover the retained order notice
+                self.epoch_before_order_notice = recovered_epoch;
+                Ok(())
+            }
             KalshiWsMessage::MarketPosition(data) => self.notice_position(&data.msg),
             _ => Ok(()),
         }
@@ -792,9 +805,10 @@ impl PrivateState {
                 "REST disagrees with the routed WebSocket fill"
             );
             reports::complementary(fill.yes_price_dollars, fill.no_price_dollars)?;
+            // Balance timestamps have second precision, so equality cannot prove cash coverage
             anyhow::ensure!(
-                cash_timestamp.as_seconds() >= ts.as_seconds(),
-                "Kalshi balance predates the routed WebSocket fill"
+                cash_timestamp.as_seconds() > ts.as_seconds(),
+                "Kalshi balance does not conclusively follow the routed WebSocket fill"
             );
         }
         Ok(())
@@ -1885,6 +1899,7 @@ impl PrivateState {
         if changed {
             self.session = UUID4::new().to_string();
             self.epoch = None;
+            self.epoch_before_order_notice = None;
             self.reports_admitted = true;
             barrier.invalidate(&self.session);
         }

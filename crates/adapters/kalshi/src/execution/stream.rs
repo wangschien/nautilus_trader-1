@@ -564,7 +564,7 @@ impl PrivateStream {
                     .expect("private state lock is not poisoned");
 
                 (
-                    state.epoch == Some(epoch) && state.startup_cash.is_none(),
+                    state.can_route_recovery_fill(epoch),
                     state.begin_recovery(),
                     state.start,
                     state.recovery_targets(),

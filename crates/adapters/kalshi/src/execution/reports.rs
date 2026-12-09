@@ -343,7 +343,14 @@ pub(super) fn websocket_fill(
         normalized["no_price_dollars"] = no.to_string().into();
     }
     let value: Fill = serde_json::from_value(normalized)?;
-    let report = fill(&value, instrument, account_id, order, ts_init)?;
+    let mut report = fill(&value, instrument, account_id, order, ts_init)?;
+    let accepted = timestamp(&order.created_time)?;
+
+    // Within the fill's reported millisecond, order creation bounds the execution time
+    if report.ts_event.as_millis() == accepted.as_millis() {
+        report.ts_event = accepted;
+    }
+
     let limit = order.yes_price_dollars.0;
     let execution = report.last_px.as_decimal();
     anyhow::ensure!(

@@ -5681,6 +5681,9 @@ async fn native_limit_fill_before_ack_and_duplicate_delivery_apply_once(
 #[case::omitted_replay("omitted_replay", true)]
 #[case::conflicting_replay("conflicting_replay", true)]
 #[case::stale_cash("stale_cash", true)]
+#[case::same_second_cash("same_second_cash", true)]
+#[case::covered_user_order("covered_user_order", true)]
+#[case::same_millisecond_as_acceptance("same_millisecond_as_acceptance", true)]
 #[tokio::test]
 async fn native_ws_fill_precedes_blocked_order_fills_response(
     #[case] notice: &str,
@@ -5702,6 +5705,18 @@ async fn native_ws_fill_precedes_blocked_order_fills_response(
         .await;
         assert_eq!(native_balance(&harness).locked.as_decimal(), dec("0.60"));
 
+        let covered_user_order = notice == "covered_user_order";
+        if covered_user_order {
+            let reads = peer.balance_reads.load(Ordering::SeqCst);
+            peer.balance_gate
+                .forget_permits(peer.balance_gate.available_permits());
+            wait_until_async(
+                || async { peer.balance_reads.load(Ordering::SeqCst) > reads },
+                Duration::from_secs(5),
+            )
+            .await;
+        }
+
         let partial = notice == "partial_order";
         let quantity = if partial { "0.50" } else { "1.00" };
         let status = if partial {
@@ -5717,10 +5732,21 @@ async fn native_ws_fill_precedes_blocked_order_fills_response(
         response["fills"][0]["trade_id"] = response["fills"][0]["fill_id"].clone();
         let fill = &mut response["fills"][0];
         let now: jiff::Timestamp = fill["created_time"].as_str().unwrap().parse().unwrap();
-        // Give the fill a venue millisecond distinct from order acceptance
-        let timestamp = jiff::Timestamp::from_millisecond(now.as_millisecond() + 1).unwrap();
+        let mut orders = peer.orders.lock().unwrap();
+        let source = &mut orders["orders"][0];
+        let mut accepted: jiff::Timestamp = source["created_time"].as_str().unwrap().parse().unwrap();
+        let timestamp = if notice == "same_millisecond_as_acceptance" {
+            let millis = accepted.as_millisecond();
+            accepted = jiff::Timestamp::from_nanosecond(i128::from(millis) * 1_000_000 + 1).unwrap();
+            source["created_time"] = accepted.to_string().into();
+            jiff::Timestamp::from_nanosecond(accepted.as_nanosecond() + 1).unwrap()
+        } else {
+            jiff::Timestamp::from_millisecond(now.as_millisecond() + 1).unwrap()
+        };
         fill["created_time"] = timestamp.to_string().into();
-        peer.orders.lock().unwrap()["orders"][0]["last_update_time"] = fill["created_time"].clone();
+        source["last_update_time"] = fill["created_time"].clone();
+        let source = source.clone();
+        drop(orders);
         peer.positions.lock().unwrap()["market_positions"][0]["last_updated_ts"] =
             fill["created_time"].clone();
         peer.balance.lock().unwrap()["updated_ts"] = (timestamp.as_second() + 1).into();
@@ -5737,6 +5763,27 @@ async fn native_ws_fill_precedes_blocked_order_fills_response(
             _ => {}
         }
         *peer.targeted_fills.lock().unwrap() = Some(first);
+        if covered_user_order {
+            let mut source = source;
+            source["last_updated_ts_ms"] = timestamp.as_millisecond().into();
+            source["created_ts_ms"] = accepted.as_millisecond().into();
+            *peer.notification.lock().unwrap() =
+                Some(json!({"type": "user_order", "sid": 1, "msg": source}));
+            peer.notification_ready.notify_one();
+            wait_until_async(
+                || async {
+                    !harness
+                        .exec_engine()
+                        .borrow()
+                        .get_client(&harness.client_id())
+                        .unwrap()
+                        .is_connected()
+                },
+                Duration::from_secs(2),
+            )
+            .await;
+            peer.balance_gate.add_permits(12);
+        }
         peer.targeted_fills_read.notified().await;
 
         let fill = &response["fills"][0];
@@ -5818,14 +5865,28 @@ async fn native_ws_fill_precedes_blocked_order_fills_response(
         };
         let retry = matches!(
             notice,
-            "omitted_replay" | "conflicting_replay" | "stale_cash"
+            "omitted_replay" | "conflicting_replay" | "stale_cash" | "same_second_cash"
         );
+        if notice == "same_second_cash" {
+            // Set the replay balance after the peer's historical cutoff read advances its clock
+            let mut balance = peer.balance.lock().unwrap();
+            balance["updated_ts"] = timestamp.as_second().into();
+            balance["balance_dollars"] = "1.0001".into();
+        }
         *peer.targeted_fills.lock().unwrap() = Some(response.clone());
         peer.targeted_fills_gate.add_permits(1);
         if retry {
-            tokio::time::timeout(Duration::from_secs(7), peer.targeted_fills_read.notified())
-                .await
-                .expect("must reread the fill for an already closed order");
+            tokio::time::timeout(Duration::from_secs(7), async {
+                tokio::select! {
+                    biased;
+                    _ = native_wait(&mut output, || native_balance(&harness).locked.as_decimal() < dec("0.60") + sibling_hold) => {
+                        panic!("the reservation was released before REST confirmed trade and cash");
+                    }
+                    () = peer.targeted_fills_read.notified() => {}
+                }
+            })
+            .await
+            .expect("must reread the fill for an already closed order");
             assert_eq!(
                 native_balance(&harness).locked.as_decimal(),
                 dec("0.60") + sibling_hold
