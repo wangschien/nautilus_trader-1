@@ -15,6 +15,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    future::Future,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -30,7 +31,7 @@ use nautilus_common::{
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
-    identifiers::{InstrumentId, VenueOrderId},
+    identifiers::{ClientOrderId, InstrumentId, VenueOrderId},
     instruments::{BinaryOption, InstrumentAny},
     orders::Order,
     reports::PositionStatusReport,
@@ -50,7 +51,7 @@ use crate::{
     config::KalshiExecutionClientConfig,
     http::{
         client::KalshiHttpClient,
-        models::{Field, OrderStatus as VenueStatus},
+        models::{Field, Order as VenueOrder, OrderStatus as VenueStatus},
         query::{AccountQuery, SettlementsQuery},
     },
     websocket::{
@@ -120,7 +121,7 @@ impl PrivateStream {
                         false
                     }
                     Some(KalshiWsEvent::Message { message, .. }) => {
-                        self.notice(&message, None).unwrap_or_else(|e| {
+                        self.notice(&message, None, &[]).unwrap_or_else(|e| {
                             log::warn!("Kalshi private notification requires authoritative recovery: {e}");
                             true
                         })
@@ -180,11 +181,85 @@ impl PrivateStream {
             .ws_client
             .connection_epoch()
             .context("private transport is not active")?;
-        self.scope_position_notices().await?;
-
         let query = self.config.account_query();
-
         let mut notices = RecoveryNotices::default();
+        let collected_orders = Mutex::new(Vec::new());
+        self.receive_during_recovery(
+            receiver,
+            &mut notices,
+            &collected_orders,
+            self.scope_position_notices(),
+        )
+        .await?;
+        let collected = self
+            .collect(receiver, &query, &mut notices, &collected_orders)
+            .await?;
+        let snapshot = &collected.snapshot;
+
+        let prepared = self
+            .receive_during_recovery(receiver, &mut notices, &collected_orders, async {
+                let settlements = self.prepare_settlements(snapshot).await?;
+                self.load_definitions(snapshot, &settlements).await?;
+                Ok(settlements)
+            })
+            .await
+            .and_then(|settlements| {
+                // Plans hold cancellations against every notice received so far
+                self.check_preparation(
+                    receiver,
+                    &mut notices,
+                    &collected_orders.lock().expect("collected order lock"),
+                )?;
+                self.prepare_recovery(&collected, settlements)
+            });
+
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                self.confirm_orders_after_failed_preparation(
+                    snapshot,
+                    epoch,
+                    receiver,
+                    &mut notices,
+                    &collected_orders.lock().expect("collected order lock"),
+                );
+                return retry_if_active(Err(e), collected.cash_changed || notices.received());
+            }
+        };
+
+        anyhow::ensure!(
+            self.ws_client.connection_epoch() == Some(epoch),
+            "private connection changed during recovery"
+        );
+        self.apply_recovery(collected, prepared, &notices, epoch)
+    }
+
+    fn prepare_recovery(
+        &self,
+        collected: &CollectedRecovery,
+        settlements: Vec<Settlement>,
+    ) -> anyhow::Result<PreparedRecovery> {
+        let pending_ws_orders = self
+            .state
+            .lock()
+            .expect("private state lock is not poisoned")
+            .pending_ws_fill_orders(&collected.snapshot.fills)?;
+        let (plans, holds) = self.prepare_orders(&collected.snapshot, collected.started_at)?;
+        Ok(PreparedRecovery {
+            settlements,
+            plans,
+            holds,
+            pending_ws_orders,
+        })
+    }
+
+    fn apply_recovery(
+        &self,
+        collected: CollectedRecovery,
+        prepared: PreparedRecovery,
+        notices: &RecoveryNotices,
+        epoch: (u64, u64),
+    ) -> anyhow::Result<RecoveryOutcome> {
         let CollectedRecovery {
             balance,
             ts_event,
@@ -192,31 +267,13 @@ impl PrivateStream {
             snapshot,
             started_at,
             notices_cutoff,
-        } = self.collect(receiver, &query, &mut notices).await?;
-
-        let prepared = async {
-            let settlements = self.prepare_settlements(&snapshot).await?;
-            self.load_definitions(&snapshot, &settlements).await?;
-            // Plans hold cancellations against every notice received so far
-            self.check_preparation(receiver, &mut notices)?;
-            let (plans, holds) = self.prepare_orders(&snapshot, started_at)?;
-            Ok::<_, anyhow::Error>((settlements, plans, holds))
-        }
-        .await;
-
-        let (settlements, mut plans, mut holds) = match prepared {
-            Ok(prepared) => prepared,
-            Err(e) => {
-                self.confirm_orders_after_failed_preparation(
-                    &snapshot,
-                    epoch,
-                    receiver,
-                    &mut notices,
-                );
-                return retry_if_active(Err(e), cash_changed || notices.received());
-            }
-        };
-
+        } = collected;
+        let PreparedRecovery {
+            settlements,
+            mut plans,
+            mut holds,
+            pending_ws_orders,
+        } = prepared;
         let mut external_leaves = HashMap::new();
 
         for source in &snapshot.orders {
@@ -232,10 +289,6 @@ impl PrivateStream {
             }
         }
 
-        anyhow::ensure!(
-            self.ws_client.connection_epoch() == Some(epoch),
-            "private connection changed during recovery"
-        );
         let mut state = self
             .state
             .lock()
@@ -250,44 +303,63 @@ impl PrivateStream {
             state.source_order(source)?;
         }
 
+        anyhow::ensure!(
+            plans
+                .iter()
+                .all(|plan| state.plan_is_current(plan) || !state.plan_accounts_for_ws_fill(plan)),
+            "order changed before REST could account for the published fill"
+        );
         plans.retain(|plan| state.plan_is_current(plan));
 
         // REST can lack notices received after its reads began; those wait for the next pass
-        let (coverage, pending) = match state.check_notices(&snapshot, &plans, &notices, u64::MAX) {
+        let (coverage, pending) = match state.check_notices(&snapshot, &plans, notices, u64::MAX) {
             Ok(()) => (Ok(u64::MAX), None),
             Err(e) => (
                 state
-                    .check_notices(&snapshot, &plans, &notices, notices_cutoff)
+                    .check_notices(&snapshot, &plans, notices, notices_cutoff)
                     .map(|()| notices_cutoff),
                 Some(e.context("REST lacks notices received after its reads began")),
             ),
         };
 
+        let mapped = plans.iter().all(|plan| plan.mapped);
         holds.extend(pending_holds(&state, &snapshot)?);
+        if !mapped || !pending_ws_orders.is_empty() || coverage.is_err() || pending.is_some() {
+            state.protect_ws_holds(&mut holds);
+        }
 
         let openings = retry_if_active(
             state.openings(&plans, &snapshot.positions, &settlements),
             cash_changed || notices.received(),
         )?;
         let amendments = state.check_amendments(&plans);
-        let mapped = plans.iter().all(|plan| plan.mapped);
         state.check_settlements(&plans, &settlements)?;
-        let projected = state.preview(&plans, &openings, &settlements)?;
-        let positions = self.prepare_positions(&snapshot, &projected)?;
+        let projected = state.preview(&plans, &openings.positions, &settlements)?;
+        let positions = self.prepare_positions(&snapshot, &projected, &openings.unconfirmed)?;
+        let cash_covered = state.cash_covers_fills(ts_event, &plans);
 
         let exposure_changed =
             projected != state.positions || external_leaves != state.external_leaves;
 
-        if exposure_changed || plans.iter().any(OrderPlan::has_events) || coverage.is_err() {
+        if exposure_changed
+            || plans.iter().any(OrderPlan::has_events)
+            || coverage.is_err()
+            || !cash_covered
+        {
             self.ready.store(false, Ordering::Release);
             state.invalidate();
         }
 
-        state.ledger.refresh(balance, holds)?;
+        if cash_covered {
+            state.refresh_balance(balance, holds, ts_event)?;
+        }
         state.record_execution(&plans);
-        state.positions = openings;
+        state.positions = openings.positions;
         state.apply_plans(plans, &self.emitter)?;
-        if mapped && let Ok(covered) = coverage {
+        if cash_covered
+            && mapped
+            && let Ok(covered) = coverage
+        {
             state.clear_notices(covered);
         }
 
@@ -320,6 +392,12 @@ impl PrivateStream {
         }
 
         state.external_leaves = external_leaves;
+        if !cash_covered {
+            return Ok(RecoveryOutcome::Incomplete(anyhow::anyhow!(
+                "Kalshi balance predates a recovered fill"
+            )));
+        }
+
         if let Err(e) = coverage {
             state.publish_balance(&self.emitter, ts_event)?;
             return Ok(RecoveryOutcome::Incomplete(e));
@@ -350,6 +428,7 @@ impl PrivateStream {
         &self,
         snapshot: &KalshiExecutionSnapshot,
         projected: &HashMap<InstrumentId, Decimal>,
+        unconfirmed: &HashSet<InstrumentId>,
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
         let mut positions = Vec::new();
 
@@ -365,7 +444,7 @@ impl PrivateStream {
                 snapshot.ts_init,
             )?;
             anyhow::ensure!(
-                projected.get(&id) == Some(&report.signed_decimal_qty),
+                unconfirmed.contains(&id) || projected.get(&id) == Some(&report.signed_decimal_qty),
                 "private position does not yet cover fills"
             );
             positions.push(report);
@@ -378,6 +457,7 @@ impl PrivateStream {
             );
         }
 
+        positions.retain(|report| !unconfirmed.contains(&report.instrument_id));
         Ok(positions)
     }
 
@@ -387,8 +467,9 @@ impl PrivateStream {
         epoch: (u64, u64),
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
         notices: &mut RecoveryNotices,
+        collected_orders: &[VenueOrder],
     ) {
-        let _ = self.check_preparation(receiver, notices);
+        let _ = self.check_preparation(receiver, notices, collected_orders);
 
         if self.ws_client.connection_epoch() != Some(epoch) {
             return;
@@ -488,6 +569,7 @@ impl PrivateStream {
         &self,
         message: &KalshiWsMessage,
         recovery: Option<&mut RecoveryNotices>,
+        collected_orders: &[VenueOrder],
     ) -> anyhow::Result<bool> {
         if !relevant(message, &self.config.account_query()) {
             return Ok(false);
@@ -505,6 +587,21 @@ impl PrivateStream {
             notices.record(message)?;
         }
 
+        if let KalshiWsMessage::Fill(data) = message
+            && data.msg["exchange_index"].as_u64() == Some(u64::from(self.config.exchange_index))
+            && let Some(id) = data.msg["market_ticker"]
+                .as_str()
+                .and_then(|ticker| crate::common::parse::parse_instrument_id(ticker).ok())
+            && let Some(instrument) = self.instrument_definition(&id)
+        {
+            let now = get_atomic_clock_realtime().get_time_ns();
+            let result = reports::ws_fill(&data.msg, &instrument, self.emitter.account_id(), now)
+                .and_then(|fill| state.publish_ws_fill(fill, collected_orders, &self.emitter));
+            if let Err(e) = result {
+                log::debug!("Kalshi WebSocket fill deferred to REST recovery: {e}");
+            }
+        }
+
         Ok(true)
     }
 
@@ -512,6 +609,7 @@ impl PrivateStream {
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
         notices: &mut RecoveryNotices,
+        collected_orders: &[VenueOrder],
     ) -> anyhow::Result<()> {
         let mut coverage = Ok(());
 
@@ -522,7 +620,9 @@ impl PrivateStream {
                     anyhow::bail!("private connection changed during preparation")
                 }
                 KalshiWsEvent::Message { message, .. } => {
-                    let result = self.notice(&message, Some(notices)).map(|_| ());
+                    let result = self
+                        .notice(&message, Some(notices), collected_orders)
+                        .map(|_| ());
                     coverage = coverage.and(result);
                 }
                 _ => {}
@@ -546,9 +646,16 @@ impl PrivateStream {
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
         query: &AccountQuery,
         notices: &mut RecoveryNotices,
+        collected_orders: &Mutex<Vec<VenueOrder>>,
     ) -> anyhow::Result<CollectedRecovery> {
         let http = self.http.clone();
         let collection = async {
+            let observe_order = |order: &VenueOrder| {
+                collected_orders
+                    .lock()
+                    .expect("collected order lock")
+                    .push(order.clone());
+            };
             let before = http.get_account_balance(query).await?;
             let started_at = get_atomic_clock_realtime().get_time_ns();
 
@@ -581,7 +688,8 @@ impl PrivateStream {
             };
 
             let mut snapshot =
-                collect_recovery_snapshot(&http, query, start, &tracked, &owned).await?;
+                collect_recovery_snapshot(&http, query, start, &tracked, &owned, &observe_order)
+                    .await?;
 
             for id in external {
                 if snapshot
@@ -598,6 +706,7 @@ impl PrivateStream {
                     order.order_id == id.as_str(),
                     "external order lookup identity mismatch"
                 );
+                observe_order(&order);
                 snapshot.orders.push(order);
             }
 
@@ -630,7 +739,18 @@ impl PrivateStream {
             })
         };
 
-        tokio::pin!(collection);
+        self.receive_during_recovery(receiver, notices, collected_orders, collection)
+            .await
+    }
+
+    async fn receive_during_recovery<T>(
+        &self,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+        notices: &mut RecoveryNotices,
+        collected_orders: &Mutex<Vec<VenueOrder>>,
+        work: impl Future<Output = anyhow::Result<T>>,
+    ) -> anyhow::Result<T> {
+        tokio::pin!(work);
 
         loop {
             tokio::select! {
@@ -640,12 +760,15 @@ impl PrivateStream {
                         anyhow::bail!("private transport changed during recovery");
                     }
                     Some(KalshiWsEvent::Message { message, .. }) => {
-                        self.notice(&message, Some(notices))?;
+                        self.notice(
+                            &message,
+                            Some(notices),
+                            &collected_orders.lock().expect("collected order lock"),
+                        )?;
                     }
                     Some(_) => {},
                 },
-                result = &mut collection => return result,
-
+                result = &mut work => return result,
             }
         }
     }
@@ -924,8 +1047,10 @@ impl PrivateStream {
                     .lock()
                     .expect("private state lock is not poisoned");
 
+                let owned = state.source_order(source)?;
+
                 anyhow::ensure!(
-                    state.source_order(source)?.is_some()
+                    owned.is_some()
                         || source.fill_count_fp.0 <= Decimal::ZERO
                         || self.instruments.contains(&id),
                     "external fill instrument must be loaded before execution connects"
@@ -1054,6 +1179,13 @@ struct CollectedRecovery {
     notices_cutoff: u64,
 }
 
+struct PreparedRecovery {
+    settlements: Vec<Settlement>,
+    plans: Vec<OrderPlan>,
+    holds: HashMap<ReservationId, Decimal>,
+    pending_ws_orders: HashSet<ClientOrderId>,
+}
+
 // Concurrent execution can explain missing context, so startup retries instead of failing
 fn retry_if_active<T>(result: anyhow::Result<T>, active: bool) -> anyhow::Result<T> {
     match result {
@@ -1108,12 +1240,15 @@ fn relevant(message: &KalshiWsMessage, scope: &AccountQuery) -> bool {
         _ => return false,
     };
 
-    let account = data
-        .msg
-        .get("subaccount")
-        .or_else(|| data.msg.get("subaccount_number"));
+    let account = data.msg.get("subaccount");
+    let alias = data.msg.get("subaccount_number");
+    if let (Some(account), Some(alias)) = (account, alias)
+        && account != alias
+    {
+        return false;
+    }
 
-    let account = match account {
+    let account = match account.or(alias) {
         Some(value) => match value.as_u64() {
             Some(value) => value,
             None => return false,
@@ -1134,16 +1269,28 @@ fn relevant(message: &KalshiWsMessage, scope: &AccountQuery) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use nautilus_common::messages::{ExecutionEvent, ExecutionReport};
     #[cfg(not(all(feature = "simulation", madsim)))]
     use nautilus_core::UUID4;
     use nautilus_core::time::get_atomic_clock_realtime;
     #[cfg(not(all(feature = "simulation", madsim)))]
     use nautilus_model::identifiers::ClientOrderId;
-    use nautilus_model::{enums::AccountType, types::Currency};
+    use nautilus_model::{
+        enums::{AccountType, OrderSide, OrderStatus},
+        events::OrderEventAny,
+        identifiers::TradeId,
+        types::{Currency, Price, Quantity},
+    };
     use rstest::rstest;
+    use rust_decimal_macros::dec;
+    use serde_json::{Value, json};
 
     use super::*;
-    use crate::config::KalshiDataClientConfig;
+    use crate::{
+        config::KalshiDataClientConfig,
+        execution::context::tests as fixtures,
+        http::models::{Fill, FixedPoint},
+    };
 
     #[tokio::test]
     async fn refresh_requests_coalesce_only_the_queued_burst() {
@@ -1226,6 +1373,647 @@ mod tests {
     }
 
     #[rstest]
+    fn conflicting_ws_fill_accounts_allow_valid_rest_recovery() {
+        use nautilus_common::messages::ExecutionEvent;
+        use nautilus_model::{
+            enums::OrderType,
+            events::{OrderEventAny, OrderSubmitted},
+            orders::builder::OrderTestBuilder,
+            types::{Price, Quantity},
+        };
+
+        use crate::http::{
+            models::{BookSide, Event, Fill, FixedPoint, Market, Order as VenueOrder, OutcomeSide},
+            parse::parse_instrument,
+        };
+
+        let definitions: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+        let market: Market =
+            serde_json::from_value(definitions["definitions"]["live"]["market"].clone()).unwrap();
+        let event: Event =
+            serde_json::from_value(definitions["definitions"]["live"]["event"].clone()).unwrap();
+        let instrument = parse_instrument(&market, &event, UnixNanos::from(1)).unwrap();
+        let id = instrument.id;
+        let mut private = stream(&KalshiDataClientConfig::default());
+        private.config.exchange_index = 3;
+        private.definitions.write().unwrap().insert(id, instrument);
+        let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
+        private.emitter.set_sender(sender);
+
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut source: VenueOrder =
+            serde_json::from_value(fixtures["order"]["order"].clone()).unwrap();
+        source.ticker = id.symbol.to_string();
+        source.book_side = BookSide::Bid;
+        source.outcome_side = OutcomeSide::Yes;
+        source.fill_count_fp = FixedPoint(Decimal::new(50, 2));
+        source.remaining_count_fp = FixedPoint(Decimal::new(75, 2));
+        source.initial_count_fp = FixedPoint(Decimal::new(125, 2));
+        source.yes_price_dollars = FixedPoint(Decimal::new(60, 2));
+        source.no_price_dollars = FixedPoint(Decimal::new(40, 2));
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(id)
+            .client_order_id(source.client_order_id.as_str().into())
+            .quantity(Quantity::from("1.25"))
+            .price(Price::from("0.60"))
+            .build();
+        let client_id = order.client_order_id();
+        order
+            .apply(OrderEventAny::Submitted(OrderSubmitted::new(
+                order.trader_id(),
+                order.strategy_id(),
+                id,
+                client_id,
+                private.emitter.account_id(),
+                nautilus_core::UUID4::new(),
+                UnixNanos::from(1),
+                UnixNanos::from(1),
+            )))
+            .unwrap();
+        {
+            let mut state = private.state.lock().unwrap();
+            state.restore(order);
+            state
+                .acknowledge(
+                    client_id,
+                    source.order_id.as_str().into(),
+                    timestamp(&source.created_time).unwrap(),
+                    Decimal::ZERO,
+                    &private.emitter,
+                )
+                .unwrap();
+            state.seed_positions([]).unwrap();
+        }
+        output.try_recv().unwrap();
+
+        let mut fill: Fill = serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
+        fill.trade_id = fill.fill_id.clone();
+        fill.order_id = source.order_id.clone();
+        fill.ticker = source.ticker.clone();
+        fill.market_ticker = source.ticker.clone();
+        fill.book_side = source.book_side;
+        fill.outcome_side = source.outcome_side;
+        fill.count_fp = source.fill_count_fp;
+        fill.yes_price_dollars = source.yes_price_dollars;
+        fill.no_price_dollars = source.no_price_dollars;
+        let ts_event = timestamp(&fill.created_time).unwrap();
+        let message = serde_json::from_value(serde_json::json!({
+            "type": "fill",
+            "sid": 1,
+            "msg": {
+                "trade_id": fill.trade_id,
+                "order_id": fill.order_id,
+                "client_order_id": source.client_order_id,
+                "market_ticker": fill.ticker,
+                "book_side": fill.book_side,
+                "outcome_side": fill.outcome_side,
+                "count_fp": fill.count_fp,
+                "yes_price_dollars": fill.yes_price_dollars,
+                "fee_cost": fill.fee_cost,
+                "is_taker": fill.is_taker,
+                "ts_ms": ts_event.as_millis(),
+                "exchange_index": 3,
+                "subaccount": 0,
+                "subaccount_number": 7,
+            }
+        }))
+        .unwrap();
+        assert!(!private.notice(&message, None, &[]).unwrap());
+        assert!(output.try_recv().is_err());
+
+        let snapshot = KalshiExecutionSnapshot {
+            orders: vec![source],
+            fills: vec![fill.clone()],
+            positions: Vec::new(),
+            positions_settled: Vec::new(),
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+            lookback_start: None,
+            ts_init: UnixNanos::from(543),
+        };
+        let (plans, _) = private.prepare_orders(&snapshot, snapshot.ts_init).unwrap();
+        let mut state = private.state.lock().unwrap();
+        state.apply_plans(plans, &private.emitter).unwrap();
+        assert!(matches!(
+            output.try_recv().unwrap(), ExecutionEvent::Order(OrderEventAny::Filled(event))
+                if event.trade_id.as_str() == fill.trade_id && event.ts_event == ts_event
+        ));
+        assert!(output.try_recv().is_err());
+        assert_eq!(state.positions[&id], Decimal::new(50, 2));
+    }
+
+    fn recovery_stream(
+        instrument: &BinaryOption,
+        qty: &str,
+    ) -> (
+        PrivateStream,
+        tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    ) {
+        let order = fixtures::submitted_with_quantity(instrument, OrderSide::Buy, "client-a", qty);
+        let hold = order.quantity().as_decimal() * order.price().unwrap().as_decimal();
+        let id = order.client_order_id();
+        let mut private = stream(&KalshiDataClientConfig::default());
+        private.config.exchange_index = 3;
+        private
+            .definitions
+            .write()
+            .unwrap()
+            .insert(instrument.id, instrument.clone());
+        let (emitter, output) = fixtures::emitter();
+        private.emitter = emitter;
+        let mut state = fixtures::state(order, instrument);
+        state.ledger.reserve(id, hold).unwrap();
+        *private.state.lock().unwrap() = state;
+        (private, output)
+    }
+
+    fn ws_message(mut wire: Value) -> KalshiWsMessage {
+        wire["exchange_index"] = 3.into();
+        wire["subaccount"] = 0.into();
+        serde_json::from_value(json!({"type": "fill", "sid": 1, "msg": wire})).unwrap()
+    }
+
+    fn apply_collected(
+        private: &PrivateStream,
+        snapshot: KalshiExecutionSnapshot,
+        balance_stamp: jiff::Timestamp,
+        notices: &RecoveryNotices,
+    ) -> RecoveryOutcome {
+        let notices_cutoff = private.state.lock().unwrap().begin_recovery();
+        let collected = CollectedRecovery {
+            balance: dec!(99.00),
+            ts_event: UnixNanos::from(u64::try_from(balance_stamp.as_nanosecond()).unwrap()),
+            cash_changed: true,
+            started_at: snapshot.ts_init,
+            snapshot,
+            notices_cutoff,
+        };
+        let prepared = private.prepare_recovery(&collected, Vec::new()).unwrap();
+        private
+            .apply_recovery(collected, prepared, notices, (1, 2))
+            .unwrap()
+    }
+
+    #[rstest]
+    #[case::quantity_increase("1.00", "1.00", "1.00", "0.60", "0.60")]
+    #[case::changed_price("2.00", "0.75", "1.25", "0.65", "0.8125")]
+    #[tokio::test]
+    async fn metadata_wait_defers_fill_with_disputed_collected_terms(
+        #[case] cached_qty: &str,
+        #[case] fill_qty: &str,
+        #[case] leaves: &str,
+        #[case] price: &str,
+        #[case] hold: &str,
+    ) {
+        let instrument = fixtures::instrument();
+        let (private, mut output) = recovery_stream(&instrument, cached_qty);
+        let mut source = fixtures::source(&instrument, OrderSide::Buy);
+        source.status = VenueStatus::Resting;
+        source.fill_count_fp = FixedPoint(fill_qty.parse().unwrap());
+        source.remaining_count_fp = FixedPoint(leaves.parse().unwrap());
+        source.yes_price_dollars = FixedPoint(price.parse().unwrap());
+        source.no_price_dollars = FixedPoint(Decimal::ONE - source.yes_price_dollars.0);
+        let (wire, rest) = fixtures::ws_fill_evidence(&source);
+        let snapshot =
+            fixtures::ws_recovery_snapshot(&source, vec![rest.clone()], fill_qty.parse().unwrap());
+        let id = ClientOrderId::from(source.client_order_id.as_str());
+        private
+            .state
+            .lock()
+            .unwrap()
+            .acknowledge(
+                id,
+                source.order_id.as_str().into(),
+                timestamp(&source.created_time).unwrap(),
+                Decimal::ZERO,
+                &private.emitter,
+            )
+            .unwrap();
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Accepted(_))
+        ));
+
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (started, waiting) = tokio::sync::oneshot::channel();
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let mut notices = RecoveryNotices::default();
+        let collected_orders = Mutex::new(Vec::new());
+        let (result, ()) = tokio::join!(
+            private.receive_during_recovery(
+                &mut receiver,
+                &mut notices,
+                &collected_orders,
+                async {
+                    collected_orders.lock().unwrap().push(source.clone());
+                    started.send(()).unwrap();
+                    gate.await.unwrap();
+                    Ok(())
+                }
+            ),
+            async {
+                waiting.await.unwrap();
+                sender
+                    .send(KalshiWsEvent::Message {
+                        generation: 1,
+                        message: ws_message(wire),
+                    })
+                    .unwrap();
+                release.send(()).unwrap();
+            },
+        );
+        result.unwrap();
+        assert!(notices.received());
+        assert!(output.try_recv().is_err());
+        assert!(!private.ready.load(Ordering::Acquire));
+
+        let Field::Value(stamp) = rest.created_time else {
+            panic!("missing fill time")
+        };
+        assert!(matches!(
+            apply_collected(&private, snapshot, stamp, &notices),
+            RecoveryOutcome::Complete
+        ));
+        let fills: Vec<_> = std::iter::from_fn(|| output.try_recv().ok())
+            .filter_map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Filled(fill)) => Some(fill),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].last_qty, Quantity::from(fill_qty));
+        assert_eq!(fills[0].trade_id, rest.trade_id.as_str().into());
+        let state = private.state.lock().unwrap();
+        let order = &state.orders[&id].order;
+        assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+        assert_eq!(order.quantity(), Quantity::from("2.00"));
+        assert_eq!(order.leaves_qty(), Quantity::from(leaves));
+        assert_eq!(order.price(), Some(Price::from(price)));
+        assert_eq!(state.ledger.reservation(id), Some(hold.parse().unwrap()));
+    }
+
+    fn split_fills(source: &mut VenueOrder) -> (Value, Fill, Fill) {
+        let created = jiff::Timestamp::from_second(1_800_000_000).unwrap();
+        source.created_time = Field::Value(created);
+        source.last_update_time = Field::Value(
+            created
+                .checked_add(jiff::SignedDuration::from_secs(13))
+                .unwrap(),
+        );
+        source.status = VenueStatus::Resting;
+        source.yes_price_dollars = FixedPoint(dec!(0.60));
+        source.no_price_dollars = FixedPoint(dec!(0.40));
+        source.fill_count_fp = FixedPoint(dec!(0.75));
+        source.remaining_count_fp = FixedPoint(dec!(1.25));
+        let (_, mut a) = fixtures::ws_fill_evidence(source);
+        a.created_time = Field::Value(
+            created
+                .checked_add(jiff::SignedDuration::from_secs(12))
+                .unwrap(),
+        );
+        source.fill_count_fp = FixedPoint(dec!(0.50));
+        let (mut wire, mut b) = fixtures::ws_fill_evidence(source);
+        b.fill_id = "ws-trade-b".to_owned();
+        b.trade_id = b.fill_id.clone();
+        let ws_time = created
+            .checked_add(jiff::SignedDuration::from_millis(10_500))
+            .unwrap();
+        b.created_time = Field::Value(ws_time);
+        wire["ts_ms"] = ws_time.as_millisecond().into();
+        wire["trade_id"] = b.trade_id.as_str().into();
+        source.fill_count_fp = FixedPoint(dec!(1.25));
+        source.remaining_count_fp = FixedPoint(dec!(0.75));
+        (wire, a, b)
+    }
+
+    #[rstest]
+    fn current_session_readiness_waits_for_later_rest_only_fill_cash() {
+        let instrument = fixtures::instrument();
+        let (private, mut output) = recovery_stream(&instrument, "2.00");
+        let mut source = fixtures::source(&instrument, OrderSide::Buy);
+        let (wire, a, b) = split_fills(&mut source);
+        let id = ClientOrderId::from(source.client_order_id.as_str());
+        let Field::Value(a_time) = a.created_time else {
+            panic!("missing REST-only fill time")
+        };
+        let stale = a_time
+            .checked_sub(jiff::SignedDuration::from_secs(1))
+            .unwrap();
+        let snapshot =
+            || fixtures::ws_recovery_snapshot(&source, vec![a.clone(), b.clone()], dec!(1.25));
+        private.notice(&ws_message(wire), None, &[]).unwrap();
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Accepted(_))
+        ));
+        assert!(
+            matches!(output.try_recv().unwrap(), ExecutionEvent::Order(OrderEventAny::Filled(fill))
+            if fill.trade_id == b.trade_id.as_str().into())
+        );
+        let mut rest_fills = Vec::new();
+        for _ in 0..2 {
+            assert!(matches!(
+                apply_collected(&private, snapshot(), stale, &RecoveryNotices::default()),
+                RecoveryOutcome::Incomplete(_)
+            ));
+            assert!(!private.ready.load(Ordering::Acquire));
+            let state = private.state.lock().unwrap();
+            assert_eq!(state.epoch, None);
+            assert_eq!(state.ledger.reservation(id), Some(dec!(1.20)));
+            assert!(state.report_covered(id, Some(TradeId::from(a.trade_id.as_str())), dec!(1.25)));
+            assert!(state.report_covered(id, Some(TradeId::from(b.trade_id.as_str())), dec!(1.25)));
+            while let Ok(event) = output.try_recv() {
+                match event {
+                    ExecutionEvent::Account(_) => panic!("published cash older than trade A"),
+                    ExecutionEvent::Order(OrderEventAny::Filled(fill)) => {
+                        rest_fills.push(fill.trade_id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(rest_fills, vec![TradeId::from(a.trade_id.as_str())]);
+        assert!(matches!(
+            apply_collected(&private, snapshot(), a_time, &RecoveryNotices::default()),
+            RecoveryOutcome::Complete
+        ));
+        assert!(private.ready.load(Ordering::Acquire));
+        let state = private.state.lock().unwrap();
+        assert_eq!(state.epoch, Some((1, 2)));
+        assert_eq!(state.ledger.reservation(id), Some(dec!(0.45)));
+        let mut published_current = false;
+        while let Ok(event) = output.try_recv() {
+            match event {
+                ExecutionEvent::Order(OrderEventAny::Filled(_)) => panic!("fill was replayed"),
+                ExecutionEvent::Account(balance) => {
+                    assert_eq!(balance.balances[0].total.as_decimal(), dec!(99.00));
+                    assert_eq!(balance.balances[0].locked.as_decimal(), dec!(0.45));
+                    published_current = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(published_current);
+    }
+
+    #[rstest]
+    #[case::ws_then_rest(true)]
+    #[case::rest_only(false)]
+    fn stale_cash_keeps_the_terminal_orders_hold_during_submission(#[case] publish_ws: bool) {
+        use nautilus_model::{enums::OrderType, orders::builder::OrderTestBuilder};
+
+        let instrument = fixtures::instrument();
+        let (private, mut output) = recovery_stream(&instrument, "0.75");
+        let mut a_order = fixtures::source(&instrument, OrderSide::Buy);
+        let (mut wire, a, mut b) = split_fills(&mut a_order);
+        let mut b_order = a_order.clone();
+        b_order.order_id = "venue-b".to_owned();
+        b_order.client_order_id = "client-b".to_owned();
+        b_order.fill_count_fp = FixedPoint(dec!(0.50));
+        b_order.remaining_count_fp = FixedPoint(dec!(1.50));
+        b.order_id.clone_from(&b_order.order_id);
+        wire["order_id"] = b_order.order_id.as_str().into();
+        wire["client_order_id"] = b_order.client_order_id.as_str().into();
+        a_order.status = VenueStatus::Executed;
+        a_order.initial_count_fp = a.count_fp;
+        a_order.fill_count_fp = a.count_fp;
+        a_order.remaining_count_fp = FixedPoint(Decimal::ZERO);
+        let id_a = ClientOrderId::from(a_order.client_order_id.as_str());
+        let order_b = fixtures::submitted_with_quantity(
+            &instrument,
+            OrderSide::Buy,
+            &b_order.client_order_id,
+            "2.00",
+        );
+        let id_b = order_b.client_order_id();
+        {
+            let mut state = private.state.lock().unwrap();
+            state.restore(order_b);
+            state.ledger.reserve(id_b, dec!(1.20)).unwrap();
+        }
+
+        if publish_ws {
+            private.notice(&ws_message(wire), None, &[]).unwrap();
+            assert!(matches!(
+                output.try_recv().unwrap(),
+                ExecutionEvent::Order(OrderEventAny::Accepted(event)) if event.client_order_id == id_b
+            ));
+            assert!(matches!(
+                output.try_recv().unwrap(),
+                ExecutionEvent::Order(OrderEventAny::Filled(event))
+                    if event.client_order_id == id_b && event.trade_id.as_str() == b.trade_id
+            ));
+        }
+
+        let Field::Value(a_time) = a.created_time else {
+            panic!("missing REST-only fill time")
+        };
+        let stale = a_time
+            .checked_sub(jiff::SignedDuration::from_secs(1))
+            .unwrap();
+        let snapshot = || {
+            let mut snapshot =
+                fixtures::ws_recovery_snapshot(&a_order, vec![a.clone(), b.clone()], dec!(1.25));
+            snapshot.orders.push(b_order.clone());
+            snapshot
+        };
+        assert!(matches!(
+            apply_collected(&private, snapshot(), stale, &RecoveryNotices::default()),
+            RecoveryOutcome::Incomplete(_)
+        ));
+        assert!(!private.ready.load(Ordering::Acquire));
+        let mut fills = Vec::new();
+        while let Ok(event) = output.try_recv() {
+            match event {
+                ExecutionEvent::Account(_) => panic!("published cash older than trade A"),
+                ExecutionEvent::Order(OrderEventAny::Filled(fill)) => fills.push(fill.trade_id),
+                _ => {}
+            }
+        }
+        let expected: Vec<_> = if publish_ws { vec![&a] } else { vec![&b, &a] }
+            .into_iter()
+            .map(|fill| TradeId::from(fill.trade_id.as_str()))
+            .collect();
+        assert_eq!(fills, expected);
+
+        let mut order_c = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id)
+            .client_order_id(ClientOrderId::from("client-c"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1.00"))
+            .price(Price::from("0.60"))
+            .build();
+        let id_c = order_c.client_order_id();
+        {
+            let mut state = private.state.lock().unwrap();
+            assert_eq!(state.orders[&id_a].order.status(), OrderStatus::Filled);
+            assert_eq!(state.ledger.reservation(id_a), Some(dec!(0.45)));
+            assert_eq!(state.ledger.reservation(id_b), Some(dec!(1.20)));
+            state
+                .submit(&mut order_c, dec!(0.60), None, &private.emitter)
+                .unwrap();
+            assert_eq!(state.ledger.reservation(id_c), Some(dec!(0.60)));
+        }
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Submitted(event)) if event.client_order_id == id_c
+        ));
+        assert!(output.try_recv().is_err());
+
+        assert!(matches!(
+            apply_collected(&private, snapshot(), a_time, &RecoveryNotices::default()),
+            RecoveryOutcome::Complete
+        ));
+        assert!(private.ready.load(Ordering::Acquire));
+        let state = private.state.lock().unwrap();
+        assert_eq!(state.ledger.reservation(id_a), None);
+        assert_eq!(state.ledger.reservation(id_b), Some(dec!(0.90)));
+        assert_eq!(state.ledger.reservation(id_c), Some(dec!(0.60)));
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Report(ExecutionReport::Position(_))
+        ));
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Account(account)
+                if account.balances[0].locked.as_decimal() == dec!(1.50)
+                    && account.balances[0].free.as_decimal() == dec!(97.50)
+        ));
+        assert!(output.try_recv().is_err());
+    }
+
+    #[rstest]
+    #[case::explicit_zero(false)]
+    #[case::first_trade_after_startup(true)]
+    fn position_ahead_of_rest_fills_is_confirmed_only_after_the_ws_trade_matches(
+        #[case] first_trade: bool,
+    ) {
+        let instrument = fixtures::instrument();
+        let (private, mut output) = recovery_stream(&instrument, "2.00");
+        let mut source = fixtures::source(&instrument, OrderSide::Buy);
+        let (wire, a, b) = split_fills(&mut source);
+        let id = ClientOrderId::from(source.client_order_id.as_str());
+        if first_trade {
+            let mut state = private.state.lock().unwrap();
+            let mut seeded = PrivateState::new();
+            seeded.seed_positions([]).unwrap();
+            seeded.restore(state.orders[&id].order.clone());
+            seeded.ledger = state.ledger.clone();
+            assert!(!seeded.positions.contains_key(&instrument.id));
+            *state = seeded;
+        }
+        let Field::Value(a_time) = a.created_time else {
+            panic!("missing REST-only fill time")
+        };
+        private.notice(&ws_message(wire), None, &[]).unwrap();
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Accepted(_))
+        ));
+        assert!(
+            matches!(output.try_recv().unwrap(), ExecutionEvent::Order(OrderEventAny::Filled(fill))
+            if fill.trade_id == b.trade_id.as_str().into())
+        );
+        let first = fixtures::ws_recovery_snapshot(&source, vec![a.clone()], dec!(1.25));
+        assert!(matches!(
+            apply_collected(&private, first, a_time, &RecoveryNotices::default()),
+            RecoveryOutcome::Incomplete(_)
+        ));
+        assert!(!private.ready.load(Ordering::Acquire));
+        assert_eq!(output.len(), 2);
+        assert!(
+            matches!(output.try_recv().unwrap(), ExecutionEvent::Order(OrderEventAny::Filled(fill))
+            if fill.trade_id == a.trade_id.as_str().into())
+        );
+        assert!(
+            matches!(output.try_recv().unwrap(), ExecutionEvent::Account(balance)
+            if balance.balances[0].locked.as_decimal() == dec!(1.20))
+        );
+        {
+            let state = private.state.lock().unwrap();
+            assert_eq!(state.positions[&instrument.id], dec!(0.75));
+            assert_eq!(state.ledger.reservation(id), Some(dec!(1.20)));
+            assert!(state.report_covered(id, Some(a.trade_id.as_str().into()), dec!(1.25)));
+            assert!(!state.report_covered(id, Some(b.trade_id.as_str().into()), dec!(1.25)));
+        }
+        let matched = fixtures::ws_recovery_snapshot(&source, vec![a, b], dec!(1.25));
+        assert!(matches!(
+            apply_collected(&private, matched, a_time, &RecoveryNotices::default()),
+            RecoveryOutcome::Complete
+        ));
+        assert!(private.ready.load(Ordering::Acquire));
+        assert_eq!(output.len(), 2);
+        assert!(
+            matches!(output.try_recv().unwrap(), ExecutionEvent::Report(ExecutionReport::Position(report))
+            if report.signed_decimal_qty == dec!(1.25))
+        );
+        assert!(
+            matches!(output.try_recv().unwrap(), ExecutionEvent::Account(balance)
+            if balance.balances[0].locked.as_decimal() == dec!(0.45))
+        );
+    }
+
+    #[rstest]
+    fn collected_creation_time_defers_a_pre_ack_fill_until_valid_rest_recovery() {
+        let instrument = fixtures::instrument();
+        let (private, mut output) = recovery_stream(&instrument, "0.75");
+        let mut source = fixtures::source(&instrument, OrderSide::Buy);
+        source.status = VenueStatus::Executed;
+        source.initial_count_fp = source.fill_count_fp;
+        source.remaining_count_fp = FixedPoint(Decimal::ZERO);
+        source.yes_price_dollars = FixedPoint(dec!(0.60));
+        source.no_price_dollars = FixedPoint(dec!(0.40));
+        let (mut wire, rest) = fixtures::ws_fill_evidence(&source);
+        let created = timestamp(&source.created_time).unwrap();
+        wire["ts_ms"] = (created.as_millis() - 1).into();
+        let id = ClientOrderId::from(source.client_order_id.as_str());
+        let mut notices = RecoveryNotices::default();
+
+        assert!(
+            private
+                .notice(
+                    &ws_message(wire),
+                    Some(&mut notices),
+                    std::slice::from_ref(&source)
+                )
+                .unwrap()
+        );
+        assert!(output.try_recv().is_err());
+        assert_eq!(
+            private.state.lock().unwrap().orders[&id].order.status(),
+            OrderStatus::Submitted
+        );
+
+        let Field::Value(fill_time) = rest.created_time else {
+            panic!("missing REST fill time")
+        };
+        let trade_id = TradeId::from(rest.trade_id.as_str());
+        let snapshot = fixtures::ws_recovery_snapshot(&source, vec![rest], dec!(0.75));
+        assert!(matches!(
+            apply_collected(&private, snapshot, fill_time, &notices),
+            RecoveryOutcome::Complete
+        ));
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Accepted(event))
+                if event.client_order_id == id && event.ts_event == created
+        ));
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Filled(event))
+                if event.trade_id == trade_id && event.ts_event >= created
+        ));
+        assert!(
+            std::iter::from_fn(|| output.try_recv().ok())
+                .all(|event| !matches!(event, ExecutionEvent::Order(OrderEventAny::Filled(_))))
+        );
+        let state = private.state.lock().unwrap();
+        assert_eq!(state.orders[&id].order.status(), OrderStatus::Filled);
+        assert_eq!(state.orders[&id].order.trade_ids(), vec![&trade_id]);
+    }
+
+    #[rstest]
     #[case(KalshiWsEvent::Ready {generation: 2})]
     #[case(KalshiWsEvent::Error {generation: 2, message: "transport lost".into()})]
     fn preparation_epoch_change_invalidates_account_coverage(#[case] event: KalshiWsEvent) {
@@ -1239,7 +2027,7 @@ mod tests {
         sender.send(event).unwrap();
         assert_eq!(
             stream
-                .check_preparation(&mut receiver, &mut RecoveryNotices::default())
+                .check_preparation(&mut receiver, &mut RecoveryNotices::default(), &[])
                 .unwrap_err()
                 .to_string(),
             "private connection changed during preparation"
@@ -1300,6 +2088,7 @@ mod tests {
             (0, 0),
             &mut receiver,
             &mut notices,
+            &snapshot.orders,
         );
 
         assert!(receiver.is_empty());
@@ -1813,6 +2602,7 @@ mod tests {
                 start,
                 &tracked,
                 &owned,
+                &|_| {},
             )
             .await
             .unwrap();
@@ -2399,7 +3189,7 @@ mod tests {
         fill_notice["msg"]["market_ticker"] = serde_json::json!(id.symbol.as_str());
         fill_notice["msg"]["ts"] = serde_json::json!(start.as_u64() / 1_000_000_000);
         let fill_notice = serde_json::from_value(fill_notice).unwrap();
-        assert!(private.notice(&fill_notice, None).unwrap());
+        assert!(private.notice(&fill_notice, None, &[]).unwrap());
 
         let mut position_notice = serde_json::from_str::<serde_json::Value>(include_str!(
             "../../test_data/websocket_messages.json"
@@ -2408,7 +3198,7 @@ mod tests {
             .clone();
         position_notice["msg"]["market_ticker"] = serde_json::json!(id.symbol.as_str());
         let position_notice = serde_json::from_value(position_notice).unwrap();
-        assert!(private.notice(&position_notice, None).unwrap());
+        assert!(private.notice(&position_notice, None, &[]).unwrap());
 
         private.scope_position_notices().await.unwrap();
 
@@ -2497,7 +3287,7 @@ mod tests {
         notice["msg"]["market_ticker"] = serde_json::json!(ticker);
         let notice = serde_json::from_value(notice).unwrap();
 
-        assert!(stream.notice(&notice, None).unwrap());
+        assert!(stream.notice(&notice, None, &[]).unwrap());
         assert_eq!(
             stream.state.lock().unwrap().start,
             start,
@@ -2524,6 +3314,7 @@ mod tests {
                 recovery_start,
                 &[],
                 &[],
+                &|_| {},
             )
             .await
             .unwrap();

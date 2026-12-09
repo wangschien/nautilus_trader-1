@@ -139,6 +139,12 @@ struct Peer {
 }
 
 impl Peer {
+    fn set_fill_cash(&self, dollars: impl Into<Value>, updated: jiff::Timestamp) {
+        let mut balance = self.balance.lock().unwrap();
+        balance["balance_dollars"] = dollars.into();
+        balance["updated_ts"] = updated.as_second().into();
+    }
+
     async fn new(fail: Option<&'static str>) -> Self {
         Self::with_timeout(fail, 2).await
     }
@@ -1370,7 +1376,8 @@ async fn late_fill_on_recovered_external_order(claimed: bool) {
             .as_str()
             .unwrap()
             .to_string();
-        let late_ms = late.parse::<jiff::Timestamp>().unwrap().as_millisecond();
+        let late_time: jiff::Timestamp = late.parse().unwrap();
+        let late_ms = late_time.as_millisecond();
         let mut source = peer.orders.lock().unwrap()["orders"][0].clone();
         source["fill_count_fp"] = "1.00".into();
         source["initial_count_fp"] = "1.00".into();
@@ -1387,7 +1394,7 @@ async fn late_fill_on_recovered_external_order(claimed: bool) {
             .push(fill);
         peer.positions.lock().unwrap()["market_positions"][0]["position_fp"] = "1.00".into();
         peer.positions.lock().unwrap()["market_positions"][0]["last_updated_ts"] = late.into();
-        peer.balance.lock().unwrap()["balance_dollars"] = "0.8500".into();
+        peer.set_fill_cash("0.8500", late_time);
         let mut notification =
             serde_json::from_str::<Value>(include_str!("../../test_data/websocket_messages.json"))
                 .unwrap()["order_late_fill"]
@@ -1882,7 +1889,7 @@ async fn unknown_filled_order_recovers_from_flat_without_cached_command_metadata
         let (mut client, cache, mut output) = client(&peer);
         cache.borrow_mut().add_instrument(instrument.clone().into()).unwrap();
         let fixtures: Value = serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
-        let now = jiff::Timestamp::now().to_string();
+        let now = jiff::Timestamp::now();
         let mut source = fixtures["order"]["order"].clone();
         source["ticker"] = instrument.id.symbol.as_str().into();
         source["client_order_id"] = "".into();
@@ -1894,7 +1901,7 @@ async fn unknown_filled_order_recovers_from_flat_without_cached_command_metadata
         source["remaining_count_fp"] = "0.00".into();
         source["yes_price_dollars"] = "0.6001".into();
         source["no_price_dollars"] = "0.3999".into();
-        source["last_update_time"] = now.clone().into();
+        source["last_update_time"] = now.to_string().into();
         let mut fill = fixtures["fills"]["fills"][0].clone();
         fill["ticker"] = instrument.id.symbol.as_str().into();
         fill["market_ticker"] = instrument.id.symbol.as_str().into();
@@ -1904,15 +1911,16 @@ async fn unknown_filled_order_recovers_from_flat_without_cached_command_metadata
         fill["count_fp"] = "0.75".into();
         fill["yes_price_dollars"] = "0.6001".into();
         fill["no_price_dollars"] = "0.3999".into();
-        fill["created_time"] = now.clone().into();
+        fill["created_time"] = now.to_string().into();
         let mut position = fixtures["positions"]["market_positions"][0].clone();
         position["ticker"] = instrument.id.symbol.as_str().into();
         position["exchange_index"] = 3.into();
         position["position_fp"] = "0.75".into();
-        position["last_updated_ts"] = now.into();
+        position["last_updated_ts"] = now.to_string().into();
         *peer.orders.lock().unwrap() = json!({"orders": [source], "cursor": ""});
         *peer.fills.lock().unwrap() = json!({"fills": [fill], "cursor": ""});
         *peer.positions.lock().unwrap() = json!({"market_positions": [position], "event_positions": [], "cursor": ""});
+        peer.balance.lock().unwrap()["updated_ts"] = now.as_second().into();
 
         let mut fills = Vec::new();
         let mut statuses = Vec::new();
@@ -2463,7 +2471,7 @@ async fn startup_claimed_resting_order_cancel_rejection_preserves_claimant() {
         position["last_updated_ts"] = newer.to_string().into();
         *peer.positions.lock().unwrap() =
             json!({"market_positions": [position], "event_positions": [], "cursor": ""});
-        peer.balance.lock().unwrap()["balance_dollars"] = "2.8500".into();
+        peer.set_fill_cash("2.8500", newer);
         let mut notification =
             serde_json::from_str::<Value>(include_str!("../../test_data/websocket_messages.json"))
                 .unwrap()["order_newer_fill"]
@@ -3740,10 +3748,10 @@ fn filled_bootstrap(peer: &Peer, instrument: &BinaryOption, short: bool, fees: [
         serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
     let now = jiff::Timestamp::now();
     let earlier = now.to_string();
-    let later = now
+    let last_fill = now
         .checked_add(jiff::SignedDuration::from_nanos(1))
-        .unwrap()
-        .to_string();
+        .unwrap();
+    let later = last_fill.to_string();
     let mut source = fixtures["order"]["order"].clone();
     source["ticker"] = instrument.id.symbol.as_str().into();
     source["client_order_id"] = "".into();
@@ -3785,6 +3793,7 @@ fn filled_bootstrap(peer: &Peer, instrument: &BinaryOption, short: bool, fees: [
     *peer.fills.lock().unwrap() = json!({"fills": fills, "cursor": ""});
     *peer.positions.lock().unwrap() =
         json!({"market_positions": [position], "event_positions": [], "cursor": ""});
+    peer.balance.lock().unwrap()["updated_ts"] = last_fill.as_second().into();
 }
 
 fn filled_cash_bootstrap(peer: &Peer, instrument: &BinaryOption) -> i64 {
@@ -5543,7 +5552,7 @@ async fn native_limit_fill_before_ack_and_duplicate_delivery_apply_once(
         *peer.fills.lock().unwrap() = json!({"fills":[fill],"cursor":""});
         *peer.positions.lock().unwrap() =
             json!({"market_positions":[position],"event_positions":[],"cursor":""});
-        peer.balance.lock().unwrap()["balance_dollars"] = cash.into();
+        peer.set_fill_cash(cash, now);
         let id = order.client_order_id();
         let mut events = Vec::new();
         if reset_queued {
@@ -5638,6 +5647,485 @@ async fn native_limit_fill_before_ack_and_duplicate_delivery_apply_once(
             vec![&TradeId::from("fill-a")]
         );
         assert_eq!(peer.submissions.writes.lock().unwrap().len(), 1);
+        native_disconnect(&harness).await;
+    })
+    .await
+    .unwrap();
+}
+
+async fn hold_unrelated_market_definition<'a>(
+    peer: &'a Peer,
+    harness: &ExecutionHarness,
+) -> tokio::sync::SemaphorePermit<'a> {
+    let mut market = peer.market.lock().unwrap().clone();
+    market["ticker"] = "OTHER-MARKET".into();
+    peer.market_overrides
+        .lock()
+        .unwrap()
+        .insert("OTHER-MARKET".to_owned(), market);
+    let fixtures: Value =
+        serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+    let mut position = fixtures["positions"]["market_positions"][0].clone();
+    position["ticker"] = "OTHER-MARKET".into();
+    position["position_fp"] = "0.00".into();
+    *peer.positions.lock().unwrap() =
+        json!({"market_positions":[position],"event_positions":[],"cursor":""});
+
+    let gate = peer.market_gate.acquire().await.unwrap();
+    let _ = peer.market_read.notified().now_or_never();
+    native_refresh(harness);
+    peer.market_read.notified().await;
+    gate
+}
+
+fn notify_native_ws_fill(
+    peer: &Peer,
+    source: &Value,
+    qty: &str,
+    trade_id: TradeId,
+    time: jiff::Timestamp,
+) {
+    *peer.notification.lock().unwrap() = Some(json!({
+        "type": "fill",
+        "sid": 13,
+        "sending_ts_ms": time.as_millisecond(),
+        "msg": {
+            "trade_id": trade_id.as_str(),
+            "order_id": source["order_id"],
+            "client_order_id": source["client_order_id"],
+            "market_ticker": source["ticker"],
+            "exchange_index": source["exchange_index"],
+            "subaccount": 0,
+            "book_side": "bid",
+            "outcome_side": "yes",
+            "yes_price_dollars": "0.600000",
+            "count_fp": qty,
+            "fee_cost": "0.000100",
+            "is_taker": true,
+            "ts_ms": time.as_millisecond(),
+            "ts": time.as_second(),
+            "post_position_fp": qty,
+            "action": "buy",
+            "side": "yes",
+            "purchased_side": "yes"
+        }
+    }));
+    peer.notification_ready.notify_one();
+}
+
+#[rstest]
+#[case::partial(
+    "0.50",
+    OrderStatus::PartiallyFilled,
+    "0.75",
+    "0.7000",
+    "0.4500",
+    false,
+    false
+)]
+#[case::full("1.25", OrderStatus::Filled, "0.00", "0.2500", "0.0000", false, false)]
+#[case::metadata_lookup("1.25", OrderStatus::Filled, "0.00", "0.2500", "0.0000", true, false)]
+#[case::late_after_cancel(
+    "0.50",
+    OrderStatus::Canceled,
+    "0.75",
+    "0.7000",
+    "0.0000",
+    false,
+    false
+)]
+#[case::later_rest_only_fill(
+    "0.50",
+    OrderStatus::PartiallyFilled,
+    "0.00",
+    "0.2499",
+    "0.0000",
+    false,
+    true
+)]
+#[tokio::test]
+async fn native_ws_fill_publishes_while_rest_recovery_is_blocked(
+    #[case] qty: &str,
+    #[case] status: OrderStatus,
+    #[case] leaves: &str,
+    #[case] total: &str,
+    #[case] locked: &str,
+    #[case] metadata_lookup: bool,
+    #[case] later_rest_fill: bool,
+) {
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+        let order = native_order(&harness, "native-ws-fill", OrderSide::Buy, false);
+        let id = order.client_order_id();
+        let connected = || {
+            harness
+                .exec_engine()
+                .borrow()
+                .get_client(&harness.client_id())
+                .unwrap()
+                .is_connected()
+        };
+        peer.submissions.ack_gate.add_permits(1);
+        native_submit(&harness, &order, None);
+        native_wait(&mut output, || {
+            native_status(&harness, id) == OrderStatus::Accepted && connected()
+        })
+        .await;
+
+        if status == OrderStatus::Canceled {
+            let accepted = harness.cache().borrow().order(&id).unwrap().clone();
+            peer.changes.ack_gate.add_permits(1);
+            native_cancel(&harness, &accepted);
+            native_wait(&mut output, || {
+                native_status(&harness, id) == OrderStatus::Canceled && connected()
+            })
+            .await;
+        }
+
+        let now = jiff::Timestamp::now();
+        peer.balance.lock().unwrap()["updated_ts"] = now.as_second().into();
+        let market_gate = if metadata_lookup {
+            Some(hold_unrelated_market_definition(&peer, &harness).await)
+        } else {
+            let started = peer.cutoff_read.notified();
+            peer.cutoff_gate
+                .forget_permits(peer.cutoff_gate.available_permits());
+            native_refresh(&harness);
+            started.await;
+            None
+        };
+
+        let source = peer.orders.lock().unwrap()["orders"][0].clone();
+        let trade_id = TradeId::from("native-ws-trade");
+        let commission = Money::from_decimal_exact(dec("0.0001"), Currency::USD()).unwrap();
+        notify_native_ws_fill(&peer, &source, qty, trade_id, now);
+
+        let filled = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = output.recv().await.unwrap();
+                if let ExecutionEvent::Order(OrderEventAny::Filled(fill)) = &event {
+                    let fill = fill.clone();
+                    AsyncRunner::handle_exec_event(event);
+                    break fill;
+                }
+                AsyncRunner::handle_exec_event(event);
+            }
+        })
+        .await
+        .expect("expected OrderFilled while the REST cutoff response was held");
+
+        assert_eq!(filled.client_order_id, id);
+        assert_eq!(
+            filled.venue_order_id.as_str(),
+            source["order_id"].as_str().unwrap()
+        );
+        assert_eq!(filled.strategy_id, order.strategy_id());
+        assert_eq!(filled.instrument_id, order.instrument_id());
+        assert_eq!(filled.trade_id, trade_id);
+        assert_eq!(filled.order_side, OrderSide::Buy);
+        assert_eq!(filled.order_type, OrderType::Limit);
+        assert_eq!(filled.last_qty, Quantity::from(qty));
+        assert_eq!(filled.last_px, Price::from("0.600000"));
+        assert_eq!(filled.commission, Some(commission));
+        assert_eq!(filled.liquidity_side, LiquiditySide::Taker);
+        assert_eq!(
+            filled.ts_event,
+            UnixNanos::from_millis_checked(now.as_millisecond()).unwrap()
+        );
+        assert_eq!(native_status(&harness, id), status);
+        assert_eq!(
+            harness
+                .cache()
+                .borrow()
+                .position_for_order(&id)
+                .unwrap()
+                .signed_decimal_qty(),
+            dec(qty)
+        );
+
+        if let Some(gate) = market_gate {
+            let cutoff = peer.cutoff_read.notified();
+            peer.cutoff_gate
+                .forget_permits(peer.cutoff_gate.available_permits());
+            drop(gate);
+            loop {
+                let event = output.recv().await.unwrap();
+                assert!(!matches!(
+                    event,
+                    ExecutionEvent::Order(OrderEventAny::Filled(_))
+                ));
+                let stale = matches!(event, ExecutionEvent::Account(_));
+                AsyncRunner::handle_exec_event(event);
+                if stale {
+                    break;
+                }
+            }
+            let balance = native_balance(&harness);
+            assert_eq!(balance.total.as_decimal(), dec("1.0001"));
+            assert_eq!(balance.locked.as_decimal(), dec("0.7500"));
+            assert!(
+                !harness
+                    .exec_engine()
+                    .borrow()
+                    .get_client(&harness.client_id())
+                    .unwrap()
+                    .is_connected()
+            );
+            cutoff.await;
+        }
+
+        let (rest_qty, final_status, cash_stamp) = if later_rest_fill {
+            // The balance can cover the WebSocket fill and still predate the REST-only fill
+            let cash_stamp = jiff::Timestamp::from_second(now.as_second() + 1).unwrap();
+            wait_until_async(
+                || async { jiff::Timestamp::now() >= cash_stamp },
+                Duration::from_secs(5),
+            )
+            .await;
+            ("1.25", OrderStatus::Filled, cash_stamp)
+        } else {
+            (qty, status, now)
+        };
+        let rest_only_id = TradeId::from("native-rest-trade");
+        native_fill_for_order(&peer, id.as_str(), rest_qty, final_status == OrderStatus::Filled);
+        {
+            let mut fills = peer.fills.lock().unwrap();
+            fills["fills"][0]["fill_id"] = trade_id.as_str().into();
+            fills["fills"][0]["trade_id"] = trade_id.as_str().into();
+            fills["fills"][0]["created_time"] = now.to_string().into();
+            fills["fills"][0]["count_fp"] = qty.into();
+            if later_rest_fill {
+                let mut rest_only = fills["fills"][0].clone();
+                rest_only["fill_id"] = rest_only_id.as_str().into();
+                rest_only["trade_id"] = rest_only_id.as_str().into();
+                rest_only["created_time"] = cash_stamp.to_string().into();
+                rest_only["count_fp"] = "0.75".into();
+                fills["fills"].as_array_mut().unwrap().push(rest_only);
+            }
+        }
+        if later_rest_fill {
+            let updated = cash_stamp.to_string();
+            let mut orders = peer.orders.lock().unwrap();
+            orders["orders"][0]["last_update_time"] = updated.as_str().into();
+            orders["orders"][0]["taker_fees_dollars"] = "0.000200".into();
+            peer.positions.lock().unwrap()["market_positions"][0]["last_updated_ts"] = updated.into();
+        }
+
+        let mut fill_trades = vec![trade_id];
+        let mut reported_position = None;
+        let held = native_balance(&harness);
+        let next_cutoff = peer.cutoff_read.notified();
+        tokio::pin!(next_cutoff);
+        {
+            let mut balance = peer.balance.lock().unwrap();
+            balance["updated_ts"] = (cash_stamp.as_second() - 1).into();
+            balance["balance_dollars"] = "1.0001".into();
+        }
+        peer.cutoff_gate.add_permits(1);
+        loop {
+            tokio::select! {
+                biased;
+                event = output.recv() => {
+                    let event = event.unwrap();
+                    match &event {
+                        ExecutionEvent::Order(OrderEventAny::Filled(fill)) => fill_trades.push(fill.trade_id),
+                        ExecutionEvent::Report(ExecutionReport::Position(report))
+                            if report.instrument_id == order.instrument_id() =>
+                        {
+                            reported_position = Some(report.signed_decimal_qty);
+                        }
+                        ExecutionEvent::Account(_) => panic!("recovery published cash older than the fill"),
+                        _ => {}
+                    }
+                    AsyncRunner::handle_exec_event(event);
+                }
+                () = &mut next_cutoff => break,
+            }
+        }
+        let expected_trades = if later_rest_fill { vec![trade_id, rest_only_id] } else { vec![trade_id] };
+        assert_eq!(fill_trades, expected_trades);
+        assert_eq!(reported_position, Some(dec(rest_qty)));
+        assert_eq!(native_balance(&harness), held);
+        assert!(!connected());
+
+        {
+            let mut balance = peer.balance.lock().unwrap();
+            balance["updated_ts"] = cash_stamp.as_second().into();
+            balance["balance_dollars"] = total.into();
+        }
+        peer.cutoff_gate.add_permits(1);
+        loop {
+            let event = output.recv().await.unwrap();
+            match &event {
+                ExecutionEvent::Order(OrderEventAny::Filled(fill)) => fill_trades.push(fill.trade_id),
+                ExecutionEvent::Report(ExecutionReport::Position(report))
+                    if report.instrument_id == order.instrument_id() =>
+                {
+                    reported_position = Some(report.signed_decimal_qty);
+                }
+                _ => {}
+            }
+            let recovered = matches!(&event, ExecutionEvent::Account(state)
+                if state.balances[0].total.as_decimal() == dec(total));
+            AsyncRunner::handle_exec_event(event);
+            if recovered && connected() {
+                break;
+            }
+        }
+
+        assert_eq!(fill_trades, expected_trades);
+        {
+            let cache = harness.cache().borrow();
+            let cached = cache.order(&id).unwrap();
+            assert_eq!(cached.status(), final_status);
+            assert_eq!(cached.leaves_qty(), Quantity::from(leaves));
+            assert_eq!(cached.trade_ids(), expected_trades.iter().collect::<Vec<_>>());
+            let total_commission = Money::from_decimal_exact(
+                commission.as_decimal() * Decimal::from(expected_trades.len()), Currency::USD(),
+            ).unwrap();
+            assert_eq!(
+                cached.commissions().get(&Currency::USD()),
+                Some(&total_commission)
+            );
+            let position = cache.position_for_order(&id).unwrap();
+            assert_eq!(position.signed_decimal_qty(), dec(rest_qty));
+            assert_eq!(reported_position, Some(position.signed_decimal_qty()));
+            assert_eq!(position.commissions(), vec![total_commission]);
+        }
+        let balance = native_balance(&harness);
+        assert_eq!(balance.total.as_decimal(), dec(total));
+        assert_eq!(balance.locked.as_decimal(), dec(locked));
+        let expected_free = if status == OrderStatus::Canceled || later_rest_fill {
+            total
+        } else {
+            "0.2500"
+        };
+        assert_eq!(balance.free.as_decimal(), dec(expected_free));
+        assert!(connected());
+        native_disconnect(&harness).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[case::metadata_wait(false)]
+#[case::final_balance_wait(true)]
+#[tokio::test]
+async fn native_recovery_defers_terminal_fill_when_collected_quantity_increases(
+    #[case] final_balance_wait: bool,
+) {
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        peer.balance.lock().unwrap()["balance_dollars"] = "2.0001".into();
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+        let order = native_order_builder(&harness, "metadata-quantity-increase", OrderSide::Buy)
+            .time_in_force(TimeInForce::Gtc)
+            .quantity(Quantity::from("1.00"))
+            .build();
+        let id = order.client_order_id();
+        let connected = || {
+            harness
+                .exec_engine()
+                .borrow()
+                .get_client(&harness.client_id())
+                .unwrap()
+                .is_connected()
+        };
+        peer.submissions.ack_gate.add_permits(1);
+        native_submit(&harness, &order, None);
+        native_wait(&mut output, || {
+            native_status(&harness, id) == OrderStatus::Accepted && connected()
+        })
+        .await;
+        assert_eq!(native_balance(&harness).locked.as_decimal(), dec("0.60"));
+
+        let now = jiff::Timestamp::now();
+        let source = {
+            let mut orders = peer.orders.lock().unwrap();
+            let source = &mut orders["orders"][0];
+            source["initial_count_fp"] = "2.00".into();
+            source["remaining_count_fp"] = "2.00".into();
+            source["last_update_time"] = now.to_string().into();
+            source.clone()
+        };
+        let market_gate = if final_balance_wait {
+            peer.cutoff_gate
+                .forget_permits(peer.cutoff_gate.available_permits());
+            let cutoff = peer.cutoff_read.notified();
+            tokio::pin!(cutoff);
+            cutoff.as_mut().enable();
+            native_refresh(&harness);
+            cutoff.await;
+            peer.balance_gate
+                .forget_permits(peer.balance_gate.available_permits());
+            let reads = peer.balance_reads.load(Ordering::SeqCst);
+            peer.cutoff_gate.add_permits(1);
+            wait_until_async(
+                || async { peer.balance_reads.load(Ordering::SeqCst) > reads },
+                Duration::from_secs(5),
+            )
+            .await;
+            None
+        } else {
+            Some(hold_unrelated_market_definition(&peer, &harness).await)
+        };
+        assert!(connected());
+        let trade_id = TradeId::from("metadata-quantity-fill");
+        notify_native_ws_fill(&peer, &source, "1.00", trade_id, now);
+        wait_until_async(|| async { !connected() }, Duration::from_secs(5)).await;
+        while let Ok(event) = output.try_recv() {
+            assert!(!matches!(
+                event,
+                ExecutionEvent::Order(OrderEventAny::Filled(_))
+            ));
+            AsyncRunner::handle_exec_event(event);
+        }
+        assert_eq!(native_status(&harness, id), OrderStatus::Accepted);
+
+        native_fill_for_order(&peer, id.as_str(), "1.00", false);
+        {
+            let mut fills = peer.fills.lock().unwrap();
+            fills["fills"][0]["fill_id"] = trade_id.as_str().into();
+            fills["fills"][0]["trade_id"] = trade_id.as_str().into();
+            fills["fills"][0]["created_time"] = now.to_string().into();
+            let mut balance = peer.balance.lock().unwrap();
+            balance["updated_ts"] = now.as_second().into();
+            balance["balance_dollars"] = "1.4000".into();
+        }
+        if final_balance_wait {
+            peer.balance_gate
+                .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+            peer.cutoff_gate
+                .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+        }
+        drop(market_gate);
+
+        let events = native_wait(&mut output, || {
+            native_status(&harness, id) == OrderStatus::PartiallyFilled
+                && native_balance(&harness).total.as_decimal() == dec("1.40")
+                && connected()
+        })
+        .await;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, OrderEventAny::Filled(_)))
+                .count(),
+            1
+        );
+        {
+            let cache = harness.cache().borrow();
+            let cached = cache.order(&id).unwrap();
+            assert_eq!(cached.quantity(), Quantity::from("2.00"));
+            assert_eq!(cached.status(), OrderStatus::PartiallyFilled);
+            assert_eq!(cached.leaves_qty(), Quantity::from("1.00"));
+            assert_eq!(cached.trade_ids(), vec![&trade_id]);
+        }
+        let balance = native_balance(&harness);
+        assert_eq!(balance.locked.as_decimal(), dec("0.60"));
+        assert_eq!(balance.free.as_decimal(), dec("0.80"));
         native_disconnect(&harness).await;
     })
     .await
@@ -5808,7 +6296,12 @@ async fn native_notified_fill_readiness_admits_reduce_only_close(
         *peer.fills.lock().unwrap() = json!({"fills":[fill],"cursor":""});
         *peer.positions.lock().unwrap() =
             json!({"market_positions":[position],"event_positions":[],"cursor":""});
-        peer.balance.lock().unwrap()["balance_dollars"] = "0.994100".into();
+        let fill_time = peer.fills.lock().unwrap()["fills"][0]["created_time"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        peer.set_fill_cash("0.994100", fill_time);
         if pass_end.is_some() {
             peer.cutoff_gate.add_permits(1);
         }
@@ -6826,11 +7319,11 @@ async fn native_quote_bursts_continue_through_account_and_fill_recovery() {
         assert!(connected());
         let resting = peer.orders.lock().unwrap().clone();
         let starting_positions = peer.positions.lock().unwrap().clone();
-        let starting_cash = peer.balance.lock().unwrap()["balance_dollars"].clone();
+        let starting_balance = peer.balance.lock().unwrap().clone();
         let cash = native_fill_for_order(&peer, "fill-coverage", "0.10", true);
         let filled_positions =
             std::mem::replace(&mut *peer.positions.lock().unwrap(), starting_positions);
-        peer.balance.lock().unwrap()["balance_dollars"] = starting_cash;
+        *peer.balance.lock().unwrap() = starting_balance;
         let filled = std::mem::replace(&mut *peer.orders.lock().unwrap(), resting);
         let fills = std::mem::replace(
             &mut *peer.fills.lock().unwrap(),
@@ -6889,7 +7382,7 @@ async fn native_quote_bursts_continue_through_account_and_fill_recovery() {
         }
 
         *peer.positions.lock().unwrap() = filled_positions;
-        peer.balance.lock().unwrap()["balance_dollars"] = cash.to_string().into();
+        peer.set_fill_cash(cash.to_string(), ts);
         peer.cutoff_gate.add_permits(1);
 
         let events = native_wait(&mut output, || {
@@ -8043,11 +8536,11 @@ async fn native_reduce_only_fills_keep_canonical_account_net(
         );
         assert_eq!(peer.submissions.writes.lock().unwrap().len(), 1);
         let mut source = peer.orders.lock().unwrap()["orders"][0].clone();
-        let now = jiff::Timestamp::now().to_string();
+        let now = jiff::Timestamp::now();
         source["status"] = "executed".into();
         source["fill_count_fp"] = "0.25".into();
         source["remaining_count_fp"] = "0.00".into();
-        source["last_update_time"] = now.clone().into();
+        source["last_update_time"] = now.to_string().into();
         source["taker_fees_dollars"] = "0.000100".into();
         let mut fill = fixtures["fills"]["fills"][0].clone();
         fill["order_id"] = source["order_id"].clone();
@@ -8059,11 +8552,11 @@ async fn native_reduce_only_fills_keep_canonical_account_net(
         fill["yes_price_dollars"] = "0.600000".into();
         fill["no_price_dollars"] = "0.400000".into();
         fill["fee_cost"] = "0.000100".into();
-        fill["created_time"] = now.clone().into();
+        fill["created_time"] = now.to_string().into();
         let mut position = fixtures["positions"]["market_positions"][0].clone();
         position["ticker"] = source["ticker"].clone();
         position["position_fp"] = "0.00".into();
-        position["last_updated_ts"] = now.into();
+        position["last_updated_ts"] = now.to_string().into();
         let snapshot_orders = json!({
             "orders":[source],
             "cursor":"",
@@ -8080,7 +8573,7 @@ async fn native_reduce_only_fills_keep_canonical_account_net(
             "cursor":"",
         });
         *peer.positions.lock().unwrap() = snapshot_positions;
-        peer.balance.lock().unwrap()["balance_dollars"] = cash.into();
+        peer.set_fill_cash(cash, now);
 
         let events = native_wait(&mut output, || {
             native_status(&harness, order.client_order_id()) == OrderStatus::Filled
@@ -8936,7 +9429,7 @@ fn native_fill_for_order(peer: &Peer, id: &str, qty: &str, terminal: bool) -> De
     let fixtures: Value =
         serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
     let quantity = dec(qty);
-    let now = jiff::Timestamp::now().to_string();
+    let now = jiff::Timestamp::now();
     let mut source = peer.orders.lock().unwrap()["orders"]
         .as_array()
         .unwrap()
@@ -8951,7 +9444,7 @@ fn native_fill_for_order(peer: &Peer, id: &str, qty: &str, terminal: bool) -> De
         source["status"] = "executed".into();
     }
 
-    source["last_update_time"] = now.clone().into();
+    source["last_update_time"] = now.to_string().into();
     source["taker_fees_dollars"] = "0.000100".into();
     let mut fill = fixtures["fills"]["fills"][0].clone();
     fill["order_id"] = source["order_id"].clone();
@@ -8963,12 +9456,12 @@ fn native_fill_for_order(peer: &Peer, id: &str, qty: &str, terminal: bool) -> De
     fill["yes_price_dollars"] = "0.600000".into();
     fill["no_price_dollars"] = "0.400000".into();
     fill["fee_cost"] = "0.000100".into();
-    fill["created_time"] = now.clone().into();
+    fill["created_time"] = now.to_string().into();
     let mut position = fixtures["positions"]["market_positions"][0].clone();
     position["ticker"] = source["ticker"].clone();
     let buy = source["book_side"] == "bid";
     position["position_fp"] = if buy { quantity } else { -quantity }.to_string().into();
-    position["last_updated_ts"] = now.into();
+    position["last_updated_ts"] = now.to_string().into();
     *peer.orders.lock().unwrap()["orders"]
         .as_array_mut()
         .unwrap()
@@ -8979,7 +9472,7 @@ fn native_fill_for_order(peer: &Peer, id: &str, qty: &str, terminal: bool) -> De
     *peer.positions.lock().unwrap() =
         json!({"market_positions":[position],"event_positions":[],"cursor":""});
     let cash = dec("1.0001") - quantity * if buy { dec("0.6") } else { dec("0.4") } - dec("0.0001");
-    peer.balance.lock().unwrap()["balance_dollars"] = cash.to_string().into();
+    peer.set_fill_cash(cash.to_string(), now);
     cash
 }
 
@@ -13173,7 +13666,7 @@ async fn conformance_schedule_preserves_order_totals_reports_and_teardown() {
         *peer.fills.lock().unwrap() = json!({"fills":[fill], "cursor": ""});
         *peer.positions.lock().unwrap() =
             json!({"market_positions":[position], "event_positions":[], "cursor": ""});
-        peer.balance.lock().unwrap()["balance_dollars"] = "0.250000".into();
+        peer.set_fill_cash("0.250000", now);
 
         let client_order_id = order.client_order_id();
         let events = native_wait(&mut output, || {

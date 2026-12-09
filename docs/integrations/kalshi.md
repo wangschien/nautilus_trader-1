@@ -999,6 +999,11 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
   does not refresh that set.
 - **Private streams**: Recovery subscribes to `user_orders`, `fill`, and `market_positions` before
   collecting REST evidence.
+- The client emits validated WebSocket fills for known, node-owned orders while REST
+  recovery runs. Fills that need authoritative order terms wait for REST. Recovery matches fills
+  by trade ID and verifies their order identity and execution economics before accounting for them,
+  so a fill already emitted from the WebSocket produces a single `OrderFilled`. REST remains the
+  source for post-fill reconciliation of private account positions, cash, and reservations.
 - **Ownership**: Recovery validates account, subaccount, and shard ownership. It restores readiness
   only when received fill IDs, order fill counts, and position economics agree with REST evidence.
 - **Subaccount identity**: Records naming another subaccount fail collection. Subaccount `0` accepts

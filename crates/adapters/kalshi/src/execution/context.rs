@@ -27,7 +27,9 @@ use nautilus_common::{
 use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::{ExecutionEventEmitter, execution::context::OrderContext};
 use nautilus_model::{
-    enums::{AccountType, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
+    enums::{
+        AccountType, LiquiditySide, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce,
+    },
     events::{
         AccountState, OrderAccepted, OrderCanceled, OrderDenied, OrderEventAny, OrderFilled,
         OrderRejected, OrderSubmitted, OrderUpdated,
@@ -43,7 +45,7 @@ use serde::Deserialize;
 
 use super::{
     KalshiExecutionSnapshot,
-    account::AccountLedger,
+    account::{AccountLedger, ReservationId},
     mutation::{Command, PendingMutation},
     reports,
     settlement::SettlementBarrier,
@@ -85,6 +87,8 @@ pub struct PrivateState {
     pub(super) notices_positions: HashMap<InstrumentId, PositionNotice>,
     notices_sequence: u64,
     notices_start: Option<UnixNanos>,
+    latest_fill_second: u64,
+    balance_second: u64,
     pub(super) reports_admitted: bool,
 }
 
@@ -125,6 +129,8 @@ impl PrivateState {
             notices_positions: HashMap::new(),
             notices_sequence: 0,
             notices_start: None,
+            latest_fill_second: 0,
+            balance_second: 0,
             reports_admitted: false,
         }
     }
@@ -137,6 +143,7 @@ impl PrivateState {
 
     pub(super) fn rebase(&mut self) {
         self.ledger.rebase();
+        self.balance_second = 0;
         self.positions_initialized = false;
         self.invalidate();
     }
@@ -144,7 +151,7 @@ impl PrivateState {
     /// Records opening position evidence once.
     ///
     /// Later calls keep the first seed until an accounting rebase. Each restored order receives a
-    /// zero net when the seed omits its instrument.
+    /// zero net when the seed omits its instrument. Other omitted instruments also start flat.
     ///
     /// # Errors
     ///
@@ -217,11 +224,21 @@ impl PrivateState {
         let source_ts = prior.map_or(order.ts_last(), |prior| {
             prior.source_ts.max(order.ts_last())
         });
+        let venue_created = prior
+            .and_then(|prior| prior.venue_created)
+            .or_else(|| cached_venue_creation(&order));
 
         let mut accounted = prior.map_or_default(|prior| prior.accounted.clone());
 
         if self.ledger.total_is_unknown() {
             for trade_id in order.trade_ids() {
+                if self
+                    .notices_fills
+                    .get(trade_id)
+                    .is_some_and(|notice| notice.published.is_some())
+                {
+                    continue;
+                }
                 self.fills.add(*trade_id);
                 accounted.insert(*trade_id);
             }
@@ -243,6 +260,7 @@ impl PrivateState {
             order,
             accounted,
             source_ts,
+            venue_created,
         };
 
         if let Some(venue_id) = venue_id {
@@ -303,6 +321,7 @@ impl PrivateState {
                 source_ts: next.ts_last(),
                 order: next.clone(),
                 accounted: HashSet::new(),
+                venue_created: None,
             },
         );
 
@@ -432,6 +451,7 @@ impl PrivateState {
                 source_ts: order.ts_last(),
                 order: order.clone(),
                 accounted: HashSet::new(),
+                venue_created: None,
             },
         );
 
@@ -472,24 +492,16 @@ impl PrivateState {
 
         if !already_resolved {
             let now = get_atomic_clock_realtime().get_time_ns();
-            let event = OrderEventAny::Accepted(OrderAccepted::new(
-                order.trader_id(),
-                order.strategy_id(),
-                order.instrument_id(),
-                id,
-                venue_id,
-                emitter.account_id(),
-                UUID4::new(),
-                ts_event,
-                now,
-                false,
-            ));
+            let event =
+                OrderEventAny::Accepted(accepted_event(order, venue_id, emitter, ts_event, now));
             let mut next = order.clone();
             next.apply(event.clone())?;
             emitter.try_send_order_event(event)?;
             context.order = next;
             self.bindings.insert(venue_id, id);
         }
+
+        context.venue_created = context.venue_created.or(Some(ts_event));
 
         if uncovered_fill {
             let sequence = self.next_notice();
@@ -593,7 +605,7 @@ impl PrivateState {
         ts_event: UnixNanos,
     ) -> anyhow::Result<()> {
         // Recovery reports the holds once it reads the cash total
-        if self.ledger.total_is_unknown() {
+        if self.ledger.total_is_unknown() || self.balance_second < self.latest_fill_second {
             return Ok(());
         }
 
@@ -656,11 +668,20 @@ impl PrivateState {
             .context("private fill notification lacks stable identity")?;
         let id = TradeId::new_checked(raw)?;
 
-        if let Some(alias) = value.get("fill_id").and_then(serde_json::Value::as_str) {
+        if let Some(alias) = value.get("fill_id") {
             anyhow::ensure!(
-                alias == raw,
+                alias.as_str() == Some(raw),
                 "private fill notification identities disagree"
             );
+        }
+
+        // A replay cannot replace evidence already sent to the engine
+        if self
+            .notices_fills
+            .get(&id)
+            .is_some_and(|notice| notice.published.is_some())
+        {
+            return Ok(());
         }
 
         let instrument_id = value
@@ -696,12 +717,209 @@ impl PrivateState {
             order: order.as_ref().ok().copied().flatten(),
             ts_event: start,
             sequence,
+            published: None,
         };
 
         self.notices_fills.insert(id, notice);
         self.rewind_recovery(start);
         instrument_id?;
         order?;
+        Ok(())
+    }
+
+    pub(super) fn publish_ws_fill(
+        &mut self,
+        fill: FillReport,
+        collected_orders: &[VenueOrder],
+        emitter: &ExecutionEventEmitter,
+    ) -> anyhow::Result<()> {
+        let venue_id = fill.venue_order_id;
+        let binding = self.bindings.get(&venue_id).copied();
+        let Some(id) = binding.or(fill.client_order_id) else {
+            return Ok(());
+        };
+        let Some(context) = self.orders.get(&id) else {
+            return Ok(());
+        };
+        let Some(notice) = self.notices_fills.get(&fill.trade_id) else {
+            return Ok(());
+        };
+        let order = &context.order;
+        if notice.published.is_some()
+            || self.fills.contains(&fill.trade_id)
+            || order.trade_ids().contains(&&fill.trade_id)
+            || order.strategy_id().is_external()
+        {
+            return Ok(());
+        }
+
+        anyhow::ensure!(
+            fill.client_order_id.is_none_or(|wire| wire == id)
+                && order.instrument_id() == fill.instrument_id
+                && order.account_id() == Some(fill.account_id)
+                && order.order_side() == fill.order_side
+                && order.order_type() == OrderType::Limit
+                && match order.venue_order_id() {
+                    Some(known) => binding == Some(id) && known == venue_id,
+                    None => order.status() == OrderStatus::Submitted && binding.is_none(),
+                },
+            "private fill does not match the owned order"
+        );
+
+        let mut barrier = self.barrier.lock().expect("settlement barrier lock");
+        if barrier.sealed(fill.instrument_id) {
+            return block_settled_fill(&mut barrier);
+        }
+
+        if order.is_closed() && order.status() != OrderStatus::Canceled {
+            return Ok(());
+        }
+
+        let venue_notice = self.notices_orders.get(&venue_id);
+        let created = context
+            .venue_created
+            .or_else(|| venue_notice.and_then(|notice| notice.created));
+        anyhow::ensure!(
+            created.is_none_or(|created| fill.ts_event.as_millis() >= created.as_millis()),
+            "private fill predates venue order creation"
+        );
+
+        let mutation = self.mutations.get(&id);
+        anyhow::ensure!(
+            fill.last_qty <= order.leaves_qty()
+                && (fill.last_qty < order.leaves_qty()
+                    || !quantity_increase_pending(order, mutation)
+                        && !venue_notice
+                            .is_some_and(|notice| { notice.quantity_exceeds(order.quantity()) })),
+            "Kalshi fills require authoritative order quantity"
+        );
+
+        let limit = order.price().context("owned limit order lacks price")?;
+        self.check_collected_fill_terms(order, &fill, limit, collected_orders)?;
+        anyhow::ensure!(
+            !order.has_pending_update_command()
+                && !mutation.is_some_and(|pending| {
+                    pending.dispatched && pending.terms.is_some_and(|(_, price)| price != limit)
+                })
+                && !venue_notice.is_some_and(|notice| {
+                    notice
+                        .terms
+                        .iter()
+                        .any(|terms| terms.observed.yes_price_dollars.0 != limit.as_decimal())
+                }),
+            "Kalshi fills require an authoritative limit price"
+        );
+        anyhow::ensure!(
+            match order.order_side() {
+                OrderSide::Buy => fill.last_px <= limit,
+                OrderSide::Sell => fill.last_px >= limit,
+            },
+            "private fill price exceeds the owned order limit"
+        );
+
+        let hold = if order.is_closed() {
+            Decimal::ZERO
+        } else {
+            super::account::hold(
+                order.order_side(),
+                order.leaves_qty().as_decimal(),
+                limit.as_decimal(),
+            )?
+        };
+        let hold = hold.max(self.ledger.reservation(id).unwrap_or_default());
+        let filled = filled_event(order, &fill, fill.ts_init);
+        let acceptance = if binding.is_none() {
+            let mut accepted_event =
+                accepted_event(order, venue_id, emitter, fill.ts_event, fill.ts_init);
+            accepted_event.causation_id = Some(filled.event_id);
+            let event = OrderEventAny::Accepted(accepted_event);
+            let mut accepted = order.clone();
+            accepted.apply(event.clone())?;
+            Some((event, accepted))
+        } else {
+            None
+        };
+        let mut next = acceptance
+            .as_ref()
+            .map_or_else(|| order.clone(), |(_, accepted)| accepted.clone());
+        let event = OrderEventAny::Filled(filled);
+        next.apply(event.clone())?;
+
+        let context = self.orders.get_mut(&id).expect("owned fill context");
+        if let Some((event, accepted)) = acceptance {
+            emitter.try_send_order_event(event)?;
+            context.order = accepted;
+            self.bindings.insert(venue_id, id);
+        }
+
+        emitter.try_send_order_event(event)?;
+        context.order = next;
+        barrier.receipt(&context.order);
+        self.latest_fill_second = self.latest_fill_second.max(fill.ts_event.as_seconds());
+        let trade_id = fill.trade_id;
+        self.notices_fills
+            .get_mut(&trade_id)
+            .expect("owned fill notice")
+            .published = Some(PublishedFill {
+            client_id: id,
+            report: fill,
+            hold,
+        });
+        Ok(())
+    }
+
+    fn check_collected_fill_terms(
+        &self,
+        order: &OrderAny,
+        fill: &FillReport,
+        limit: Price,
+        collected_orders: &[VenueOrder],
+    ) -> anyhow::Result<()> {
+        let id = order.client_order_id();
+        for source in collected_orders.iter().filter(|source| {
+            source.order_id == fill.venue_order_id.as_str() || source.client_order_id == id.as_str()
+        }) {
+            anyhow::ensure!(
+                self.source_order(source)?
+                    .is_some_and(|owned| owned.client_order_id() == id)
+                    && source.order_id == fill.venue_order_id.as_str()
+                    && source.ticker == fill.instrument_id.symbol.as_str()
+                    && source.order_type == VenueOrderType::Limit
+                    && reports::direction(source.book_side, source.outcome_side)?
+                        == fill.order_side,
+                "collected REST order does not match the owned fill"
+            );
+
+            if matches!(source.created_time, Field::Value(_)) {
+                let created = timestamp(&source.created_time)?;
+                anyhow::ensure!(
+                    fill.ts_event.as_millis() >= created.as_millis(),
+                    "private fill predates venue order creation"
+                );
+            }
+
+            if matches!(source.status, VenueStatus::Resting | VenueStatus::Executed) {
+                let quantity = source
+                    .fill_count_fp
+                    .0
+                    .checked_add(source.remaining_count_fp.0)
+                    .context("collected REST order quantity overflow")?;
+                let filled_after = order.filled_qty().as_decimal() + fill.last_qty.as_decimal();
+                anyhow::ensure!(
+                    source.fill_count_fp.0 >= Decimal::ZERO
+                        && source.remaining_count_fp.0 >= Decimal::ZERO
+                        && filled_after <= quantity
+                        && (filled_after == quantity) == (fill.last_qty == order.leaves_qty()),
+                    "Kalshi fills require authoritative order quantity"
+                );
+            }
+
+            reports::complementary(source.yes_price_dollars, source.no_price_dollars)?;
+            anyhow::ensure!(
+                source.yes_price_dollars.0 == limit.as_decimal(),
+                "Kalshi fills require an authoritative limit price"
+            );
+        }
         Ok(())
     }
 
@@ -758,6 +976,13 @@ impl PrivateState {
 
         let sequence = self.next_notice();
         let notice = self.notices_orders.entry(id).or_default();
+        notice.created = notice.created.or_else(|| {
+            value
+                .get("created_ts_ms")
+                .and_then(serde_json::Value::as_i64)
+                .filter(|time| *time > 0)
+                .and_then(UnixNanos::from_millis_checked)
+        });
         notice.instrument = notice.instrument.or(instrument_id);
         notice.sequence = sequence;
         notice.updated = notice.updated.max(updated);
@@ -874,6 +1099,89 @@ impl PrivateState {
         self.notices_sequence
     }
 
+    pub(super) fn pending_ws_fill_orders(
+        &self,
+        fills: &[Fill],
+    ) -> anyhow::Result<HashSet<ClientOrderId>> {
+        let mut pending = HashSet::new();
+        if !self
+            .notices_fills
+            .values()
+            .any(|notice| notice.published.is_some())
+        {
+            return Ok(pending);
+        }
+
+        let fills: HashMap<_, _> = fills
+            .iter()
+            .map(|fill| (fill.fill_id.as_str(), fill))
+            .collect();
+        for published in self
+            .notices_fills
+            .values()
+            .filter_map(|notice| notice.published.as_ref())
+        {
+            let expected = &published.report;
+            let Some(actual) = fills.get(expected.trade_id.as_str()) else {
+                pending.insert(published.client_id);
+                continue;
+            };
+
+            anyhow::ensure!(
+                actual.trade_id == expected.trade_id.as_str()
+                    && actual.order_id == expected.venue_order_id.as_str()
+                    && actual.ticker == expected.instrument_id.symbol.as_str()
+                    && actual.market_ticker == actual.ticker
+                    && reports::direction(actual.book_side, actual.outcome_side)?
+                        == expected.order_side
+                    && actual.count_fp.0 == expected.last_qty.as_decimal()
+                    && actual.yes_price_dollars.0 == expected.last_px.as_decimal()
+                    && actual.fee_cost.0 == expected.commission.as_decimal()
+                    && actual.is_taker == (expected.liquidity_side == LiquiditySide::Taker)
+                    && timestamp(&actual.created_time)?.as_millis()
+                        == expected.ts_event.as_millis(),
+                "REST fill conflicts with published WebSocket execution"
+            );
+        }
+
+        Ok(pending)
+    }
+
+    pub(super) fn cash_covers_fills(&mut self, balance: UnixNanos, plans: &[OrderPlan]) -> bool {
+        // Retain the timestamp when a fill is applied before its balance arrives.
+        self.latest_fill_second = plans
+            .iter()
+            .flat_map(|plan| &plan.fresh)
+            .map(|(_, fill)| fill.ts_event.as_seconds())
+            .fold(self.latest_fill_second, u64::max);
+        balance.as_seconds() >= self.latest_fill_second
+    }
+
+    pub(super) fn refresh_balance(
+        &mut self,
+        balance: Decimal,
+        holds: HashMap<ReservationId, Decimal>,
+        updated: UnixNanos,
+    ) -> anyhow::Result<()> {
+        self.ledger.refresh(balance, holds)?;
+        self.balance_second = updated.as_seconds();
+        Ok(())
+    }
+
+    pub(super) fn protect_ws_holds(&self, holds: &mut HashMap<ReservationId, Decimal>) {
+        for fill in self
+            .notices_fills
+            .values()
+            .filter_map(|notice| notice.published.as_ref())
+        {
+            let prior = self.ledger.reservation(fill.client_id).unwrap_or_default();
+            let hold = holds
+                .entry(ReservationId::Client(fill.client_id))
+                .or_default();
+            *hold = (*hold).max(prior).max(fill.hold);
+        }
+    }
+
     pub(super) fn check_notices(
         &mut self,
         snapshot: &KalshiExecutionSnapshot,
@@ -903,6 +1211,19 @@ impl PrivateState {
                 anyhow::ensure!(
                     actual == expected,
                     "REST recovery does not yet cover received fill identities"
+                );
+            }
+
+            if let Some(published) = &notice.published {
+                anyhow::ensure!(
+                    self.orders
+                        .get(&published.client_id)
+                        .is_some_and(|context| context.accounted.contains(id))
+                        || plans.iter().any(|plan| {
+                            plan.original.client_order_id() == published.client_id
+                                && plan.fresh.iter().any(|(_, fill)| fill.trade_id == *id)
+                        }),
+                    "REST recovery has not accounted for the published fill"
                 );
             }
 
@@ -1285,6 +1606,33 @@ impl PrivateState {
             "invalid executed order counts"
         );
 
+        let mut ws_only_qty = Decimal::ZERO;
+        let mut has_ws_fill = false;
+        for published in self
+            .notices_fills
+            .values()
+            .filter_map(|notice| notice.published.as_ref())
+            .filter(|fill| fill.client_id == id)
+        {
+            has_ws_fill = true;
+            if fills
+                .iter()
+                .all(|fill| fill.trade_id != published.report.trade_id)
+            {
+                ws_only_qty = ws_only_qty
+                    .checked_add(published.report.last_qty.as_decimal())
+                    .context("WebSocket fill quantity overflow")?;
+            }
+        }
+        let resting_with_leaves = mapped
+            && source.status == VenueStatus::Resting
+            && source.remaining_count_fp.0 > Decimal::ZERO;
+        let resting_conflict = resting_with_leaves && has_ws_fill && ws_only_qty.is_zero();
+        anyhow::ensure!(
+            !resting_conflict || order.status() != OrderStatus::Filled,
+            "resting venue order still has executable quantity"
+        );
+
         if self.order_is_stale(source, fills, &order, ts_last) {
             return Ok(None);
         }
@@ -1299,20 +1647,13 @@ impl PrivateState {
         let mut after = Vec::new();
 
         if !order.is_closed() && order.venue_order_id().is_none() {
-            let accepted = OrderAccepted::new(
-                order.trader_id(),
-                order.strategy_id(),
-                instrument.id,
-                id,
+            let event = OrderEventAny::Accepted(accepted_event(
+                &order,
                 venue_id,
-                emitter.account_id(),
-                UUID4::new(),
+                emitter,
                 ts_accepted,
                 ts_init,
-                false,
-            );
-
-            let event = OrderEventAny::Accepted(accepted);
+            ));
             order.apply(event.clone())?;
             before.push(event);
         }
@@ -1368,37 +1709,50 @@ impl PrivateState {
                 continue;
             }
 
-            let filled = OrderFilled::new(
-                order.trader_id(),
-                order.strategy_id(),
-                instrument.id,
-                id,
-                venue_id,
-                emitter.account_id(),
-                fill.trade_id,
-                context.identity.order_side,
-                context.identity.order_type,
-                fill.last_qty,
-                fill.last_px,
-                Currency::USD(),
-                fill.liquidity_side,
-                UUID4::new(),
-                fill.ts_event,
-                ts_init,
-                false,
-                None,
-                Some(fill.commission),
-                None,
-            );
-
-            let event = OrderEventAny::Filled(filled);
+            let event = OrderEventAny::Filled(filled_event(&order, fill, ts_init));
             order.apply(event.clone())?;
+            anyhow::ensure!(
+                ws_only_qty.is_zero()
+                    || order.status() != OrderStatus::Filled
+                    || source.status == VenueStatus::Executed
+                        && source.fill_count_fp.0 == order.filled_qty().as_decimal(),
+                "terminal fill requires authoritative order coverage"
+            );
             fresh.push((Some(event), fill.clone()));
         }
 
+        let combined_filled = order.filled_qty().as_decimal();
+        let rest_filled = combined_filled
+            .checked_sub(ws_only_qty)
+            .context("REST fill quantity overflow")?;
+
+        // REST cumulative counts may already include a trade absent from the fills response
         anyhow::ensure!(
-            order.filled_qty().as_decimal() == source.fill_count_fp.0,
+            rest_filled <= source.fill_count_fp.0 && source.fill_count_fp.0 <= combined_filled,
             "private order fill coverage is incomplete"
+        );
+        if order.status() == OrderStatus::Filled
+            && original.status() != OrderStatus::Filled
+            && order.quantity() <= original.quantity()
+            && let Some(notice) = self.notices_orders.get(&venue_id)
+            && notice.quantity_exceeds(original.quantity())
+        {
+            anyhow::ensure!(
+                mapped
+                    && source.status == VenueStatus::Executed
+                    && notice.updated.is_none_or(|updated| ts_last >= updated)
+                    && notice.terms.iter().all(|terms| {
+                        terms
+                            .observed
+                            .covered_by(source, terms.confirmed_at)
+                            .unwrap_or(false)
+                    }),
+                "terminal fill requires authoritative order quantity"
+            );
+        }
+        anyhow::ensure!(
+            !resting_conflict || order.status() != OrderStatus::Filled,
+            "resting venue order still has executable quantity"
         );
 
         if mapped
@@ -1467,6 +1821,7 @@ impl PrivateState {
             external,
             external_before,
             source_ts: ts_last,
+            venue_created: ts_accepted,
             mapped,
         }))
     }
@@ -1494,14 +1849,8 @@ impl PrivateState {
         } else {
             let known_qty = order.quantity().as_decimal();
 
-            let increase_pending = order.has_pending_update_command()
-                || self
-                    .mutations
-                    .get(&order.client_order_id())
-                    .is_some_and(|pending| {
-                        pending.dispatched
-                            && pending.terms.is_some_and(|(qty, _)| qty > order.quantity())
-                    });
+            let increase_pending =
+                quantity_increase_pending(order, self.mutations.get(&order.client_order_id()));
 
             anyhow::ensure!(
                 source.remaining_count_fp.0 > Decimal::ZERO
@@ -1608,21 +1957,14 @@ impl PrivateState {
     ) -> anyhow::Result<()> {
         let id = order.client_order_id();
 
-        if self
-            .barrier
-            .lock()
-            .expect("settlement barrier lock")
-            .sealed(instrument_id)
+        let mut barrier = self.barrier.lock().expect("settlement barrier lock");
+        if barrier.sealed(instrument_id)
             && (source.fill_count_fp.0 > order.filled_qty().as_decimal()
                 || fills
                     .iter()
                     .any(|fill| !self.fill_accounted(id, fill.trade_id)))
         {
-            self.barrier
-                .lock()
-                .expect("settlement barrier lock")
-                .block();
-            anyhow::bail!("unapplied execution evidence after settlement");
+            return block_settled_fill(&mut barrier);
         }
 
         Ok(())
@@ -1824,27 +2166,63 @@ impl PrivateState {
         plans: &[OrderPlan],
         positions: &[MarketPosition],
         settlements: &[Settlement],
-    ) -> anyhow::Result<HashMap<InstrumentId, Decimal>> {
+    ) -> anyhow::Result<RecoveryOpenings> {
         let mut openings = self.positions.clone();
         let mut deltas = HashMap::new();
+        let mut unaccounted_ws: HashMap<_, _> = self
+            .notices_fills
+            .iter()
+            .filter_map(|(&id, notice)| {
+                let published = notice.published.as_ref()?;
+                (!self.fill_accounted(published.client_id, id)).then_some((id, &published.report))
+            })
+            .collect();
 
         for (_, fill) in plans.iter().flat_map(|plan| &plan.fresh) {
-            let signed = if fill.order_side == OrderSide::Buy {
-                fill.last_qty.as_decimal()
-            } else {
-                -fill.last_qty.as_decimal()
-            };
-
+            unaccounted_ws.remove(&fill.trade_id);
             let delta: &mut Decimal = deltas.entry(fill.instrument_id).or_insert(Decimal::ZERO);
             *delta = delta
-                .checked_add(signed)
+                .checked_add(signed_fill_qty(fill))
                 .context("initial position delta overflow")?;
+        }
+
+        let mut pending_ws = HashMap::new();
+        for fill in unaccounted_ws.into_values() {
+            let delta = pending_ws
+                .entry(fill.instrument_id)
+                .or_insert(Decimal::ZERO);
+            *delta = delta
+                .checked_add(signed_fill_qty(fill))
+                .context("pending position delta overflow")?;
         }
 
         for position in positions {
             let id = crate::common::parse::parse_instrument_id(&position.ticker)?;
             let delta = deltas.remove(&id).unwrap_or(Decimal::ZERO);
-            openings.insert(id, self.opening(id, position.position_fp.0, delta)?);
+            let net = position.position_fp.0;
+            let opening = match self.opening(id, net, delta) {
+                Ok(opening) => opening,
+                Err(e) => {
+                    // An ahead-of-fills position can include the exact pending WS quantity
+                    let known = self
+                        .positions
+                        .get(&id)
+                        .copied()
+                        .or_else(|| self.positions_initialized.then_some(Decimal::ZERO));
+                    let Some((known, pending)) = known.zip(pending_ws.get(&id)) else {
+                        return Err(e);
+                    };
+                    let with_pending = known
+                        .checked_add(delta)
+                        .and_then(|net| net.checked_add(*pending))
+                        .context("position with pending WebSocket fills overflow")?;
+                    if net != with_pending {
+                        return Err(e);
+                    }
+                    known
+                }
+            };
+            openings.insert(id, opening);
         }
 
         for settlement in settlements {
@@ -1861,7 +2239,10 @@ impl PrivateState {
         }
 
         anyhow::ensure!(deltas.is_empty(), "fills lack explicit position coverage");
-        Ok(openings)
+        Ok(RecoveryOpenings {
+            positions: openings,
+            unconfirmed: pending_ws.into_keys().collect(),
+        })
     }
 
     fn opening(&self, id: InstrumentId, net: Decimal, delta: Decimal) -> anyhow::Result<Decimal> {
@@ -1984,6 +2365,14 @@ impl PrivateState {
             .is_none_or(|context| context.order.last_event() == plan.original.last_event())
     }
 
+    pub(super) fn plan_accounts_for_ws_fill(&self, plan: &OrderPlan) -> bool {
+        plan.fresh.iter().any(|(_, fill)| {
+            self.notices_fills
+                .get(&fill.trade_id)
+                .is_some_and(|notice| notice.published.is_some())
+        })
+    }
+
     /// Emits planned order events and applies their fills to private position state.
     ///
     /// # Errors
@@ -2072,6 +2461,7 @@ impl PrivateState {
                 order: plan.original.clone(),
                 accounted,
                 source_ts,
+                venue_created: Some(plan.venue_created),
             },
         );
 
@@ -2140,7 +2530,16 @@ impl PrivateState {
             context.source_ts = context.source_ts.max(plan.source_ts);
         }
 
-        if plan.mapped && plan.result.is_closed() {
+        if plan.mapped
+            && plan.result.is_closed()
+            && self.balance_second >= self.latest_fill_second
+            && !self.notices_fills.values().any(|notice| {
+                notice
+                    .published
+                    .as_ref()
+                    .is_some_and(|fill| fill.client_id == id)
+            })
+        {
             self.ledger.release(id);
         }
 
@@ -2323,12 +2722,20 @@ impl RecoveryOrderTerms {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct FillNotice {
     instrument: Option<InstrumentId>,
     order: Option<VenueOrderId>,
     ts_event: UnixNanos,
     sequence: u64,
+    published: Option<PublishedFill>,
+}
+
+#[derive(Clone, Debug)]
+struct PublishedFill {
+    client_id: ClientOrderId,
+    report: FillReport,
+    hold: Decimal,
 }
 
 #[derive(Debug)]
@@ -2353,6 +2760,7 @@ impl StartupCash {
 #[derive(Debug, Default)]
 struct OrderNotice {
     instrument: Option<InstrumentId>,
+    created: Option<UnixNanos>,
     filled: Decimal,
     updated: Option<UnixNanos>,
     confirmed_at: Option<UnixNanos>,
@@ -2368,6 +2776,17 @@ struct PartialOrderNotice {
 }
 
 impl OrderNotice {
+    fn quantity_exceeds(&self, quantity: Quantity) -> bool {
+        self.terms.iter().any(|terms| {
+            let terms = &terms.observed;
+            terms
+                .fill_count_fp
+                .0
+                .checked_add(terms.remaining_count_fp.0)
+                .is_none_or(|total| total > quantity.as_decimal())
+        })
+    }
+
     fn retain_terms(
         &mut self,
         value: &serde_json::Value,
@@ -2508,6 +2927,7 @@ pub(super) struct PrivateOrder {
     pub(super) order: OrderAny,
     accounted: HashSet<TradeId>,
     source_ts: UnixNanos,
+    venue_created: Option<UnixNanos>,
 }
 
 /// Planned order events for one venue order, before they are emitted.
@@ -2522,6 +2942,7 @@ pub struct OrderPlan {
     external: Option<OrderStatusReport>,
     external_before: Option<OrderStatusReport>,
     source_ts: UnixNanos,
+    venue_created: UnixNanos,
     pub(super) mapped: bool,
 }
 
@@ -2543,6 +2964,96 @@ impl OrderPlan {
     pub(super) fn has_events(&self) -> bool {
         !self.before.is_empty() || !self.fresh.is_empty() || !self.after.is_empty()
     }
+}
+
+pub(super) struct RecoveryOpenings {
+    pub(super) positions: HashMap<InstrumentId, Decimal>,
+    pub(super) unconfirmed: HashSet<InstrumentId>,
+}
+
+fn cached_venue_creation(order: &OrderAny) -> Option<UnixNanos> {
+    if order.order_type() != OrderType::Limit {
+        return None;
+    }
+    let venue_id = order.venue_order_id()?;
+    let events = order.events();
+    events.iter().enumerate().find_map(|(index, event)| {
+        let OrderEventAny::Accepted(accepted) = event else {
+            return None;
+        };
+
+        // Older synthesized acceptances share both timestamps with the following fill
+        let paired_with_fill = !accepted.reconciliation
+            && events.get(index + 1).is_some_and(|next| {
+                matches!(next, OrderEventAny::Filled(fill)
+                if fill.venue_order_id == venue_id
+                    && fill.ts_event == accepted.ts_event && fill.ts_init == accepted.ts_init)
+            });
+        (accepted.venue_order_id == venue_id
+            && Some(accepted.account_id) == order.account_id()
+            && accepted.causation_id.is_none()
+            && !paired_with_fill
+            && accepted.ts_event != UnixNanos::default())
+        .then_some(accepted.ts_event)
+    })
+}
+
+fn accepted_event(
+    order: &OrderAny,
+    venue_id: VenueOrderId,
+    emitter: &ExecutionEventEmitter,
+    ts_event: UnixNanos,
+    ts_init: UnixNanos,
+) -> OrderAccepted {
+    OrderAccepted::new(
+        order.trader_id(),
+        order.strategy_id(),
+        order.instrument_id(),
+        order.client_order_id(),
+        venue_id,
+        emitter.account_id(),
+        UUID4::new(),
+        ts_event,
+        ts_init,
+        false,
+    )
+}
+
+fn filled_event(order: &OrderAny, fill: &FillReport, ts_init: UnixNanos) -> OrderFilled {
+    OrderFilled::new(
+        order.trader_id(),
+        order.strategy_id(),
+        order.instrument_id(),
+        order.client_order_id(),
+        fill.venue_order_id,
+        fill.account_id,
+        fill.trade_id,
+        order.order_side(),
+        order.order_type(),
+        fill.last_qty,
+        fill.last_px,
+        Currency::USD(),
+        fill.liquidity_side,
+        UUID4::new(),
+        fill.ts_event,
+        ts_init,
+        false,
+        None,
+        Some(fill.commission),
+        None,
+    )
+}
+
+fn quantity_increase_pending(order: &OrderAny, mutation: Option<&PendingMutation>) -> bool {
+    order.has_pending_update_command()
+        || mutation.is_some_and(|pending| {
+            pending.dispatched && pending.terms.is_some_and(|(qty, _)| qty > order.quantity())
+        })
+}
+
+fn block_settled_fill(barrier: &mut SettlementBarrier) -> anyhow::Result<()> {
+    barrier.block();
+    anyhow::bail!("unapplied execution evidence after settlement")
 }
 
 fn ordered_fills(plans: &[OrderPlan]) -> Vec<(usize, Option<OrderEventAny>, FillReport)> {
@@ -2595,21 +3106,23 @@ fn apply_fill(
         .copied()
         .context("fill lacks opening position authority")?;
 
-    let signed = if fill.order_side == OrderSide::Buy {
-        fill.last_qty.as_decimal()
-    } else {
-        -fill.last_qty.as_decimal()
-    };
-
     let next = net
-        .checked_add(signed)
+        .checked_add(signed_fill_qty(fill))
         .context("private position overflow")?;
     positions.insert(instrument_id, next);
     Ok(())
 }
 
+fn signed_fill_qty(fill: &FillReport) -> Decimal {
+    if fill.order_side == OrderSide::Buy {
+        fill.last_qty.as_decimal()
+    } else {
+        -fill.last_qty.as_decimal()
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use nautilus_common::messages::{DataEvent, ExecutionEvent, execution::CancelOrder};
     use nautilus_model::{
         data::{Data, InstrumentClose},
@@ -2634,7 +3147,7 @@ mod tests {
         websocket::messages::KalshiDataMessage,
     };
 
-    fn instrument() -> BinaryOption {
+    pub(in crate::execution) fn instrument() -> BinaryOption {
         let f: Value =
             serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
         let market: Market =
@@ -2644,7 +3157,7 @@ mod tests {
         parse_instrument(&market, &event, UnixNanos::from(1)).unwrap()
     }
 
-    fn source(instrument: &BinaryOption, side: OrderSide) -> VenueOrder {
+    pub(in crate::execution) fn source(instrument: &BinaryOption, side: OrderSide) -> VenueOrder {
         let f: Value =
             serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
         let mut source: VenueOrder = serde_json::from_value(f["order"]["order"].clone()).unwrap();
@@ -2671,7 +3184,7 @@ mod tests {
         source
     }
 
-    fn report(source: &VenueOrder, instrument: &BinaryOption, account_id: AccountId) -> FillReport {
+    fn fill_source(source: &VenueOrder) -> Fill {
         let f: Value =
             serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
         let mut fill: Fill = serde_json::from_value(f["fills"]["fills"][0].clone()).unwrap();
@@ -2683,15 +3196,50 @@ mod tests {
         fill.yes_price_dollars = source.yes_price_dollars;
         fill.no_price_dollars = source.no_price_dollars;
         fill.count_fp = source.fill_count_fp;
+        fill
+    }
+
+    fn report(source: &VenueOrder, instrument: &BinaryOption, account_id: AccountId) -> FillReport {
+        let fill = fill_source(source);
         reports::fill(&fill, instrument, account_id, source, UnixNanos::from(543)).unwrap()
     }
 
+    pub(in crate::execution) fn ws_fill_evidence(source: &VenueOrder) -> (Value, Fill) {
+        let mut rest = fill_source(source);
+        rest.trade_id = rest.fill_id.clone();
+        rest.yes_price_dollars = FixedPoint(Decimal::new(60, 2));
+        rest.no_price_dollars = FixedPoint(Decimal::new(40, 2));
+        let wire = serde_json::json!({
+            "trade_id": rest.trade_id,
+            "order_id": rest.order_id,
+            "client_order_id": source.client_order_id,
+            "market_ticker": rest.market_ticker,
+            "book_side": rest.book_side,
+            "outcome_side": rest.outcome_side,
+            "count_fp": rest.count_fp,
+            "yes_price_dollars": rest.yes_price_dollars,
+            "fee_cost": rest.fee_cost,
+            "is_taker": rest.is_taker,
+            "ts_ms": timestamp(&rest.created_time).unwrap().as_millis(),
+        });
+        (wire, rest)
+    }
+
     fn submitted(instrument: &BinaryOption, side: OrderSide, client_id: &str) -> OrderAny {
+        submitted_with_quantity(instrument, side, client_id, "2.00")
+    }
+
+    pub(in crate::execution) fn submitted_with_quantity(
+        instrument: &BinaryOption,
+        side: OrderSide,
+        client_id: &str,
+        quantity: &str,
+    ) -> OrderAny {
         let mut order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(instrument.id)
             .client_order_id(ClientOrderId::from(client_id))
             .side(side)
-            .quantity(Quantity::from("2.00"))
+            .quantity(Quantity::from(quantity))
             .price(Price::from("0.600000"))
             .time_in_force(TimeInForce::Gtc)
             .build();
@@ -2711,7 +3259,7 @@ mod tests {
         order
     }
 
-    fn state(order: OrderAny, instrument: &BinaryOption) -> PrivateState {
+    pub(in crate::execution) fn state(order: OrderAny, instrument: &BinaryOption) -> PrivateState {
         let mut state = PrivateState::new();
         state.restore(order);
         state.positions.insert(instrument.id, Decimal::ZERO);
@@ -2722,7 +3270,7 @@ mod tests {
         state
     }
 
-    fn emitter() -> (
+    pub(in crate::execution) fn emitter() -> (
         ExecutionEventEmitter,
         tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
     ) {
@@ -2738,6 +3286,929 @@ mod tests {
 
         emitter.set_sender(sender);
         (emitter, receiver)
+    }
+
+    #[rstest]
+    #[case::buy_worse(OrderSide::Buy, "0.6001", false)]
+    #[case::buy_improved(OrderSide::Buy, "0.5999", true)]
+    #[case::sell_worse(OrderSide::Sell, "0.5999", false)]
+    #[case::sell_improved(OrderSide::Sell, "0.6001", true)]
+    fn ws_fill_checks_the_owned_limit(
+        #[case] side: OrderSide,
+        #[case] execution_price: &str,
+        #[case] accepted: bool,
+    ) {
+        let instrument = instrument();
+        let mut state = state(submitted(&instrument, side, "client-a"), &instrument);
+        let source = source(&instrument, side);
+        let (mut wire, _) = ws_fill_evidence(&source);
+        let (emitter, mut output) = emitter();
+        wire["yes_price_dollars"] = execution_price.into();
+        state.notice_fill(&wire).unwrap();
+        let fill = reports::ws_fill(
+            &wire,
+            &instrument,
+            emitter.account_id(),
+            UnixNanos::from(543),
+        )
+        .unwrap();
+
+        assert_eq!(
+            state.publish_ws_fill(fill.clone(), &[], &emitter).is_ok(),
+            accepted
+        );
+        if accepted {
+            assert!(matches!(
+                output.try_recv().unwrap(),
+                ExecutionEvent::Order(OrderEventAny::Accepted(_))
+            ));
+            assert!(matches!(
+                output.try_recv().unwrap(),
+                ExecutionEvent::Order(OrderEventAny::Filled(event)) if event.last_px == fill.last_px
+            ));
+        }
+        assert!(output.try_recv().is_err());
+    }
+
+    #[rstest]
+    fn ws_fill_defers_until_rest_confirms_amended_price() {
+        let instrument = instrument();
+        let mut state = state(
+            submitted(&instrument, OrderSide::Buy, "client-a"),
+            &instrument,
+        );
+        let source = source(&instrument, OrderSide::Buy);
+        let (wire, rest) = ws_fill_evidence(&source);
+        let (emitter, mut output) = emitter();
+        let id = ClientOrderId::from("client-a");
+        let venue_id = source.order_id.as_str().into();
+        let created = timestamp(&source.created_time).unwrap();
+        state
+            .acknowledge(id, venue_id, created, Decimal::ZERO, &emitter)
+            .unwrap();
+        output.try_recv().unwrap();
+        state.mutations.insert(
+            id,
+            PendingMutation {
+                command_id: UUID4::new(),
+                started: created,
+                dispatched: true,
+                acknowledgement: None,
+                terms: Some((Quantity::from("2.00"), Price::from("0.6001"))),
+            },
+        );
+        state.notice_fill(&wire).unwrap();
+        let ts_init = UnixNanos::from(543);
+        let fill = reports::ws_fill(&wire, &instrument, emitter.account_id(), ts_init).unwrap();
+        assert!(state.publish_ws_fill(fill, &[], &emitter).is_err());
+        assert!(output.try_recv().is_err());
+        let fill =
+            reports::fill(&rest, &instrument, emitter.account_id(), &source, ts_init).unwrap();
+        let plan = state
+            .plan_order(
+                &source,
+                std::slice::from_ref(&fill),
+                &instrument,
+                &emitter,
+                ts_init,
+            )
+            .unwrap()
+            .unwrap();
+        state.apply_plans(vec![plan], &emitter).unwrap();
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Updated(_))
+        ));
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Filled(event)) if event.trade_id == fill.trade_id
+        ));
+        assert!(state.fill_accounted(id, fill.trade_id));
+    }
+
+    #[rstest]
+    fn ws_fill_at_old_quantity_waits_for_retained_venue_increase() {
+        let instrument = instrument();
+        let order = submitted_with_quantity(&instrument, OrderSide::Buy, "client-a", "1.00");
+        let id = order.client_order_id();
+        let mut state = state(order, &instrument);
+        let mut source = source(&instrument, OrderSide::Buy);
+        source.yes_price_dollars = FixedPoint(Decimal::new(60, 2));
+        source.no_price_dollars = FixedPoint(Decimal::new(40, 2));
+        source.remaining_count_fp = FixedPoint(Decimal::ONE);
+        source.fill_count_fp = FixedPoint(Decimal::ONE);
+        let (wire, rest) = ws_fill_evidence(&source);
+        let (emitter, mut output) = emitter();
+        let venue_id = source.order_id.as_str().into();
+        let created = timestamp(&source.created_time).unwrap();
+        let updated = timestamp(&source.last_update_time).unwrap();
+        state
+            .acknowledge(id, venue_id, created, Decimal::ZERO, &emitter)
+            .unwrap();
+        output.try_recv().unwrap();
+        let initial_hold = Decimal::new(6, 1);
+        state.ledger.reserve(id, initial_hold).unwrap();
+        state
+            .notice_order(
+                &serde_json::json!({
+                    "order_id": source.order_id,
+                    "client_order_id": source.client_order_id,
+                    "ticker": source.ticker,
+                    "book_side": source.book_side,
+                    "outcome_side": source.outcome_side,
+                    "status": "resting",
+                    "fill_count_fp": "0",
+                    "remaining_count_fp": "2",
+                    "yes_price_dollars": "0.6000",
+                    "last_updated_ts_ms": updated.as_millis(),
+                }),
+                true,
+            )
+            .unwrap();
+        state.notice_fill(&wire).unwrap();
+        let ts_init = UnixNanos::from(543);
+        let fill = reports::ws_fill(&wire, &instrument, emitter.account_id(), ts_init).unwrap();
+        assert!(state.publish_ws_fill(fill, &[], &emitter).is_err());
+        assert!(output.try_recv().is_err());
+        assert_eq!(state.ledger.reservation(id), Some(initial_hold));
+
+        let fill =
+            reports::fill(&rest, &instrument, emitter.account_id(), &source, ts_init).unwrap();
+        let plan = state
+            .plan_order(
+                &source,
+                std::slice::from_ref(&fill),
+                &instrument,
+                &emitter,
+                ts_init,
+            )
+            .unwrap()
+            .unwrap();
+        let (qty, price) = plan.hold_terms();
+        let hold = super::super::account::hold(OrderSide::Buy, qty, price).unwrap();
+        assert_eq!(hold, initial_hold);
+        state.apply_plans(vec![plan], &emitter).unwrap();
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Updated(_))
+        ));
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Filled(event)) if event.trade_id == fill.trade_id
+        ));
+        let order = &state.orders[&id].order;
+        assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+        assert_eq!(order.leaves_qty(), Quantity::from("1.00"));
+        assert_eq!(state.ledger.reservation(id), Some(hold));
+    }
+
+    #[rstest]
+    #[case::epoch(false)]
+    #[case::before_creation(true)]
+    fn malformed_ws_fill_timestamp_allows_valid_rest_recovery(#[case] before_creation: bool) {
+        let instrument = instrument();
+        let mut state = state(
+            submitted(&instrument, OrderSide::Buy, "client-a"),
+            &instrument,
+        );
+        let source = source(&instrument, OrderSide::Buy);
+        let (mut wire, rest) = ws_fill_evidence(&source);
+        let (emitter, mut output) = emitter();
+        let id = ClientOrderId::from("client-a");
+        let created = timestamp(&source.created_time).unwrap();
+        state
+            .acknowledge(
+                id,
+                source.order_id.as_str().into(),
+                created,
+                Decimal::ZERO,
+                &emitter,
+            )
+            .unwrap();
+        output.try_recv().unwrap();
+        wire["ts_ms"] = if before_creation {
+            created.as_millis() - 1
+        } else {
+            0
+        }
+        .into();
+        state.notice_fill(&wire).unwrap();
+        let ts_init = UnixNanos::from(543);
+        assert!(
+            reports::ws_fill(&wire, &instrument, emitter.account_id(), ts_init)
+                .and_then(|fill| state.publish_ws_fill(fill, &[], &emitter))
+                .is_err()
+        );
+        assert!(output.try_recv().is_err());
+
+        let fill =
+            reports::fill(&rest, &instrument, emitter.account_id(), &source, ts_init).unwrap();
+        let plan = state
+            .plan_order(
+                &source,
+                std::slice::from_ref(&fill),
+                &instrument,
+                &emitter,
+                ts_init,
+            )
+            .unwrap()
+            .unwrap();
+        state.apply_plans(vec![plan], &emitter).unwrap();
+        assert!(
+            std::iter::from_fn(|| output.try_recv().ok()).any(|event| matches!(
+                event, ExecutionEvent::Order(OrderEventAny::Filled(event))
+                    if event.trade_id == fill.trade_id && event.ts_event == fill.ts_event
+            ))
+        );
+        assert!(state.fill_accounted(id, fill.trade_id));
+    }
+
+    #[rstest]
+    #[case::write_acknowledgement(false)]
+    #[case::rest_order_report(true)]
+    fn cold_restore_rejects_ws_fill_before_venue_creation_and_replays_rest_once(
+        #[case] reconciled: bool,
+    ) {
+        use nautilus_live::testing::ExecutionHarness;
+        use nautilus_model::accounts::AccountAny;
+
+        let instrument = instrument();
+        let source = source(&instrument, OrderSide::Buy);
+        let order = submitted(&instrument, OrderSide::Buy, "client-a");
+        let id = order.client_order_id();
+        let (emitter, mut output) = emitter();
+        let harness = ExecutionHarness::new(
+            emitter.trader_id(),
+            "KALSHI".into(),
+            emitter.account_id(),
+            instrument.clone().into(),
+        );
+        let created = timestamp(&source.created_time).unwrap();
+        let ts_init = UnixNanos::from(created.as_u64() + 1);
+        {
+            let mut cache = harness.cache().borrow_mut();
+            cache
+                .add_account(AccountAny::from(AccountState::new(
+                    emitter.account_id(),
+                    AccountType::Cash,
+                    Vec::new(),
+                    Vec::new(),
+                    true,
+                    UUID4::new(),
+                    ts_init,
+                    ts_init,
+                    Some(Currency::USD()),
+                )))
+                .unwrap();
+            cache
+                .add_order(order.clone(), None, Some(harness.client_id()), false)
+                .unwrap();
+        }
+        if reconciled {
+            let resting = VenueOrder {
+                status: VenueStatus::Resting,
+                fill_count_fp: FixedPoint(Decimal::ZERO),
+                remaining_count_fp: FixedPoint(Decimal::from(2)),
+                yes_price_dollars: FixedPoint(Decimal::new(60, 2)),
+                no_price_dollars: FixedPoint(Decimal::new(40, 2)),
+                ..source.clone()
+            };
+            let report = reports::order(
+                &resting,
+                &instrument,
+                emitter.account_id(),
+                Some(&order),
+                ts_init,
+            )
+            .unwrap()
+            .unwrap();
+            harness
+                .exec_engine()
+                .borrow_mut()
+                .reconcile_order_status_report(&report);
+        } else {
+            let mut previous = state(order, &instrument);
+            previous
+                .acknowledge(
+                    id,
+                    source.order_id.as_str().into(),
+                    created,
+                    Decimal::ZERO,
+                    &emitter,
+                )
+                .unwrap();
+            let ExecutionEvent::Order(accepted @ OrderEventAny::Accepted(_)) =
+                output.try_recv().unwrap()
+            else {
+                panic!("expected venue-backed acceptance");
+            };
+            harness.exec_engine().borrow_mut().process(&accepted);
+        }
+        let cached = harness.cache().borrow().order_owned(&id).unwrap();
+        assert_eq!(cached.status(), OrderStatus::Accepted);
+
+        let mut state = state(cached, &instrument);
+        let (mut wire, rest) = ws_fill_evidence(&source);
+        wire["ts_ms"] = (created.as_millis() - 1).into();
+        state.notice_fill(&wire).unwrap();
+        let invalid = reports::ws_fill(&wire, &instrument, emitter.account_id(), ts_init).unwrap();
+        assert!(
+            state
+                .publish_ws_fill(invalid, &[], &emitter)
+                .unwrap_err()
+                .to_string()
+                .contains("predates venue order creation")
+        );
+        assert!(output.try_recv().is_err());
+
+        let rest_fill =
+            reports::fill(&rest, &instrument, emitter.account_id(), &source, ts_init).unwrap();
+        let mut engine_fills = 0;
+        for _ in 0..2 {
+            let plan = state
+                .plan_order(
+                    &source,
+                    std::slice::from_ref(&rest_fill),
+                    &instrument,
+                    &emitter,
+                    ts_init,
+                )
+                .unwrap();
+            state
+                .apply_plans(plan.into_iter().collect(), &emitter)
+                .unwrap();
+            while let Ok(ExecutionEvent::Order(event)) = output.try_recv() {
+                if let OrderEventAny::Filled(fill) = &event {
+                    assert_eq!(fill.trade_id, rest_fill.trade_id);
+                    assert_eq!(fill.ts_event, rest_fill.ts_event);
+                    engine_fills += 1;
+                }
+                harness.exec_engine().borrow_mut().process(&event);
+            }
+        }
+        assert_eq!(engine_fills, 1);
+        let cache = harness.cache().borrow();
+        let cached = cache.order(&id).unwrap();
+        assert_eq!(cached.trade_ids(), vec![&rest_fill.trade_id]);
+        assert_eq!(cached.status(), OrderStatus::PartiallyFilled);
+        assert_eq!(
+            cache.position_for_order(&id).unwrap().signed_decimal_qty(),
+            rest_fill.last_qty.as_decimal()
+        );
+        assert!(state.fill_accounted(id, rest_fill.trade_id));
+    }
+
+    #[rstest]
+    #[case::causal_link(true)]
+    #[case::legacy_pair(false)]
+    fn cold_restore_does_not_treat_first_fill_acceptance_as_creation(#[case] causal_link: bool) {
+        let instrument = instrument();
+        let source = source(&instrument, OrderSide::Buy);
+        let mut order = submitted(&instrument, OrderSide::Buy, "client-a");
+        let (emitter, mut output) = emitter();
+        let mut previous = state(order.clone(), &instrument);
+        let (mut wire, _) = ws_fill_evidence(&source);
+        let ts_init = UnixNanos::from(543);
+        previous.notice_fill(&wire).unwrap();
+        let first = reports::ws_fill(&wire, &instrument, emitter.account_id(), ts_init).unwrap();
+        previous
+            .publish_ws_fill(first.clone(), &[], &emitter)
+            .unwrap();
+        let ExecutionEvent::Order(OrderEventAny::Accepted(mut accepted)) =
+            output.try_recv().unwrap()
+        else {
+            panic!("expected fill-backed acceptance");
+        };
+        let ExecutionEvent::Order(OrderEventAny::Filled(filled)) = output.try_recv().unwrap()
+        else {
+            panic!("expected first fill");
+        };
+        assert_eq!(accepted.causation_id, Some(filled.event_id));
+        if !causal_link {
+            accepted.causation_id = None;
+        }
+        order.apply(OrderEventAny::Accepted(accepted)).unwrap();
+        order.apply(OrderEventAny::Filled(filled)).unwrap();
+
+        let mut restored = state(order, &instrument);
+        wire["trade_id"] = "earlier-fill".into();
+        wire["ts_ms"] = (first.ts_event.as_millis() - 1).into();
+        restored.notice_fill(&wire).unwrap();
+        let earlier = reports::ws_fill(&wire, &instrument, emitter.account_id(), ts_init).unwrap();
+        restored
+            .publish_ws_fill(earlier.clone(), &[], &emitter)
+            .unwrap();
+        assert!(
+            matches!(output.try_recv().unwrap(), ExecutionEvent::Order(OrderEventAny::Filled(event))
+            if event.trade_id == earlier.trade_id && event.ts_event == earlier.ts_event)
+        );
+        assert!(output.try_recv().is_err());
+    }
+
+    pub(in crate::execution) fn ws_recovery_snapshot(
+        source: &VenueOrder,
+        fills: Vec<Fill>,
+        position: Decimal,
+    ) -> KalshiExecutionSnapshot {
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut position_row: MarketPosition =
+            serde_json::from_value(fixtures["positions"]["market_positions"][0].clone()).unwrap();
+        position_row.ticker = source.ticker.clone();
+        position_row.position_fp = FixedPoint(position);
+        KalshiExecutionSnapshot {
+            orders: vec![source.clone()],
+            fills,
+            positions: vec![position_row],
+            positions_settled: Vec::new(),
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+            lookback_start: None,
+            ts_init: UnixNanos::from(543),
+        }
+    }
+
+    #[rstest]
+    fn late_ws_fill_on_canceled_order_waits_for_current_cash_without_replay() {
+        let instrument = instrument();
+        let order = submitted_with_quantity(&instrument, OrderSide::Buy, "client-a", "1.25");
+        let id = order.client_order_id();
+        let mut state = state(order, &instrument);
+        let (emitter, mut output) = emitter();
+        let ts_init = UnixNanos::from(543);
+        let mut source = source(&instrument, OrderSide::Buy);
+        source.status = VenueStatus::Canceled;
+        source.fill_count_fp = FixedPoint(Decimal::ZERO);
+        source.remaining_count_fp = FixedPoint(Decimal::ZERO);
+        let plan = state
+            .plan_order(&source, &[], &instrument, &emitter, ts_init)
+            .unwrap()
+            .unwrap();
+        state.apply_plans(vec![plan], &emitter).unwrap();
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Accepted(_))
+        ));
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Canceled(_))
+        ));
+
+        source.fill_count_fp = FixedPoint(Decimal::new(50, 2));
+        let (mut wire, mut rest) = ws_fill_evidence(&source);
+        rest.created_time.clone_from(&source.created_time);
+        let created = timestamp(&source.created_time).unwrap();
+        wire["ts_ms"] = created.as_millis().into();
+        state.notice_fill(&wire).unwrap();
+        let fill = reports::ws_fill(&wire, &instrument, emitter.account_id(), ts_init).unwrap();
+        state.publish_ws_fill(fill.clone(), &[], &emitter).unwrap();
+        assert!(matches!(
+            output.try_recv().unwrap(), ExecutionEvent::Order(OrderEventAny::Filled(event))
+                if event.trade_id == fill.trade_id
+        ));
+        assert_eq!(state.orders[&id].order.status(), OrderStatus::Canceled);
+        assert!(!state.fill_accounted(id, fill.trade_id));
+
+        let recovered =
+            reports::fill(&rest, &instrument, emitter.account_id(), &source, ts_init).unwrap();
+        let plan = state
+            .plan_order(&source, &[recovered], &instrument, &emitter, ts_init)
+            .unwrap()
+            .unwrap();
+        state.apply_plans(vec![plan], &emitter).unwrap();
+        assert!(output.try_recv().is_err());
+        let second = fill.ts_event.as_seconds();
+        assert!(!state.cash_covers_fills(UnixNanos::from((second - 1) * 1_000_000_000), &[]));
+        assert!(state.cash_covers_fills(UnixNanos::from(second * 1_000_000_000), &[]));
+        assert!(state.fill_accounted(id, fill.trade_id));
+        assert_eq!(state.positions[&instrument.id], Decimal::new(50, 2));
+        assert_eq!(state.orders[&id].order.trade_ids(), vec![&fill.trade_id]);
+    }
+
+    #[rstest]
+    fn restored_ws_partial_fill_protects_the_pre_fill_hold_until_rest_catches_up() {
+        let instrument = instrument();
+        let order = submitted_with_quantity(&instrument, OrderSide::Buy, "client-a", "1.25");
+        let id = order.client_order_id();
+        let mut prior = state(order, &instrument);
+        let mut source = source(&instrument, OrderSide::Buy);
+        source.yes_price_dollars = FixedPoint(Decimal::new(60, 2));
+        source.no_price_dollars = FixedPoint(Decimal::new(40, 2));
+        source.fill_count_fp = FixedPoint(Decimal::new(50, 2));
+        source.remaining_count_fp = FixedPoint(Decimal::new(75, 2));
+        source.initial_count_fp = FixedPoint(Decimal::new(125, 2));
+        let (mut wire, mut rest) = ws_fill_evidence(&source);
+        rest.created_time.clone_from(&source.last_update_time);
+        wire["ts_ms"] = timestamp(&rest.created_time).unwrap().as_millis().into();
+        let (emitter, mut output) = emitter();
+        let created = timestamp(&source.created_time).unwrap();
+        prior
+            .acknowledge(
+                id,
+                source.order_id.as_str().into(),
+                created,
+                Decimal::ZERO,
+                &emitter,
+            )
+            .unwrap();
+        let mut state = PrivateState::new();
+        state.restore(prior.orders[&id].order.clone());
+        state.seed_positions([]).unwrap();
+        output.try_recv().unwrap();
+        assert!(state.ledger.total_is_unknown());
+        assert_eq!(state.ledger.reservation(id), None);
+
+        state.notice_fill(&wire).unwrap();
+        let ts_init = UnixNanos::from(543);
+        let fill = reports::ws_fill(&wire, &instrument, emitter.account_id(), ts_init).unwrap();
+        state.publish_ws_fill(fill.clone(), &[], &emitter).unwrap();
+        assert!(matches!(
+            output.try_recv().unwrap(), ExecutionEvent::Order(OrderEventAny::Filled(event))
+                if event.trade_id == fill.trade_id
+        ));
+        state.restore(state.orders[&id].order.clone());
+        assert!(!state.fill_accounted(id, fill.trade_id));
+
+        let mut stale = source.clone();
+        stale.last_update_time = source.created_time.clone();
+        stale.fill_count_fp = FixedPoint(Decimal::ZERO);
+        stale.remaining_count_fp = source.initial_count_fp;
+        let snapshot = ws_recovery_snapshot(&stale, Vec::new(), Decimal::ZERO);
+        assert!(
+            state
+                .plan_order(&stale, &[], &instrument, &emitter, ts_init)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            state
+                .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
+                .is_err()
+        );
+        assert_eq!(
+            state.pending_ws_fill_orders(&snapshot.fills).unwrap(),
+            HashSet::from([id])
+        );
+        let mut holds = HashMap::new();
+        state.protect_ws_holds(&mut holds);
+        state.ledger.refresh(Decimal::ONE, holds).unwrap();
+        let balance = state.ledger.balance().unwrap();
+        assert_eq!(balance.locked.as_decimal(), Decimal::new(75, 2));
+        assert_eq!(balance.free.as_decimal(), Decimal::new(25, 2));
+
+        let recovered =
+            reports::fill(&rest, &instrument, emitter.account_id(), &source, ts_init).unwrap();
+        let snapshot = ws_recovery_snapshot(&source, vec![rest], Decimal::new(50, 2));
+        let plan = state
+            .plan_order(&source, &[recovered], &instrument, &emitter, ts_init)
+            .unwrap()
+            .unwrap();
+        state
+            .check_notices(
+                &snapshot,
+                std::slice::from_ref(&plan),
+                &RecoveryNotices::default(),
+                u64::MAX,
+            )
+            .unwrap();
+        let (remaining, price) = plan.hold_terms();
+        assert_eq!(remaining, Decimal::new(75, 2));
+        assert_eq!(remaining * price, Decimal::new(45, 2));
+        state.apply_plans(vec![plan], &emitter).unwrap();
+        assert!(output.try_recv().is_err());
+        assert!(state.fill_accounted(id, fill.trade_id));
+        assert_eq!(
+            state.orders[&id].order.status(),
+            OrderStatus::PartiallyFilled
+        );
+    }
+
+    #[rstest]
+    #[case::rest_count_excludes_ws("0.75", "0.75")]
+    #[case::rest_count_includes_ws("1.25", "0.75")]
+    #[case::rest_position_includes_ws("1.25", "1.25")]
+    fn rest_trade_is_reconciled_before_the_missing_ws_trade(
+        #[case] first_count: &str,
+        #[case] first_position: &str,
+    ) {
+        let instrument = instrument();
+        let mut state = state(
+            submitted(&instrument, OrderSide::Buy, "client-a"),
+            &instrument,
+        );
+        let id = ClientOrderId::from("client-a");
+        state.ledger.reserve(id, Decimal::new(120, 2)).unwrap();
+        let mut source = source(&instrument, OrderSide::Buy);
+        let (mut wire, mut rest_b) = ws_fill_evidence(&source);
+        wire["trade_id"] = "ws-trade-b".into();
+        wire["count_fp"] = "0.50".into();
+        rest_b.trade_id = "ws-trade-b".to_owned();
+        rest_b.fill_id = rest_b.trade_id.clone();
+        rest_b.count_fp = FixedPoint(Decimal::new(50, 2));
+        let (_, rest_a) = ws_fill_evidence(&source);
+        let (emitter, mut output) = emitter();
+        state.notice_fill(&wire).unwrap();
+        let ts_init = UnixNanos::from(543);
+        let ws_b = reports::ws_fill(&wire, &instrument, emitter.account_id(), ts_init).unwrap();
+        state.publish_ws_fill(ws_b.clone(), &[], &emitter).unwrap();
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Accepted(_))
+        ));
+        assert!(matches!(
+            output.try_recv().unwrap(), ExecutionEvent::Order(OrderEventAny::Filled(event))
+                if event.trade_id == ws_b.trade_id
+        ));
+
+        source.status = VenueStatus::Canceled;
+        source.remaining_count_fp = FixedPoint(Decimal::ZERO);
+        source.fill_count_fp = FixedPoint(first_count.parse().unwrap());
+        let a =
+            reports::fill(&rest_a, &instrument, emitter.account_id(), &source, ts_init).unwrap();
+        let snapshot = ws_recovery_snapshot(
+            &source,
+            vec![rest_a.clone()],
+            first_position.parse().unwrap(),
+        );
+        let plan = state
+            .plan_order(
+                &source,
+                std::slice::from_ref(&a),
+                &instrument,
+                &emitter,
+                ts_init,
+            )
+            .unwrap()
+            .unwrap();
+        assert!(
+            state
+                .check_notices(
+                    &snapshot,
+                    std::slice::from_ref(&plan),
+                    &RecoveryNotices::default(),
+                    u64::MAX
+                )
+                .is_err()
+        );
+        assert_eq!(
+            state.pending_ws_fill_orders(&snapshot.fills).unwrap(),
+            HashSet::from([id])
+        );
+        let mut holds = HashMap::new();
+        state.protect_ws_holds(&mut holds);
+        state.ledger.refresh(Decimal::from(2), holds).unwrap();
+        let openings = state
+            .openings(std::slice::from_ref(&plan), &snapshot.positions, &[])
+            .unwrap();
+        assert_eq!(openings.unconfirmed, HashSet::from([instrument.id]));
+        let mut unexplained = snapshot.positions.clone();
+        unexplained[0].position_fp = FixedPoint(Decimal::new(124, 2));
+        assert!(
+            state
+                .openings(std::slice::from_ref(&plan), &unexplained, &[])
+                .is_err()
+        );
+        assert_eq!(
+            state
+                .preview(std::slice::from_ref(&plan), &openings.positions, &[])
+                .unwrap()[&instrument.id],
+            Decimal::new(75, 2)
+        );
+        state.apply_plans(vec![plan], &emitter).unwrap();
+        assert!(matches!(
+            output.try_recv().unwrap(), ExecutionEvent::Order(OrderEventAny::Filled(event))
+                if event.trade_id == a.trade_id
+        ));
+        assert!(output.try_recv().is_err());
+        assert!(state.fill_accounted(id, a.trade_id));
+        assert!(!state.fill_accounted(id, ws_b.trade_id));
+        assert_eq!(state.positions[&instrument.id], Decimal::new(75, 2));
+        assert_eq!(
+            state.orders[&id].order.status(),
+            OrderStatus::PartiallyFilled
+        );
+        assert_eq!(state.ledger.reservation(id), Some(Decimal::new(120, 2)));
+
+        source.fill_count_fp = FixedPoint(Decimal::new(125, 2));
+        let b =
+            reports::fill(&rest_b, &instrument, emitter.account_id(), &source, ts_init).unwrap();
+        let snapshot = ws_recovery_snapshot(&source, vec![rest_a, rest_b], Decimal::new(125, 2));
+        assert!(
+            state
+                .pending_ws_fill_orders(&snapshot.fills)
+                .unwrap()
+                .is_empty()
+        );
+        let plan = state
+            .plan_order(&source, &[a.clone(), b], &instrument, &emitter, ts_init)
+            .unwrap()
+            .unwrap();
+        state
+            .check_notices(
+                &snapshot,
+                std::slice::from_ref(&plan),
+                &RecoveryNotices::default(),
+                u64::MAX,
+            )
+            .unwrap();
+        let openings = state
+            .openings(std::slice::from_ref(&plan), &snapshot.positions, &[])
+            .unwrap();
+        assert!(openings.unconfirmed.is_empty());
+        assert_eq!(
+            state
+                .preview(std::slice::from_ref(&plan), &openings.positions, &[])
+                .unwrap()[&instrument.id],
+            Decimal::new(125, 2)
+        );
+        state.apply_plans(vec![plan], &emitter).unwrap();
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Canceled(_))
+        ));
+        assert!(output.try_recv().is_err());
+        assert!(state.fill_accounted(id, a.trade_id));
+        assert!(state.fill_accounted(id, ws_b.trade_id));
+        assert_eq!(state.positions[&instrument.id], Decimal::new(125, 2));
+        let order = &state.orders[&id].order;
+        assert_eq!(order.status(), OrderStatus::Canceled);
+        assert_eq!(order.trade_ids(), vec![&ws_b.trade_id, &a.trade_id]);
+    }
+
+    #[rstest]
+    #[case::sealed_market("sealed")]
+    #[case::unconfirmed_size_increase("increase")]
+    #[case::invalid_fee("fee")]
+    #[case::failed_routing("sender")]
+    fn ws_fill_defers_when_execution_evidence_cannot_be_applied(#[case] scenario: &str) {
+        let instrument = instrument();
+        let order = submitted(&instrument, OrderSide::Buy, "client-a");
+        let id = order.client_order_id();
+        let mut state = state(order, &instrument);
+        let mut source = source(&instrument, OrderSide::Buy);
+        let venue_id = VenueOrderId::from(source.order_id.as_str());
+        let (emitter, mut output) = emitter();
+        state
+            .acknowledge(id, venue_id, UnixNanos::from(3), Decimal::ZERO, &emitter)
+            .unwrap();
+        output.try_recv().unwrap();
+
+        if scenario == "sealed" {
+            state
+                .barrier
+                .lock()
+                .unwrap()
+                .prepare(
+                    instrument.id,
+                    Decimal::ONE,
+                    UnixNanos::from(4),
+                    Decimal::ZERO,
+                )
+                .unwrap();
+        } else if scenario == "increase" {
+            state.mutations.insert(
+                id,
+                PendingMutation {
+                    command_id: UUID4::new(),
+                    started: UnixNanos::from(3),
+                    dispatched: true,
+                    acknowledgement: None,
+                    terms: Some((Quantity::from("3.00"), Price::from("0.600100"))),
+                },
+            );
+            source.fill_count_fp = FixedPoint(Decimal::from(2));
+            source.remaining_count_fp = FixedPoint(Decimal::ONE);
+        }
+
+        let (mut wire, rest) = ws_fill_evidence(&source);
+        if scenario == "fee" {
+            wire["fee_cost"] = "-0.000001".into();
+        }
+        state.notice_fill(&wire).unwrap();
+        if scenario == "sender" {
+            output.close();
+        }
+        let ts_init = UnixNanos::from(543);
+        let result = reports::ws_fill(&wire, &instrument, emitter.account_id(), ts_init)
+            .and_then(|fill| state.publish_ws_fill(fill, &[], &emitter));
+        assert!(result.is_err());
+        assert!(output.try_recv().is_err());
+        assert_eq!(state.orders[&id].order.status(), OrderStatus::Accepted);
+        assert!(state.orders[&id].order.trade_ids().is_empty());
+        assert!(state.pending_ws_fill_orders(&[]).unwrap().is_empty());
+
+        if scenario == "sealed" {
+            assert!(state.barrier.lock().unwrap().is_blocked());
+            return;
+        }
+
+        let (emitter, mut output) = self::emitter();
+        let fill =
+            reports::fill(&rest, &instrument, emitter.account_id(), &source, ts_init).unwrap();
+        let plan = state
+            .plan_order(
+                &source,
+                std::slice::from_ref(&fill),
+                &instrument,
+                &emitter,
+                ts_init,
+            )
+            .unwrap()
+            .unwrap();
+        state.apply_plans(vec![plan], &emitter).unwrap();
+        assert!(std::iter::from_fn(|| output.try_recv().ok()).any(|event| {
+            matches!(event, ExecutionEvent::Order(OrderEventAny::Filled(event)) if event.trade_id == fill.trade_id)
+        }));
+        assert!(state.fill_accounted(id, fill.trade_id));
+    }
+
+    #[rstest]
+    #[case::order("order")]
+    #[case::fee("fee")]
+    #[case::execution_millisecond("time")]
+    fn ws_fill_requires_matching_rest_evidence(#[case] conflict: &str) {
+        let instrument = instrument();
+        let order = submitted(&instrument, OrderSide::Buy, "client-a");
+        let id = order.client_order_id();
+        let mut state = state(order, &instrument);
+        let source = source(&instrument, OrderSide::Buy);
+        let (wire, rest) = ws_fill_evidence(&source);
+        let (emitter, mut output) = emitter();
+        let ts_init = UnixNanos::from(543);
+
+        state.notice_fill(&wire).unwrap();
+        let fill = reports::ws_fill(&wire, &instrument, emitter.account_id(), ts_init).unwrap();
+        state.publish_ws_fill(fill.clone(), &[], &emitter).unwrap();
+        assert!(
+            matches!(output.try_recv().unwrap(), ExecutionEvent::Order(OrderEventAny::Accepted(event))
+            if event.venue_order_id == fill.venue_order_id)
+        );
+        assert!(
+            matches!(output.try_recv().unwrap(), ExecutionEvent::Order(OrderEventAny::Filled(event))
+            if event.trade_id == fill.trade_id)
+        );
+
+        state
+            .acknowledge(
+                id,
+                fill.venue_order_id,
+                ts_init,
+                fill.last_qty.as_decimal(),
+                &emitter,
+            )
+            .unwrap();
+        assert!(output.try_recv().is_err());
+        assert_eq!(
+            state.pending_ws_fill_orders(&[]).unwrap(),
+            HashSet::from([id])
+        );
+        assert!(
+            state
+                .pending_ws_fill_orders(std::slice::from_ref(&rest))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!state.fill_accounted(id, fill.trade_id));
+
+        let mut conflicting = rest.clone();
+        match conflict {
+            "order" => conflicting.order_id = "other-order".to_owned(),
+            "fee" => conflicting.fee_cost = FixedPoint(Decimal::ZERO),
+            "time" => {
+                let within_millisecond =
+                    jiff::Timestamp::from_nanosecond(i128::from(fill.ts_event.as_u64()) + 999_999)
+                        .unwrap();
+                conflicting.created_time = Field::Value(within_millisecond);
+                assert!(
+                    state
+                        .pending_ws_fill_orders(std::slice::from_ref(&conflicting))
+                        .unwrap()
+                        .is_empty()
+                );
+                conflicting.created_time = Field::Value(
+                    jiff::Timestamp::from_millisecond(
+                        i64::try_from(fill.ts_event.as_millis() + 1).unwrap(),
+                    )
+                    .unwrap(),
+                );
+            }
+            _ => unreachable!(),
+        }
+        assert!(state.pending_ws_fill_orders(&[conflicting]).is_err());
+        assert!(!state.fill_accounted(id, fill.trade_id));
+
+        let recovered =
+            reports::fill(&rest, &instrument, emitter.account_id(), &source, ts_init).unwrap();
+        let plan = state
+            .plan_order(&source, &[recovered], &instrument, &emitter, ts_init)
+            .unwrap()
+            .unwrap();
+        state.apply_plans(vec![plan], &emitter).unwrap();
+        assert!(
+            !std::iter::from_fn(|| output.try_recv().ok())
+                .any(|event| matches!(event, ExecutionEvent::Order(OrderEventAny::Filled(_))))
+        );
+        assert!(state.fill_accounted(id, fill.trade_id));
+        assert_eq!(state.positions[&instrument.id], fill.last_qty.as_decimal());
     }
 
     #[rstest]
@@ -4314,17 +5785,19 @@ mod tests {
         let openings = state.openings(&[], &[], &settlements).unwrap();
         assert_eq!(
             state
-                .preview(&[], &openings, &[settlement(122)])
+                .preview(&[], &openings.positions, &[settlement(122)])
                 .unwrap_err()
                 .to_string(),
             "settlement precedes collected execution evidence"
         );
-        assert_eq!(state.positions, openings);
+        assert_eq!(state.positions, openings.positions);
         assert_eq!(state.positions_ts[&instrument.id], UnixNanos::from(123));
-        let projected = state.preview(&[], &openings, &settlements).unwrap();
+        let projected = state
+            .preview(&[], &openings.positions, &settlements)
+            .unwrap();
         assert_eq!(projected[&instrument.id], Decimal::ZERO);
         assert!(state.ledger.total_is_unknown());
-        assert_eq!(state.positions, openings);
+        assert_eq!(state.positions, openings.positions);
     }
 
     #[rstest]

@@ -688,6 +688,10 @@ impl KalshiExecutionClient {
             return;
         }
 
+        Self::cache_definition(definitions, instrument);
+    }
+
+    fn cache_definition(definitions: &InstrumentDefinitions, instrument: BinaryOption) {
         let mut definitions = definitions
             .write()
             .expect("instrument definitions lock is not poisoned");
@@ -1975,6 +1979,9 @@ impl KalshiExecutionClient {
             self.core.is_connected() && ws_client.is_active(),
             "Kalshi submission requires an active execution connection"
         );
+
+        // The private stream needs this definition even if a fill arrives before REST recovery
+        Self::cache_definition(&self.definitions, definition.clone());
 
         Ok(Some(submit::Submission {
             order,

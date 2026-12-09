@@ -22,9 +22,10 @@ use nautilus_model::{
     instruments::BinaryOption,
     orders::{Order, OrderAny},
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
-    types::{Currency, Money, Quantity},
+    types::{Currency, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
+use serde::Deserialize;
 
 use super::timestamp;
 use crate::{
@@ -269,24 +270,21 @@ pub fn fill(
         "fill and order direction mismatch"
     );
     complementary(value.yes_price_dollars, value.no_price_dollars)?;
-    let qty = size(value.count_fp, instrument.size_precision)?;
-    let px = price(value.yes_price_dollars, instrument.price_precision)?;
     anyhow::ensure!(
         value.count_fp.0 <= order.fill_count_fp.0,
         "fill exceeds reported cumulative count"
     );
-    anyhow::ensure!(value.fee_cost.0 >= Decimal::ZERO, "negative fill fee");
-    let commission = Money::from_decimal_exact(value.fee_cost.0, Currency::USD())?;
+    let (qty, px, commission, liquidity) = fill_terms(
+        value.count_fp,
+        value.yes_price_dollars,
+        value.fee_cost,
+        value.is_taker,
+        instrument,
+    )?;
     let ts_event = timestamp(&value.created_time)?;
     let venue_order_id = VenueOrderId::new_checked(&value.order_id)?;
     let trade_id = TradeId::new_checked(&value.fill_id)?;
     let client_order_id = client_id(&order.client_order_id)?;
-
-    let liquidity = if value.is_taker {
-        LiquiditySide::Taker
-    } else {
-        LiquiditySide::Maker
-    };
 
     let report = FillReport::new(
         account_id,
@@ -306,6 +304,84 @@ pub fn fill(
     );
 
     Ok(report)
+}
+
+#[derive(Deserialize)]
+struct WsFill<'a> {
+    trade_id: &'a str,
+    order_id: &'a str,
+    client_order_id: Option<&'a str>,
+    market_ticker: &'a str,
+    book_side: BookSide,
+    outcome_side: OutcomeSide,
+    count_fp: FixedPoint,
+    yes_price_dollars: FixedPoint,
+    fee_cost: FixedPoint,
+    is_taker: bool,
+    ts_ms: i64,
+}
+
+pub(super) fn ws_fill(
+    value: &serde_json::Value,
+    instrument: &BinaryOption,
+    account_id: AccountId,
+    ts_init: UnixNanos,
+) -> anyhow::Result<FillReport> {
+    let value = WsFill::deserialize(value)?;
+    anyhow::ensure!(
+        parse_instrument_id(value.market_ticker)? == instrument.id,
+        "fill instrument mismatch"
+    );
+    let side = direction(value.book_side, value.outcome_side)?;
+    let (qty, px, commission, liquidity) = fill_terms(
+        value.count_fp,
+        value.yes_price_dollars,
+        value.fee_cost,
+        value.is_taker,
+        instrument,
+    )?;
+    anyhow::ensure!(value.ts_ms > 0, "invalid private fill timestamp");
+    let ts_event =
+        UnixNanos::from_millis_checked(value.ts_ms).context("invalid private fill timestamp")?;
+
+    Ok(FillReport::new(
+        account_id,
+        instrument.id,
+        VenueOrderId::new_checked(value.order_id)?,
+        TradeId::new_checked(value.trade_id)?,
+        side,
+        qty,
+        px,
+        commission,
+        liquidity,
+        value
+            .client_order_id
+            .map(ClientOrderId::new_checked)
+            .transpose()?,
+        None,
+        ts_event,
+        ts_init,
+        None,
+    ))
+}
+
+fn fill_terms(
+    count: FixedPoint,
+    yes_price: FixedPoint,
+    fee: FixedPoint,
+    is_taker: bool,
+    instrument: &BinaryOption,
+) -> anyhow::Result<(Quantity, Price, Money, LiquiditySide)> {
+    let qty = size(count, instrument.size_precision)?;
+    let px = price(yes_price, instrument.price_precision)?;
+    anyhow::ensure!(fee.0 >= Decimal::ZERO, "negative fill fee");
+    let commission = Money::from_decimal_exact(fee.0, Currency::USD())?;
+    let liquidity = if is_taker {
+        LiquiditySide::Taker
+    } else {
+        LiquiditySide::Maker
+    };
+    Ok((qty, px, commission, liquidity))
 }
 
 pub(super) fn position(

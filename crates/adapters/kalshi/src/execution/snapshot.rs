@@ -195,6 +195,7 @@ pub(super) async fn collect_recovery_snapshot(
     start: UnixNanos,
     tracked: &[InstrumentId],
     owned: &[OrderAny],
+    observe_order: &(dyn Fn(&Order) + Sync),
 ) -> Result<KalshiExecutionSnapshot, KalshiHttpError> {
     use nautilus_model::orders::Order as _;
 
@@ -207,7 +208,8 @@ pub(super) async fn collect_recovery_snapshot(
         ));
     }
 
-    let mut orders = collect_orders_window(http, account, None, Some(start), max_pages).await?;
+    let mut orders =
+        collect_orders_window(http, account, None, Some(start), max_pages, observe_order).await?;
 
     let resting = collect_orders_live(
         http,
@@ -218,6 +220,7 @@ pub(super) async fn collect_recovery_snapshot(
             ..Default::default()
         },
         max_pages,
+        observe_order,
     )
     .await?;
 
@@ -248,6 +251,7 @@ pub(super) async fn collect_recovery_snapshot(
                 context.instrument_id().symbol.as_str(),
                 max_pages,
                 &mut orders,
+                observe_order,
             )
             .await?;
         }
@@ -261,6 +265,7 @@ pub(super) async fn collect_recovery_snapshot(
             &fill.ticker,
             max_pages,
             &mut orders,
+            observe_order,
         )
         .await?;
     }
@@ -299,6 +304,7 @@ async fn recover_order(
     ticker: &str,
     max_pages: u32,
     orders: &mut HashMap<String, Order>,
+    observe_order: &(dyn Fn(&Order) + Sync),
 ) -> Result<(), KalshiHttpError> {
     if orders.contains_key(id) {
         return Ok(());
@@ -306,17 +312,25 @@ async fn recover_order(
 
     match http.get_order(id).await {
         Ok(response) => {
-            validate_order_scope(&response.order, account, false)?;
-            merge(orders, response.order.order_id.clone(), response.order)?;
+            let order = response.order;
+            validate_order_scope(&order, account, false)?;
+            if order.order_id != id || order.ticker != ticker {
+                return Err(KalshiHttpError::Parse(
+                    "recovered order identity mismatch".into(),
+                ));
+            }
+            observe_order(&order);
+            merge(orders, order.order_id.clone(), order)?;
         }
         Err(
             KalshiHttpError::Status(404)
             | KalshiHttpError::Http { status: 404, .. }
             | KalshiHttpError::Venue { status: 404, .. },
         ) => {
-            for order in collect_orders(http, account, Some(ticker), max_pages)
-                .await?
-                .into_values()
+            for order in
+                collect_orders_window(http, account, Some(ticker), None, max_pages, observe_order)
+                    .await?
+                    .into_values()
             {
                 merge(orders, order.order_id.clone(), order)?;
             }
@@ -389,7 +403,7 @@ pub(super) async fn collect_orders(
     ticker: Option<&str>,
     max_pages: u32,
 ) -> Result<HashMap<String, Order>, KalshiHttpError> {
-    collect_orders_window(http, account, ticker, None, max_pages).await
+    collect_orders_window(http, account, ticker, None, max_pages, &|_| {}).await
 }
 
 async fn collect_orders_window(
@@ -398,6 +412,7 @@ async fn collect_orders_window(
     ticker: Option<&str>,
     start: Option<UnixNanos>,
     max_pages: u32,
+    observe_order: &(dyn Fn(&Order) + Sync),
 ) -> Result<HashMap<String, Order>, KalshiHttpError> {
     let min_ts =
         start.map(|start| (start.as_u64() / NANOSECONDS_IN_SECOND).saturating_sub(1) as i64);
@@ -412,6 +427,7 @@ async fn collect_orders_window(
             ..Default::default()
         },
         max_pages,
+        observe_order,
     )
     .await?;
 
@@ -433,6 +449,11 @@ async fn collect_orders_window(
                 .await?;
 
             let empty = page.orders.is_empty();
+            for order in &page.orders {
+                if validate_order_scope(order, account, true)? {
+                    observe_order(order);
+                }
+            }
             Ok((page.orders, page.cursor, empty))
         },
     )
@@ -451,6 +472,7 @@ async fn collect_orders_live(
     http: &KalshiHttpClient,
     query: &OrdersQuery,
     max_pages: u32,
+    observe_order: &(dyn Fn(&Order) + Sync),
 ) -> Result<HashMap<String, Order>, KalshiHttpError> {
     let mut orders = HashMap::new();
     collect_pages(
@@ -467,21 +489,18 @@ async fn collect_orders_live(
                 .await?;
 
             let empty = page.orders.is_empty();
+            let scope = AccountQuery {
+                subaccount: query.subaccount,
+                exchange_index: query.exchange_index,
+            };
+            for order in &page.orders {
+                validate_order_scope(order, &scope, false)?;
+                observe_order(order);
+            }
             Ok((page.orders, page.cursor, empty))
         },
     )
     .await?;
-
-    for order in orders.values() {
-        validate_order_scope(
-            order,
-            &AccountQuery {
-                subaccount: query.subaccount,
-                exchange_index: query.exchange_index,
-            },
-            false,
-        )?;
-    }
 
     Ok(orders)
 }
