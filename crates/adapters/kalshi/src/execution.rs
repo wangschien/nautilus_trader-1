@@ -780,7 +780,7 @@ impl ExecutionClient for KalshiExecutionClient {
             .and_then(|account| account.last_event())
             .and_then(|event| event.info)
             .and_then(|info| {
-                info.get("kalshi_session")
+                info.get(submit::SESSION_PARAM)
                     .and_then(serde_json::Value::as_str)
                     .map(String::from)
             })
@@ -1002,7 +1002,7 @@ impl ExecutionClient for KalshiExecutionClient {
                                         && event
                                             .info
                                             .as_ref()
-                                            .and_then(|info| info.get("kalshi_session"))
+                                            .and_then(|info| info.get(submit::SESSION_PARAM))
                                             .and_then(serde_json::Value::as_str)
                                             == Some(state.session.as_str())
                                 })
@@ -1117,6 +1117,13 @@ impl ExecutionClient for KalshiExecutionClient {
         let mut submissions = Vec::new();
 
         let prepared = (|| -> anyhow::Result<()> {
+            anyhow::ensure!(
+                !cmd.params
+                    .as_ref()
+                    .is_some_and(|params| params.contains_key(submit::SESSION_PARAM)),
+                "kalshi_session is supported only for single-order submissions"
+            );
+
             for (order, child) in &children {
                 submissions.push(
                     self.submission(order.clone(), child)?
@@ -1917,7 +1924,7 @@ impl KalshiExecutionClient {
             state.session.clone()
         };
 
-        let request = match submit::request(
+        let (request, required_session) = match submit::submission_request(
             &order,
             cmd.params.as_ref(),
             self.config.exchange_index,
@@ -1931,6 +1938,29 @@ impl KalshiExecutionClient {
                     .deny_submission(&mut order, &reason.to_string(), &self.emitter)?;
                 return Ok(None);
             }
+        };
+
+        let bound_epoch = if let Some(required) = required_session {
+            let active =
+                self.core.is_connected() && (!order.is_reduce_only() || self.is_connected());
+            let mut state = self
+                .private
+                .lock()
+                .expect("private state lock is not poisoned");
+            let epoch = self
+                .ws_client
+                .as_ref()
+                .and_then(KalshiWebSocketClient::connection_epoch);
+            if !active
+                || session != required
+                || !submit::session_ready(&state, &self.ready, required, epoch)
+            {
+                state.deny_submission(&mut order, submit::SESSION_NOT_SENT, &self.emitter)?;
+                return Ok(None);
+            }
+            epoch
+        } else {
+            None
         };
 
         // Reduce-only admission's session check fences this cache snapshot across preparation
@@ -1951,8 +1981,8 @@ impl KalshiExecutionClient {
         };
 
         anyhow::ensure!(
-            !order.is_reduce_only() || self.is_connected(),
-            "Kalshi submission requires current-session readiness"
+            bound_epoch.is_some() || !order.is_reduce_only() || self.is_connected(),
+            submit::SESSION_NOT_READY
         );
 
         let definition = match self
@@ -1974,12 +2004,12 @@ impl KalshiExecutionClient {
             .refresh
             .clone()
             .context("Kalshi private recovery missing")?;
-        let epoch = ws_client
-            .connection_epoch()
+        let epoch = bound_epoch
+            .or_else(|| ws_client.connection_epoch())
             .context("Kalshi private transport is not active")?;
 
         anyhow::ensure!(
-            self.core.is_connected() && ws_client.is_active(),
+            bound_epoch.is_some() || self.core.is_connected() && ws_client.is_active(),
             "Kalshi submission requires an active execution connection"
         );
 
@@ -2002,6 +2032,7 @@ impl KalshiExecutionClient {
             epoch,
             refresh,
             session,
+            session_bound: bound_epoch.is_some(),
             cancellation: self.command_tasks.cancellation_token(),
         }))
     }

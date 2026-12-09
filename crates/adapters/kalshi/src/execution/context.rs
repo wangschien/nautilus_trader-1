@@ -659,7 +659,7 @@ impl PrivateState {
         let info = self.epoch.map(|_| {
             Params::new(
                 [(
-                    "kalshi_session".into(),
+                    submit::SESSION_PARAM.into(),
                     serde_json::Value::String(self.session.clone()),
                 )]
                 .into(),
@@ -1926,7 +1926,8 @@ impl PrivateState {
                     && order.order.events().into_iter().any(|event| {
                         matches!(
                             event,
-                            OrderEventAny::Rejected(rejected) if rejected.reason.as_str() == submit::NOT_SENT_REASON
+                            OrderEventAny::Rejected(rejected)
+                                if matches!(rejected.reason.as_str(), submit::NOT_SENT_REASON | submit::SESSION_NOT_SENT)
                         )
                     });
 

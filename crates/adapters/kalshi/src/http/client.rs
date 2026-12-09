@@ -55,6 +55,8 @@ use crate::{
 
 static QUOTAS: LazyLock<Mutex<QuotaOwners>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
+type DispatchCheck = dyn Fn() -> Result<(), KalshiHttpError> + Send + Sync;
+
 /// REST transport for public discovery, account reports, and V2 order requests.
 ///
 /// Public construction does not resolve credentials. Authenticated construction validates them
@@ -69,7 +71,7 @@ pub struct KalshiHttpClient {
     base_url: SecretString,
     credential: Option<Arc<KalshiCredential>>,
     cancellation: CancellationToken,
-    dispatch_check: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    dispatch_check: Option<Arc<DispatchCheck>>,
     quota: Arc<KalshiQuota>,
     timeout_ms: u64,
 }
@@ -195,7 +197,7 @@ impl KalshiHttpClient {
     pub(crate) fn with_dispatch_check(
         mut self,
         cancellation: CancellationToken,
-        check: impl Fn() -> bool + Send + Sync + 'static,
+        check: impl Fn() -> Result<(), KalshiHttpError> + Send + Sync + 'static,
     ) -> Self {
         self.cancellation = cancellation;
         self.dispatch_check = Some(Arc::new(check));
@@ -1457,13 +1459,15 @@ impl KalshiHttpClient {
             );
         }
 
-        if self.cancellation.is_cancelled()
-            || request.operation != Operation::Read
-                && self.dispatch_check.as_ref().is_some_and(|check| !check())
-        {
+        if self.cancellation.is_cancelled() {
             return Err(KalshiHttpError::Canceled {
                 dispatched: dispatched.load(Ordering::Acquire),
             });
+        }
+        if request.operation != Operation::Read
+            && let Some(check) = &self.dispatch_check
+        {
+            check()?;
         }
 
         dispatched.store(true, Ordering::Release);
@@ -1869,11 +1873,15 @@ mod tests {
             ..Default::default()
         };
 
-        let client = KalshiHttpClient::new(&config)
-            .unwrap()
-            .with_dispatch_check(CancellationToken::new(), move || {
-                check.load(Ordering::Acquire)
-            });
+        let client = KalshiHttpClient::new(&config).unwrap().with_dispatch_check(
+            CancellationToken::new(),
+            move || {
+                check
+                    .load(Ordering::Acquire)
+                    .then_some(())
+                    .ok_or(KalshiHttpError::Canceled { dispatched: false })
+            },
+        );
 
         let mut fixtures: serde_json::Value =
             serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();

@@ -265,7 +265,7 @@ async fn submit_orders(chunk: &[Submission], epoch: Option<(u64, u64)>) -> bool 
         chunk
             .iter()
             .find(|child| child.order.is_reduce_only())
-            .map(|child| submit::ReductionDispatch::Batch {
+            .map(|child| submit::SubmissionDispatch::BatchReduction {
                 session: child.session.clone(),
             }),
     );

@@ -48,7 +48,7 @@ use nautilus_common::{
     },
     testing::wait_until_async,
 };
-use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_execution::engine::ExecutionEngine;
 use nautilus_kalshi::{
     common::{
@@ -8198,6 +8198,7 @@ async fn native_reduce_only_stops_when_recovery_session_changes_before_dispatch(
             native_status(&harness, id) == OrderStatus::Submitted
         })
         .await;
+        peer.limits_read.notified().await;
 
         // A query restores the cache into a new recovery session
         let query = QueryOrder::new(
@@ -8243,6 +8244,168 @@ async fn native_reduce_only_stops_when_recovery_session_changes_before_dispatch(
     .unwrap();
 }
 
+const SESSION_NOT_READY: &str =
+    "VALIDATION_FAILED: Kalshi submission requires current-session readiness";
+
+fn native_session_params(harness: &ExecutionHarness) -> Params {
+    let account = harness
+        .cache()
+        .borrow()
+        .account(&harness.account_id())
+        .unwrap()
+        .last_event()
+        .unwrap();
+    let session = account.info.unwrap()["kalshi_session"].clone();
+    Params::new([("kalshi_session".into(), session)].into())
+}
+
+#[tokio::test]
+async fn native_session_bound_submit_sends_in_the_matching_session() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let peer = Peer::new(None).await;
+        peer.submissions.ack_gate.add_permits(1);
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+        let order = native_order(&harness, "session-match", OrderSide::Buy, false);
+        let id = order.client_order_id();
+
+        native_submit(&harness, &order, Some(native_session_params(&harness)));
+        let events = native_wait(&mut output, || {
+            native_status(&harness, id) == OrderStatus::Accepted
+        })
+        .await;
+        assert!(matches!(
+            events.as_slice(),
+            [OrderEventAny::Submitted(_), OrderEventAny::Accepted(_)]
+        ));
+        {
+            let writes = peer.submissions.writes.lock().unwrap();
+            assert_eq!(writes.len(), 1);
+            assert_eq!(writes[0]["client_order_id"], id.as_str());
+            assert!(writes[0].get("kalshi_session").is_none());
+        }
+        native_disconnect(&harness).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[case::recovery_in_progress(false)]
+#[case::new_recovered_session(true)]
+#[tokio::test]
+async fn native_session_bound_submit_denies_a_command_queued_before_the_adapter(
+    #[case] recovered: bool,
+) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+        let order = native_order(&harness, "session-queued", OrderSide::Buy, false);
+        let id = order.client_order_id();
+        let mut command = SubmitOrder::from_order(
+            &order,
+            harness.trader_id(),
+            Some(harness.client_id()),
+            None,
+            UUID4::new(),
+            get_atomic_clock_realtime().get_time_ns(),
+        );
+        let params = native_session_params(&harness);
+        command.params = Some(params.clone());
+
+        if recovered {
+            replay_bootstrap(&native_reconnect(&harness, &mut output).await);
+            assert_ne!(native_session_params(&harness), params);
+        } else {
+            native_invalidate_session(&peer, &harness, &order).await;
+        }
+
+        harness
+            .exec_engine()
+            .borrow()
+            .execute(TradingCommand::SubmitOrder(command));
+
+        let events = native_wait(&mut output, || native_status(&harness, id).is_closed()).await;
+        let [OrderEventAny::Denied(denied)] = events.as_slice() else {
+            panic!("expected only a local denial, received {events:?}");
+        };
+        assert_eq!(denied.reason.as_str(), SESSION_NOT_READY);
+        assert!(peer.submissions.writes.lock().unwrap().is_empty());
+        assert_eq!(native_balance(&harness).locked.as_decimal(), Decimal::ZERO);
+        if !recovered {
+            peer.cutoff_gate
+                .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+        }
+        native_disconnect(&harness).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn native_session_bound_submit_stops_at_http_dispatch_after_private_fill_gap() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+        let discovery = native_hold_quota_discovery(&peer).await;
+        let order = native_order(&harness, "session-at-dispatch", OrderSide::Buy, false);
+        let id = order.client_order_id();
+        native_submit(&harness, &order, Some(native_session_params(&harness)));
+        native_wait(&mut output, || {
+            native_status(&harness, id) == OrderStatus::Submitted
+        })
+        .await;
+        peer.limits_read.notified().await;
+        assert!(peer.submissions.writes.lock().unwrap().is_empty());
+        assert_eq!(native_balance(&harness).locked.as_decimal(), dec("0.75"));
+
+        native_invalidate_session(&peer, &harness, &order).await;
+        drop(discovery);
+
+        let events = tokio::select! {
+            () = peer.submissions.written.notified() => panic!("stale submission reached REST"),
+            events = native_wait(&mut output, || native_status(&harness, id).is_closed()) => events,
+        };
+        let [OrderEventAny::Rejected(rejected)] = events.as_slice() else {
+            panic!("expected a local rejection after submission, received {events:?}");
+        };
+        assert_eq!(rejected.reason.as_str(), SESSION_NOT_READY);
+        native_wait(&mut output, || {
+            native_balance(&harness).locked.as_decimal().is_zero()
+        })
+        .await;
+        assert!(peer.submissions.writes.lock().unwrap().is_empty());
+        peer.cutoff_gate
+            .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+        native_disconnect(&harness).await;
+    })
+    .await
+    .unwrap();
+}
+
+async fn native_invalidate_session(peer: &Peer, harness: &ExecutionHarness, order: &OrderAny) {
+    peer.cutoff_gate
+        .forget_permits(peer.cutoff_gate.available_permits());
+    let mut fill =
+        serde_json::from_str::<Value>(include_str!("../../test_data/websocket_messages.json"))
+            .unwrap()["fill_native"]
+            .clone();
+    fill["msg"]["market_ticker"] = order.instrument_id().symbol.as_str().into();
+    *peer.notification.lock().unwrap() = Some(fill);
+    peer.notification_ready.notify_one();
+    wait_until_async(
+        || async {
+            !harness
+                .exec_engine()
+                .borrow()
+                .get_client(&harness.client_id())
+                .unwrap()
+                .is_connected()
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn native_queued_submission_stops_when_connection_drops_before_dispatch() {
     tokio::time::timeout(Duration::from_secs(20), async {
@@ -8256,6 +8419,7 @@ async fn native_queued_submission_stops_when_connection_drops_before_dispatch() 
             native_status(&harness, id) == OrderStatus::Submitted
         })
         .await;
+        peer.limits_read.notified().await;
 
         let connected = || {
             harness
@@ -8294,7 +8458,7 @@ async fn native_queued_submission_stops_when_connection_drops_before_dispatch() 
     .unwrap();
 }
 
-// Expiring quota grants hold every later request on the gated limits discovery
+// Expire the grant while private recovery is idle so the next write starts gated discovery
 async fn native_hold_quota_discovery(peer: &Peer) -> tokio::sync::OwnedSemaphorePermit {
     let transport = KalshiDataClientConfig {
         api_key_id: peer.config.api_key_id.clone(),
@@ -8304,13 +8468,14 @@ async fn native_hold_quota_discovery(peer: &Peer) -> tokio::sync::OwnedSemaphore
     };
 
     let http = KalshiHttpClient::new_authenticated(&transport).unwrap();
-    peer.limits.lock().unwrap()["grants"][0]["expires_ts"] =
-        (jiff::Timestamp::now().as_second() + 2).into();
+    let before = get_atomic_clock_realtime().get_time_ms();
+    let expires_ts = before / 1_000 + 2;
+    peer.limits.lock().unwrap()["grants"][0]["expires_ts"] = expires_ts.into();
     http.get_account_limits().await.unwrap();
     peer.limits.lock().unwrap()["grants"][0]["expires_ts"] = Value::Null;
     let _ = peer.limits_read.notified().now_or_never();
     let discovery = Arc::clone(&peer.limits_gate).acquire_owned().await.unwrap();
-    peer.limits_read.notified().await;
+    tokio::time::sleep(Duration::from_millis(expires_ts * 1_000 - before)).await;
     discovery
 }
 
@@ -11368,6 +11533,14 @@ impl BatchPeer {
 }
 
 fn native_list(harness: &ExecutionHarness, orders: &[OrderAny]) {
+    native_list_with_params(harness, orders, None);
+}
+
+fn native_list_with_params(
+    harness: &ExecutionHarness,
+    orders: &[OrderAny],
+    params: Option<Params>,
+) {
     use nautilus_common::messages::execution::SubmitOrderList;
     use nautilus_model::{events::OrderInitialized, orders::OrderList};
 
@@ -11394,7 +11567,7 @@ fn native_list(harness: &ExecutionHarness, orders: &[OrderAny]) {
         orders.iter().map(OrderInitialized::from).collect(),
         None,
         None,
-        None,
+        params,
         UUID4::new(),
         UnixNanos::default(),
         None,
@@ -11415,6 +11588,41 @@ fn native_list(harness: &ExecutionHarness, orders: &[OrderAny]) {
         .unwrap()
         .submit_order_list(cmd)
         .unwrap();
+}
+
+#[tokio::test]
+async fn native_session_bound_submit_list_denies_every_child_before_dispatch() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let peer = Peer::new(None).await;
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+        let orders = [
+            native_order(&harness, "session-list-one", OrderSide::Buy, false),
+            native_order(&harness, "session-list-two", OrderSide::Sell, false),
+        ];
+
+        native_list_with_params(&harness, &orders, Some(native_session_params(&harness)));
+        let events = native_wait(&mut output, || {
+            orders
+                .iter()
+                .all(|order| native_status(&harness, order.client_order_id()).is_closed())
+        })
+        .await;
+        assert_eq!(events.len(), orders.len());
+        for event in events {
+            let OrderEventAny::Denied(denied) = event else {
+                panic!("expected a local denial, received {event:?}");
+            };
+            assert_eq!(
+                denied.reason.as_str(),
+                "VALIDATION_FAILED: kalshi_session is supported only for single-order submissions"
+            );
+        }
+        assert!(peer.submissions.writes.lock().unwrap().is_empty());
+        assert!(peer.batches.writes.lock().unwrap().is_empty());
+        native_disconnect(&harness).await;
+    })
+    .await
+    .unwrap();
 }
 
 fn native_cancel_batch(harness: &ExecutionHarness, orders: &[OrderAny]) -> BatchCancelOrders {

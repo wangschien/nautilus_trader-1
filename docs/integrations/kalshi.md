@@ -644,10 +644,17 @@ archive fallback after a live-definition 404.
 | `display_qty`                | -              | *Not currently implemented*.                                       |
 | `self_trade_prevention_type` | ✓              | `taker_at_cross` by default, or `maker`; set through order params. |
 | `cancel_order_on_pause`      | ✓              | Boolean order param; defaults to `false`.                          |
+| `kalshi_session`             | ✓              | Optional recovered session for a single order.                    |
 
 - **Self-trade outcomes**: `taker_at_cross` stops matching, cancels the taker, and retains completed
   fills. `maker` cancels the resting maker, then matching continues.
 - **Unknown params**: Unknown `SubmitOrder.params` keys are denied.
+- **Session binding**: Pass the canonical UUIDv4 string from `AccountState.info["kalshi_session"]`
+  unchanged in `SubmitOrder.params["kalshi_session"]`. The adapter requires readiness for that
+  session and the same active connection epoch at admission and again after HTTP quota admission.
+  Unapplied reports, uncertain submissions, and unresolved dispatched changes block the order.
+  A readiness failure emits `VALIDATION_FAILED` in `OrderDenied` before admission or in
+  `OrderRejected` after `OrderSubmitted`. Neither outcome sends a REST create.
 - **Other features**: Other order types and time-in-force values, contingencies, emulation, and
   execution algorithms are unsupported.
 - **Pause behavior**: `cancel_order_on_pause` controls cancellation when trading pauses.
@@ -690,8 +697,8 @@ Kalshi validates market, exchange, and shard trading status when it receives the
 - **Admission failures**: Invalid orders are denied before `OrderSubmitted`.
 - **Readiness**: Private order, fill, and market-position notices and uncertain submission outcomes
   temporarily remove readiness until recovery publishes a fresh account balance and the engine
-  consumes it. Recovery runs in the background: readiness gates only reduce-only orders. Other
-  submissions, amendments, and cancellations proceed while recovery is incomplete.
+  consumes it. Recovery runs in the background. Readiness gates reduce-only and session-bound
+  submissions. Other submissions, amendments, and cancellations proceed while recovery is incomplete.
   Reduce-only orders submitted while readiness is down are denied; retry with a new client order ID
   after recovery.
 - **Retained quote capacity**: A transient response to a tracked ordinary submission can leave
@@ -762,8 +769,9 @@ the account net but cannot reserve a strategy position against an external fill.
 - **Admission failure**: If admission fails after earlier children reach `OrderSubmitted`, those
   children receive `OrderRejected` with `Order was not sent`, and the remaining children receive
   `OrderDenied`. No venue write is sent.
-- **List params**: Params apply to every child. A reduce-only order must be the only list child for
-  its instrument and satisfy the single-order reduction rules.
+- **List params**: Params apply to every child. The adapter denies all children of a list with
+  `kalshi_session`. A reduce-only order must be the only list child for its instrument and satisfy
+  the single-order reduction rules.
 - **Chunking**: The client splits lists and selected-ID cancellations into chunks which fit the
   account's write capacity and endpoint cost.
 - **Per-child outcomes**: Responses correlate by child identity even when reordered. Missing,
