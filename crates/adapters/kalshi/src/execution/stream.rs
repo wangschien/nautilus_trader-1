@@ -42,7 +42,9 @@ use super::{
     InstrumentDefinitions, KalshiExecutionSnapshot,
     account::ReservationId,
     collect_recovery_snapshot,
-    context::{OrderPlan, PrivateState, RecoveryContextError, RecoveryNotices, Settlement},
+    context::{
+        OrderPlan, PrivateState, RecoveryContextError, RecoveryNotices, RetainedFinish, Settlement,
+    },
     load_definition, reports, timestamp,
 };
 use crate::{
@@ -60,21 +62,56 @@ use crate::{
 };
 
 pub(super) enum PrivateStreamCommand {
+    /// A venue change or an explicit refresh. Recollect.
     Refresh,
+    /// An owner-thread fill outcome. Finish the retained pass before reading REST.
+    Application,
+}
+
+/// Commands already queued behind the one that woke the worker.
+///
+/// An application outcome is never discarded in favor of a refresh. The
+/// worker finishes the retained pass first and reads REST only when that
+/// pass is stale or still missing venue evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CommandBurst {
+    application: bool,
+    refresh: bool,
 }
 
 impl PrivateStreamCommand {
-    async fn next_refresh(
+    async fn next_burst(
         requests: &mut tokio::sync::mpsc::UnboundedReceiver<Self>,
-    ) -> Option<Self> {
-        let request = requests.recv().await?;
+    ) -> Option<CommandBurst> {
+        let first = requests.recv().await?;
+        let mut burst = CommandBurst {
+            application: matches!(first, Self::Application),
+            refresh: matches!(first, Self::Refresh),
+        };
+        // Coalesce only the burst already queued. A later command stays queued.
         for _ in 0..requests.len() {
-            let _ = requests.try_recv();
+            match requests.try_recv() {
+                Ok(Self::Application) => burst.application = true,
+                Ok(Self::Refresh) => burst.refresh = true,
+                Err(_) => break,
+            }
         }
 
-        Some(request)
+        Some(burst)
     }
 }
+
+/// The private command channel closed. The worker stops instead of recovering.
+#[derive(Debug)]
+struct CommandChannelClosed;
+
+impl std::fmt::Display for CommandChannelClosed {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("private command channel closed")
+    }
+}
+
+impl std::error::Error for CommandChannelClosed {}
 
 pub(super) struct PrivateStream {
     pub(super) config: KalshiExecutionClientConfig,
@@ -100,62 +137,102 @@ impl PrivateStream {
 
         let mut interval = time::interval(Duration::from_secs(1));
         interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        // A refresh consumed while a read is parked. It starts the next pass
+        // after that read returns, instead of replacing the parked read.
+        let mut parked_refresh = false;
 
         loop {
-            let recover = tokio::select! {
-                biased;
-                () = cancellation.cancelled() => break,
-                request = PrivateStreamCommand::next_refresh(&mut requests) => match request {
-                    Some(PrivateStreamCommand::Refresh) => true,
-                    None => break,
-                },
-                event = receiver.recv() => match event {
-                    Some(KalshiWsEvent::Ready { .. }) => {
-                        self.invalidate();
-                        true
-                    }
-                    Some(KalshiWsEvent::Error { message, .. }) => {
-                        self.invalidate();
-                        log::warn!("Kalshi private stream requires recovery: {message}");
-                        false
-                    }
-                    Some(KalshiWsEvent::Message { message, .. }) => {
-                        self.notice(&message, None).unwrap_or_else(|e| {
-                            log::warn!("Kalshi private notification requires authoritative recovery: {e}");
-                            true
-                        })
+            let recover = if parked_refresh {
+                parked_refresh = false;
+                true
+            } else {
+                tokio::select! {
+                    biased;
+                    () = cancellation.cancelled() => break,
+                    request = PrivateStreamCommand::next_burst(&mut requests) => match request {
+                        // A command refresh is real venue work (a query, a mutation, or a decline).
+                        // An application wake finishes the retained pass and does not read REST
+                        // unless that pass is stale or still missing venue evidence.
+                        Some(burst) => self.burst_needs_rest(burst),
+                        None => break,
                     },
-                    Some(_) => false,
-                    None => break,
-                },
-                _ = interval.tick() => self.ws_client.is_active(),
+                    event = receiver.recv() => match event {
+                        Some(KalshiWsEvent::Ready { .. }) => {
+                            self.invalidate();
+                            true
+                        }
+                        Some(KalshiWsEvent::Error { message, .. }) => {
+                            self.invalidate();
+                            log::warn!("Kalshi private stream requires recovery: {message}");
+                            false
+                        }
+                        Some(KalshiWsEvent::Message { message, .. }) => {
+                            self.notice(&message, None).unwrap_or_else(|e| {
+                                log::warn!("Kalshi private notification requires authoritative recovery: {e}");
+                                true
+                            })
+                        },
+                        Some(_) => false,
+                        None => break,
+                    },
+                    // Polling continues, but a current pass waiting on delivery is not recollected.
+                    // The owner outcome finishes it. A decline or a stale snapshot still reads.
+                    _ = interval.tick() => self.ws_client.is_active() && self.refresh_needs_rest(),
+                }
             };
 
             if !recover {
                 continue;
             }
 
+            let refresh_again = AtomicBool::new(false);
             let result = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => break,
-                result = self.recover(&mut receiver) => result,
+                result = self.recover(&mut receiver, &mut requests, &refresh_again) => result,
             };
+            parked_refresh = refresh_again.load(Ordering::Acquire);
 
             match result {
-                Ok(RecoveryOutcome::Complete) => {
-                    if let Some(startup) = startup.take() {
+                Ok(outcome) => {
+                    // The connect handshake is the epoch and account mark. It is not Complete.
+                    // Owned fills can still be pending while the borrow is released.
+                    let epoch_ready = self
+                        .state
+                        .lock()
+                        .expect("private state lock is not poisoned")
+                        .epoch
+                        .is_some();
+                    if epoch_ready && let Some(startup) = startup.take() {
                         let _ = startup.send(Ok(()));
                     }
-                }
-                Ok(RecoveryOutcome::Incomplete(e)) => {
-                    log::debug!(
-                        "Kalshi private recovery applied venue evidence, readiness pending: {e:#}"
-                    );
+                    if let RecoveryOutcome::Incomplete(e) = outcome {
+                        log::debug!(
+                            "Kalshi private recovery applied venue evidence, readiness pending: {e:#}"
+                        );
+                    }
                 }
                 Err(e) => {
                     let fatal = e.downcast_ref::<RecoveryContextError>().is_some();
-                    self.invalidate();
+                    let closed = e.downcast_ref::<CommandChannelClosed>().is_some();
+                    // An overlapping pass that cannot prove a new position cycle must
+                    // not wipe the epoch, session, or retained pass. The handshake and
+                    // the application wake still depend on them.
+                    let keep = !fatal && !closed && opening_cycle_conflict(&e) && {
+                        let state = self
+                            .state
+                            .lock()
+                            .expect("private state lock is not poisoned");
+                        state.epoch.is_some() || state.has_retained_pass()
+                    };
+                    if !keep {
+                        self.invalidate();
+                    }
                     log::warn!("Kalshi private recovery remains incomplete: {e}");
+
+                    if closed {
+                        break;
+                    }
 
                     if fatal && let Some(startup) = startup.take() {
                         let _ = startup.send(Err(e));
@@ -175,6 +252,8 @@ impl PrivateStream {
     async fn recover(
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+        requests: &mut tokio::sync::mpsc::UnboundedReceiver<PrivateStreamCommand>,
+        refresh_again: &AtomicBool,
     ) -> anyhow::Result<RecoveryOutcome> {
         let epoch = self
             .ws_client
@@ -192,7 +271,9 @@ impl PrivateStream {
             snapshot,
             started_at,
             notices_cutoff,
-        } = self.collect(receiver, &query, &mut notices).await?;
+        } = self
+            .collect(receiver, requests, refresh_again, &query, &mut notices)
+            .await?;
 
         let prepared = async {
             let settlements = self.prepare_settlements(&snapshot).await?;
@@ -321,19 +402,16 @@ impl PrivateStream {
 
         state.external_leaves = external_leaves;
         if let Err(e) = coverage {
+            state.clear_retained();
             state.publish_balance(&self.emitter, ts_event)?;
             return Ok(RecoveryOutcome::Incomplete(e));
-        }
-
-        if mapped {
-            state.advance_recovery(started_at);
         }
 
         if let Some(e) = pending {
+            state.clear_retained();
             state.publish_balance(&self.emitter, ts_event)?;
             return Ok(RecoveryOutcome::Incomplete(e));
         }
-
         state.epoch = Some(epoch);
         state.publish_balance(&self.emitter, ts_event)?;
 
@@ -341,9 +419,116 @@ impl PrivateStream {
             log::debug!("Kalshi command admission remains blocked: {e}");
         }
 
-        state.batches_blocking_admission.clear();
-        self.ready.store(amendments.is_ok(), Ordering::Release);
+        // Re-sample the transport under the private-state lock. The wrapper epoch includes
+        // the underlying socket's active mode. A guard that is still registered is not proof
+        // that this pass covered it, so it stays until its own response drops it.
+        let transport_current = self.ws_client.connection_epoch() == Some(epoch);
+        let unresolved = state
+            .registry
+            .lock()
+            .expect("fill registry")
+            .has_unresolved_owned();
+        let guards_open = !state.batches_blocking_admission.is_empty();
+        let can_complete = mapped
+            && amendments.is_ok()
+            && transport_current
+            && !unresolved
+            && !guards_open
+            && !state
+                .barrier
+                .lock()
+                .expect("settlement barrier lock")
+                .is_blocked();
+
+        if transport_current {
+            // Retire only notices whose bound key is already Accepted. A later uncovered
+            // notice stays, and this pass does not advance the window for it.
+            state
+                .registry
+                .lock()
+                .expect("fill registry")
+                .retire_accepted_notices(u64::MAX);
+        }
+
+        if !can_complete {
+            // The snapshot is coherent. A later proof finishes it without another REST read.
+            state.retain_pass(epoch, started_at, mapped, amendments.is_ok());
+            self.ready.store(false, Ordering::Release);
+            return Ok(RecoveryOutcome::Incomplete(anyhow::anyhow!(
+                "recovery admission remains closed"
+            )));
+        }
+
+        state.clear_retained();
+        state.advance_recovery(started_at);
+        self.ready.store(true, Ordering::Release);
         Ok(RecoveryOutcome::Complete)
+    }
+
+    /// A refresh re-reads only when no current pass can finish in place.
+    ///
+    /// A pass waiting on an in-flight application stays put. A decline, an unverified
+    /// receipt, a stale snapshot, or no retained pass still reads REST. This is the
+    /// design rule that a timer or coalesced refresh re-evaluates the retained pass
+    /// before recollecting.
+    fn refresh_needs_rest(&self) -> bool {
+        match self.finish_retained() {
+            // Admission is already open. Another read would race the test's pass boundary.
+            RetainedFinish::Complete => false,
+            // Nothing is waiting. A query or the idle path still needs venue evidence.
+            RetainedFinish::Absent => true,
+            // The snapshot is current and only an in-flight application remains.
+            RetainedFinish::Waiting => false,
+            // Uncovered commands, unmapped rows, declines, and stale passes recollect.
+            RetainedFinish::NeedsVenue | RetainedFinish::Stale => true,
+        }
+    }
+
+    /// Finish a retained pass before deciding whether this burst reads REST.
+    ///
+    /// A recorded application does not start a new read when the pass can finish
+    /// in place. A refresh with no retained application still reads: that is how
+    /// a command observes venue terms the previous snapshot did not have.
+    fn burst_needs_rest(&self, burst: CommandBurst) -> bool {
+        if !burst.application {
+            return burst.refresh;
+        }
+
+        match self.finish_retained() {
+            RetainedFinish::Complete | RetainedFinish::Waiting => false,
+            RetainedFinish::NeedsVenue | RetainedFinish::Stale => true,
+            RetainedFinish::Absent => burst.refresh,
+        }
+    }
+
+    /// An application wake arrived while REST collection is still in flight.
+    ///
+    /// Finish the retained pass now. The collection keeps running; admission
+    /// must not wait for a cutoff the caller releases only after it opens.
+    /// A refresh seen here is remembered and starts the next pass after this
+    /// read returns. It does not replace the parked read.
+    fn on_inflight_command(&self, command: PrivateStreamCommand, refresh_again: &AtomicBool) {
+        match command {
+            PrivateStreamCommand::Application => {
+                let _ = self.finish_retained();
+            }
+            PrivateStreamCommand::Refresh => refresh_again.store(true, Ordering::Release),
+        }
+    }
+
+    /// Open admission from a pass that is only waiting on an owner-thread outcome.
+    fn finish_retained(&self) -> RetainedFinish {
+        let mut state = self
+            .state
+            .lock()
+            .expect("private state lock is not poisoned");
+        // Private state, then the transport. Do not call the wrapper's locking is_active here.
+        let epoch = self.ws_client.connection_epoch();
+        let outcome = state.finish_retained(epoch);
+        if outcome == RetainedFinish::Complete {
+            self.ready.store(true, Ordering::Release);
+        }
+        outcome
     }
 
     fn prepare_positions(
@@ -544,6 +729,8 @@ impl PrivateStream {
     async fn collect(
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+        requests: &mut tokio::sync::mpsc::UnboundedReceiver<PrivateStreamCommand>,
+        refresh_again: &AtomicBool,
         query: &AccountQuery,
         notices: &mut RecoveryNotices,
     ) -> anyhow::Result<CollectedRecovery> {
@@ -635,6 +822,18 @@ impl PrivateStream {
         loop {
             tokio::select! {
                 biased;
+                // The owner outcome has to finish the previous pass while this
+                // read is parked. Dropping it until the read returns never opens
+                // admission, because the caller releases the park only after that.
+                command = requests.recv() => match command {
+                    Some(command) => {
+                        self.on_inflight_command(command, refresh_again);
+                        while let Ok(next) = requests.try_recv() {
+                            self.on_inflight_command(next, refresh_again);
+                        }
+                    }
+                    None => return Err(CommandChannelClosed.into()),
+                },
                 event = receiver.recv() => match event {
                     Some(KalshiWsEvent::Error { .. } | KalshiWsEvent::Ready { .. }) | None => {
                         anyhow::bail!("private transport changed during recovery");
@@ -1054,6 +1253,15 @@ struct CollectedRecovery {
     notices_cutoff: u64,
 }
 
+/// A later pass could not prove an opening against the cycle the previous pass kept.
+fn opening_cycle_conflict(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .to_string()
+            .contains("position cycle lacks cached opening authority")
+    })
+}
+
 // Concurrent execution can explain missing context, so startup retries instead of failing
 fn retry_if_active<T>(result: anyhow::Result<T>, active: bool) -> anyhow::Result<T> {
     match result {
@@ -1152,20 +1360,37 @@ mod tests {
             sender.send(PrivateStreamCommand::Refresh).unwrap();
         }
 
-        assert!(matches!(
-            PrivateStreamCommand::next_refresh(&mut requests).await,
-            Some(PrivateStreamCommand::Refresh)
-        ));
+        assert_eq!(
+            PrivateStreamCommand::next_burst(&mut requests).await,
+            Some(CommandBurst {
+                application: false,
+                refresh: true,
+            })
+        );
+        assert!(requests.is_empty());
+
+        sender.send(PrivateStreamCommand::Application).unwrap();
+        sender.send(PrivateStreamCommand::Refresh).unwrap();
+        assert_eq!(
+            PrivateStreamCommand::next_burst(&mut requests).await,
+            Some(CommandBurst {
+                application: true,
+                refresh: true,
+            })
+        );
         assert!(requests.is_empty());
 
         sender.send(PrivateStreamCommand::Refresh).unwrap();
         drop(sender);
-        assert!(matches!(
-            PrivateStreamCommand::next_refresh(&mut requests).await,
-            Some(PrivateStreamCommand::Refresh)
-        ));
+        assert_eq!(
+            PrivateStreamCommand::next_burst(&mut requests).await,
+            Some(CommandBurst {
+                application: false,
+                refresh: true,
+            })
+        );
         assert!(
-            PrivateStreamCommand::next_refresh(&mut requests)
+            PrivateStreamCommand::next_burst(&mut requests)
                 .await
                 .is_none()
         );
@@ -1383,6 +1608,7 @@ mod tests {
             let mut fill: Fill =
                 serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
             fill.fill_id = format!("external-fill-{index}");
+            fill.trade_id = fill.fill_id.clone();
             fill.order_id = order.order_id.clone();
             fill.book_side = side;
             fill.outcome_side = outcome;
@@ -1570,7 +1796,7 @@ mod tests {
         snapshot.orders[0].remaining_count_fp = FixedPoint(Decimal::new(20, 2));
         let mut next = snapshot.fills[0].clone();
         next.fill_id = "fill-b".into();
-        next.trade_id = "trade-b".into();
+        next.trade_id = "fill-b".into();
         next.count_fp = FixedPoint(Decimal::new(5, 2));
         next.created_time = Field::Value("2026-10-16T02:02:02.200000002Z".parse().unwrap());
         snapshot.fills.push(next);
@@ -2093,7 +2319,10 @@ mod tests {
             let (output, mut events) = tokio::sync::mpsc::unbounded_channel();
             private.emitter.set_sender(output);
             let (_pending, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-            let mut recovery = Box::pin(private.recover(&mut receiver));
+            let (_commands, mut requests) = tokio::sync::mpsc::unbounded_channel();
+            let refresh_again = std::sync::atomic::AtomicBool::new(false);
+            let mut recovery =
+                Box::pin(private.recover(&mut receiver, &mut requests, &refresh_again));
             tokio::select! {
                 result = &mut recovery => panic!("recovery finished before blocked collection: {result:?}"),
                 () = blocked.notified() => {},
@@ -2237,7 +2466,11 @@ mod tests {
             let (output, _events) = tokio::sync::mpsc::unbounded_channel();
             private.emitter.set_sender(output);
             let (_pending, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-            let outcome = private.recover(&mut receiver).await;
+            let (_commands, mut requests) = tokio::sync::mpsc::unbounded_channel();
+            let refresh_again = std::sync::atomic::AtomicBool::new(false);
+            let outcome = private
+                .recover(&mut receiver, &mut requests, &refresh_again)
+                .await;
             let settles = covered && !admitted;
 
             {

@@ -291,12 +291,18 @@ impl<'a> BatchAdmissionBlock<'a> {
 impl Drop for BatchAdmissionBlock<'_> {
     fn drop(&mut self) {
         let first = self.0;
-        first
-            .state
-            .lock()
-            .expect("private state lock is not poisoned")
-            .batches_blocking_admission
-            .remove(&first.order.client_order_id());
+        let registry = {
+            let mut state = first
+                .state
+                .lock()
+                .expect("private state lock is not poisoned");
+            state
+                .batches_blocking_admission
+                .remove(&first.order.client_order_id());
+            Arc::clone(&state.registry)
+        };
+        // The response itself does not open admission. The worker re-checks the retained pass.
+        registry.lock().expect("fill registry").wake_application();
     }
 }
 

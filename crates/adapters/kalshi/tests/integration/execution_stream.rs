@@ -1144,6 +1144,7 @@ async fn canceling_an_old_external_order_does_not_replay_unrelated_fills() {
             order["last_update_time"] = "2026-10-16T00:00:01Z".into();
             let mut fill = fixtures["fills"]["fills"][0].clone();
             fill["fill_id"] = format!("historical-fill-{index}").into();
+            fill["trade_id"] = fill["fill_id"].clone();
             fill["order_id"] = order["order_id"].clone();
             fill["ticker"] = order["ticker"].clone();
             fill["market_ticker"] = order["ticker"].clone();
@@ -1379,6 +1380,7 @@ async fn late_fill_on_recovered_external_order(claimed: bool) {
         *peer.orders.lock().unwrap() = json!({"orders": [source], "cursor": ""});
         let mut fill = peer.fills.lock().unwrap()["fills"][1].clone();
         fill["fill_id"] = "fill-c".into();
+        fill["trade_id"] = "fill-c".into();
         fill["count_fp"] = "0.25".into();
         fill["created_time"] = late.clone().into();
         peer.fills.lock().unwrap()["fills"]
@@ -1837,7 +1839,8 @@ async fn persisted_close_and_received_fill_evidence_fence_account_recovery(
             assert_eq!(fills.len(), 1);
             assert_eq!(fills[0].trade_id.as_str(), fixtures["fills"]["fills"][0]["fill_id"].as_str().unwrap());
             assert_eq!(fills[0].last_qty, Quantity::from("0.75"));
-            assert!(client.is_connected());
+            // The fill is on the cache order. Admission opens when the worker sees that receipt.
+            wait_until_async(|| async { client.is_connected() }, Duration::from_secs(5)).await;
             client.disconnect().await.unwrap();
             return;
         }
@@ -2446,6 +2449,7 @@ async fn startup_claimed_resting_order_cancel_rejection_preserves_claimant() {
             serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
         let mut fill = fixtures["fills"]["fills"][0].clone();
         fill["fill_id"] = "fill-c".into();
+        fill["trade_id"] = "fill-c".into();
         fill["order_id"] = "order-a".into();
         fill["ticker"] = instrument.id.symbol.as_str().into();
         fill["market_ticker"] = instrument.id.symbol.as_str().into();
@@ -3342,6 +3346,7 @@ fn append_retained_filled_order(
         let mut fill = records[i].clone();
         fill["order_id"] = "order-a".into();
         fill["fill_id"] = trade_id.into();
+        fill["trade_id"] = trade_id.into();
         fill["ticker"] = retained.id.symbol.as_str().into();
         fill["market_ticker"] = retained.id.symbol.as_str().into();
         fill["created_time"] = retained_at.clone().into();
@@ -3435,7 +3440,11 @@ async fn reconcile_bootstrap(
 
             let engine = harness.exec_engine().borrow();
             let client = engine.get_client(&harness.client_id()).unwrap();
-            assert!(client.is_connected());
+            // An owned fill stays pending until the queued event is applied, so admission
+            // is still closed here. External recovery has no such delivery.
+            if !owned {
+                assert!(client.is_connected());
+            }
             let state = client.get_account().unwrap().last_event().unwrap();
             let session = state.info.as_ref().unwrap()["kalshi_session"].clone();
             assert_ne!(previous_session.as_ref(), Some(&session));
@@ -3495,14 +3504,18 @@ async fn reconcile_bootstrap(
             assert!(replay.events.is_empty());
             assert!(replay.external_orders.is_empty());
             assert!(replay.unresolved_positions.is_empty());
-            assert!(
-                harness
-                    .exec_engine()
-                    .borrow()
-                    .get_client(&harness.client_id())
-                    .unwrap()
-                    .is_connected()
-            );
+            wait_until_async(
+                || async {
+                    harness
+                        .exec_engine()
+                        .borrow()
+                        .get_client(&harness.client_id())
+                        .unwrap()
+                        .is_connected()
+                },
+                Duration::from_secs(5),
+            )
+            .await;
             assert_bootstrap_economics(&harness, strategy, short, owned, retained, fees);
             if let Some(opening) = &opening {
                 let current = harness
@@ -3765,6 +3778,7 @@ fn filled_bootstrap(peer: &Peer, instrument: &BinaryOption, short: bool, fees: [
     ] {
         let mut fill = fixtures["fills"]["fills"][0].clone();
         fill["fill_id"] = id.into();
+        fill["trade_id"] = id.into();
         fill["ticker"] = instrument.id.symbol.as_str().into();
         fill["market_ticker"] = instrument.id.symbol.as_str().into();
         fill["book_side"] = source["book_side"].clone();
@@ -4212,13 +4226,23 @@ async fn native_wait(
 ) -> Vec<OrderEventAny> {
     let mut events = Vec::new();
 
-    while !done() {
-        let event = output.recv().await.unwrap();
-        if let ExecutionEvent::Order(order) = &event {
-            events.push(order.clone());
+    loop {
+        if done() {
+            break;
         }
 
-        AsyncRunner::handle_exec_event(event);
+        tokio::select! {
+            biased;
+            event = output.recv() => {
+                let event = event.unwrap();
+                if let ExecutionEvent::Order(order) = &event {
+                    events.push(order.clone());
+                }
+                AsyncRunner::handle_exec_event(event);
+            }
+            // Admission opens on the worker after the fill is applied, without another event.
+            () = tokio::time::sleep(Duration::from_millis(2)) => {}
+        }
     }
 
     events
@@ -6563,6 +6587,7 @@ async fn native_rest_only_fill_publishes_during_local_submissions() {
             native_fill_for_order(&peer, id.as_str(), "0.10", true);
             let mut fill = peer.fills.lock().unwrap()["fills"][0].clone();
             fill["fill_id"] = id.as_str().into();
+            fill["trade_id"] = id.as_str().into();
             fill["fee_cost"] = "0.000000".into();
             fills.push(fill);
         }
@@ -10395,7 +10420,7 @@ async fn native_cancel_not_found_recovers_first_fill_with_another_order_resting(
         assert_eq!(fill.liquidity_side, LiquiditySide::Taker);
         assert_eq!(fill.position_id, None);
         assert!(!fill.reconciliation);
-        assert!(connected());
+        wait_until_async(|| async { connected() }, Duration::from_secs(5)).await;
         let balance = native_balance(&harness);
         assert_eq!(balance.total.as_decimal(), dec("0.9400"));
         assert_eq!(balance.locked.as_decimal(), dec("0.12"));
@@ -12598,12 +12623,8 @@ async fn native_batch_later_chunks_survive_private_notices() {
         *peer.notification.lock().unwrap() = Some(notification);
         peer.notification_ready.notify_one();
         native_wait(&mut output, || {
-            let ready = harness
-                .exec_engine()
-                .borrow()
-                .get_client(&harness.client_id())
-                .unwrap()
-                .is_connected();
+            // The batch guard is still outstanding. The notice rotates the session.
+            // Admission stays closed until that guard's own response releases it.
             harness
                 .cache()
                 .borrow()
@@ -12613,7 +12634,6 @@ async fn native_batch_later_chunks_survive_private_notices() {
                 .unwrap()
                 .info
                 != session
-                && ready
         })
         .await;
 

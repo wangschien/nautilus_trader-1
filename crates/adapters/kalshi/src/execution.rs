@@ -20,6 +20,7 @@ pub(crate) mod settlement;
 mod account;
 mod batch;
 mod context;
+mod fill_registry;
 mod mutation;
 mod reports;
 mod snapshot;
@@ -62,7 +63,7 @@ use nautilus_live::{
 use nautilus_model::{
     accounts::AccountAny,
     enums::{AccountType, LiquiditySide, OmsType, OrderStatus},
-    events::{OrderDeniedReason, OrderInitialized},
+    events::{OrderDeniedReason, OrderEventAny, OrderInitialized},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, Venue, VenueOrderId,
     },
@@ -82,6 +83,7 @@ pub use self::{
 };
 use self::{
     context::{RecoveryContextError, StartupCash},
+    fill_registry::CacheLookup,
     mutation::{ADMISSION_TIMEOUT, Command, Mutation, PendingMutation},
     settlement::Registration,
     snapshot::{
@@ -111,6 +113,18 @@ use crate::{
 
 type InstrumentDefinitions = RwLock<HashMap<InstrumentId, BinaryOption>>;
 
+/// Owner-thread subscriptions for engine fill and decline publications.
+struct FillWatch {
+    filled: TypedHandler<OrderEventAny>,
+    declined: TypedHandler<OrderEventAny>,
+}
+
+impl std::fmt::Debug for FillWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FillWatch")
+    }
+}
+
 /// Submits GTC, IOC, FOK, and GTD limits, amends and cancels orders, recovers Kalshi execution
 /// and cash, and provides shard-scoped reports.
 ///
@@ -136,6 +150,7 @@ pub struct KalshiExecutionClient {
     refresh: Option<tokio::sync::mpsc::UnboundedSender<PrivateStreamCommand>>,
     settlement_registration: Option<Registration>,
     settlement_timer: Option<LiveTimer>,
+    fill_watch: Option<FillWatch>,
 }
 
 impl KalshiExecutionClient {
@@ -211,7 +226,129 @@ impl KalshiExecutionClient {
             refresh: None,
             settlement_registration: None,
             settlement_timer: None,
+            fill_watch: None,
         })
+    }
+
+    fn install_fill_watch(&mut self) {
+        if self.fill_watch.is_some() {
+            return;
+        }
+
+        let registry = Arc::clone(
+            &self
+                .private
+                .lock()
+                .expect("private state lock is not poisoned")
+                .registry,
+        );
+        let ready = Arc::clone(&self.ready);
+        let core = self.core.clone();
+        let account_id = self.core.account_id;
+        let venue = self.core.venue;
+
+        let filled_registry = Arc::clone(&registry);
+        let filled_ready = Arc::clone(&ready);
+        let filled_account = account_id;
+        let filled_venue = venue;
+        let filled = TypedHandler::from(move |event: &OrderEventAny| {
+            if event.account_id() != Some(filled_account)
+                || event.instrument_id().venue != filled_venue
+            {
+                return;
+            }
+            let OrderEventAny::Filled(fill) = event else {
+                return;
+            };
+            let close = filled_registry
+                .lock()
+                .expect("fill registry")
+                .record_positive(
+                    fill.client_order_id,
+                    fill.trade_id,
+                    self::fill_registry::ProofSource::Publication,
+                    fill.ts_event,
+                    !fill.strategy_id.is_external(),
+                );
+            if close {
+                filled_ready.store(false, Ordering::Release);
+            }
+        });
+
+        let declined_registry = registry;
+        let declined_ready = ready;
+        let declined_core = core;
+        let declined_account = account_id;
+        let declined_venue = venue;
+        let declined = TypedHandler::from(move |event: &OrderEventAny| {
+            if event.account_id() != Some(declined_account)
+                || event.instrument_id().venue != declined_venue
+            {
+                return;
+            }
+            let OrderEventAny::Filled(fill) = event else {
+                return;
+            };
+            let lookup = match declined_core.get_order(&fill.client_order_id) {
+                Ok(order) => {
+                    let exact = order.events().iter().any(|existing| {
+                        let OrderEventAny::Filled(existing) = existing else {
+                            return false;
+                        };
+                        existing.trade_id == fill.trade_id
+                            && existing.last_qty == fill.last_qty
+                            && existing.last_px == fill.last_px
+                            && existing.commission == fill.commission
+                    });
+                    if exact {
+                        CacheLookup::Exact
+                    } else if order.trade_ids().contains(&&fill.trade_id) {
+                        CacheLookup::Conflict
+                    } else {
+                        CacheLookup::Missing
+                    }
+                }
+                Err(_) => CacheLookup::Missing,
+            };
+            let close = declined_registry
+                .lock()
+                .expect("fill registry")
+                .record_decline(
+                    fill.client_order_id,
+                    fill.trade_id,
+                    fill.event_id,
+                    lookup,
+                    fill.ts_event,
+                );
+            if close {
+                declined_ready.store(false, Ordering::Release);
+            }
+        });
+
+        nautilus_common::msgbus::subscribe_order_events(
+            "events.order_filled.*".into(),
+            filled.clone(),
+            None,
+        );
+        nautilus_common::msgbus::subscribe_order_events(
+            "events.order_fill_declined.*".into(),
+            declined.clone(),
+            None,
+        );
+        self.fill_watch = Some(FillWatch { filled, declined });
+    }
+
+    fn release_fill_watch(&mut self) {
+        if let Some(watch) = self.fill_watch.take() {
+            nautilus_common::msgbus::unsubscribe_order_events(
+                "events.order_filled.*".into(),
+                &watch.filled,
+            );
+            nautilus_common::msgbus::unsubscribe_order_events(
+                "events.order_fill_declined.*".into(),
+                &watch.declined,
+            );
+        }
     }
 
     async fn finish_shutdown(&self) -> anyhow::Result<()> {
@@ -537,6 +674,9 @@ impl KalshiExecutionClient {
     }
 
     fn observe_settlement(&self) {
+        // An exact receipt already on the bound order is acceptance. The worker still
+        // decides admission; this only records the proof and wakes that decision.
+        self.confirm_cached_receipts();
         let private = self
             .private
             .lock()
@@ -546,6 +686,57 @@ impl KalshiExecutionClient {
             .lock()
             .expect("settlement barrier lock")
             .observe(&self.core.cache(), self.core.account_id);
+    }
+
+    /// Promote owned keys whose bound Cache order already carries the trade.
+    ///
+    /// Cache is borrowed and dropped before the registry lock. A missing order is not a proof.
+    fn confirm_cached_receipts(&self) {
+        let pending = {
+            let private = self
+                .private
+                .lock()
+                .expect("private state lock is not poisoned");
+            private
+                .registry
+                .lock()
+                .expect("fill registry")
+                .unverified_owned()
+        };
+
+        for (client_order_id, trade_id) in pending {
+            let Ok(order) = self.core.get_order(&client_order_id) else {
+                continue;
+            };
+            let ts_event = order.events().iter().find_map(|event| {
+                let OrderEventAny::Filled(fill) = event else {
+                    return None;
+                };
+                (fill.trade_id == trade_id).then_some(fill.ts_event)
+            });
+            let Some(ts_event) = ts_event else {
+                continue;
+            };
+
+            let private = self
+                .private
+                .lock()
+                .expect("private state lock is not poisoned");
+            let close = private
+                .registry
+                .lock()
+                .expect("fill registry")
+                .record_positive(
+                    client_order_id,
+                    trade_id,
+                    fill_registry::ProofSource::CacheReceipt,
+                    ts_event,
+                    true,
+                );
+            if close {
+                self.ready.store(false, Ordering::Release);
+            }
+        }
     }
 
     fn start_settlement_timer(&mut self) {
@@ -875,6 +1066,7 @@ impl ExecutionClient for KalshiExecutionClient {
 
     fn dispose(&mut self) -> anyhow::Result<()> {
         self.reset()?;
+        self.release_fill_watch();
         self.settlement_registration = None;
         self.disposed = true;
         Ok(())
@@ -948,6 +1140,22 @@ impl ExecutionClient for KalshiExecutionClient {
             .expect("private state lock is not poisoned")
             .startup_cash = Some(cash);
 
+        self.install_fill_watch();
+        let wake = requests.clone();
+        self.private
+            .lock()
+            .expect("private state lock is not poisoned")
+            .registry
+            .lock()
+            .expect("fill registry")
+            .set_wake(Arc::new(move |application| {
+                let command = if application {
+                    PrivateStreamCommand::Application
+                } else {
+                    PrivateStreamCommand::Refresh
+                };
+                let _ = wake.send(command);
+            }));
         self.session_tasks.spawn(stream.run(
             receiver,
             pending,
