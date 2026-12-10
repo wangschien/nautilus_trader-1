@@ -137,9 +137,6 @@ pub(super) struct PrivateStream {
     pub(super) instruments: HashSet<InstrumentId>,
     pub(super) ready: Arc<AtomicBool>,
     pub(super) ws_client: KalshiWebSocketClient,
-    /// Proof handle for this client only. None unless the connecting thread armed one.
-    /// Design:144, root 8.
-    pub(super) proof: Option<super::proof::SharedProof>,
 }
 
 /// One pass after preparation and before the stale-plan filter. Design:144, root 3.
@@ -174,13 +171,6 @@ impl PrivateStream {
         let mut parked_refresh = false;
 
         loop {
-            // A parked read may have deferred this wake while the proof gate was armed.
-            // Take it only after the gate opens, outside the registry lock. Design:144, root 8.
-            if self.proof.as_ref().is_some_and(|proof| {
-                !proof.worker_gate_armed() && proof.take_deferred_application()
-            }) {
-                let _ = self.finish_retained(&mut receiver);
-            }
             let recover = if parked_refresh {
                 parked_refresh = false;
                 true
@@ -199,20 +189,9 @@ impl PrivateStream {
                 };
                 match wake {
                     LoopWake::Stop => break,
-                    LoopWake::Burst(burst) => {
-                        // The next decision waits outside the locks. The send already happened.
-                        // Design:144, root 8.
-                        if let Some(proof) = &self.proof {
-                            proof.yield_worker_gate().await;
-                        }
-                        self.burst_needs_rest(burst, &mut receiver)
-                    }
+                    LoopWake::Burst(burst) => self.burst_needs_rest(burst, &mut receiver),
                     LoopWake::Tick => {
-                        self.proof
-                            .as_ref()
-                            .is_none_or(|proof| !proof.worker_gate_armed())
-                            && self.ws_client.is_active()
-                            && self.refresh_needs_rest(&mut receiver)
+                        self.ws_client.is_active() && self.refresh_needs_rest(&mut receiver)
                     }
                     LoopWake::Event(event) => match event {
                         Some(KalshiWsEvent::Ready { .. }) => {
@@ -294,28 +273,16 @@ impl PrivateStream {
         }
     }
 
-    async fn recover(
+    pub(super) async fn recover(
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
         requests: &mut tokio::sync::mpsc::UnboundedReceiver<PrivateStreamCommand>,
         refresh_again: &AtomicBool,
     ) -> anyhow::Result<RecoveryOutcome> {
-        // Design:144. The production pass is prepare then apply, with no gap.
-        // A proof may stop between them so the receipt lands before reservation. Root 3.
+        // Design:144, root 3. The production pass is prepare then apply, with no gap.
         let prepared = self
             .prepare_pass(receiver, requests, refresh_again)
             .await?;
-        if let Some(proof) = &self.proof {
-            proof.note_prepared(
-                &prepared
-                    .snapshot
-                    .fills
-                    .iter()
-                    .map(|fill| fill.trade_id.clone())
-                    .collect::<Vec<_>>(),
-            );
-            proof.yield_prepare_gate().await;
-        }
         self.apply_collected(receiver, prepared)
     }
 
@@ -585,21 +552,7 @@ impl PrivateStream {
             }
             RecoveryOutcome::Incomplete(_) => {}
         }
-        // Design:144, root 8. Record this return with the registry. Do not wait on the owner.
-        let complete = matches!(decision.outcome, RecoveryOutcome::Complete);
-        let outcome = match &decision.outcome {
-            RecoveryOutcome::Complete => format!("Complete:{:?}", decision.continuation),
-            RecoveryOutcome::Incomplete(error) => {
-                format!("Incomplete:{:?}: {error:#}", decision.continuation)
-            }
-        };
-        if let Some(proof) = &self.proof {
-            proof.record_worker_decision(
-                &outcome,
-                complete,
-                &format!("{:?}", decision.continuation),
-            );
-        }
+        // The worker return stays `RecoveryOutcome`. Design:64. No diagnostic is formatted here.
         decision
     }
 
@@ -687,15 +640,9 @@ impl PrivateStream {
     ) {
         match command {
             PrivateStreamCommand::Application => {
-                // A parked read must not finish while the proof still holds the decision.
-                // Design:144, root 8.
-                if let Some(proof) = &self.proof
-                    && proof.worker_gate_armed()
-                {
-                    proof.note_deferred_application();
-                } else {
-                    let _ = self.finish_retained(receiver);
-                }
+                // Finish the retained pass now. The parked read does not replace it.
+                // Design:100, root 7.
+                let _ = self.finish_retained(receiver);
             }
             PrivateStreamCommand::Refresh => refresh_again.store(true, Ordering::Release),
         }
@@ -934,7 +881,7 @@ impl PrivateStream {
     /// net revokes the grant. A closed command channel does not.
     ///
     /// Design:97-100, root 4. `recover` itself leaves the previous grant in place so this
-    /// arm is the one the proof and the loop both call.
+    /// arm is the one the loop calls on failure.
     fn note_pass_error(&self, error: &anyhow::Error) -> bool {
         let closed = error.downcast_ref::<CommandChannelClosed>().is_some();
         let opening = opening_cycle_conflict(error);
@@ -1793,7 +1740,6 @@ mod tests {
             instruments: HashSet::new(),
             ready: Arc::clone(&ready),
             ws_client,
-            proof: None,
         }
     }
 

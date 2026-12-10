@@ -76,20 +76,6 @@ pub(super) enum ProofSource {
     CacheReceipt,
 }
 
-/// One bound row with the attempt id and lookback kept precise. Design:144.
-#[derive(Clone, Debug)]
-pub(super) struct DecisionRow {
-    pub client: String,
-    pub trade: String,
-    pub state: String,
-    pub attempt: String,
-    pub proof: String,
-    pub lookback: u64,
-    pub order_included: bool,
-    pub net_included: bool,
-    pub verification_due: bool,
-}
-
 /// What an owner-thread Cache read found for a declined event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CacheLookup {
@@ -253,35 +239,6 @@ impl FillRegistry {
     #[cfg(test)]
     pub(super) fn lookback_of(&self, client: ClientOrderId, trade: TradeId) -> Option<UnixNanos> {
         self.bound.get(&(client, trade)).map(|row| row.lookback)
-    }
-
-    /// Full row facts for one proof reading. Not a readiness API. Design:144.
-    pub(super) fn decision_rows(&self) -> Vec<DecisionRow> {
-        let mut rows: Vec<_> = self
-            .bound
-            .iter()
-            .map(|((client, trade), row)| DecisionRow {
-                client: client.to_string(),
-                trade: trade.to_string(),
-                state: format!("{:?}", row.state),
-                attempt: row
-                    .attempt
-                    .map(|id| id.to_string())
-                    .unwrap_or_default(),
-                proof: row
-                    .proof
-                    .map(|proof| format!("{proof:?}"))
-                    .unwrap_or_default(),
-                lookback: row.lookback.as_u64(),
-                order_included: row.order_included,
-                net_included: row.net_included,
-                verification_due: row.verification_due,
-            })
-            .collect();
-        rows.sort_by(|left, right| {
-            (&left.client, &left.trade).cmp(&(&right.client, &right.trade))
-        });
-        rows
     }
 
     /// Accepted keys for one order. Final accounting is this set. Design:144.
