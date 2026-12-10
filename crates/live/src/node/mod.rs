@@ -813,7 +813,7 @@ impl LiveNode {
     ///
     /// Returns the final connection wait status.
     async fn await_engines_connected(
-        &self,
+        &mut self,
         deadline: dst::time::Instant,
     ) -> EngineConnectionStatus {
         log::info!(
@@ -834,6 +834,10 @@ impl LiveNode {
                 return EngineConnectionStatus::ShutdownRequested;
             }
 
+            // The connect borrow has ended. Apply buffered orders before the readiness check.
+            // Design:102, root 8.
+            self.service_startup_exec();
+
             if self.kernel.check_engines_connected() {
                 log::info!("All engine clients connected");
                 return EngineConnectionStatus::Connected;
@@ -844,7 +848,112 @@ impl LiveNode {
                 break;
             }
 
-            dst::time::sleep(interval.min(deadline - now)).await;
+            let wait = interval.min(deadline - now);
+            if self.runner.is_some() {
+                let runner = self.runner.as_mut().expect("runner checked");
+                tokio::select! {
+                    _ = dst::time::sleep(wait) => {}
+                    Some(event) = runner.exec_events_mut().recv() => {
+                        // Design:102, root 8. An order that arrives during the readiness wait
+                        // is serviced here, after the connect borrow has dropped.
+                        event.dispatch(|event| AsyncRunner::handle_exec_event(event));
+                    }
+                }
+            } else {
+                dst::time::sleep(wait).await;
+            }
+        }
+
+        self.log_connection_status();
+        EngineConnectionStatus::TimedOut
+    }
+
+    /// Apply execution events buffered during connect, then any already queued.
+    ///
+    /// Account events were applied while the engine borrow was held. Orders wait until
+    /// that borrow ends. Design:102, root 8.
+    fn service_startup_exec(&mut self) {
+        // Design:102, root 8. Buffered orders drain here, before the readiness check.
+        while let Some(event) = self.deferred_exec_events.pop_front() {
+            event.dispatch(|event| AsyncRunner::handle_exec_event(event));
+        }
+        if let Some(runner) = self.runner.as_mut() {
+            while let Ok(event) = runner.exec_events_mut().try_recv() {
+                event.dispatch(|event| AsyncRunner::handle_exec_event(event));
+            }
+        }
+    }
+
+    /// Readiness wait for `LiveNode::run`. The connect borrow has ended.
+    ///
+    /// Drain orders buffered during connect, then service orders that arrive while
+    /// waiting. Reports stay ahead of orders. Design:102, root 8.
+    async fn await_engines_with_pending(
+        &mut self,
+        deadline: dst::time::Instant,
+        pending: &mut PendingEvents,
+        receivers: &mut RunnerReceivers<'_>,
+    ) -> EngineConnectionStatus {
+        log::info!(
+            "Awaiting engine connections ({:?} timeout)...",
+            self.config.timeout_connection
+        );
+
+        let interval = Duration::from_millis(100);
+
+        loop {
+            if self.handle.should_stop() {
+                log::warn!("Stop signal received, aborting connection wait");
+                return EngineConnectionStatus::StopRequested;
+            }
+
+            if self.kernel.is_shutdown_requested() {
+                log::warn!("Shutdown signal received, aborting connection wait");
+                return EngineConnectionStatus::ShutdownRequested;
+            }
+
+            // FIFO within the held order stream, after the engine borrow drops. Design:102, root 8.
+            buffer_pending(pending, receivers);
+            pending.drain_exec();
+
+            if self.kernel.check_engines_connected() {
+                log::info!("All engine clients connected");
+                return EngineConnectionStatus::Connected;
+            }
+
+            let now = dst::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+
+            let wait = interval.min(deadline - now);
+            tokio::select! {
+                _ = dst::time::sleep(wait) => {}
+                Some(handler) = receivers.time_evt.recv() => {
+                    let _ = AsyncRunner::handle_time_event(handler);
+                }
+                Some(event) = receivers.system_evt.recv() => {
+                    pending.system_events.push(event);
+                }
+                Some(command) = receivers.system_cmd.recv() => {
+                    pending.system_commands.push(command);
+                }
+                Some(evt) = receivers.exec_evt.recv() => {
+                    // Design:102, root 8. Same interval as `LiveNode::start`: an order that
+                    // arrives during the readiness wait is serviced on this arm.
+                    pending.push_exec_event(evt);
+                    pending.drain_exec();
+                }
+                Some(cmd) = receivers.exec_cmd.recv() => {
+                    pending.exec_cmds.push(cmd);
+                }
+                Some(evt) = receivers.data_evt.recv() => {
+                    pending.data_evts.push(evt);
+                }
+                Some(cmd) = receivers.data_cmd.recv() => {
+                    pending.data_cmds.push(cmd);
+                }
+            }
         }
 
         self.log_connection_status();
@@ -1307,11 +1416,19 @@ impl LiveNode {
             "data must be drained into cache before exec clients connect",
         );
 
-        // Startup phase 2: Connect execution clients (instruments now in cache)
-        let Some(engine_connection_result) = complete_before_signal(
+        // Startup phase 2: Connect execution clients (instruments now in cache).
+        // Account events run during the connect borrow. Orders stay buffered until it ends,
+        // then this wait applies them through the engine. Design:102, root 8.
+        let Some(connect_result) = complete_before_signal(
             stop_signal.as_mut(),
             drive_with_event_buffering(
-                self.connect_exec_phase(connection_deadline),
+                async {
+                    if let Some(status) = self.startup_abort_status() {
+                        return Ok(status);
+                    }
+                    self.connect_exec_clients(connection_deadline).await?;
+                    Ok(EngineConnectionStatus::Connected)
+                },
                 &mut pending,
                 &mut receivers,
             ),
@@ -1323,7 +1440,18 @@ impl LiveNode {
                 .await;
         };
 
-        // Flush channel receivers and drain all remaining pending events
+        // Orders stay buffered until this wait. It applies them once the connect
+        // borrow has ended, and applies orders that arrive during the wait.
+        // Design:102, root 8.
+        let engine_connection_result = match connect_result {
+            Ok(EngineConnectionStatus::Connected) => Ok(self
+                .await_engines_with_pending(connection_deadline, &mut pending, &mut receivers)
+                .await),
+            other => other,
+        };
+
+        // Flush channel receivers and drain all remaining pending events.
+        // Reconciliation still sees data, commands, and any order not yet applied.
         flush_all_pending(&mut pending, &mut receivers);
         startup_system_events.extend(pending.take_system_events());
         startup_system_commands.extend(pending.take_system_commands());
@@ -3608,6 +3736,19 @@ impl PendingEvents {
 
         for cmd in self.exec_cmds.drain(..) {
             AsyncRunner::handle_trading_command(cmd);
+        }
+    }
+
+    /// Apply buffered reports and order events now that the engine borrow is free.
+    ///
+    /// Reports stay ahead of orders, matching the full drain. Design:102, root 8.
+    fn drain_exec(&mut self) {
+        for report in self.exec_reports.drain(..) {
+            report
+                .dispatch(|report| AsyncRunner::handle_exec_event(ExecutionEvent::Report(report)));
+        }
+        for evt in self.order_evts.drain(..) {
+            evt.dispatch(|evt| AsyncRunner::handle_exec_event(ExecutionEvent::Order(evt)));
         }
     }
 
@@ -9752,7 +9893,7 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn test_await_engines_connected_returns_stop_requested() {
-        let node = LiveNode::build("TestNode".to_string(), None).unwrap();
+        let mut node = LiveNode::build("TestNode".to_string(), None).unwrap();
         let handle = node.handle();
 
         handle.stop();
@@ -9767,7 +9908,7 @@ mod tests {
     #[rstest]
     #[tokio::test]
     async fn test_await_engines_connected_returns_shutdown_requested() {
-        let node = LiveNode::build("TestNode".to_string(), None).unwrap();
+        let mut node = LiveNode::build("TestNode".to_string(), None).unwrap();
 
         node.kernel().shutdown_flag().set(true);
 

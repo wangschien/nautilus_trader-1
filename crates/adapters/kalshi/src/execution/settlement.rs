@@ -22,7 +22,7 @@ use nautilus_common::{cache::Cache, live::sender::EventSender, messages::DataEve
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     data::{Data, InstrumentClose},
-    identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId},
     orders::{Order, OrderAny},
     reports::{FillReport, OrderStatusReport},
     types::Quantity,
@@ -85,15 +85,16 @@ pub(super) struct SettlementBarrier {
     blocked: bool,
     tracked: HashSet<InstrumentId>,
     receipts: HashMap<ClientOrderId, Receipt>,
-    reports: HashMap<TradeId, (InstrumentId, VenueOrderId)>,
     seals: HashMap<InstrumentId, Seal>,
 }
 
+/// Per-order cumulative and terminal requirements. Owned fill identity lives in the registry.
+///
+/// Design:592. `Receipt.trades` is not a second obligation list.
 #[derive(Debug)]
 struct Receipt {
     start: UnixNanos,
     instrument_id: InstrumentId,
-    trades: HashSet<TradeId>,
     filled: Quantity,
     terminal: bool,
 }
@@ -130,20 +131,15 @@ impl SettlementBarrier {
             Receipt {
                 start: order.ts_init(),
                 instrument_id: order.instrument_id(),
-                trades: order.trade_ids().into_iter().copied().collect(),
                 filled: order.filled_qty(),
                 terminal: order.is_closed(),
             },
         );
     }
 
-    pub(super) fn recovery_start(&self, start: UnixNanos, prior: UnixNanos) -> UnixNanos {
-        let start = if self.reports.is_empty() {
-            start
-        } else {
-            start.min(prior)
-        };
-
+    /// Cumulative order receipts pull the window back. Fill debt is pinned by the caller
+    /// from the registry before this runs. Design:592, Design:68.
+    pub(super) fn recovery_start(&self, start: UnixNanos) -> UnixNanos {
         self.receipts
             .values()
             .fold(start, |start, receipt| start.min(receipt.start))
@@ -216,7 +212,13 @@ impl SettlementBarrier {
         Ok(())
     }
 
-    pub(super) fn observe(&mut self, cache: &Cache, account: AccountId) {
+    /// `open_fills` is the registry's unresolved fill instruments. Design:592.
+    pub(super) fn observe(
+        &mut self,
+        cache: &Cache,
+        account: AccountId,
+        open_fills: &HashSet<InstrumentId>,
+    ) {
         for id in &self.tracked {
             if let Some(close) = cache.instrument_close(id) {
                 self.seals.entry(*id).or_insert(Seal {
@@ -245,20 +247,7 @@ impl SettlementBarrier {
                 order.instrument_id() == receipt.instrument_id
                     && order.filled_qty() >= receipt.filled
                     && (!receipt.terminal || order.is_closed())
-                    && receipt
-                        .trades
-                        .iter()
-                        .all(|trade| order.trade_ids().contains(&trade))
             })
-        });
-
-        self.reports.retain(|trade, (id, venue)| {
-            !cache
-                .client_order_id(venue)
-                .and_then(|client| cache.order_ref(client))
-                .is_some_and(|order| {
-                    order.instrument_id() == *id && order.trade_ids().contains(&trade)
-                })
         });
 
         for (id, seal) in &mut self.seals {
@@ -267,14 +256,12 @@ impl SettlementBarrier {
                 .iter()
                 .map(|position| position.signed_decimal_qty())
                 .sum();
+            let fills_open = open_fills.contains(id);
             seal.received = !self
                 .receipts
                 .values()
                 .any(|receipt| receipt.instrument_id == *id)
-                && !self
-                    .reports
-                    .values()
-                    .any(|(instrument, _)| instrument == id)
+                && !fills_open
                 && seal.exposure == Some(net);
             if let Some(close) = cache.instrument_close(id) {
                 if close.close_price.as_decimal() != seal.value || close.ts_event != seal.timestamp
@@ -287,19 +274,15 @@ impl SettlementBarrier {
                         .receipts
                         .values()
                         .any(|receipt| receipt.instrument_id == *id);
-                seal.received &= !self
-                    .reports
-                    .values()
-                    .any(|(instrument, _)| instrument == id);
+                seal.received &= !fills_open;
                 seal.released = true;
             }
         }
     }
 
+    /// Track the instrument. The fill obligation itself is the registry row. Design:592.
     pub(super) fn admit_fill(&mut self, fill: &FillReport) {
         self.track(fill.instrument_id);
-        self.reports
-            .insert(fill.trade_id, (fill.instrument_id, fill.venue_order_id));
     }
 
     pub(super) fn admit_order(&mut self, report: &OrderStatusReport) {
@@ -308,7 +291,6 @@ impl SettlementBarrier {
             let receipt = self.receipts.entry(id).or_insert(Receipt {
                 start: report.ts_accepted,
                 instrument_id: report.instrument_id,
-                trades: HashSet::new(),
                 filled: report.filled_qty,
                 terminal: false,
             });
@@ -485,7 +467,7 @@ mod tests {
         let mut barrier = SettlementBarrier::default();
         barrier.track(close.instrument_id);
         barrier.invalidate("reconnected");
-        barrier.observe(&cache, "KALSHI-001".into());
+        barrier.observe(&cache, "KALSHI-001".into(), &HashSet::new());
         barrier.observed = true;
         assert!(barrier.request(close).unwrap());
         assert_eq!(barrier.requested(), Vec::new());
@@ -495,13 +477,12 @@ mod tests {
             Receipt {
                 start: UnixNanos::from(1),
                 instrument_id: close.instrument_id,
-                trades: HashSet::new(),
                 filled: Quantity::from("0.01"),
                 terminal: false,
             },
         );
 
-        barrier.observe(&cache, "KALSHI-001".into());
+        barrier.observe(&cache, "KALSHI-001".into(), &HashSet::new());
         barrier.observed = true;
         assert!(!barrier.request(close).unwrap());
     }

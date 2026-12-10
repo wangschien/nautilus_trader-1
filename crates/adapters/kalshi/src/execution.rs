@@ -22,6 +22,7 @@ mod batch;
 mod context;
 mod fill_registry;
 mod mutation;
+pub mod proof;
 mod reports;
 mod snapshot;
 mod stream;
@@ -63,7 +64,7 @@ use nautilus_live::{
 use nautilus_model::{
     accounts::AccountAny,
     enums::{AccountType, LiquiditySide, OmsType, OrderStatus},
-    events::{OrderDeniedReason, OrderEventAny, OrderInitialized},
+    events::{AccountState, OrderDeniedReason, OrderEventAny, OrderInitialized},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, Venue, VenueOrderId,
     },
@@ -119,9 +120,22 @@ struct FillWatch {
     declined: TypedHandler<OrderEventAny>,
 }
 
+/// Owner delivery of `AccountState`. It observes the barrier and does not hydrate fills.
+///
+/// Design:99, root 6.
+struct AccountWatch {
+    handler: TypedHandler<AccountState>,
+}
+
 impl std::fmt::Debug for FillWatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("FillWatch")
+    }
+}
+
+impl std::fmt::Debug for AccountWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AccountWatch")
     }
 }
 
@@ -151,6 +165,8 @@ pub struct KalshiExecutionClient {
     settlement_registration: Option<Registration>,
     settlement_timer: Option<LiveTimer>,
     fill_watch: Option<FillWatch>,
+    /// Design:99, root 6. Released with the fill watch on dispose.
+    account_watch: Option<AccountWatch>,
 }
 
 impl KalshiExecutionClient {
@@ -227,6 +243,7 @@ impl KalshiExecutionClient {
             settlement_registration: None,
             settlement_timer: None,
             fill_watch: None,
+            account_watch: None,
         })
     }
 
@@ -249,8 +266,10 @@ impl KalshiExecutionClient {
 
         let filled_registry = Arc::clone(&registry);
         let filled_ready = Arc::clone(&ready);
+        let filled_core = core.clone();
         let filled_account = account_id;
         let filled_venue = venue;
+        let filled_client = self.core.client_id;
         let filled = TypedHandler::from(move |event: &OrderEventAny| {
             if event.account_id() != Some(filled_account)
                 || event.instrument_id().venue != filled_venue
@@ -260,6 +279,22 @@ impl KalshiExecutionClient {
             let OrderEventAny::Filled(fill) = event else {
                 return;
             };
+            // Filter by routed client and instrument when the cache can be read.
+            // An unavailable borrow does not drop a scoped publication. Design:45-46, root 6.
+            if let Ok(cache) = filled_core.try_cache() {
+                if cache
+                    .client_id(&fill.client_order_id)
+                    .is_some_and(|id| *id != filled_client)
+                {
+                    return;
+                }
+                if cache.order_ref(&fill.client_order_id).is_some_and(|order| {
+                    order.instrument_id() != fill.instrument_id
+                }) {
+                    return;
+                }
+            }
+            // Owner publication records the proof. It does not wait. Design:45, root 6.
             let close = filled_registry
                 .lock()
                 .expect("fill registry")
@@ -289,26 +324,37 @@ impl KalshiExecutionClient {
             let OrderEventAny::Filled(fill) = event else {
                 return;
             };
-            let lookup = match declined_core.get_order(&fill.client_order_id) {
-                Ok(order) => {
-                    let exact = order.events().iter().any(|existing| {
-                        let OrderEventAny::Filled(existing) = existing else {
-                            return false;
-                        };
-                        existing.trade_id == fill.trade_id
-                            && existing.last_qty == fill.last_qty
-                            && existing.last_px == fill.last_px
-                            && existing.commission == fill.commission
-                    });
-                    if exact {
-                        CacheLookup::Exact
-                    } else if order.trade_ids().contains(&&fill.trade_id) {
-                        CacheLookup::Conflict
-                    } else {
-                        CacheLookup::Missing
+            // Readable absence is Missing. A borrow conflict is Unavailable.
+            // Drop the cache borrow before the registry lock. Design:45-46, root 6.
+            let prepared = match declined_core.try_cache() {
+                Err(_) => Err(CacheLookup::Unavailable),
+                Ok(cache) => {
+                    if cache
+                        .client_id(&fill.client_order_id)
+                        .is_some_and(|id| *id != declined_core.client_id)
+                    {
+                        return;
+                    }
+                    match cache.order_ref(&fill.client_order_id) {
+                        None => Err(CacheLookup::Missing),
+                        Some(order) => {
+                            if order.instrument_id() != fill.instrument_id {
+                                return;
+                            }
+                            Ok(order.cloned())
+                        }
                     }
                 }
-                Err(_) => CacheLookup::Missing,
+            };
+            let lookup = match prepared {
+                Err(lookup) => lookup,
+                Ok(order) => {
+                    let terms = declined_registry
+                        .lock()
+                        .expect("fill registry")
+                        .economics(fill.client_order_id, fill.trade_id);
+                    fill_registry::FillRegistry::classify_receipt(&order, fill.trade_id, terms)
+                }
             };
             let close = declined_registry
                 .lock()
@@ -336,6 +382,99 @@ impl KalshiExecutionClient {
             None,
         );
         self.fill_watch = Some(FillWatch { filled, declined });
+    }
+
+    /// Subscribe to the configured account and observe the barrier. No fill hydration.
+    ///
+    /// Design:99, root 6. A readiness getter must not be the only observer of `AccountState`.
+    fn install_account_watch(&mut self) {
+        if self.account_watch.is_some() {
+            return;
+        }
+
+        let account_id = self.core.account_id;
+        let private = Arc::clone(&self.private);
+        let core = self.core.clone();
+        let handler = TypedHandler::from(move |event: &AccountState| {
+            if event.account_id != account_id {
+                return;
+            }
+            let open = {
+                let private = private.lock().expect("private state lock is not poisoned");
+                private
+                    .registry
+                    .lock()
+                    .expect("fill registry")
+                    .open_fill_instruments()
+            };
+            let Ok(cache) = core.try_cache() else {
+                return;
+            };
+            {
+                let private = private.lock().expect("private state lock is not poisoned");
+                private
+                    .barrier
+                    .lock()
+                    .expect("settlement barrier lock")
+                    .observe(&cache, account_id, &open);
+            }
+            drop(cache);
+            private
+                .lock()
+                .expect("private state lock is not poisoned")
+                .registry
+                .lock()
+                .expect("fill registry")
+                .wake_application();
+        });
+        let topic = format!("events.account.{account_id}");
+        nautilus_common::msgbus::subscribe_account_state(topic.into(), handler.clone(), None);
+        self.account_watch = Some(AccountWatch { handler });
+    }
+
+    fn release_account_watch(&mut self) {
+        if let Some(watch) = self.account_watch.take() {
+            let topic = format!("events.account.{}", self.core.account_id);
+            nautilus_common::msgbus::unsubscribe_account_state(topic.into(), &watch.handler);
+        }
+    }
+
+    /// Registry facts for a proof reading. Installed only while the driver is armed.
+    ///
+    /// Design:144. The owner callbacks do not call this.
+    fn install_proof_binder(&self) {
+        if !proof::armed() {
+            return;
+        }
+        let state = Arc::clone(&self.private);
+        let ready = Arc::clone(&self.ready);
+        proof::install_binder(Arc::new(move || {
+            let private = state.lock().expect("private state lock is not poisoned");
+            let registry = private.registry.lock().expect("fill registry");
+            proof::RegistryFacts {
+                ready: ready.load(Ordering::Acquire),
+                session: private.session.clone(),
+                epoch: private.epoch,
+                window: private.start.as_u64(),
+                debt: registry.has_open_fill_debt(),
+                floor: registry.obligation_floor().map(|ts| ts.as_u64()),
+                rows: registry
+                    .decision_rows()
+                    .into_iter()
+                    .map(|row| proof::RowRecord {
+                        client: row.client,
+                        trade: row.trade,
+                        state: row.state,
+                        attempt: row.attempt,
+                        proof: row.proof,
+                        lookback: row.lookback,
+                        order_included: row.order_included,
+                        net_included: row.net_included,
+                        verification_due: row.verification_due,
+                    })
+                    .collect(),
+            }
+        }));
     }
 
     fn release_fill_watch(&mut self) {
@@ -674,23 +813,25 @@ impl KalshiExecutionClient {
     }
 
     fn observe_settlement(&self) {
-        // An exact receipt already on the bound order is acceptance. The worker still
-        // decides admission; this only records the proof and wakes that decision.
+        // Command and timer paths may record an exact receipt. A public admission read must not.
+        // Design:57, root 6.
         self.confirm_cached_receipts();
+        self.observe_barrier();
+    }
+
+    fn observe_barrier(&self) {
         let private = self
             .private
             .lock()
             .expect("private state lock is not poisoned");
-        private
-            .barrier
-            .lock()
-            .expect("settlement barrier lock")
-            .observe(&self.core.cache(), self.core.account_id);
+        // Registry fill debt, not SettlementBarrier.reports. Design:592.
+        private.observe_cached(&self.core.cache(), self.core.account_id);
     }
 
-    /// Promote owned keys whose bound Cache order already carries the trade.
+    /// Promote an owned key only when the bound order's retained fill matches stored terms.
     ///
-    /// Cache is borrowed and dropped before the registry lock. A missing order is not a proof.
+    /// An id hit with different economics stays unresolved. Cache is dropped before the registry
+    /// lock. Design:45-46, Design:57, root 6.
     fn confirm_cached_receipts(&self) {
         let pending = {
             let private = self
@@ -705,7 +846,14 @@ impl KalshiExecutionClient {
         };
 
         for (client_order_id, trade_id) in pending {
-            let Ok(order) = self.core.get_order(&client_order_id) else {
+            let Ok(cache) = self.core.try_cache() else {
+                continue;
+            };
+            let Some(order) = cache
+                .order_ref(&client_order_id)
+                .as_ref()
+                .map(nautilus_common::cache::OrderRef::cloned)
+            else {
                 continue;
             };
             let ts_event = order.events().iter().find_map(|event| {
@@ -714,6 +862,7 @@ impl KalshiExecutionClient {
                 };
                 (fill.trade_id == trade_id).then_some(fill.ts_event)
             });
+            drop(cache);
             let Some(ts_event) = ts_event else {
                 continue;
             };
@@ -722,6 +871,26 @@ impl KalshiExecutionClient {
                 .private
                 .lock()
                 .expect("private state lock is not poisoned");
+            let terms = private
+                .registry
+                .lock()
+                .expect("fill registry")
+                .economics(client_order_id, trade_id);
+            if fill_registry::FillRegistry::classify_receipt(&order, trade_id, terms)
+                != fill_registry::CacheLookup::Exact
+            {
+                if matches!(
+                    fill_registry::FillRegistry::classify_receipt(&order, trade_id, terms),
+                    fill_registry::CacheLookup::Conflict
+                ) {
+                    private
+                        .registry
+                        .lock()
+                        .expect("fill registry")
+                        .mark_verification_due(client_order_id, trade_id);
+                }
+                continue;
+            }
             let close = private
                 .registry
                 .lock()
@@ -750,14 +919,19 @@ impl KalshiExecutionClient {
 
         let core = self.core.clone();
         let private = Arc::downgrade(&self.private);
+        let ready = Arc::clone(&self.ready);
         let callback = TimeEventCallback::RustLocal(Rc::new(move |_| {
+            // A proof may hold this timer so reconnect restore is the first CacheReceipt.
+            // Design:57, Design:144, root 6. The public getter is not this path.
+            if proof::hold_timer() {
+                return;
+            }
             if let Some(private) = private.upgrade() {
+                // Owner timer verifies exact receipts. Design:57, root 6.
+                confirm_owned_receipts(&core, &private, &ready);
                 let private = private.lock().expect("private state lock is not poisoned");
-                private
-                    .barrier
-                    .lock()
-                    .expect("settlement barrier lock")
-                    .observe(&core.cache(), core.account_id);
+                // Registry fill debt, not SettlementBarrier.reports. Design:592.
+                private.observe_cached(&core.cache(), core.account_id);
             }
         }));
 
@@ -841,13 +1015,81 @@ impl KalshiExecutionClient {
                 }),
         )?;
 
-        private
-            .barrier
-            .lock()
-            .expect("settlement barrier lock")
-            .observe(&cache, self.core.account_id);
+        // Registry fill debt, not SettlementBarrier.reports. Design:592.
+        private.observe_cached(&cache, self.core.account_id);
+        drop(cache);
+        drop(private);
+        // Reconnect hydration records exact receipts, including rows still Pending. Design:45-46.
+        self.confirm_cached_receipts();
 
         Ok(())
+    }
+}
+
+fn confirm_owned_receipts(
+    core: &ExecutionClientCore,
+    private: &std::sync::Arc<std::sync::Mutex<context::PrivateState>>,
+    ready: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    let pending = {
+        let private = private.lock().expect("private state lock is not poisoned");
+        private
+            .registry
+            .lock()
+            .expect("fill registry")
+            .unverified_owned()
+    };
+    for (client_order_id, trade_id) in pending {
+        let Ok(cache) = core.try_cache() else {
+            continue;
+        };
+        let Some(order) = cache
+            .order_ref(&client_order_id)
+            .as_ref()
+            .map(nautilus_common::cache::OrderRef::cloned)
+        else {
+            continue;
+        };
+        let ts_event = order.events().iter().find_map(|event| {
+            let OrderEventAny::Filled(fill) = event else {
+                return None;
+            };
+            (fill.trade_id == trade_id).then_some(fill.ts_event)
+        });
+        drop(cache);
+        let Some(ts_event) = ts_event else {
+            continue;
+        };
+        let private = private.lock().expect("private state lock is not poisoned");
+        let terms = private
+            .registry
+            .lock()
+            .expect("fill registry")
+            .economics(client_order_id, trade_id);
+        if fill_registry::FillRegistry::classify_receipt(&order, trade_id, terms)
+            != fill_registry::CacheLookup::Exact
+        {
+            if fill_registry::FillRegistry::classify_receipt(&order, trade_id, terms)
+                == fill_registry::CacheLookup::Conflict
+            {
+                private
+                    .registry
+                    .lock()
+                    .expect("fill registry")
+                    .mark_verification_due(client_order_id, trade_id);
+            }
+            continue;
+        }
+        let close = private.registry.lock().expect("fill registry").record_positive(
+            client_order_id,
+            trade_id,
+            fill_registry::ProofSource::CacheReceipt,
+            ts_event,
+            true,
+        );
+        if close {
+            ready.store(false, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
@@ -922,7 +1164,9 @@ impl KalshiExecutionClient {
 #[async_trait(?Send)]
 impl ExecutionClient for KalshiExecutionClient {
     fn is_connected(&self) -> bool {
-        self.observe_settlement();
+        // Passive read. Hydration stays on restore, the owner timer, and the decline
+        // lookup. Design:45, Design:57, Design:99, Design:100, Design:148, root 6.
+        proof::note_poll();
 
         if self
             .private
@@ -1034,7 +1278,16 @@ impl ExecutionClient for KalshiExecutionClient {
     fn start(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(!self.disposed, "Kalshi execution client is disposed");
         let sender = try_get_exec_event_sender().context("execution sender is not installed")?;
-        self.emitter.set_sender(sender);
+        // Design:144, root 8. Armed proofs take the real sender and retain order events.
+        // Idle clients install that sender directly.
+        if proof::armed()
+            && let Some(intercept) = proof::emitter_sender()
+        {
+            proof::bind_real_sender(sender);
+            self.emitter.set_sender(intercept);
+        } else {
+            self.emitter.set_sender(sender);
+        }
 
         if self.settlement_registration.is_none()
             && let Some(sender) = try_get_data_event_sender()
@@ -1067,6 +1320,7 @@ impl ExecutionClient for KalshiExecutionClient {
     fn dispose(&mut self) -> anyhow::Result<()> {
         self.reset()?;
         self.release_fill_watch();
+        self.release_account_watch();
         self.settlement_registration = None;
         self.disposed = true;
         Ok(())
@@ -1098,6 +1352,29 @@ impl ExecutionClient for KalshiExecutionClient {
         self.start_settlement_timer();
 
         let (ws_client, receiver) = KalshiWebSocketClient::new(self.transport.clone())?;
+        // Producer records the fill before enqueue. It does not lock private state.
+        // Design:55, Design:68, root 3.
+        {
+            let registry = Arc::clone(
+                &self
+                    .private
+                    .lock()
+                    .expect("private state lock is not poisoned")
+                    .registry,
+            );
+            ws_client.set_fill_intake(Arc::new(move |message| {
+                let crate::websocket::messages::KalshiWsMessage::Fill(data) = message else {
+                    return;
+                };
+                let Ok((trade, notice, _)) = context::parse_fill_notice(&data.msg) else {
+                    return;
+                };
+                registry
+                    .lock()
+                    .expect("fill registry")
+                    .record_ws_notice(trade, notice);
+            }));
+        }
         for channel in [
             KalshiChannel::UserOrders,
             KalshiChannel::Fill,
@@ -1132,6 +1409,8 @@ impl ExecutionClient for KalshiExecutionClient {
                 .collect(),
             ready: Arc::clone(&self.ready),
             ws_client: ws_client.clone(),
+            // Captured on the connecting thread. The worker runs elsewhere. Design:144, root 8.
+            proof: proof::share(),
         };
 
         let cash = StartupCash::new(started_at);
@@ -1141,6 +1420,16 @@ impl ExecutionClient for KalshiExecutionClient {
             .startup_cash = Some(cash);
 
         self.install_fill_watch();
+        // Design:99, root 6. Account observation is owner delivery, not the readiness getter.
+        self.install_account_watch();
+        // Design:144. The binder and refresh hook are inert unless a proof armed them.
+        self.install_proof_binder();
+        if proof::armed() {
+            let refresh = requests.clone();
+            proof::set_refresh(Arc::new(move || {
+                let _ = refresh.send(PrivateStreamCommand::Refresh);
+            }));
+        }
         let wake = requests.clone();
         self.private
             .lock()
@@ -2444,9 +2733,12 @@ impl KalshiExecutionClient {
                     terms: None,
                 },
             );
+            // The saved pass must not open over a command it did not see. Design:64, root 4.
+            state.note_uncovered_mutation();
 
             order
         };
+        self.ready.store(false, Ordering::Release);
 
         let mutation = Mutation {
             command: command.clone(),
@@ -3329,6 +3621,223 @@ mod tests {
             assert!(client.is_connected());
             ws_client.stop().await.unwrap();
             assert!(!client.is_connected());
+            peer.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    /// A public readiness read must not promote a receipt-only Pending row.
+    /// Reconnect hydration is the first CacheReceipt. Design:45, Design:57, Design:100,
+    /// Design:148, root 6.
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test]
+    async fn readiness_read_does_not_promote_a_pending_receipt() {
+        use nautilus_model::{
+            enums::{LiquiditySide, OrderSide},
+            events::{OrderAccepted, OrderFilled},
+            identifiers::{ClientOrderId, InstrumentId, TradeId, VenueOrderId},
+            types::{Currency, Money},
+        };
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let peer = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws_client = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while ws_client.next().await.is_some() {}
+            });
+
+            let config = KalshiExecutionClientConfig {
+                api_key_id: Some("passive-read".into()),
+                private_key: Some(keys::rsa_pkcs8().into()),
+                base_url_ws: Some(format!("ws://{address}/ws").into()),
+                ..Default::default()
+            };
+            let cache = Rc::new(RefCell::new(Cache::default()));
+            let core = ExecutionClientCore::new(
+                "TRADER-001".into(),
+                "KALSHI".into(),
+                *KALSHI_VENUE,
+                OmsType::Netting,
+                config.account_id,
+                AccountType::Cash,
+                Some(Currency::USD()),
+                Rc::clone(&cache),
+            );
+            let mut client = KalshiExecutionClient::new(core, config).unwrap();
+            let instrument_id = InstrumentId::from("PASSIVE.KALSHI");
+            let client_order_id = ClientOrderId::from("client-a");
+            let trade_id = TradeId::from("fill-a");
+            let mut order = OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(instrument_id)
+                .client_order_id(client_order_id)
+                .quantity(Quantity::from("2.00"))
+                .price(Price::from("0.600100"))
+                .time_in_force(TimeInForce::Gtc)
+                .build();
+            let qty = Quantity::from("1.00");
+            let px = Price::from("0.600100");
+            let commission = Money::from("0.0001 USD");
+            order
+                .apply(OrderEventAny::Accepted(OrderAccepted::new(
+                    order.trader_id(),
+                    order.strategy_id(),
+                    instrument_id,
+                    client_order_id,
+                    VenueOrderId::from("order-a"),
+                    client.account_id(),
+                    UUID4::new(),
+                    UnixNanos::from(2),
+                    UnixNanos::from(3),
+                    false,
+                )))
+                .unwrap();
+            order
+                .apply(OrderEventAny::Filled(OrderFilled::new(
+                    order.trader_id(),
+                    order.strategy_id(),
+                    instrument_id,
+                    client_order_id,
+                    VenueOrderId::from("order-a"),
+                    client.account_id(),
+                    trade_id,
+                    OrderSide::Buy,
+                    OrderType::Limit,
+                    qty,
+                    px,
+                    Currency::USD(),
+                    LiquiditySide::Taker,
+                    UUID4::new(),
+                    UnixNanos::from(4),
+                    UnixNanos::from(4),
+                    false,
+                    None,
+                    Some(commission),
+                    None,
+                )))
+                .unwrap();
+            cache
+                .borrow_mut()
+                .add_order(order, None, Some(client.client_id()), false)
+                .unwrap();
+
+            let attempt = UUID4::new();
+            {
+                let state = client.private.lock().unwrap();
+                let mut registry = state.registry.lock().unwrap();
+                registry.observe_bound(
+                    client_order_id,
+                    trade_id,
+                    UnixNanos::from(4),
+                    true,
+                    Some(VenueOrderId::from("order-a")),
+                    Some(instrument_id),
+                );
+                assert!(registry.begin_send(client_order_id, trade_id, attempt));
+                assert!(registry.commit_send(client_order_id, trade_id));
+            }
+
+            #[derive(Debug, PartialEq)]
+            struct Snap {
+                state: String,
+                attempt: String,
+                proof: String,
+                lookback: u64,
+                debt: bool,
+                floor: Option<u64>,
+                window: u64,
+                ready: bool,
+                included: (bool, bool),
+            }
+            let snap = || {
+                let state = client.private.lock().unwrap();
+                let registry = state.registry.lock().unwrap();
+                let row = registry
+                    .decision_rows()
+                    .into_iter()
+                    .find(|row| row.trade == "fill-a")
+                    .expect("pending row");
+                Snap {
+                    state: row.state,
+                    attempt: row.attempt,
+                    proof: row.proof,
+                    lookback: row.lookback,
+                    debt: registry.has_open_fill_debt(),
+                    floor: registry.obligation_floor().map(|ts| ts.as_u64()),
+                    window: state.start.as_u64(),
+                    ready: client.ready.load(Ordering::Acquire),
+                    included: (row.order_included, row.net_included),
+                }
+            };
+
+            let before = snap();
+            assert_eq!(before.state, "Pending");
+            assert_eq!(before.attempt, attempt.to_string());
+            assert!(before.proof.is_empty());
+            assert!(before.debt);
+            assert!(before.floor.is_some());
+            // Stopped: the getter returns before the connectivity checks and must not hydrate.
+            assert!(!client.is_connected());
+            assert_eq!(snap(), before);
+
+            let (ws_client, _events) =
+                KalshiWebSocketClient::new(client.transport.clone()).unwrap();
+            ws_client.connect().await.unwrap();
+            let epoch = ws_client.connection_epoch().unwrap();
+            client.ws_client = Some(ws_client.clone());
+            client.ready.store(true, Ordering::Release);
+            client.core.set_connected();
+            let session = {
+                let mut state = client.private.lock().unwrap();
+                state.epoch = Some(epoch);
+                state.session.clone()
+            };
+            let info = Params::new(
+                [("kalshi_session".into(), serde_json::Value::String(session))].into(),
+            );
+            let zero = Money::zero(Currency::USD());
+            let balance = AccountBalance::new(zero, zero, zero);
+            let event = AccountState::new(
+                client.account_id(),
+                AccountType::Cash,
+                vec![balance],
+                Vec::new(),
+                true,
+                UUID4::new(),
+                UnixNanos::from(1),
+                UnixNanos::from(2),
+                Some(Currency::USD()),
+            )
+            .with_info(Some(info));
+            cache
+                .borrow_mut()
+                .add_account(AccountAny::from(event))
+                .unwrap();
+
+            let armed = snap();
+            assert!(armed.ready);
+            assert!(client.is_connected());
+            let after_read = snap();
+            assert_eq!(after_read.state, armed.state);
+            assert_eq!(after_read.attempt, armed.attempt);
+            assert_eq!(after_read.proof, armed.proof);
+            assert_eq!(after_read.lookback, armed.lookback);
+            assert_eq!(after_read.debt, armed.debt);
+            assert_eq!(after_read.floor, armed.floor);
+            assert_eq!(after_read.window, armed.window);
+            assert_eq!(after_read.ready, armed.ready);
+            assert_eq!(after_read.included, armed.included);
+
+            client.restore_cache().unwrap();
+            let promoted = snap();
+            assert_eq!(promoted.state, "Accepted");
+            assert!(promoted.proof.contains("CacheReceipt"), "{promoted:?}");
+            assert!(promoted.attempt.is_empty(), "{promoted:?}");
+            assert!(!promoted.debt, "{promoted:?}");
+
+            ws_client.stop().await.unwrap();
             peer.await.unwrap();
         })
         .await

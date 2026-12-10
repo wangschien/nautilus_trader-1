@@ -107,6 +107,7 @@ nautilus-testkit = { workspace = true, default-features = false, features = [
 nautilus-trading = { workspace = true }
 
 ahash = { workspace = true }
+async-trait = { workspace = true }
 axum = { workspace = true }
 criterion = { workspace = true }
 parking_lot = { workspace = true }

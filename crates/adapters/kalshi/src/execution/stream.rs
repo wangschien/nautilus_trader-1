@@ -43,7 +43,8 @@ use super::{
     account::ReservationId,
     collect_recovery_snapshot,
     context::{
-        OrderPlan, PrivateState, RecoveryContextError, RecoveryNotices, RetainedFinish, Settlement,
+        OrderPlan, PassContinuation, PassFinish, PrivateState, RecoveryContextError,
+        RecoveryNotices, RecoveryOutcome, Settlement,
     },
     load_definition, reports, timestamp,
 };
@@ -60,6 +61,19 @@ use crate::{
         messages::KalshiWsMessage,
     },
 };
+
+enum LoopWake {
+    Stop,
+    Burst(CommandBurst),
+    Event(Option<KalshiWsEvent>),
+    Tick,
+}
+
+enum ParkedWake {
+    Command(Option<PrivateStreamCommand>),
+    Event(Option<KalshiWsEvent>),
+    Done(anyhow::Result<CollectedRecovery>),
+}
 
 pub(super) enum PrivateStreamCommand {
     /// A venue change or an explicit refresh. Recollect.
@@ -123,6 +137,24 @@ pub(super) struct PrivateStream {
     pub(super) instruments: HashSet<InstrumentId>,
     pub(super) ready: Arc<AtomicBool>,
     pub(super) ws_client: KalshiWebSocketClient,
+    /// Proof handle for this client only. None unless the connecting thread armed one.
+    /// Design:144, root 8.
+    pub(super) proof: Option<super::proof::SharedProof>,
+}
+
+/// One pass after preparation and before the stale-plan filter. Design:144, root 3.
+struct PreparedRecovery {
+    epoch: (u64, u64),
+    balance: Decimal,
+    ts_event: UnixNanos,
+    cash_changed: bool,
+    snapshot: KalshiExecutionSnapshot,
+    started_at: UnixNanos,
+    notices_cutoff: u64,
+    notices: RecoveryNotices,
+    settlements: Vec<Settlement>,
+    plans: Vec<OrderPlan>,
+    holds: std::collections::HashMap<ReservationId, Decimal>,
 }
 
 impl PrivateStream {
@@ -142,21 +174,47 @@ impl PrivateStream {
         let mut parked_refresh = false;
 
         loop {
+            // A parked read may have deferred this wake while the proof gate was armed.
+            // Take it only after the gate opens, outside the registry lock. Design:144, root 8.
+            if self.proof.as_ref().is_some_and(|proof| {
+                !proof.worker_gate_armed() && proof.take_deferred_application()
+            }) {
+                let _ = self.finish_retained(&mut receiver);
+            }
             let recover = if parked_refresh {
                 parked_refresh = false;
                 true
             } else {
-                tokio::select! {
+                // The select borrows `receiver`. Drain and finish after it returns so the
+                // decision can see a fill that was already queued. Design:64, root 4.
+                let wake = tokio::select! {
                     biased;
-                    () = cancellation.cancelled() => break,
+                    () = cancellation.cancelled() => LoopWake::Stop,
                     request = PrivateStreamCommand::next_burst(&mut requests) => match request {
-                        // A command refresh is real venue work (a query, a mutation, or a decline).
-                        // An application wake finishes the retained pass and does not read REST
-                        // unless that pass is stale or still missing venue evidence.
-                        Some(burst) => self.burst_needs_rest(burst),
-                        None => break,
+                        Some(burst) => LoopWake::Burst(burst),
+                        None => LoopWake::Stop,
                     },
-                    event = receiver.recv() => match event {
+                    event = receiver.recv() => LoopWake::Event(event),
+                    _ = interval.tick() => LoopWake::Tick,
+                };
+                match wake {
+                    LoopWake::Stop => break,
+                    LoopWake::Burst(burst) => {
+                        // The next decision waits outside the locks. The send already happened.
+                        // Design:144, root 8.
+                        if let Some(proof) = &self.proof {
+                            proof.yield_worker_gate().await;
+                        }
+                        self.burst_needs_rest(burst, &mut receiver)
+                    }
+                    LoopWake::Tick => {
+                        self.proof
+                            .as_ref()
+                            .is_none_or(|proof| !proof.worker_gate_armed())
+                            && self.ws_client.is_active()
+                            && self.refresh_needs_rest(&mut receiver)
+                    }
+                    LoopWake::Event(event) => match event {
                         Some(KalshiWsEvent::Ready { .. }) => {
                             self.invalidate();
                             true
@@ -168,16 +226,15 @@ impl PrivateStream {
                         }
                         Some(KalshiWsEvent::Message { message, .. }) => {
                             self.notice(&message, None).unwrap_or_else(|e| {
-                                log::warn!("Kalshi private notification requires authoritative recovery: {e}");
+                                log::warn!(
+                                    "Kalshi private notification requires authoritative recovery: {e}"
+                                );
                                 true
                             })
-                        },
+                        }
                         Some(_) => false,
                         None => break,
                     },
-                    // Polling continues, but a current pass waiting on delivery is not recollected.
-                    // The owner outcome finishes it. A decline or a stale snapshot still reads.
-                    _ = interval.tick() => self.ws_client.is_active() && self.refresh_needs_rest(),
                 }
             };
 
@@ -214,20 +271,8 @@ impl PrivateStream {
                 }
                 Err(e) => {
                     let fatal = e.downcast_ref::<RecoveryContextError>().is_some();
-                    let closed = e.downcast_ref::<CommandChannelClosed>().is_some();
-                    // An overlapping pass that cannot prove a new position cycle must
-                    // not wipe the epoch, session, or retained pass. The handshake and
-                    // the application wake still depend on them.
-                    let keep = !fatal && !closed && opening_cycle_conflict(&e) && {
-                        let state = self
-                            .state
-                            .lock()
-                            .expect("private state lock is not poisoned");
-                        state.epoch.is_some() || state.has_retained_pass()
-                    };
-                    if !keep {
-                        self.invalidate();
-                    }
+                    // Design:97-100, root 4. The opening contradiction is handled in note_pass_error.
+                    let closed = self.note_pass_error(&e);
                     log::warn!("Kalshi private recovery remains incomplete: {e}");
 
                     if closed {
@@ -255,6 +300,52 @@ impl PrivateStream {
         requests: &mut tokio::sync::mpsc::UnboundedReceiver<PrivateStreamCommand>,
         refresh_again: &AtomicBool,
     ) -> anyhow::Result<RecoveryOutcome> {
+        // Design:144. The production pass is prepare then apply, with no gap.
+        // A proof may stop between them so the receipt lands before reservation. Root 3.
+        let prepared = self
+            .prepare_pass(receiver, requests, refresh_again)
+            .await?;
+        if let Some(proof) = &self.proof {
+            proof.note_prepared(
+                &prepared
+                    .snapshot
+                    .fills
+                    .iter()
+                    .map(|fill| fill.trade_id.clone())
+                    .collect::<Vec<_>>(),
+            );
+            proof.yield_prepare_gate().await;
+        }
+        self.apply_collected(receiver, prepared)
+    }
+
+    /// Collect and prepare one pass, stopping before the stale-plan filter.
+    ///
+    /// Production calls this and [`Self::apply_collected`] with no gap. A test may
+    /// change the private order between them. Design:144, root 3.
+    async fn prepare_pass(
+        &self,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+        requests: &mut tokio::sync::mpsc::UnboundedReceiver<PrivateStreamCommand>,
+        refresh_again: &AtomicBool,
+    ) -> anyhow::Result<PreparedRecovery> {
+        // Clear admitted-report state before the first await. Pin the window to retained notices.
+        // Design:33, Design:66, roots 3 and 4.
+        {
+            let mut state = self
+                .state
+                .lock()
+                .expect("private state lock is not poisoned");
+            state.reports_admitted = false;
+            let earliest = state
+                .registry
+                .lock()
+                .expect("fill registry")
+                .earliest_notice();
+            if let Some(earliest) = earliest {
+                state.rewind_recovery(earliest);
+            }
+        }
         let epoch = self
             .ws_client
             .connection_epoch()
@@ -285,7 +376,7 @@ impl PrivateStream {
         }
         .await;
 
-        let (settlements, mut plans, mut holds) = match prepared {
+        let (settlements, plans, holds) = match prepared {
             Ok(prepared) => prepared,
             Err(e) => {
                 self.confirm_orders_after_failed_preparation(
@@ -298,6 +389,42 @@ impl PrivateStream {
             }
         };
 
+        Ok(PreparedRecovery {
+            epoch,
+            balance,
+            ts_event,
+            cash_changed,
+            snapshot,
+            started_at,
+            notices_cutoff,
+            notices,
+            settlements,
+            plans,
+            holds,
+        })
+    }
+
+    /// Intake, drop stale plans, dispatch, and `finish(P)`.
+    ///
+    /// Design:33 records the row before the stale-plan filter. Design:64, root 4.
+    fn apply_collected(
+        &self,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+        prepared: PreparedRecovery,
+    ) -> anyhow::Result<RecoveryOutcome> {
+        let PreparedRecovery {
+            epoch,
+            balance,
+            ts_event,
+            cash_changed,
+            snapshot,
+            started_at,
+            notices_cutoff,
+            notices,
+            settlements,
+            mut plans,
+            mut holds,
+        } = prepared;
         let mut external_leaves = HashMap::new();
 
         for source in &snapshot.orders {
@@ -331,6 +458,9 @@ impl PrivateStream {
             state.source_order(source)?;
         }
 
+        // Intake before the stale-plan filter, so a dropped plan is not the first observation.
+        // Design:33, root 3.
+        state.intake_snapshot_fills(&snapshot);
         plans.retain(|plan| state.plan_is_current(plan));
 
         // REST can lack notices received after its reads began; those wait for the next pass
@@ -347,7 +477,7 @@ impl PrivateStream {
         holds.extend(pending_holds(&state, &snapshot)?);
 
         let openings = retry_if_active(
-            state.openings(&plans, &snapshot.positions, &settlements),
+            state.missing_net_base(&plans, &snapshot.positions, &settlements),
             cash_changed || notices.received(),
         )?;
         let amendments = state.check_amendments(&plans);
@@ -419,50 +549,80 @@ impl PrivateStream {
             log::debug!("Kalshi command admission remains blocked: {e}");
         }
 
-        // Re-sample the transport under the private-state lock. The wrapper epoch includes
-        // the underlying socket's active mode. A guard that is still registered is not proof
-        // that this pass covered it, so it stays until its own response drops it.
-        let transport_current = self.ws_client.connection_epoch() == Some(epoch);
-        let unresolved = state
-            .registry
+        // Release the private-state lock, ingest anything already queued, then decide.
+        // notice() takes that lock itself. Design:64, Design:66, root 4.
+        drop(state);
+        let receiver_clear = self.drain_receiver_for_decision(receiver)?;
+        let mut state = self
+            .state
             .lock()
-            .expect("fill registry")
-            .has_unresolved_owned();
-        let guards_open = !state.batches_blocking_admission.is_empty();
-        let can_complete = mapped
-            && amendments.is_ok()
-            && transport_current
-            && !unresolved
-            && !guards_open
-            && !state
-                .barrier
-                .lock()
-                .expect("settlement barrier lock")
-                .is_blocked();
-
-        if transport_current {
-            // Retire only notices whose bound key is already Accepted. A later uncovered
-            // notice stays, and this pass does not advance the window for it.
-            state
-                .registry
-                .lock()
-                .expect("fill registry")
-                .retire_accepted_notices(u64::MAX);
-        }
-
-        if !can_complete {
-            // The snapshot is coherent. A later proof finishes it without another REST read.
-            state.retain_pass(epoch, started_at, mapped, amendments.is_ok());
+            .expect("private state lock is not poisoned");
+        // Re-sample the underlying socket under the private-state lock. Design:77-94, root 4.
+        state.cover_batch_guards(&snapshot.orders);
+        let session_current = state.epoch == Some(epoch) && !state.reports_admitted;
+        // Both paths call finish(P). A second decision type does not open admission.
+        // Design:64, roots 4 and 7.
+        if !session_current {
+            state.clear_retained();
+            drop(state);
             self.ready.store(false, Ordering::Release);
             return Ok(RecoveryOutcome::Incomplete(anyhow::anyhow!(
                 "recovery admission remains closed"
             )));
         }
+        state.retain_pass(epoch, started_at, mapped, amendments.is_ok());
+        let decision = state.finish(self.ws_client.guarded_active_epoch(), receiver_clear);
+        drop(state);
+        Ok(self.publish_admission(decision).outcome)
+    }
 
-        state.clear_retained();
-        state.advance_recovery(started_at);
-        self.ready.store(true, Ordering::Release);
-        Ok(RecoveryOutcome::Complete)
+    /// Store ready only for `RecoveryOutcome::Complete`. Design:64.
+    fn publish_admission(&self, decision: PassFinish) -> PassFinish {
+        match &decision.outcome {
+            RecoveryOutcome::Complete => self.ready.store(true, Ordering::Release),
+            RecoveryOutcome::Incomplete(_) if decision.continuation != PassContinuation::Absent => {
+                self.ready.store(false, Ordering::Release);
+            }
+            RecoveryOutcome::Incomplete(_) => {}
+        }
+        // Design:144, root 8. Record this return with the registry. Do not wait on the owner.
+        let complete = matches!(decision.outcome, RecoveryOutcome::Complete);
+        let outcome = match &decision.outcome {
+            RecoveryOutcome::Complete => format!("Complete:{:?}", decision.continuation),
+            RecoveryOutcome::Incomplete(error) => {
+                format!("Incomplete:{:?}: {error:#}", decision.continuation)
+            }
+        };
+        if let Some(proof) = &self.proof {
+            proof.record_worker_decision(
+                &outcome,
+                complete,
+                &format!("{:?}", decision.continuation),
+            );
+        }
+        decision
+    }
+
+    /// Ingest queued socket messages before a completion decision. A disconnected receiver
+    /// cannot certify the pass. Design:64, root 4.
+    fn drain_receiver_for_decision(
+        &self,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+    ) -> anyhow::Result<bool> {
+        loop {
+            match receiver.try_recv() {
+                Ok(KalshiWsEvent::Message { message, .. }) => {
+                    self.notice(&message, None)?;
+                }
+                Ok(KalshiWsEvent::Ready { .. } | KalshiWsEvent::Error { .. }) => {
+                    self.invalidate();
+                    return Ok(false);
+                }
+                Ok(_) => {}
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return Ok(true),
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return Ok(false),
+            }
+        }
     }
 
     /// A refresh re-reads only when no current pass can finish in place.
@@ -471,33 +631,45 @@ impl PrivateStream {
     /// receipt, a stale snapshot, or no retained pass still reads REST. This is the
     /// design rule that a timer or coalesced refresh re-evaluates the retained pass
     /// before recollecting.
-    fn refresh_needs_rest(&self) -> bool {
-        match self.finish_retained() {
-            // Admission is already open. Another read would race the test's pass boundary.
-            RetainedFinish::Complete => false,
-            // Nothing is waiting. A query or the idle path still needs venue evidence.
-            RetainedFinish::Absent => true,
-            // The snapshot is current and only an in-flight application remains.
-            RetainedFinish::Waiting => false,
-            // Uncovered commands, unmapped rows, declines, and stale passes recollect.
-            RetainedFinish::NeedsVenue | RetainedFinish::Stale => true,
+    fn refresh_needs_rest(
+        &self,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+    ) -> bool {
+        let decision = self.finish_retained(receiver);
+        // Scheduling only. Complete is the admission decision and needs no extra read.
+        // Design:100, root 7.
+        match decision.continuation {
+            PassContinuation::Settled | PassContinuation::Waiting => false,
+            PassContinuation::Absent
+            | PassContinuation::NeedsVenue
+            | PassContinuation::Stale => true,
         }
     }
 
     /// Finish a retained pass before deciding whether this burst reads REST.
     ///
-    /// A recorded application does not start a new read when the pass can finish
-    /// in place. A refresh with no retained application still reads: that is how
-    /// a command observes venue terms the previous snapshot did not have.
-    fn burst_needs_rest(&self, burst: CommandBurst) -> bool {
+    /// A still-due explicit Refresh is one covering read after that finish, including
+    /// when the retained pass completes or stays waiting. Application alone, with a
+    /// valid pass, reads nothing. Design:100, root 7.
+    fn burst_needs_rest(
+        &self,
+        burst: CommandBurst,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+    ) -> bool {
         if !burst.application {
             return burst.refresh;
         }
 
-        match self.finish_retained() {
-            RetainedFinish::Complete | RetainedFinish::Waiting => false,
-            RetainedFinish::NeedsVenue | RetainedFinish::Stale => true,
-            RetainedFinish::Absent => burst.refresh,
+        let finish = self.finish_retained(receiver);
+        if burst.refresh {
+            return true;
+        }
+        // Application alone, with a valid pass, reads nothing. Design:100, root 7.
+        match finish.continuation {
+            PassContinuation::Settled | PassContinuation::Waiting | PassContinuation::Absent => {
+                false
+            }
+            PassContinuation::NeedsVenue | PassContinuation::Stale => true,
         }
     }
 
@@ -505,30 +677,62 @@ impl PrivateStream {
     ///
     /// Finish the retained pass now. The collection keeps running; admission
     /// must not wait for a cutoff the caller releases only after it opens.
-    /// A refresh seen here is remembered and starts the next pass after this
-    /// read returns. It does not replace the parked read.
-    fn on_inflight_command(&self, command: PrivateStreamCommand, refresh_again: &AtomicBool) {
+    /// A refresh seen here is remembered and starts one follow-up after this
+    /// read returns. It does not replace the parked read. Design:100, root 7.
+    fn on_inflight_command(
+        &self,
+        command: PrivateStreamCommand,
+        refresh_again: &AtomicBool,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+    ) {
         match command {
             PrivateStreamCommand::Application => {
-                let _ = self.finish_retained();
+                // A parked read must not finish while the proof still holds the decision.
+                // Design:144, root 8.
+                if let Some(proof) = &self.proof
+                    && proof.worker_gate_armed()
+                {
+                    proof.note_deferred_application();
+                } else {
+                    let _ = self.finish_retained(receiver);
+                }
             }
             PrivateStreamCommand::Refresh => refresh_again.store(true, Ordering::Release),
         }
     }
 
-    /// Open admission from a pass that is only waiting on an owner-thread outcome.
-    fn finish_retained(&self) -> RetainedFinish {
+    /// Re-check a retained pass through `finish(P)`.
+    ///
+    /// Admission opens only when that call returns [`RecoveryOutcome::Complete`].
+    /// Design:64, root 4.
+    fn finish_retained(
+        &self,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+    ) -> PassFinish {
+        // Ingest before deciding. A queued fill must not lose to this wake. Design:64, root 4.
+        if self.drain_receiver_for_decision(receiver).ok() != Some(true) {
+            return self.publish_admission(PassFinish {
+                outcome: RecoveryOutcome::Incomplete(anyhow::anyhow!(
+                    "receiver is not connected and empty"
+                )),
+                continuation: PassContinuation::Stale,
+            });
+        }
         let mut state = self
             .state
             .lock()
             .expect("private state lock is not poisoned");
-        // Private state, then the transport. Do not call the wrapper's locking is_active here.
-        let epoch = self.ws_client.connection_epoch();
-        let outcome = state.finish_retained(epoch);
-        if outcome == RetainedFinish::Complete {
-            self.ready.store(true, Ordering::Release);
+        if !state.has_retained_pass() {
+            return PassFinish {
+                outcome: RecoveryOutcome::Incomplete(anyhow::anyhow!("no retained pass")),
+                continuation: PassContinuation::Absent,
+            };
         }
-        outcome
+        // Private state, then the transport. Sample the socket without re-locking it.
+        let epoch = self.ws_client.guarded_active_epoch();
+        let decision = state.finish(epoch, true);
+        drop(state);
+        self.publish_admission(decision)
     }
 
     fn prepare_positions(
@@ -726,6 +930,20 @@ impl PrivateStream {
         state.invalidate();
     }
 
+    /// Apply the run loop's failure decision. A flat poll that contradicts a timestamped
+    /// net revokes the grant. A closed command channel does not.
+    ///
+    /// Design:97-100, root 4. `recover` itself leaves the previous grant in place so this
+    /// arm is the one the proof and the loop both call.
+    fn note_pass_error(&self, error: &anyhow::Error) -> bool {
+        let closed = error.downcast_ref::<CommandChannelClosed>().is_some();
+        let opening = opening_cycle_conflict(error);
+        if opening || !closed {
+            self.invalidate();
+        }
+        closed
+    }
+
     async fn collect(
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
@@ -739,12 +957,13 @@ impl PrivateStream {
             let before = http.get_account_balance(query).await?;
             let started_at = get_atomic_clock_realtime().get_time_ns();
 
-            let (notices_cutoff, start, tracked, owned, external, startup_pending): (
+            let (notices_cutoff, start, tracked, owned, external, startup_pending, registry): (
                 _,
                 _,
                 Vec<_>,
                 Vec<_>,
                 Vec<_>,
+                _,
                 _,
             ) = {
                 let mut state = self
@@ -764,11 +983,19 @@ impl PrivateStream {
                         .collect(),
                     state.external_order_notices(),
                     state.startup_cash.is_some(),
+                    Arc::clone(&state.registry),
                 )
             };
 
-            let mut snapshot =
-                collect_recovery_snapshot(&http, query, start, &tracked, &owned).await?;
+            let mut snapshot = collect_recovery_snapshot(
+                &http,
+                query,
+                start,
+                &tracked,
+                &owned,
+                Some(&registry),
+            )
+            .await?;
 
             for id in external {
                 if snapshot
@@ -820,31 +1047,31 @@ impl PrivateStream {
         tokio::pin!(collection);
 
         loop {
-            tokio::select! {
+            let incoming = tokio::select! {
                 biased;
                 // The owner outcome has to finish the previous pass while this
                 // read is parked. Dropping it until the read returns never opens
                 // admission, because the caller releases the park only after that.
-                command = requests.recv() => match command {
-                    Some(command) => {
-                        self.on_inflight_command(command, refresh_again);
-                        while let Ok(next) = requests.try_recv() {
-                            self.on_inflight_command(next, refresh_again);
-                        }
+                command = requests.recv() => ParkedWake::Command(command),
+                event = receiver.recv() => ParkedWake::Event(event),
+                result = &mut collection => ParkedWake::Done(result),
+            };
+            match incoming {
+                ParkedWake::Command(Some(command)) => {
+                    self.on_inflight_command(command, refresh_again, receiver);
+                    while let Ok(next) = requests.try_recv() {
+                        self.on_inflight_command(next, refresh_again, receiver);
                     }
-                    None => return Err(CommandChannelClosed.into()),
-                },
-                event = receiver.recv() => match event {
-                    Some(KalshiWsEvent::Error { .. } | KalshiWsEvent::Ready { .. }) | None => {
-                        anyhow::bail!("private transport changed during recovery");
-                    }
-                    Some(KalshiWsEvent::Message { message, .. }) => {
-                        self.notice(&message, Some(notices))?;
-                    }
-                    Some(_) => {},
-                },
-                result = &mut collection => return result,
-
+                }
+                ParkedWake::Command(None) => return Err(CommandChannelClosed.into()),
+                ParkedWake::Event(Some(KalshiWsEvent::Error { .. } | KalshiWsEvent::Ready { .. }) | None) => {
+                    anyhow::bail!("private transport changed during recovery");
+                }
+                ParkedWake::Event(Some(KalshiWsEvent::Message { message, .. })) => {
+                    self.notice(&message, Some(notices))?;
+                }
+                ParkedWake::Event(Some(_)) => {}
+                ParkedWake::Done(result) => return result,
             }
         }
     }
@@ -1111,6 +1338,12 @@ impl PrivateStream {
         let mut holds = HashMap::new();
         let mut plans = Vec::new();
 
+        // Rebuild declined projections before any order is cloned into a plan. Design:108, root 2.
+        self.state
+            .lock()
+            .expect("private state lock is not poisoned")
+            .rollback_declined_projections()?;
+
         for source in &snapshot.orders {
             let id = crate::common::parse::parse_instrument_id(&source.ticker)?;
             let definition = self
@@ -1190,7 +1423,7 @@ impl PrivateStream {
                 .state
                 .lock()
                 .expect("private state lock is not poisoned")
-                .plan_recovered_order(
+                .plan_from_registry(
                     source,
                     &fills,
                     &definition,
@@ -1236,12 +1469,6 @@ impl PrivateStream {
             .get(id)
             .cloned()
     }
-}
-
-#[derive(Debug)]
-enum RecoveryOutcome {
-    Complete,
-    Incomplete(anyhow::Error),
 }
 
 struct CollectedRecovery {
@@ -1566,6 +1793,7 @@ mod tests {
             instruments: HashSet::new(),
             ready: Arc::clone(&ready),
             ws_client,
+            proof: None,
         }
     }
 
@@ -2039,6 +2267,7 @@ mod tests {
                 start,
                 &tracked,
                 &owned,
+                None,
             )
             .await
             .unwrap();
@@ -2552,7 +2781,7 @@ mod tests {
             barrier
                 .lock()
                 .unwrap()
-                .observe(&cache, stream.emitter.account_id());
+                .observe(&cache, stream.emitter.account_id(), &HashSet::new());
             let fixtures: serde_json::Value =
                 serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
 
@@ -2757,6 +2986,7 @@ mod tests {
                 recovery_start,
                 &[],
                 &[],
+                None,
             )
             .await
             .unwrap();
@@ -2791,4 +3021,9 @@ mod tests {
             assert_eq!(requests.len(), 10);
         }
     }
+
+    // Design:144-148. The populated-pass driver lives in this module so it can call
+    // `recover` and `finish_retained` and read the registry. A public poll is not a proof.
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    include!("proof_tests.rs");
 }

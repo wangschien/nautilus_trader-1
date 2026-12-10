@@ -104,6 +104,14 @@ impl ExecutionClientCore {
         self.cache.borrow()
     }
 
+    /// Returns a read-only borrow when the cache is free.
+    ///
+    /// A borrow conflict is unavailable evidence. It is not a missing order.
+    /// `CacheView::try_borrow` is the existing accessor. Design:45-46, root 6.
+    pub fn try_cache(&self) -> Result<std::cell::Ref<'_, Cache>, std::cell::BorrowError> {
+        self.cache.try_borrow()
+    }
+
     /// Returns the order for the given `client_order_id` from the cache.
     ///
     /// # Errors

@@ -124,6 +124,7 @@ impl KalshiWebSocketClient {
             ready: AtomicBool::new(false),
             ready_notify: tokio::sync::Notify::new(),
             events,
+            fill_intake: Mutex::new(None),
         });
 
         Ok((
@@ -266,6 +267,43 @@ impl KalshiWebSocketClient {
                     ws_client.connection_epoch_atomic().load(Ordering::Acquire),
                 )
             })
+    }
+
+    /// Sample the network epoch on both sides of the active-mode read, under one state lock.
+    ///
+    /// Does not call the wrapper `is_active`, which would lock this state again.
+    /// Design:77-94, root 4.
+    pub(crate) fn guarded_active_epoch(&self) -> Option<(u64, u64)> {
+        let state = self
+            .inner
+            .state
+            .lock()
+            .expect("client state lock is not poisoned");
+        let ws_client = state.ws_client.as_ref()?;
+        let before = ws_client.connection_epoch_atomic().load(Ordering::Acquire);
+        let active = self.inner.ready.load(Ordering::Acquire)
+            && self.inner.auth.is_authenticated()
+            && ws_client.is_active();
+        let after = ws_client.connection_epoch_atomic().load(Ordering::Acquire);
+        if active && before == after {
+            Some((
+                self.inner.generation.load(Ordering::Acquire),
+                after,
+            ))
+        } else {
+            None
+        }
+    }
+
+    /// Records scoped fill evidence on the execution connection before a message is queued.
+    ///
+    /// Market-data connections leave this unset. Design:55, Design:68, root 3.
+    pub fn set_fill_intake(&self, intake: Arc<dyn Fn(&crate::websocket::messages::KalshiWsMessage) + Send + Sync>) {
+        *self
+            .inner
+            .fill_intake
+            .lock()
+            .expect("fill intake lock is not poisoned") = Some(intake);
     }
 
     /// Adds one local reference and records intent, including before connection.
@@ -551,6 +589,9 @@ pub(super) struct Shared {
     pub ready: AtomicBool,
     pub ready_notify: tokio::sync::Notify,
     pub events: tokio::sync::mpsc::UnboundedSender<KalshiWsEvent>,
+    /// Execution fill intake. Called under the producer state lock before enqueue.
+    /// Design:55, Design:68, root 3.
+    pub fill_intake: Mutex<Option<Arc<dyn Fn(&crate::websocket::messages::KalshiWsMessage) + Send + Sync>>>,
 }
 
 #[derive(Default)]

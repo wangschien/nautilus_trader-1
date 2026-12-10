@@ -1,0 +1,3403 @@
+// Design:144-148. Module-private populated-pass driver.
+// Each test reads one real pass before and after ExecutionEngine::process, then after
+// the worker is released. A poll of is_connected is not a reading.
+// One fill belongs to one order.
+
+use std::{cell::RefCell, rc::Rc, sync::atomic::AtomicU64};
+
+use nautilus_common::{
+    cache::Cache,
+    clock::{Clock, VirtualClock},
+    msgbus::{self, TypedHandler},
+};
+use nautilus_execution::{engine::ExecutionEngine, order_manager::manager::OrderManager};
+use nautilus_model::{
+    accounts::AccountAny,
+    enums::{OrderSide, OrderType},
+    events::{AccountState, OrderAccepted, OrderEventAny, OrderSubmitted},
+    identifiers::{AccountId, StrategyId, TradeId},
+    orders::{builder::OrderTestBuilder, Order, OrderAny},
+    types::{AccountBalance, Money, Price, Quantity},
+};
+
+use super::super::fill_registry::{ApplicationState, CacheLookup, FillRegistry, ProofSource};
+
+const TRADE: &str = "fill-a";
+const CLIENT: &str = "client-a";
+const VENUE_ORDER: &str = "order-a";
+
+struct Reading {
+    complete: bool,
+    ready: bool,
+    generation: Option<(u64, u64)>,
+    session: String,
+    window: UnixNanos,
+    state: Option<ApplicationState>,
+    attempt: Option<nautilus_core::UUID4>,
+    proof: Option<ProofSource>,
+    accepted: Vec<TradeId>,
+    rest_debt: bool,
+    notice: bool,
+    lookback: Option<UnixNanos>,
+    order_included: bool,
+    net_included: bool,
+    manager: u64,
+    adapter_fills: u64,
+    positives: u64,
+    declines: u64,
+    cache_trades: usize,
+    filled: Decimal,
+    leaves: Decimal,
+    position: Decimal,
+    cash: Option<Decimal>,
+}
+
+struct Books {
+    orders: serde_json::Value,
+    fills: serde_json::Value,
+    positions: serde_json::Value,
+}
+
+struct ProofPeer {
+    private: PrivateStream,
+    ws: KalshiWebSocketClient,
+    http_task: tokio::task::JoinHandle<()>,
+    ws_task: tokio::task::JoinHandle<()>,
+    books: Arc<std::sync::Mutex<Books>>,
+    instrument_id: InstrumentId,
+    client_id: ClientOrderId,
+    trade_id: TradeId,
+    strategy_id: StrategyId,
+    cached_order: OrderAny,
+    account_id: AccountId,
+    // Design:144. The handler stops when this receiver is dropped, which clears the active epoch.
+    ws_events: tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+    // Design:64. A closed command or event sender is a stopped worker, not an empty queue.
+    command_sender: tokio::sync::mpsc::UnboundedSender<PrivateStreamCommand>,
+    event_sender: tokio::sync::mpsc::UnboundedSender<KalshiWsEvent>,
+    receiver: tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+    requests: tokio::sync::mpsc::UnboundedReceiver<PrivateStreamCommand>,
+    emitted: tokio::sync::mpsc::UnboundedReceiver<nautilus_common::messages::ExecutionEvent>,
+    refresh_again: AtomicBool,
+}
+
+impl ProofPeer {
+    async fn open() -> Self {
+        Self::open_book("2.00", "1.00", "1.00").await
+    }
+
+    async fn open_book(order_qty: &str, fill_qty: &str, remaining: &str) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_address = listener.local_addr().unwrap();
+        let websocket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_address = websocket.local_addr().unwrap();
+        let mut fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        fixtures["balance"]["balance_dollars"] = "100.0000".into();
+        fixtures["balance"]["updated_ts"] = 1_792_800_000.into();
+        let definitions: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+        let mut market_json = definitions["definitions"]["live"]["market"].clone();
+        let mut event_json = definitions["definitions"]["live"]["event"].clone();
+        market_json["exchange_index"] = 3.into();
+        event_json["exchange_index"] = 3.into();
+        let market: crate::http::models::Market =
+            serde_json::from_value(market_json.clone()).unwrap();
+        let event: crate::http::models::Event = serde_json::from_value(event_json).unwrap();
+        let instrument =
+            crate::http::parse::parse_instrument(&market, &event, UnixNanos::from(1)).unwrap();
+        let instrument_id = instrument.id;
+        let ticker = instrument_id.symbol.to_string();
+        let mut venue_order = fixtures["order"]["order"].clone();
+        venue_order["client_order_id"] = CLIENT.into();
+        venue_order["order_id"] = VENUE_ORDER.into();
+        venue_order["ticker"] = ticker.clone().into();
+        venue_order["outcome_side"] = "yes".into();
+        venue_order["book_side"] = "bid".into();
+        venue_order["status"] = "resting".into();
+        venue_order["type"] = "limit".into();
+        venue_order["yes_price_dollars"] = "0.600000".into();
+        venue_order["no_price_dollars"] = "0.400000".into();
+        venue_order["fill_count_fp"] = fill_qty.into();
+        venue_order["remaining_count_fp"] = remaining.into();
+        venue_order["initial_count_fp"] = order_qty.into();
+        venue_order["exchange_index"] = 3.into();
+        venue_order["subaccount_number"] = 0.into();
+        venue_order["created_time"] = "2026-10-17T03:31:00Z".into();
+        venue_order["last_update_time"] = "2026-10-17T03:32:00Z".into();
+        let mut fill = fixtures["fills"]["fills"][0].clone();
+        fill["fill_id"] = TRADE.into();
+        fill["trade_id"] = TRADE.into();
+        fill["order_id"] = VENUE_ORDER.into();
+        fill["ticker"] = ticker.clone().into();
+        fill["market_ticker"] = ticker.clone().into();
+        fill["outcome_side"] = "yes".into();
+        fill["book_side"] = "bid".into();
+        fill["count_fp"] = fill_qty.into();
+        fill["yes_price_dollars"] = "0.600000".into();
+        fill["no_price_dollars"] = "0.400000".into();
+        fill["fee_cost"] = "0.0001".into();
+        fill["is_taker"] = true.into();
+        fill["exchange_index"] = 3.into();
+        fill["subaccount_number"] = 0.into();
+        fill["created_time"] = "2026-10-17T03:31:30Z".into();
+        fill["ts"] = 1_760_672_490.into();
+        let mut position = fixtures["positions"]["market_positions"][0].clone();
+        position["ticker"] = ticker.into();
+        position["position_fp"] = fill_qty.into();
+        position["exchange_index"] = 3.into();
+        position["last_updated_ts"] = "2026-10-17T03:32:00Z".into();
+        let books = Arc::new(std::sync::Mutex::new(Books {
+            orders: serde_json::json!({"orders": [venue_order], "cursor": ""}),
+            fills: serde_json::json!({"fills": [fill], "cursor": ""}),
+            positions: serde_json::json!({
+                "market_positions": [position],
+                "event_positions": [],
+                "cursor": ""
+            }),
+        }));
+        let books_http = Arc::clone(&books);
+        let balance = fixtures["balance"].clone();
+        let limits = fixtures["limits"].clone();
+        let costs = fixtures["costs"].clone();
+        let cutoff = fixtures["cutoff"].clone();
+        let empty_orders = fixtures["empty_orders"].clone();
+        let empty_fills = fixtures["empty_fills"].clone();
+        let empty_positions = fixtures["empty_positions"].clone();
+        let market_reply = serde_json::json!({"market": market_json});
+        let server = serve_recovery(listener, Arc::default(), move |target| {
+            let path = target.split('?').next().unwrap();
+            let books = books_http.lock().expect("books");
+            let body = match path {
+                "/account/limits" => limits.clone(),
+                "/account/endpoint_costs" => costs.clone(),
+                "/portfolio/balance" => balance.clone(),
+                "/historical/cutoff" => cutoff.clone(),
+                "/portfolio/orders" => books.orders.clone(),
+                "/historical/orders" => empty_orders.clone(),
+                "/portfolio/fills" => books.fills.clone(),
+                "/historical/fills" => empty_fills.clone(),
+                "/portfolio/positions" if target.contains("settlement_status=settled") => {
+                    empty_positions.clone()
+                }
+                "/portfolio/positions" | "/historical/positions" => books.positions.clone(),
+                _ if path.starts_with("/markets/") => market_reply.clone(),
+                _ => panic!("unexpected request {target}"),
+            };
+            (200, body)
+        });
+        let http_task = tokio::spawn(server);
+        let ws_task = tokio::spawn(async move {
+            use futures_util::StreamExt;
+            loop {
+                let (socket, _) = websocket.accept().await.unwrap();
+                let mut ws_client = tokio_tungstenite::accept_async(socket).await.unwrap();
+                while ws_client.next().await.is_some() {}
+            }
+        });
+        let transport = KalshiDataClientConfig {
+            api_key_id: Some("proof-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            base_url_http: Some(format!("http://{http_address}").into()),
+            base_url_ws: Some(format!("ws://{ws_address}/ws").into()),
+            ..Default::default()
+        };
+        let mut private = stream(&transport);
+        private.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
+        let (ws, ws_events) = KalshiWebSocketClient::new(transport).unwrap();
+        ws.connect().await.unwrap();
+        private.ws_client = ws.clone();
+        private.config.exchange_index = 3;
+        private
+            .definitions
+            .write()
+            .unwrap()
+            .insert(instrument_id, instrument);
+        let client_id = ClientOrderId::from(CLIENT);
+        let trade_id = TradeId::from(TRADE);
+        let strategy_id = StrategyId::from("PROOF-001");
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(private.emitter.trader_id())
+            .strategy_id(strategy_id)
+            .instrument_id(instrument_id)
+            .client_order_id(client_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(order_qty))
+            .price(Price::from("0.600000"))
+            .build();
+        let account_id = private.emitter.account_id();
+        order
+            .apply(OrderEventAny::Submitted(OrderSubmitted::new(
+                order.trader_id(),
+                order.strategy_id(),
+                instrument_id,
+                client_id,
+                account_id,
+                nautilus_core::UUID4::new(),
+                UnixNanos::from(1),
+                UnixNanos::from(1),
+            )))
+            .unwrap();
+        order
+            .apply(OrderEventAny::Accepted(OrderAccepted::new(
+                order.trader_id(),
+                order.strategy_id(),
+                instrument_id,
+                client_id,
+                VENUE_ORDER.into(),
+                account_id,
+                nautilus_core::UUID4::new(),
+                UnixNanos::from(2),
+                UnixNanos::from(2),
+                false,
+            )))
+            .unwrap();
+        let cached_order = order.clone();
+        {
+            let mut state = private.state.lock().unwrap();
+            state.start = UnixNanos::from(1);
+            state.positions.insert(instrument_id, Decimal::ZERO);
+            state.restore(order);
+        }
+        let (output, emitted) = tokio::sync::mpsc::unbounded_channel();
+        private.emitter.set_sender(output);
+        let (command_sender, requests) = tokio::sync::mpsc::unbounded_channel();
+        let (event_sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        Self {
+            private,
+            ws,
+            http_task,
+            ws_task,
+            books,
+            instrument_id,
+            client_id,
+            trade_id,
+            strategy_id,
+            cached_order,
+            account_id,
+            ws_events,
+            command_sender,
+            event_sender,
+            receiver,
+            requests,
+            emitted,
+            refresh_again: AtomicBool::new(false),
+        }
+    }
+
+    async fn recover(&mut self) -> RecoveryOutcome {
+        self.private
+            .recover(&mut self.receiver, &mut self.requests, &self.refresh_again)
+            .await
+            .expect("populated pass")
+    }
+
+    fn drain(&mut self) -> Vec<nautilus_common::messages::ExecutionEvent> {
+        let mut events = Vec::new();
+        while let Ok(event) = self.emitted.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
+    fn notice_trade(&self, trade: &str, ts: u64) {
+        let message: KalshiWsMessage = serde_json::from_value(serde_json::json!({
+            "type": "fill",
+            "sid": 3,
+            "msg": {
+                "trade_id": trade,
+                "order_id": VENUE_ORDER,
+                "market_ticker": self.instrument_id.symbol.as_str(),
+                "ts": ts,
+                "exchange_index": 3
+            }
+        }))
+        .unwrap();
+        assert!(self.private.notice(&message, None).unwrap());
+    }
+
+    /// A legacy replay omits `order_id`. The named id already stored must survive.
+    /// Design:55, root 3.
+    fn queue_legacy_notice(&self, trade: &str, ts: u64) {
+        let message = serde_json::json!({
+            "type": "fill",
+            "sid": 3,
+            "msg": {
+                "trade_id": trade,
+                "market_ticker": self.instrument_id.symbol.as_str(),
+                "ts": ts,
+                "exchange_index": 3
+            }
+        });
+        let message: KalshiWsMessage = serde_json::from_value(message).unwrap();
+        self.event_sender
+            .send(KalshiWsEvent::Message {
+                generation: 1,
+                message,
+            })
+            .unwrap();
+    }
+
+    fn notice_order(&self, trade: &str) -> Option<VenueOrderId> {
+        self.private
+            .state
+            .lock()
+            .unwrap()
+            .registry
+            .lock()
+            .unwrap()
+            .notices()
+            .get(&TradeId::from(trade))
+            .and_then(|notice| notice.order)
+    }
+
+    fn set_fill(&self, fill_qty: &str, remaining: &str, position: &str) {
+        let mut books = self.books.lock().expect("books");
+        books.orders["orders"][0]["fill_count_fp"] = fill_qty.into();
+        books.orders["orders"][0]["remaining_count_fp"] = remaining.into();
+        books.positions["market_positions"][0]["position_fp"] = position.into();
+        if fill_qty == "0.00" {
+            books.fills["fills"] = serde_json::json!([]);
+        }
+    }
+
+    /// The engine's order can be smaller than the private projection. Design:108, root 2.
+    fn resize_cached(&mut self, qty: &str) {
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(self.private.emitter.trader_id())
+            .strategy_id(self.strategy_id)
+            .instrument_id(self.instrument_id)
+            .client_order_id(self.client_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(qty))
+            .price(Price::from("0.600000"))
+            .build();
+        let account_id = self.account_id;
+        order
+            .apply(OrderEventAny::Submitted(OrderSubmitted::new(
+                order.trader_id(),
+                order.strategy_id(),
+                self.instrument_id,
+                self.client_id,
+                account_id,
+                nautilus_core::UUID4::new(),
+                UnixNanos::from(1),
+                UnixNanos::from(1),
+            )))
+            .unwrap();
+        order
+            .apply(OrderEventAny::Accepted(OrderAccepted::new(
+                order.trader_id(),
+                order.strategy_id(),
+                self.instrument_id,
+                self.client_id,
+                VENUE_ORDER.into(),
+                account_id,
+                nautilus_core::UUID4::new(),
+                UnixNanos::from(2),
+                UnixNanos::from(2),
+                false,
+            )))
+            .unwrap();
+        self.cached_order = order;
+    }
+
+    fn push_fill(&self, trade: &str, qty: &str, created: &str) {
+        let mut books = self.books.lock().expect("books");
+        let mut fill = books.fills["fills"]
+            .as_array()
+            .and_then(|fills| fills.first().cloned())
+            .unwrap_or_else(|| {
+                // The flat phase removed the template. Rebuild from the order row.
+                serde_json::json!({
+                    "fill_id": trade,
+                    "trade_id": trade,
+                    "order_id": VENUE_ORDER,
+                    "ticker": self.instrument_id.symbol.as_str(),
+                    "market_ticker": self.instrument_id.symbol.as_str(),
+                    "outcome_side": "yes",
+                    "book_side": "bid",
+                    "count_fp": qty,
+                    "yes_price_dollars": "0.600000",
+                    "no_price_dollars": "0.400000",
+                    "fee_cost": "0.0001",
+                    "is_taker": true,
+                    "exchange_index": 3,
+                    "subaccount_number": 0,
+                    "created_time": created,
+                    "ts": 1_760_672_490
+                })
+            });
+        fill["fill_id"] = trade.into();
+        fill["trade_id"] = trade.into();
+        fill["count_fp"] = qty.into();
+        fill["created_time"] = created.into();
+        let fills = books.fills["fills"].as_array_mut().unwrap();
+        if let Some(existing) = fills.iter_mut().find(|row| row["trade_id"] == trade) {
+            *existing = fill;
+        } else {
+            fills.push(fill);
+        }
+    }
+
+    fn registry_state(&self, trade: TradeId) -> Option<ApplicationState> {
+        let state = self.private.state.lock().unwrap();
+        let registry = state.registry.lock().unwrap();
+        registry.state(self.client_id, trade)
+    }
+
+    async fn shutdown(self) {
+        let _kept = (&self.ws_events, &self.command_sender, &self.event_sender);
+        self.ws.stop().await.unwrap();
+        self.http_task.abort();
+        self.ws_task.abort();
+    }
+}
+
+struct Counts {
+    manager: Arc<AtomicU64>,
+    positives: Arc<AtomicU64>,
+    declines: Arc<AtomicU64>,
+    adapter: u64,
+}
+
+impl Counts {
+    fn new() -> Self {
+        Self {
+            manager: Arc::new(AtomicU64::new(0)),
+            positives: Arc::new(AtomicU64::new(0)),
+            declines: Arc::new(AtomicU64::new(0)),
+            adapter: 0,
+        }
+    }
+}
+
+struct Owner {
+    engine: Rc<RefCell<ExecutionEngine>>,
+    cache: Rc<RefCell<Cache>>,
+    // Kept so `handle_event` stays registered for the life of the pass.
+    _manager: Rc<RefCell<OrderManager>>,
+    filled: TypedHandler<OrderEventAny>,
+    declined: TypedHandler<OrderEventAny>,
+    strategy: TypedHandler<OrderEventAny>,
+    strategy_topic: String,
+}
+
+impl Owner {
+    fn new(peer: &ProofPeer, counts: &Counts, install_order: bool) -> Self {
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache
+            .borrow_mut()
+            .add_instrument(
+                peer.private
+                    .definitions
+                    .read()
+                    .unwrap()
+                    .get(&peer.instrument_id)
+                    .unwrap()
+                    .clone()
+                    .into(),
+            )
+            .unwrap();
+        if install_order {
+            cache
+                .borrow_mut()
+                .add_order(peer.cached_order.clone(), None, None, false)
+                .unwrap();
+        }
+        let total = Money::new(100.0, Currency::USD());
+        let zero = Money::zero(Currency::USD());
+        cache
+            .borrow_mut()
+            .add_account(AccountAny::from(AccountState::new(
+                peer.account_id,
+                AccountType::Cash,
+                vec![AccountBalance::new(total, zero, total)],
+                Vec::new(),
+                true,
+                nautilus_core::UUID4::new(),
+                UnixNanos::from(1),
+                UnixNanos::from(2),
+                Some(Currency::USD()),
+            )))
+            .unwrap();
+        let engine = Rc::new(RefCell::new(ExecutionEngine::new(
+            Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+            Rc::clone(&cache),
+            None,
+        )));
+        let manager = Rc::new(RefCell::new(OrderManager::new(
+            Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+            Rc::clone(&cache),
+            false,
+        )));
+        let registry = Arc::clone(&peer.private.state.lock().unwrap().registry);
+        let ready = Arc::clone(&peer.private.ready);
+        let positive_count = Arc::clone(&counts.positives);
+        let positive_registry = Arc::clone(&registry);
+        let filled = TypedHandler::from(move |event: &OrderEventAny| {
+            let OrderEventAny::Filled(fill) = event else {
+                return;
+            };
+            positive_count.fetch_add(1, Ordering::SeqCst);
+            let close = positive_registry.lock().expect("registry").record_positive(
+                fill.client_order_id,
+                fill.trade_id,
+                ProofSource::Publication,
+                fill.ts_event,
+                !fill.strategy_id.is_external(),
+            );
+            if close {
+                ready.store(false, Ordering::Release);
+            }
+        });
+        let decline_count = Arc::clone(&counts.declines);
+        let decline_registry = registry;
+        let decline_cache = Rc::clone(&cache);
+        let declined = TypedHandler::from(move |event: &OrderEventAny| {
+            let OrderEventAny::Filled(fill) = event else {
+                return;
+            };
+            decline_count.fetch_add(1, Ordering::SeqCst);
+            let lookup = match decline_cache.try_borrow() {
+                Err(_) => CacheLookup::Unavailable,
+                Ok(cache) => match cache.order(&fill.client_order_id) {
+                    None => CacheLookup::Missing,
+                    Some(order) => {
+                        let terms = decline_registry
+                            .lock()
+                            .expect("registry")
+                            .economics(fill.client_order_id, fill.trade_id);
+                        let owned = order.clone();
+                        FillRegistry::classify_receipt(&owned, fill.trade_id, terms)
+                    }
+                },
+            };
+            decline_registry.lock().expect("registry").record_decline(
+                fill.client_order_id,
+                fill.trade_id,
+                fill.event_id,
+                lookup,
+                fill.ts_event,
+            );
+        });
+        let manager_count = Arc::clone(&counts.manager);
+        let manager_for_handler = Rc::clone(&manager);
+        let strategy = TypedHandler::from(move |event: &OrderEventAny| {
+            if matches!(event, OrderEventAny::Filled(_)) {
+                manager_count.fetch_add(1, Ordering::SeqCst);
+            }
+            manager_for_handler.borrow_mut().handle_event(event);
+        });
+        let strategy_topic = format!("events.order.{}", peer.strategy_id);
+        msgbus::subscribe_order_events("events.order_filled.*".into(), filled.clone(), None);
+        msgbus::subscribe_order_events(
+            "events.order_fill_declined.*".into(),
+            declined.clone(),
+            None,
+        );
+        msgbus::subscribe_order_events(strategy_topic.clone().into(), strategy.clone(), None);
+        Self {
+            engine,
+            cache,
+            _manager: manager,
+            filled,
+            declined,
+            strategy,
+            strategy_topic,
+        }
+    }
+
+    fn read(&self, peer: &ProofPeer, trade: TradeId, complete: bool, counts: &Counts) -> Reading {
+        let state = peer.private.state.lock().expect("private state");
+        let registry = state.registry.lock().expect("fill registry");
+        let cache = self.cache.borrow();
+        let order = cache.order(&peer.client_id);
+        let position = cache
+            .positions_open(None, Some(&peer.instrument_id), None, None, None)
+            .into_iter()
+            .map(|position| position.signed_qty)
+            .sum();
+        let cash = cache.account(&peer.account_id).and_then(|account| {
+            account.last_event().and_then(|event| {
+                event
+                    .balances
+                    .first()
+                    .map(|balance| balance.total.as_decimal())
+            })
+        });
+        Reading {
+            complete,
+            ready: peer.private.ready.load(Ordering::Acquire),
+            generation: state.epoch,
+            session: state.session.clone(),
+            window: state.start,
+            state: registry.state(peer.client_id, trade),
+            attempt: registry.attempt_id(peer.client_id, trade),
+            proof: registry.proof_of(peer.client_id, trade),
+            accepted: registry.accepted_trades(peer.client_id),
+            rest_debt: registry.rest_rows().contains_key(&trade),
+            notice: registry.notices().contains_key(&trade),
+            lookback: registry.lookback_of(peer.client_id, trade),
+            order_included: registry.is_order_included(peer.client_id, trade),
+            net_included: registry.is_net_included(peer.client_id, trade),
+            manager: counts.manager.load(Ordering::SeqCst),
+            adapter_fills: counts.adapter,
+            positives: counts.positives.load(Ordering::SeqCst),
+            declines: counts.declines.load(Ordering::SeqCst),
+            cache_trades: order
+                .as_ref()
+                .map(|order| order.trade_ids().len())
+                .unwrap_or(0),
+            filled: order
+                .as_ref()
+                .map(|order| order.filled_qty().as_decimal())
+                .unwrap_or(Decimal::ZERO),
+            leaves: order
+                .as_ref()
+                .map(|order| order.leaves_qty().as_decimal())
+                .unwrap_or(Decimal::ZERO),
+            position,
+            cash,
+        }
+    }
+}
+
+impl Drop for Owner {
+    fn drop(&mut self) {
+        let _kept = &self._manager;
+        msgbus::unsubscribe_order_events("events.order_filled.*".into(), &self.filled);
+        msgbus::unsubscribe_order_events("events.order_fill_declined.*".into(), &self.declined);
+        msgbus::unsubscribe_order_events(self.strategy_topic.as_str().into(), &self.strategy);
+    }
+}
+
+fn is_complete(outcome: &RecoveryOutcome) -> bool {
+    matches!(outcome, RecoveryOutcome::Complete)
+}
+
+fn count_trade(events: &[nautilus_common::messages::ExecutionEvent], trade: TradeId) -> u64 {
+    events
+        .iter()
+        .filter(|event| match event {
+            nautilus_common::messages::ExecutionEvent::Order(OrderEventAny::Filled(fill)) => {
+                fill.trade_id == trade
+            }
+            _ => false,
+        })
+        .count() as u64
+}
+
+fn split_held(
+    events: Vec<nautilus_common::messages::ExecutionEvent>,
+    trade: TradeId,
+) -> (Vec<OrderEventAny>, Option<OrderEventAny>) {
+    let mut others = Vec::new();
+    let mut held = None;
+    for event in events {
+        match event {
+            nautilus_common::messages::ExecutionEvent::Order(order_event) => {
+                if let OrderEventAny::Filled(fill) = &order_event {
+                    if fill.trade_id == trade {
+                        assert!(held.is_none(), "one fill belongs to one order");
+                        held = Some(order_event);
+                        continue;
+                    }
+                }
+                others.push(order_event);
+            }
+            nautilus_common::messages::ExecutionEvent::Account(_) => {}
+            _ => {}
+        }
+    }
+    (others, held)
+}
+
+fn assert_closed_pending(pre: &Reading) {
+    assert!(!pre.complete, "held T keeps the pass closed");
+    assert!(!pre.ready, "admission stays closed while T is held");
+    assert_eq!(pre.state, Some(ApplicationState::Pending));
+    assert!(
+        pre.attempt.is_some(),
+        "the pending attempt id is the real event"
+    );
+    assert!(pre.proof.is_none());
+    assert!(pre.accepted.is_empty(), "final set is empty before process");
+    assert!(
+        !pre.rest_debt,
+        "the REST row was adopted onto the bound key"
+    );
+    assert!(!pre.notice, "REST-only debt is not a websocket notice");
+    assert!(pre.lookback.is_some(), "REST-only lookback is pinned");
+    assert!(pre.order_included && pre.net_included);
+    assert_eq!(pre.manager, 0);
+    assert_eq!(pre.adapter_fills, 1);
+    assert_eq!(pre.positives, 0);
+    assert_eq!(pre.declines, 0);
+    assert_eq!(pre.cache_trades, 0);
+    assert_eq!(pre.filled, Decimal::ZERO);
+    assert_eq!(pre.position, Decimal::ZERO);
+    assert!(pre.generation.is_some());
+    assert!(!pre.session.is_empty());
+    assert_eq!(pre.window, UnixNanos::default());
+    assert!(pre.cash.is_some(), "the account mark is in Cache before T");
+}
+
+fn assert_after_process(mid: &Reading, trade: TradeId) {
+    assert!(
+        !mid.complete,
+        "the original pass stays Incomplete until the worker"
+    );
+    assert!(!mid.ready, "process does not open admission");
+    assert_eq!(mid.state, Some(ApplicationState::Accepted));
+    assert_eq!(mid.proof, Some(ProofSource::Publication));
+    assert_eq!(mid.accepted, vec![trade]);
+    assert_eq!(mid.manager, 1);
+    assert_eq!(mid.positives, 1);
+    assert_eq!(mid.declines, 0);
+    assert_eq!(mid.cache_trades, 1);
+    assert_eq!(mid.filled, Decimal::ONE);
+    assert_eq!(mid.leaves, Decimal::ONE);
+    assert_eq!(mid.position, Decimal::ONE);
+}
+
+/// Cases 1 and 5. REST first, one held fill, worker gated, then released with no new REST.
+async fn rest_first(install_order: bool) -> (Reading, Reading, Reading, nautilus_core::UUID4) {
+    let mut peer = ProofPeer::open().await;
+    assert!(peer.registry_state(peer.trade_id).is_none());
+    let outcome = peer.recover().await;
+    let events = peer.drain();
+    let adapter = count_trade(&events, peer.trade_id);
+    let counts = Counts::new();
+    let mut counts = counts;
+    counts.adapter = adapter;
+    let owner = Owner::new(&peer, &counts, install_order);
+    let (others, held) = split_held(events, peer.trade_id);
+    for event in &others {
+        owner.engine.borrow_mut().process(event);
+    }
+    let held = held.expect("held T");
+    let attempt = owner
+        .read(&peer, peer.trade_id, is_complete(&outcome), &counts)
+        .attempt
+        .expect("attempt");
+    let event_id = match &held {
+        OrderEventAny::Filled(fill) => fill.event_id,
+        _ => panic!("held event is the fill"),
+    };
+    assert_eq!(attempt, event_id, "the attempt is the emitted event id");
+    let pre = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    owner.engine.borrow_mut().process(&held);
+    let mid = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    let finish = peer.private.finish_retained(&mut peer.receiver);
+    let post = owner.read(&peer, peer.trade_id, is_complete(&finish.outcome), &counts);
+    assert_eq!(finish.continuation, PassContinuation::Settled);
+    drop(owner);
+    let replay = peer.recover().await;
+    let replay_events = peer.drain();
+    assert_eq!(count_trade(&replay_events, peer.trade_id), 0);
+    assert!(is_complete(&replay), "replay emits nothing and completes");
+    peer.shutdown().await;
+    (pre, mid, post, event_id)
+}
+
+#[tokio::test]
+async fn proof_case_01_rest_first_three_readings() {
+    {
+        let (pre, mid, post, _event) = rest_first(true).await;
+        assert_closed_pending(&pre);
+        assert_after_process(&mid, TradeId::from(TRADE));
+        assert!(post.complete, "releasing the worker opens this pass");
+        assert!(post.ready);
+        assert_eq!(post.state, Some(ApplicationState::Accepted));
+        assert_eq!(post.manager, 1);
+        assert_eq!(post.adapter_fills, 1);
+        assert!(!post.rest_debt);
+        assert_eq!(post.window, UnixNanos::default());
+        assert!(post.lookback.is_some());
+        assert_eq!(post.proof, Some(ProofSource::Publication));
+    }
+}
+
+/// Case 5. The same held pass opens when the worker is released and the next REST body is not required.
+#[tokio::test]
+async fn proof_case_05_positive_after_enqueue_three_readings() {
+    {
+        let (pre, mid, post, event_id) = rest_first(true).await;
+        assert_closed_pending(&pre);
+        assert_eq!(pre.attempt, Some(event_id));
+        assert_after_process(&mid, TradeId::from(TRADE));
+        assert!(
+            mid.attempt.is_none(),
+            "acceptance retires the outstanding attempt"
+        );
+        assert!(!mid.ready, "the worker is still gated");
+        assert!(
+            post.complete && post.ready,
+            "this pass opens without another REST read"
+        );
+        assert!(post.attempt.is_none());
+        assert_eq!(post.accepted, vec![TradeId::from(TRADE)]);
+        assert_eq!(post.manager, 1);
+        assert_eq!(post.adapter_fills, 1);
+    }
+}
+
+#[tokio::test]
+async fn proof_case_06_first_decline_three_readings() {
+    let mut peer = ProofPeer::open().await;
+    let outcome = peer.recover().await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    // The closed order is gone from Cache. The late fill is a real decline.
+    let owner = Owner::new(&peer, &counts, false);
+    let (_others, held) = split_held(events, peer.trade_id);
+    let held = held.expect("held T");
+    let pre = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert!(!pre.complete && !pre.ready);
+    assert_eq!(pre.state, Some(ApplicationState::Pending));
+    assert_eq!(pre.manager, 0);
+    assert_eq!(pre.cache_trades, 0);
+    let first_attempt = pre.attempt.expect("pending attempt");
+    owner.engine.borrow_mut().process(&held);
+    let mid = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_eq!(mid.state, Some(ApplicationState::Declined));
+    assert_eq!(mid.declines, 1);
+    assert_eq!(mid.positives, 0);
+    assert_eq!(mid.manager, 0);
+    assert_eq!(mid.cache_trades, 0);
+    assert_eq!(mid.position, Decimal::ZERO);
+    assert!(mid.order_included || mid.net_included);
+    let finish = peer.private.finish_retained(&mut peer.receiver);
+    assert!(
+        !is_complete(&finish.outcome),
+        "a decline does not open admission"
+    );
+    assert!(!peer.private.ready.load(Ordering::Acquire));
+    drop(owner);
+    let again = peer.recover().await;
+    let retry_events = peer.drain();
+    let retry = count_trade(&retry_events, peer.trade_id);
+    assert_eq!(retry, 1, "a fresh scoped row sends one new attempt");
+    let (_others, retry_held) = split_held(retry_events, peer.trade_id);
+    let retry_held = retry_held.expect("retry fill");
+    let retry_id = match &retry_held {
+        OrderEventAny::Filled(fill) => fill.event_id,
+        _ => panic!("retry is a fill"),
+    };
+    assert_ne!(
+        retry_id, first_attempt,
+        "the new attempt has a new event id"
+    );
+    let owner = Owner::new(&peer, &counts, false);
+    owner.engine.borrow_mut().process(&retry_held);
+    let after = owner.read(&peer, peer.trade_id, is_complete(&again), &counts);
+    assert_eq!(after.state, Some(ApplicationState::Declined));
+    assert_eq!(after.manager, 0);
+    assert_eq!(after.positives, 0);
+    assert!(!after.complete);
+    let closed = peer.private.finish_retained(&mut peer.receiver);
+    assert!(!is_complete(&closed.outcome));
+    assert!(!peer.private.ready.load(Ordering::Acquire));
+    drop(owner);
+    peer.shutdown().await;
+}
+
+#[tokio::test]
+async fn proof_case_10_duplicate_while_gated_three_readings() {
+    let mut peer = ProofPeer::open().await;
+    let outcome = peer.recover().await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, true);
+    let (_others, held) = split_held(events, peer.trade_id);
+    let held = held.expect("held T");
+    let pre = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_closed_pending(&pre);
+    owner.engine.borrow_mut().process(&held);
+    let mid = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_after_process(&mid, peer.trade_id);
+    owner.engine.borrow_mut().process(&held);
+    let dup = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_eq!(dup.state, Some(ApplicationState::Accepted));
+    // The duplicate decline's exact Cache receipt is the later proof. Design:45-46, root 6.
+    assert_eq!(dup.proof, Some(ProofSource::CacheReceipt));
+    assert_eq!(dup.manager, 1, "a duplicate decline is not a strategy fill");
+    assert_eq!(dup.positives, 1);
+    assert_eq!(dup.declines, 1);
+    assert_eq!(dup.cache_trades, 1);
+    assert_eq!(dup.filled, Decimal::ONE);
+    assert_eq!(dup.position, Decimal::ONE);
+    assert!(!dup.ready);
+    let finish = peer.private.finish_retained(&mut peer.receiver);
+    let post = owner.read(&peer, peer.trade_id, is_complete(&finish.outcome), &counts);
+    assert!(
+        post.complete && post.ready,
+        "only the released worker opens"
+    );
+    assert_eq!(post.manager, 1);
+    assert_eq!(post.adapter_fills, 1);
+    drop(owner);
+    peer.shutdown().await;
+}
+
+#[tokio::test]
+async fn proof_case_10_duplicate_after_open_three_readings() {
+    let mut peer = ProofPeer::open().await;
+    let outcome = peer.recover().await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, true);
+    let (_others, held) = split_held(events, peer.trade_id);
+    let held = held.expect("held T");
+    owner.engine.borrow_mut().process(&held);
+    let finish = peer.private.finish_retained(&mut peer.receiver);
+    let open = owner.read(&peer, peer.trade_id, is_complete(&finish.outcome), &counts);
+    assert!(open.complete && open.ready);
+    assert_eq!(open.manager, 1);
+    assert!(
+        open.attempt.is_none(),
+        "the notice is retired once the pass opens"
+    );
+    owner.engine.borrow_mut().process(&held);
+    let dup = owner.read(&peer, peer.trade_id, is_complete(&finish.outcome), &counts);
+    assert!(
+        dup.ready,
+        "a duplicate after open does not revoke the grant"
+    );
+    assert_eq!(dup.state, Some(ApplicationState::Accepted));
+    assert_eq!(dup.manager, 1);
+    assert_eq!(dup.positives, 1);
+    assert_eq!(dup.declines, 1);
+    assert_eq!(dup.filled, Decimal::ONE);
+    assert_eq!(dup.position, Decimal::ONE);
+    assert_eq!(dup.cache_trades, 1);
+    drop(owner);
+    let replay = peer.recover().await;
+    assert_eq!(count_trade(&peer.drain(), peer.trade_id), 0);
+    assert!(is_complete(&replay));
+    let _ = outcome;
+    peer.shutdown().await;
+}
+
+// The same owner stays across the second read. A fresh cache would apply T1 again
+// and the raw manager count would no longer be one invocation per fill. Design:144.
+#[tokio::test(flavor = "current_thread")]
+async fn proof_case_03_later_partial_three_readings() {
+    let mut peer = ProofPeer::open().await;
+    let outcome = peer.recover().await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, true);
+    let (_others, held) = split_held(events, peer.trade_id);
+    let held = held.expect("held T1");
+    // T2 is already received and absent from this REST snapshot.
+    peer.notice_trade("fill-b", 1_760_672_500);
+    let pre = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert!(!pre.complete && !pre.ready);
+    assert_eq!(pre.state, Some(ApplicationState::Pending));
+    assert_eq!(pre.manager, 0);
+    assert_eq!(pre.cache_trades, 0);
+    let t2 = TradeId::from("fill-b");
+    assert_eq!(
+        peer.registry_state(t2),
+        None,
+        "T2 is not bound until REST covers it"
+    );
+    assert!(
+        peer.private
+            .state
+            .lock()
+            .unwrap()
+            .registry
+            .lock()
+            .unwrap()
+            .notices()
+            .contains_key(&t2),
+        "T2 stays pinned as a notice"
+    );
+    owner.engine.borrow_mut().process(&held);
+    let mid = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_eq!(mid.state, Some(ApplicationState::Accepted));
+    assert_eq!(mid.manager, 1);
+    assert_eq!(mid.cache_trades, 1);
+    let finish = peer.private.finish_retained(&mut peer.receiver);
+    assert!(
+        !is_complete(&finish.outcome),
+        "T2 blocks every completion, including an intervening one"
+    );
+    assert!(!peer.private.ready.load(Ordering::Acquire));
+    let window = peer.private.state.lock().unwrap().start;
+    assert_eq!(window, UnixNanos::default(), "the window cannot pass T2");
+
+    {
+        let mut books = peer.books.lock().expect("books");
+        books.orders["orders"][0]["fill_count_fp"] = "2.00".into();
+        books.orders["orders"][0]["remaining_count_fp"] = "0.00".into();
+        books.positions["market_positions"][0]["position_fp"] = "2.00".into();
+        let mut second = books.fills["fills"][0].clone();
+        second["fill_id"] = "fill-b".into();
+        second["trade_id"] = "fill-b".into();
+        second["created_time"] = "2026-10-17T03:31:40Z".into();
+        books.fills["fills"].as_array_mut().unwrap().push(second);
+    }
+    let covered = peer.recover().await;
+    let more = peer.drain();
+    assert_eq!(count_trade(&more, peer.trade_id), 0, "T1 is not sent again");
+    assert_eq!(count_trade(&more, t2), 1, "T2 is the one new emission");
+    let (_others, t2_held) = split_held(more, t2);
+    let t2_held = t2_held.expect("held T2");
+    let before_t2 = owner.read(&peer, t2, is_complete(&covered), &counts);
+    assert_eq!(before_t2.state, Some(ApplicationState::Pending));
+    assert!(!before_t2.complete);
+    assert_eq!(before_t2.manager, 1, "T1 is the only strategy fill so far");
+    assert_eq!(before_t2.cache_trades, 1);
+    owner.engine.borrow_mut().process(&t2_held);
+    let after_t2 = owner.read(&peer, t2, is_complete(&covered), &counts);
+    assert_eq!(after_t2.state, Some(ApplicationState::Accepted));
+    assert_eq!(after_t2.manager, 2);
+    assert_eq!(after_t2.cache_trades, 2);
+    let opened = peer.private.finish_retained(&mut peer.receiver);
+    let end = owner.read(&peer, t2, is_complete(&opened.outcome), &counts);
+    assert!(
+        end.complete && end.ready,
+        "both fills are covered: {opened:?}"
+    );
+    assert_eq!(end.manager, 2);
+    assert_eq!(
+        peer.registry_state(peer.trade_id),
+        Some(ApplicationState::Accepted)
+    );
+    drop(owner);
+    peer.shutdown().await;
+}
+
+/// Case 2. A named notice, then its legacy replay, before REST has the fill.
+/// Coverage later sends one event. B's distinct fill is covered while A is not.
+/// Design:55, Design:144, root 3.
+#[tokio::test]
+async fn proof_case_02_ws_before_and_during_rest_three_readings() {
+    b_covered_while_a_is_missing().await;
+    let mut peer = ProofPeer::open().await;
+    let template = peer.books.lock().unwrap().fills["fills"][0].clone();
+    peer.set_fill("0.00", "2.00", "0.00");
+    peer.notice_trade(TRADE, 1_760_672_490);
+    peer.queue_legacy_notice(TRADE, 1_760_672_491);
+    let outcome = peer.recover().await;
+    let events = peer.drain();
+    assert_eq!(
+        count_trade(&events, peer.trade_id),
+        0,
+        "uncovered TA sends nothing"
+    );
+    assert!(!is_complete(&outcome), "the pass stays closed: {outcome:?}");
+    assert!(!peer.private.ready.load(Ordering::Acquire));
+    assert_eq!(peer.registry_state(peer.trade_id), None);
+    assert_eq!(
+        peer.notice_order(TRADE)
+            .as_ref()
+            .map(|id| id.as_str().to_owned()),
+        Some(VENUE_ORDER.to_owned()),
+        "a legacy replay keeps the named venue id"
+    );
+    let counts = Counts::new();
+    let owner = Owner::new(&peer, &counts, true);
+    let pre = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_eq!(pre.manager, 0);
+    assert_eq!(pre.cache_trades, 0);
+    assert_eq!(pre.adapter_fills, 0);
+    assert!(!pre.ready);
+
+    {
+        let mut books = peer.books.lock().unwrap();
+        books.orders["orders"][0]["fill_count_fp"] = "1.00".into();
+        books.orders["orders"][0]["remaining_count_fp"] = "1.00".into();
+        books.positions["market_positions"][0]["position_fp"] = "1.00".into();
+        books.fills["fills"].as_array_mut().unwrap().push(template);
+    }
+    let covered = peer.recover().await;
+    let more = peer.drain();
+    assert_eq!(count_trade(&more, peer.trade_id), 1);
+    let mut counts = counts;
+    counts.adapter = 1;
+    let (_others, held) = split_held(more, peer.trade_id);
+    let held = held.expect("held TA");
+    let held_reading = owner.read(&peer, peer.trade_id, is_complete(&covered), &counts);
+    assert_eq!(held_reading.state, Some(ApplicationState::Pending));
+    assert!(!held_reading.complete);
+    assert_eq!(held_reading.manager, 0);
+    owner.engine.borrow_mut().process(&held);
+    let mid = owner.read(&peer, peer.trade_id, is_complete(&covered), &counts);
+    assert_eq!(mid.state, Some(ApplicationState::Accepted));
+    assert_eq!(mid.manager, 1);
+    assert_eq!(mid.cache_trades, 1);
+    assert_eq!(mid.positives, 1);
+    let finish = peer.private.finish_retained(&mut peer.receiver);
+    let post = owner.read(&peer, peer.trade_id, is_complete(&finish.outcome), &counts);
+    assert!(
+        post.complete && post.ready,
+        "coverage opens after the one fill: {finish:?}"
+    );
+    assert_eq!(post.manager, 1);
+    drop(owner);
+    let replay = peer.recover().await;
+    assert_eq!(count_trade(&peer.drain(), peer.trade_id), 0);
+    assert!(is_complete(&replay));
+    peer.shutdown().await;
+}
+
+/// Case 4. An amend rejection between prepare and commit drops the plan.
+/// Named, legacy, and REST-only intake each stay Noticed and closed.
+/// Design:33, Design:55, Design:144, root 3.
+#[tokio::test]
+async fn proof_case_04_stale_amend_three_readings() {
+    for mode in ["rest", "named", "legacy"] {
+        stale_amend(mode).await;
+    }
+}
+
+async fn stale_amend(mode: &str) {
+    let mut peer = ProofPeer::open().await;
+    // Flat position read. The fill is still in the snapshot. Design:33, root 3.
+    peer.set_fill("1.00", "1.00", "0.00");
+    match mode {
+        "named" => peer.notice_trade(TRADE, 1_760_672_490),
+        "legacy" => peer.queue_legacy_notice(TRADE, 1_760_672_490),
+        _ => {}
+    }
+    let prepared = peer
+        .private
+        .prepare_pass(&mut peer.receiver, &mut peer.requests, &peer.refresh_again)
+        .await
+        .expect("prepare");
+    {
+        let mut state = peer.private.state.lock().unwrap();
+        let context = state.orders.get_mut(&peer.client_id).unwrap();
+        let rejected = nautilus_model::events::OrderModifyRejected::new(
+            context.order.trader_id(),
+            context.order.strategy_id(),
+            context.order.instrument_id(),
+            context.order.client_order_id(),
+            ustr::Ustr::from("amend rejected before commit"),
+            nautilus_core::UUID4::new(),
+            UnixNanos::from(10),
+            UnixNanos::from(10),
+            false,
+            context.order.venue_order_id(),
+            Some(peer.account_id),
+        );
+        context
+            .order
+            .apply(OrderEventAny::ModifyRejected(rejected))
+            .unwrap();
+    }
+    // Intake already recorded the row. The stale plan is dropped, so nothing is sent
+    // and finish stays Incomplete. Design:33, root 3.
+    let outcome = peer
+        .private
+        .apply_collected(&mut peer.receiver, prepared)
+        .unwrap_or_else(|error| panic!("{mode} apply: {error}"));
+    let events = peer.drain();
+    assert_eq!(
+        count_trade(&events, peer.trade_id),
+        0,
+        "{mode}: a stale plan sends nothing"
+    );
+    assert!(
+        !is_complete(&outcome),
+        "{mode}: a dropped plan stays closed: {outcome:?}"
+    );
+    assert!(!peer.private.ready.load(Ordering::Acquire), "{mode}");
+    assert_eq!(
+        peer.registry_state(peer.trade_id),
+        Some(ApplicationState::Noticed),
+        "{mode}"
+    );
+    let counts = Counts::new();
+    let owner = Owner::new(&peer, &counts, true);
+    let pre = owner.read(&peer, peer.trade_id, false, &counts);
+    assert_eq!(pre.manager, 0, "{mode}");
+    assert_eq!(pre.cache_trades, 0, "{mode}");
+    assert_eq!(pre.state, Some(ApplicationState::Noticed), "{mode}");
+    assert!(
+        pre.lookback.is_some() || pre.rest_debt || pre.notice,
+        "{mode}"
+    );
+
+    // Fresh coverage explains the same fill and sends it once.
+    peer.set_fill("1.00", "1.00", "1.00");
+    let again = peer.recover().await;
+    let more = peer.drain();
+    assert_eq!(
+        count_trade(&more, peer.trade_id),
+        1,
+        "{mode}: fresh coverage sends one fill"
+    );
+    let mut counts = counts;
+    counts.adapter = 1;
+    let (_others, held) = split_held(more, peer.trade_id);
+    let held = held.expect("held T");
+    let held_reading = owner.read(&peer, peer.trade_id, is_complete(&again), &counts);
+    assert_eq!(
+        held_reading.state,
+        Some(ApplicationState::Pending),
+        "{mode}"
+    );
+    assert!(!held_reading.complete, "{mode}");
+    assert_eq!(held_reading.manager, 0, "{mode}");
+    owner.engine.borrow_mut().process(&held);
+    let mid = owner.read(&peer, peer.trade_id, is_complete(&again), &counts);
+    assert_eq!(mid.state, Some(ApplicationState::Accepted), "{mode}");
+    assert_eq!(mid.manager, 1, "{mode}");
+    assert_eq!(mid.positives, 1, "{mode}");
+    let finish = peer.private.finish_retained(&mut peer.receiver);
+    let post = owner.read(&peer, peer.trade_id, is_complete(&finish.outcome), &counts);
+    assert!(post.complete && post.ready, "{mode}: {finish:?}");
+    assert_eq!(post.manager, 1, "{mode}");
+    drop(owner);
+    peer.shutdown().await;
+}
+
+/// Case 7. Three orderings of a later positive against the old size.
+/// Design:108, Design:144, root 2.
+#[tokio::test]
+async fn proof_case_07_later_positive_three_readings() {
+    later_positive_before_rollback().await;
+    later_positive_after_rollback().await;
+    later_positive_after_retry_enqueued().await;
+}
+
+/// The overfill declines. OrderUpdated then lets that same fill apply once.
+/// Design:108, root 2.
+async fn later_positive_after_rollback() {
+    let mut peer = ProofPeer::open_book("4.00", "1.00", "3.00").await;
+    peer.resize_cached("2.00");
+    let outcome = peer.recover().await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, true);
+    let (_others, held) = split_held(events, peer.trade_id);
+    let held = held.expect("first fill");
+    owner.engine.borrow_mut().process(&held);
+    let first = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_eq!(first.state, Some(ApplicationState::Accepted));
+    assert_eq!(first.manager, 1);
+    assert_eq!(first.filled, Decimal::ONE);
+    let fee = owner
+        .cache
+        .borrow()
+        .order(&peer.client_id)
+        .unwrap()
+        .commissions()[&Currency::USD()];
+
+    peer.push_fill("fill-late", "2.00", "2026-10-17T03:31:40Z");
+    {
+        let mut books = peer.books.lock().unwrap();
+        books.orders["orders"][0]["fill_count_fp"] = "3.00".into();
+        books.orders["orders"][0]["remaining_count_fp"] = "1.00".into();
+        books.positions["market_positions"][0]["position_fp"] = "3.00".into();
+    }
+    let second = peer.recover().await;
+    let more = peer.drain();
+    let late = TradeId::from("fill-late");
+    assert_eq!(count_trade(&more, peer.trade_id), 0);
+    assert_eq!(count_trade(&more, late), 1);
+    let (_others, late_held) = split_held(more, late);
+    let late_held = late_held.expect("overfill");
+    let before = owner.read(&peer, late, is_complete(&second), &counts);
+    assert_eq!(before.state, Some(ApplicationState::Pending));
+    assert!(!before.complete);
+    assert_eq!(before.manager, 1);
+    owner.engine.borrow_mut().process(&late_held);
+    let declined = owner.read(&peer, late, is_complete(&second), &counts);
+    assert_eq!(declined.state, Some(ApplicationState::Declined));
+    assert_eq!(declined.declines, 1);
+    assert_eq!(declined.manager, 1, "the overfill is not a strategy fill");
+    assert_eq!(declined.filled, Decimal::ONE);
+    assert_eq!(
+        owner
+            .cache
+            .borrow()
+            .order(&peer.client_id)
+            .unwrap()
+            .commissions()[&Currency::USD()],
+        fee,
+        "the earlier fee stays"
+    );
+    let order = owner.cache.borrow().order(&peer.client_id).unwrap().clone();
+    let ts = UnixNanos::from(order.ts_last().as_u64().saturating_add(1_000_000));
+    let updated = nautilus_model::events::OrderUpdated::new(
+        order.trader_id(),
+        order.strategy_id(),
+        order.instrument_id(),
+        order.client_order_id(),
+        Quantity::from("4.00"),
+        nautilus_core::UUID4::new(),
+        ts,
+        ts,
+        false,
+        order.venue_order_id(),
+        Some(peer.account_id),
+        Some(Price::from("0.600000")),
+        None,
+        None,
+        false,
+    );
+    owner
+        .engine
+        .borrow_mut()
+        .process(&OrderEventAny::Updated(updated));
+    assert_eq!(
+        owner
+            .cache
+            .borrow()
+            .order(&peer.client_id)
+            .unwrap()
+            .quantity(),
+        Quantity::from("4.00"),
+        "the update raises the old size before the same fill is applied"
+    );
+    owner.engine.borrow_mut().process(&late_held);
+    let positive = owner.read(&peer, late, is_complete(&second), &counts);
+    assert_eq!(positive.state, Some(ApplicationState::Accepted));
+    assert_eq!(positive.manager, 2, "exactly one additional strategy fill");
+    assert_eq!(positive.positives, 2);
+    assert_eq!(positive.filled, Decimal::from(3));
+    let finish = peer.private.finish_retained(&mut peer.receiver);
+    let post = owner.read(&peer, late, is_complete(&finish.outcome), &counts);
+    assert!(post.complete && post.ready, "{finish:?}");
+    drop(owner);
+    let replay = peer.recover().await;
+    assert_eq!(
+        count_trade(&peer.drain(), late),
+        0,
+        "no retry after the positive"
+    );
+    assert!(is_complete(&replay));
+    peer.shutdown().await;
+}
+
+/// A later reconciliation fill already covers the net. `reconcile_fill_report` then puts
+/// T on the original order without an instrument positive. Design:45-46, Design:144, root 6.
+fn snapshot_cover(owner: &Owner, peer: &ProofPeer, held: &OrderEventAny) -> Decimal {
+    let OrderEventAny::Filled(fill) = held else {
+        panic!("held event is the fill");
+    };
+    let snapshot_id = ClientOrderId::from("client-snapshot");
+    let mut snapshot = OrderTestBuilder::new(OrderType::Market)
+        .trader_id(fill.trader_id)
+        .strategy_id(StrategyId::external())
+        .instrument_id(peer.instrument_id)
+        .client_order_id(snapshot_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("1.00"))
+        .tags(vec![ustr::Ustr::from(
+            nautilus_execution::reconciliation::RECONCILIATION_ORDER_TAG,
+        )])
+        .build();
+    snapshot
+        .apply(OrderEventAny::Submitted(OrderSubmitted::new(
+            snapshot.trader_id(),
+            snapshot.strategy_id(),
+            peer.instrument_id,
+            snapshot_id,
+            peer.account_id,
+            nautilus_core::UUID4::new(),
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        )))
+        .unwrap();
+    owner
+        .cache
+        .borrow_mut()
+        .add_order(snapshot, None, None, false)
+        .unwrap();
+    let mut covering = fill.clone();
+    covering.client_order_id = snapshot_id;
+    covering.strategy_id = StrategyId::external();
+    covering.trade_id = TradeId::from("fill-snapshot");
+    covering.venue_order_id = "order-snapshot".into();
+    covering.event_id = nautilus_core::UUID4::new();
+    covering.ts_event = UnixNanos::from(fill.ts_event.as_u64().saturating_add(1_000_000_000));
+    covering.ts_init = covering.ts_event;
+    covering.reconciliation = true;
+    covering.order_type = OrderType::Market;
+    owner
+        .engine
+        .borrow_mut()
+        .process(&OrderEventAny::Filled(covering));
+    let covered_net: Decimal = owner
+        .cache
+        .borrow()
+        .positions_open(None, Some(&peer.instrument_id), None, None, None)
+        .into_iter()
+        .map(|position| position.signed_qty)
+        .sum();
+    let report = nautilus_model::reports::FillReport::new(
+        fill.account_id,
+        fill.instrument_id,
+        fill.venue_order_id,
+        fill.trade_id,
+        fill.order_side,
+        fill.last_qty,
+        fill.last_px,
+        fill.commission.expect("adapter fill carries the fee"),
+        fill.liquidity_side,
+        Some(fill.client_order_id),
+        None,
+        fill.ts_event,
+        fill.ts_init,
+        None,
+    );
+    owner.engine.borrow_mut().reconcile_fill_report(&report);
+    covered_net
+}
+
+/// Case 8. The cache receipt is exact, so the adapter's duplicate decline does not roll back.
+/// A positive recorded before reservation emits no adapter copy.
+/// Design:42, Design:45-46, Design:144, roots 1 and 6.
+#[tokio::test]
+async fn proof_case_08_exact_receipt_beats_duplicate_decline_three_readings() {
+    positive_before_reservation_emits_nothing().await;
+    let mut peer = ProofPeer::open().await;
+    let outcome = peer.recover().await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, true);
+    let (_others, held) = split_held(events, peer.trade_id);
+    let held = held.expect("held T");
+    let pre = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_eq!(pre.state, Some(ApplicationState::Pending));
+    assert!(!pre.complete && !pre.ready);
+    assert_eq!(pre.manager, 0);
+    assert_eq!(pre.cache_trades, 0);
+    let positives_before = pre.positives;
+    let covered_net = snapshot_cover(&owner, &peer, &held);
+    let covered = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_eq!(
+        covered.state,
+        Some(ApplicationState::Pending),
+        "the copy is still held"
+    );
+    assert_eq!(covered.manager, 1, "the strategy sees the reconciled fill");
+    assert_eq!(covered.cache_trades, 1);
+    assert_eq!(
+        covered.positives,
+        positives_before + 1,
+        "only the setup fill is an instrument positive; T adds none"
+    );
+    assert_eq!(
+        covered.position, covered_net,
+        "the covered net does not move"
+    );
+    assert!(!covered.complete && !covered.ready);
+    owner.engine.borrow_mut().process(&held);
+    let mid = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_eq!(mid.state, Some(ApplicationState::Accepted));
+    assert_eq!(mid.proof, Some(ProofSource::CacheReceipt));
+    assert_eq!(
+        mid.manager, 1,
+        "the duplicate is not a second strategy fill"
+    );
+    assert_eq!(mid.declines, 1);
+    assert_eq!(mid.cache_trades, 1);
+    assert_eq!(mid.filled, Decimal::ONE);
+    let finish = peer.private.finish_retained(&mut peer.receiver);
+    let post = owner.read(&peer, peer.trade_id, is_complete(&finish.outcome), &counts);
+    assert!(post.complete && post.ready, "{finish:?}");
+    assert_eq!(post.manager, 1);
+    drop(owner);
+    let replay = peer.recover().await;
+    assert_eq!(count_trade(&peer.drain(), peer.trade_id), 0);
+    assert!(is_complete(&replay));
+    peer.shutdown().await;
+}
+
+/// Case 9. Reconnect hydration promotes the exact cache receipt. The held copy declines later.
+/// Design:45-46, Design:57, Design:144, root 6.
+#[tokio::test]
+async fn proof_case_09_receipt_across_reconnect_three_readings() {
+    let mut peer = ProofPeer::open().await;
+    let outcome = peer.recover().await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, true);
+    let (_others, held) = split_held(events, peer.trade_id);
+    let held = held.expect("held T");
+    let pre = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_eq!(pre.state, Some(ApplicationState::Pending));
+    assert_eq!(pre.manager, 0);
+    snapshot_cover(&owner, &peer, &held);
+    let covered = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_eq!(covered.state, Some(ApplicationState::Pending));
+    assert_eq!(covered.manager, 1);
+    assert_eq!(covered.cache_trades, 1);
+    assert_eq!(
+        covered.positives, 1,
+        "the setup fill is the only instrument positive"
+    );
+    let positives = covered.positives;
+    peer.ws.stop().await.unwrap();
+    peer.ws.connect().await.unwrap();
+    // Same hydration `restore_cache` runs after reconnect. Design:57, root 6.
+    {
+        let state = peer.private.state.lock().unwrap();
+        let cache = owner.cache.borrow();
+        state.observe_cached(&cache, peer.account_id);
+    }
+    let hydrated = owner.read(&peer, peer.trade_id, false, &counts);
+    assert_eq!(hydrated.state, Some(ApplicationState::Accepted));
+    assert_eq!(hydrated.proof, Some(ProofSource::CacheReceipt));
+    assert_eq!(hydrated.manager, 1);
+    assert_eq!(hydrated.positives, positives, "hydration emits nothing");
+    let again = peer.recover().await;
+    assert_eq!(
+        count_trade(&peer.drain(), peer.trade_id),
+        0,
+        "no fresh T emission"
+    );
+    let opened = owner.read(&peer, peer.trade_id, is_complete(&again), &counts);
+    assert_eq!(opened.positives, positives);
+    assert!(
+        opened.complete && opened.ready,
+        "hydration plus coverage opens: {again:?}"
+    );
+    owner.engine.borrow_mut().process(&held);
+    let after = owner.read(&peer, peer.trade_id, is_complete(&again), &counts);
+    assert_eq!(after.state, Some(ApplicationState::Accepted));
+    assert_eq!(after.proof, Some(ProofSource::CacheReceipt));
+    assert_eq!(after.manager, 1);
+    assert_eq!(after.filled, Decimal::ONE);
+    assert_eq!(after.cache_trades, 1);
+    assert!(after.ready, "the late decline keeps the grant");
+    // The covering pass already settled, so a second finish has nothing to retire.
+    let finish = peer.private.finish_retained(&mut peer.receiver);
+    assert!(!is_complete(&finish.outcome), "{finish:?}");
+    assert!(peer.private.ready.load(Ordering::Acquire));
+    assert_eq!(after.manager, 1);
+    drop(owner);
+    peer.shutdown().await;
+}
+
+/// Case 11. B is applied once. B's duplicate and an off-strategy decline leave A alone.
+/// Design:45-46, Design:144, root 6.
+#[tokio::test]
+async fn proof_case_11_unrelated_decline_three_readings() {
+    let mut peer = ProofPeer::open().await;
+    let outcome = peer.recover().await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, true);
+    let (_others, held) = split_held(events, peer.trade_id);
+    let held = held.expect("held A");
+    let pre = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_eq!(pre.state, Some(ApplicationState::Pending));
+    assert_eq!(pre.manager, 0);
+    let OrderEventAny::Filled(fill) = &held else {
+        panic!("held event is the fill");
+    };
+    // B/U is applied once on the same strategy before any duplicate. Design:45-46, root 6.
+    let client_b = ClientOrderId::from("client-b");
+    install_sibling(&owner, &peer, client_b, "order-b", "1.00");
+    let mut first_u = fill.clone();
+    first_u.client_order_id = client_b;
+    first_u.trade_id = TradeId::from("fill-u");
+    first_u.venue_order_id = "order-b".into();
+    first_u.event_id = nautilus_core::UUID4::new();
+    owner
+        .engine
+        .borrow_mut()
+        .process(&OrderEventAny::Filled(first_u.clone()));
+    let applied_b = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_eq!(
+        applied_b.state,
+        Some(ApplicationState::Pending),
+        "A stays pending"
+    );
+    assert_eq!(applied_b.manager, 1, "B/U is one strategy fill");
+    assert_eq!(applied_b.cache_trades, 0, "A has no receipt yet");
+    let mut duplicate_u = first_u.clone();
+    duplicate_u.event_id = nautilus_core::UUID4::new();
+    owner
+        .engine
+        .borrow_mut()
+        .process(&OrderEventAny::Filled(duplicate_u));
+    let after_duplicate = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_eq!(
+        after_duplicate.manager, 1,
+        "B's duplicate is not a second fill"
+    );
+    assert_eq!(after_duplicate.state, Some(ApplicationState::Pending));
+    assert!(!after_duplicate.ready);
+    let mut foreign = fill.clone();
+    foreign.client_order_id = ClientOrderId::from("client-foreign");
+    foreign.trade_id = TradeId::from("fill-foreign");
+    foreign.strategy_id = StrategyId::from("OTHER-001");
+    foreign.account_id = AccountId::from("KALSHI-OTHER");
+    foreign.event_id = nautilus_core::UUID4::new();
+    owner
+        .engine
+        .borrow_mut()
+        .process(&OrderEventAny::Filled(foreign));
+    let after_foreign = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_eq!(after_foreign.state, Some(ApplicationState::Pending));
+    assert_eq!(after_foreign.manager, 1);
+    assert!(!after_foreign.ready);
+    owner.engine.borrow_mut().process(&held);
+    let mid = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_eq!(mid.state, Some(ApplicationState::Accepted));
+    assert_eq!(mid.manager, 2, "only A/T adds A's strategy fill");
+    let mut after_open = first_u.clone();
+    after_open.event_id = nautilus_core::UUID4::new();
+    owner
+        .engine
+        .borrow_mut()
+        .process(&OrderEventAny::Filled(after_open));
+    let still = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_eq!(still.manager, 2);
+    assert_eq!(still.state, Some(ApplicationState::Accepted));
+    let finish = peer.private.finish_retained(&mut peer.receiver);
+    let post = owner.read(&peer, peer.trade_id, is_complete(&finish.outcome), &counts);
+    assert!(
+        post.complete && post.ready,
+        "the unrelated decline leaves the grant: {finish:?}"
+    );
+    assert_eq!(post.manager, 2);
+    drop(owner);
+    peer.shutdown().await;
+}
+
+/// Case 12. All six release orders of 3, 3 and 4, then one response whose
+/// execution times run opposite the trade ids. Design:106, Design:144, roots 1 and 2.
+#[tokio::test]
+async fn proof_case_12_distinct_partials_three_readings() {
+    let fills = [
+        ("fill-a", 3_i64, "2026-10-17T03:31:30Z"),
+        ("fill-b", 3_i64, "2026-10-17T03:31:40Z"),
+        ("fill-c", 4_i64, "2026-10-17T03:31:50Z"),
+    ];
+    let perms = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    for perm in perms {
+        release_permutation(&fills, perm).await;
+    }
+    opposite_execution_time_completes_without_another_read().await;
+    b_fill_between_a_releases().await;
+}
+
+/// Case 13. Stop, apply the held fill, and read Accepted before reconnect.
+/// The other ordering parks the new worker and opens only after release.
+/// Design:102, Design:144, root 8.
+#[tokio::test]
+async fn proof_case_13_accepted_final_drain_three_readings() {
+    accepted_drain_while_stopped().await;
+    accepted_drain_on_the_new_worker().await;
+}
+
+async fn accepted_drain_while_stopped() {
+    let mut peer = ProofPeer::open().await;
+    let outcome = peer.recover().await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, true);
+    let (_others, held) = split_held(events, peer.trade_id);
+    let held = held.expect("held T");
+    let pre = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_eq!(pre.state, Some(ApplicationState::Pending));
+    assert_eq!(pre.manager, 0);
+    assert!(!pre.complete && !pre.ready);
+    peer.ws.stop().await.unwrap();
+    owner.engine.borrow_mut().process(&held);
+    let stopped = owner.read(&peer, peer.trade_id, false, &counts);
+    assert_eq!(
+        stopped.state,
+        Some(ApplicationState::Accepted),
+        "accepted before reconnect"
+    );
+    assert_eq!(stopped.manager, 1);
+    assert_eq!(stopped.cache_trades, 1);
+    assert!(
+        !peer.private.ready.load(Ordering::Acquire),
+        "no grant while stopped"
+    );
+    peer.ws.connect().await.unwrap();
+    let again = peer.recover().await;
+    assert_eq!(
+        count_trade(&peer.drain(), peer.trade_id),
+        0,
+        "reconnect does not resend T"
+    );
+    let post = owner.read(&peer, peer.trade_id, is_complete(&again), &counts);
+    assert_eq!(post.manager, 1);
+    assert_eq!(post.state, Some(ApplicationState::Accepted));
+    drop(owner);
+    peer.shutdown().await;
+}
+
+/// Case 14. A purged order declines while stopped, and again on the new watch.
+/// Design:108, Design:144, roots 2 and 8.
+#[tokio::test]
+async fn proof_case_14_declined_final_drain_three_readings() {
+    declined_while_stopped().await;
+    declined_on_the_new_watch().await;
+}
+
+async fn declined_while_stopped() {
+    let mut peer = ProofPeer::open().await;
+    let outcome = peer.recover().await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, false);
+    let (_others, held) = split_held(events, peer.trade_id);
+    let held = held.expect("held T");
+    let pre = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_eq!(pre.state, Some(ApplicationState::Pending));
+    assert_eq!(pre.manager, 0);
+    let lookback = pre.lookback;
+    peer.ws.stop().await.unwrap();
+    owner.engine.borrow_mut().process(&held);
+    let stopped = owner.read(&peer, peer.trade_id, false, &counts);
+    assert_eq!(stopped.state, Some(ApplicationState::Declined));
+    assert_eq!(stopped.manager, 0);
+    assert_eq!(stopped.positives, 0);
+    assert_eq!(stopped.lookback, lookback, "the lower bound stays pinned");
+    assert!(!peer.private.ready.load(Ordering::Acquire));
+    peer.ws.connect().await.unwrap();
+    let again = peer.recover().await;
+    let retry = peer.drain();
+    assert_eq!(
+        count_trade(&retry, peer.trade_id),
+        1,
+        "a fresh row sends one new attempt"
+    );
+    let (_others, retry_held) = split_held(retry, peer.trade_id);
+    let retry_held = retry_held.expect("retry");
+    owner.engine.borrow_mut().process(&retry_held);
+    let after = owner.read(&peer, peer.trade_id, is_complete(&again), &counts);
+    assert_eq!(after.state, Some(ApplicationState::Declined));
+    assert_eq!(after.manager, 0);
+    let closed = peer.private.finish_retained(&mut peer.receiver);
+    assert!(!is_complete(&closed.outcome));
+    assert!(!peer.private.ready.load(Ordering::Acquire));
+    drop(owner);
+    peer.shutdown().await;
+}
+
+fn raise_cached(owner: &Owner, peer: &ProofPeer, qty: &str) {
+    let order = owner.cache.borrow().order(&peer.client_id).unwrap().clone();
+    let ts = UnixNanos::from(order.ts_last().as_u64().saturating_add(1_000_000));
+    let updated = nautilus_model::events::OrderUpdated::new(
+        order.trader_id(),
+        order.strategy_id(),
+        order.instrument_id(),
+        order.client_order_id(),
+        Quantity::from(qty),
+        nautilus_core::UUID4::new(),
+        ts,
+        ts,
+        false,
+        order.venue_order_id(),
+        Some(peer.account_id),
+        Some(Price::from("0.600000")),
+        None,
+        None,
+        false,
+    );
+    owner
+        .engine
+        .borrow_mut()
+        .process(&OrderEventAny::Updated(updated));
+}
+
+fn install_sibling(
+    owner: &Owner,
+    peer: &ProofPeer,
+    client_id: ClientOrderId,
+    venue: &str,
+    qty: &str,
+) {
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(peer.private.emitter.trader_id())
+        .strategy_id(peer.strategy_id)
+        .instrument_id(peer.instrument_id)
+        .client_order_id(client_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(qty))
+        .price(Price::from("0.600000"))
+        .build();
+    order
+        .apply(OrderEventAny::Submitted(OrderSubmitted::new(
+            order.trader_id(),
+            order.strategy_id(),
+            peer.instrument_id,
+            client_id,
+            peer.account_id,
+            nautilus_core::UUID4::new(),
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        )))
+        .unwrap();
+    order
+        .apply(OrderEventAny::Accepted(OrderAccepted::new(
+            order.trader_id(),
+            order.strategy_id(),
+            peer.instrument_id,
+            client_id,
+            venue.into(),
+            peer.account_id,
+            nautilus_core::UUID4::new(),
+            UnixNanos::from(2),
+            UnixNanos::from(2),
+            false,
+        )))
+        .unwrap();
+    owner
+        .cache
+        .borrow_mut()
+        .add_order(order, None, None, false)
+        .unwrap();
+}
+
+fn restore_sibling(peer: &ProofPeer, client: &str, venue: &str, qty: &str) -> ClientOrderId {
+    let client_id = ClientOrderId::from(client);
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(peer.private.emitter.trader_id())
+        .strategy_id(peer.strategy_id)
+        .instrument_id(peer.instrument_id)
+        .client_order_id(client_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(qty))
+        .price(Price::from("0.600000"))
+        .build();
+    order
+        .apply(OrderEventAny::Submitted(OrderSubmitted::new(
+            order.trader_id(),
+            order.strategy_id(),
+            peer.instrument_id,
+            client_id,
+            peer.account_id,
+            nautilus_core::UUID4::new(),
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        )))
+        .unwrap();
+    order
+        .apply(OrderEventAny::Accepted(OrderAccepted::new(
+            order.trader_id(),
+            order.strategy_id(),
+            peer.instrument_id,
+            client_id,
+            venue.into(),
+            peer.account_id,
+            nautilus_core::UUID4::new(),
+            UnixNanos::from(2),
+            UnixNanos::from(2),
+            false,
+        )))
+        .unwrap();
+    peer.private.state.lock().unwrap().restore(order);
+    client_id
+}
+
+/// B's fill is in the REST snapshot. A's named fill is not, so A sends nothing.
+/// Design:55, Design:144, root 3.
+async fn b_covered_while_a_is_missing() {
+    let mut peer = ProofPeer::open().await;
+    let template = peer.books.lock().unwrap().fills["fills"][0].clone();
+    peer.set_fill("0.00", "2.00", "0.00");
+    let client_b = restore_sibling(&peer, "client-b", "order-b", "1.00");
+    {
+        let mut books = peer.books.lock().unwrap();
+        let mut row = books.orders["orders"][0].clone();
+        row["client_order_id"] = "client-b".into();
+        row["order_id"] = "order-b".into();
+        row["fill_count_fp"] = "1.00".into();
+        row["remaining_count_fp"] = "0.00".into();
+        row["initial_count_fp"] = "1.00".into();
+        books.orders["orders"].as_array_mut().unwrap().push(row);
+        let mut fill = template;
+        fill["fill_id"] = "fill-b".into();
+        fill["trade_id"] = "fill-b".into();
+        fill["order_id"] = "order-b".into();
+        fill["count_fp"] = "1.00".into();
+        books.fills["fills"].as_array_mut().unwrap().push(fill);
+        books.positions["market_positions"][0]["position_fp"] = "1.00".into();
+    }
+    peer.notice_trade(TRADE, 1_760_672_490);
+    peer.queue_legacy_notice(TRADE, 1_760_672_491);
+    let outcome = peer.recover().await;
+    let events = peer.drain();
+    let tb = TradeId::from("fill-b");
+    assert_eq!(
+        count_trade(&events, peer.trade_id),
+        0,
+        "uncovered TA sends nothing"
+    );
+    assert_eq!(count_trade(&events, tb), 1, "REST covers TB");
+    assert!(
+        !is_complete(&outcome),
+        "A's notice keeps the pass closed: {outcome:?}"
+    );
+    assert!(!peer.private.ready.load(Ordering::Acquire));
+    assert_eq!(
+        peer.registry_state(peer.trade_id),
+        None,
+        "A has no final key"
+    );
+    assert_eq!(
+        peer.notice_order(TRADE)
+            .as_ref()
+            .map(|id| id.as_str().to_owned()),
+        Some(VENUE_ORDER.to_owned()),
+        "the legacy replay keeps A's named venue id"
+    );
+    let b_state = {
+        let state = peer.private.state.lock().unwrap();
+        let registry = state.registry.lock().unwrap();
+        registry.state(client_b, tb)
+    };
+    assert_eq!(
+        b_state,
+        Some(ApplicationState::Pending),
+        "TB is the covered send"
+    );
+    let counts = Counts::new();
+    let owner = Owner::new(&peer, &counts, true);
+    let pre = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_eq!(pre.manager, 0);
+    assert_eq!(pre.cache_trades, 0);
+    assert!(!pre.complete && !pre.ready);
+    drop(owner);
+    peer.shutdown().await;
+}
+
+/// OrderUpdated lands before the overfill is processed, so there is no decline.
+/// Design:108, Design:144, root 2.
+async fn later_positive_before_rollback() {
+    let mut peer = ProofPeer::open_book("4.00", "1.00", "3.00").await;
+    peer.resize_cached("2.00");
+    let outcome = peer.recover().await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, true);
+    let (_others, held) = split_held(events, peer.trade_id);
+    owner
+        .engine
+        .borrow_mut()
+        .process(&held.expect("first fill"));
+    let first = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_eq!(first.manager, 1);
+    assert_eq!(first.filled, Decimal::ONE);
+    peer.push_fill("fill-late", "2.00", "2026-10-17T03:31:40Z");
+    {
+        let mut books = peer.books.lock().unwrap();
+        books.orders["orders"][0]["fill_count_fp"] = "3.00".into();
+        books.orders["orders"][0]["remaining_count_fp"] = "1.00".into();
+        books.positions["market_positions"][0]["position_fp"] = "3.00".into();
+    }
+    let second = peer.recover().await;
+    let more = peer.drain();
+    let late = TradeId::from("fill-late");
+    assert_eq!(count_trade(&more, late), 1);
+    let (_others, late_held) = split_held(more, late);
+    let late_held = late_held.expect("late fill");
+    let before = owner.read(&peer, late, is_complete(&second), &counts);
+    assert_eq!(before.state, Some(ApplicationState::Pending));
+    assert_eq!(before.manager, 1);
+    assert!(!before.complete);
+    raise_cached(&owner, &peer, "4.00");
+    owner.engine.borrow_mut().process(&late_held);
+    let positive = owner.read(&peer, late, is_complete(&second), &counts);
+    assert_eq!(positive.state, Some(ApplicationState::Accepted));
+    assert_eq!(positive.declines, 0, "the update removes the overfill");
+    assert_eq!(positive.manager, 2);
+    assert_eq!(positive.filled, Decimal::from(3));
+    let finish = peer.private.finish_retained(&mut peer.receiver);
+    let post = owner.read(&peer, late, is_complete(&finish.outcome), &counts);
+    assert!(post.complete && post.ready, "{finish:?}");
+    drop(owner);
+    let replay = peer.recover().await;
+    assert_eq!(count_trade(&peer.drain(), late), 0);
+    assert!(is_complete(&replay));
+    peer.shutdown().await;
+}
+
+/// The decline is rolled back, a fresh attempt is already queued, then the update accepts it.
+/// Design:108, Design:144, root 2.
+async fn later_positive_after_retry_enqueued() {
+    let mut peer = ProofPeer::open_book("4.00", "1.00", "3.00").await;
+    peer.resize_cached("2.00");
+    let _first = peer.recover().await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, true);
+    let (_others, held) = split_held(events, peer.trade_id);
+    owner
+        .engine
+        .borrow_mut()
+        .process(&held.expect("first fill"));
+    peer.push_fill("fill-late", "2.00", "2026-10-17T03:31:40Z");
+    {
+        let mut books = peer.books.lock().unwrap();
+        books.orders["orders"][0]["fill_count_fp"] = "3.00".into();
+        books.orders["orders"][0]["remaining_count_fp"] = "1.00".into();
+        books.positions["market_positions"][0]["position_fp"] = "3.00".into();
+    }
+    let second = peer.recover().await;
+    let more = peer.drain();
+    let late = TradeId::from("fill-late");
+    let (_others, late_held) = split_held(more, late);
+    let late_held = late_held.expect("overfill");
+    let pending = owner.read(&peer, late, is_complete(&second), &counts);
+    let first_attempt = pending.attempt.expect("first late attempt");
+    owner.engine.borrow_mut().process(&late_held);
+    let declined = owner.read(&peer, late, is_complete(&second), &counts);
+    assert_eq!(declined.state, Some(ApplicationState::Declined));
+    assert_eq!(declined.manager, 1);
+    assert_eq!(declined.filled, Decimal::ONE);
+    let retry_pass = peer.recover().await;
+    let retry_events = peer.drain();
+    assert_eq!(
+        count_trade(&retry_events, late),
+        1,
+        "one retry is already queued"
+    );
+    let (_others, retry_held) = split_held(retry_events, late);
+    let retry_held = retry_held.expect("retry");
+    let retry_id = match &retry_held {
+        OrderEventAny::Filled(fill) => fill.event_id,
+        _ => panic!("retry is a fill"),
+    };
+    assert_ne!(retry_id, first_attempt, "the retry has a new event id");
+    let queued = owner.read(&peer, late, is_complete(&retry_pass), &counts);
+    assert_eq!(queued.state, Some(ApplicationState::Pending));
+    assert!(!queued.complete);
+    assert_eq!(queued.manager, 1);
+    raise_cached(&owner, &peer, "4.00");
+    owner.engine.borrow_mut().process(&retry_held);
+    let positive = owner.read(&peer, late, is_complete(&retry_pass), &counts);
+    assert_eq!(positive.state, Some(ApplicationState::Accepted));
+    assert_eq!(
+        positive.manager, 2,
+        "the queued retry is the one additional fill"
+    );
+    assert_eq!(positive.filled, Decimal::from(3));
+    owner.engine.borrow_mut().process(&retry_held);
+    let duplicate = owner.read(&peer, late, is_complete(&retry_pass), &counts);
+    assert_eq!(duplicate.state, Some(ApplicationState::Accepted));
+    assert_eq!(
+        duplicate.manager, 2,
+        "the later duplicate decline adds no fill"
+    );
+    assert!(duplicate.declines >= 1);
+    let finish = peer.private.finish_retained(&mut peer.receiver);
+    let post = owner.read(&peer, late, is_complete(&finish.outcome), &counts);
+    assert!(post.complete && post.ready, "{finish:?}");
+    drop(owner);
+    let replay = peer.recover().await;
+    assert_eq!(count_trade(&peer.drain(), late), 0);
+    assert!(is_complete(&replay));
+    peer.shutdown().await;
+}
+
+/// A strategy positive is already on the key, so the worker sends no copy.
+/// Design:42, Design:144, root 1.
+async fn positive_before_reservation_emits_nothing() {
+    let mut peer = ProofPeer::open().await;
+    let counts = Counts::new();
+    let owner = Owner::new(&peer, &counts, true);
+    let order = owner.cache.borrow().order(&peer.client_id).unwrap().clone();
+    let ts = UnixNanos::from(order.ts_last().as_u64().saturating_add(1_000_000));
+    let fill = nautilus_model::events::OrderFilled::new(
+        order.trader_id(),
+        order.strategy_id(),
+        order.instrument_id(),
+        order.client_order_id(),
+        order.venue_order_id().expect("venue id"),
+        peer.account_id,
+        peer.trade_id,
+        order.order_side(),
+        order.order_type(),
+        Quantity::from("1.00"),
+        Price::from("0.600000"),
+        Currency::USD(),
+        nautilus_model::enums::LiquiditySide::Taker,
+        nautilus_core::UUID4::new(),
+        ts,
+        ts,
+        false,
+        None,
+        Some(Money::zero(Currency::USD())),
+        None,
+    );
+    owner
+        .engine
+        .borrow_mut()
+        .process(&OrderEventAny::Filled(fill));
+    let pre = owner.read(&peer, peer.trade_id, false, &counts);
+    assert_eq!(pre.state, Some(ApplicationState::Accepted));
+    assert_eq!(pre.manager, 1);
+    assert_eq!(pre.proof, Some(ProofSource::Publication));
+    let outcome = peer.recover().await;
+    let events = peer.drain();
+    assert_eq!(
+        count_trade(&events, peer.trade_id),
+        0,
+        "a positive before reservation emits no adapter copy"
+    );
+    let post = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_eq!(post.manager, 1);
+    assert_eq!(post.state, Some(ApplicationState::Accepted));
+    assert_eq!(post.adapter_fills, 0);
+    drop(owner);
+    peer.shutdown().await;
+}
+
+async fn release_permutation(fills: &[(&str, i64, &str); 3], order: [usize; 3]) {
+    let mut peer = ProofPeer::open_book("10.00", "0.00", "10.00").await;
+    peer.set_fill("0.00", "10.00", "0.00");
+    let counts = Counts::new();
+    let owner = Owner::new(&peer, &counts, true);
+    let mut cumulative = 0_i64;
+    let mut seen = Vec::new();
+    for (index, step) in order.iter().enumerate() {
+        let (trade, qty, created) = fills[*step];
+        cumulative += qty;
+        peer.push_fill(trade, &format!("{qty}.00"), created);
+        {
+            let mut books = peer.books.lock().unwrap();
+            books.orders["orders"][0]["fill_count_fp"] = format!("{cumulative}.00").into();
+            books.orders["orders"][0]["remaining_count_fp"] =
+                format!("{}.00", 10 - cumulative).into();
+            books.positions["market_positions"][0]["position_fp"] =
+                format!("{cumulative}.00").into();
+        }
+        let outcome = peer.recover().await;
+        let events = peer.drain();
+        let id = TradeId::from(trade);
+        assert_eq!(count_trade(&events, id), 1, "{trade} perm {order:?}");
+        for earlier in &seen {
+            assert_eq!(
+                count_trade(&events, TradeId::from(*earlier)),
+                0,
+                "{earlier} resent in {order:?}"
+            );
+        }
+        let (_others, held) = split_held(events, id);
+        let held = held.expect(trade);
+        let pre = owner.read(&peer, id, is_complete(&outcome), &counts);
+        assert_eq!(
+            pre.state,
+            Some(ApplicationState::Pending),
+            "{trade} {order:?}"
+        );
+        assert!(!pre.complete && !pre.ready, "{trade} {order:?}");
+        assert_eq!(pre.manager, index as u64, "{trade} {order:?}");
+        assert_eq!(
+            pre.filled,
+            Decimal::from(cumulative - qty),
+            "{trade} {order:?}"
+        );
+        owner.engine.borrow_mut().process(&held);
+        let mid = owner.read(&peer, id, is_complete(&outcome), &counts);
+        assert_eq!(
+            mid.state,
+            Some(ApplicationState::Accepted),
+            "{trade} {order:?}"
+        );
+        assert_eq!(mid.manager, index as u64 + 1, "{trade} {order:?}");
+        assert_eq!(mid.filled, Decimal::from(cumulative), "{trade} {order:?}");
+        seen.push(trade);
+    }
+    let finish = peer.private.finish_retained(&mut peer.receiver);
+    let end = owner.read(
+        &peer,
+        TradeId::from(seen[2]),
+        is_complete(&finish.outcome),
+        &counts,
+    );
+    assert!(end.complete && end.ready, "{order:?} {finish:?}");
+    assert_eq!(end.manager, 3, "{order:?}");
+    assert_eq!(end.cache_trades, 3, "{order:?}");
+    assert_eq!(end.filled, Decimal::from(10), "{order:?}");
+    drop(owner);
+    let replay = peer.recover().await;
+    let replay_events = peer.drain();
+    for (trade, _, _) in fills {
+        assert_eq!(
+            count_trade(&replay_events, TradeId::from(*trade)),
+            0,
+            "{trade} {order:?}"
+        );
+    }
+    assert!(is_complete(&replay), "{order:?}");
+    peer.shutdown().await;
+}
+
+/// One REST response holds every partial. Trade ids sort opposite execution time.
+/// The original pass completes without another HTTP read. Design:108, Design:144, root 2.
+async fn opposite_execution_time_completes_without_another_read() {
+    let mut peer = ProofPeer::open_book("10.00", "0.00", "10.00").await;
+    peer.set_fill("0.00", "10.00", "0.00");
+    peer.push_fill("fill-c", "4.00", "2026-10-17T03:31:30Z");
+    peer.push_fill("fill-b", "3.00", "2026-10-17T03:31:40Z");
+    peer.push_fill("fill-a", "3.00", "2026-10-17T03:31:50Z");
+    {
+        let mut books = peer.books.lock().unwrap();
+        books.orders["orders"][0]["fill_count_fp"] = "10.00".into();
+        books.orders["orders"][0]["remaining_count_fp"] = "0.00".into();
+        books.positions["market_positions"][0]["position_fp"] = "10.00".into();
+    }
+    let outcome = peer.recover().await;
+    let events = peer.drain();
+    for trade in ["fill-a", "fill-b", "fill-c"] {
+        assert_eq!(count_trade(&events, TradeId::from(trade)), 1, "{trade}");
+    }
+    assert!(
+        !is_complete(&outcome),
+        "holding the response keeps P closed: {outcome:?}"
+    );
+    let counts = Counts::new();
+    let owner = Owner::new(&peer, &counts, true);
+    let mut held_events = Vec::new();
+    for event in events {
+        if let nautilus_common::messages::ExecutionEvent::Order(order_event) = event {
+            if let OrderEventAny::Filled(_) = &order_event {
+                held_events.push(order_event);
+            }
+        }
+    }
+    let mut manager = 0_u64;
+    for trade in ["fill-c", "fill-b", "fill-a"] {
+        let id = TradeId::from(trade);
+        let pre = owner.read(&peer, id, false, &counts);
+        assert_eq!(pre.state, Some(ApplicationState::Pending), "{trade}");
+        assert_eq!(pre.manager, manager, "{trade}");
+        let held = held_events
+            .iter()
+            .find(|event| matches!(event, OrderEventAny::Filled(fill) if fill.trade_id == id))
+            .unwrap_or_else(|| panic!("{trade}"));
+        owner.engine.borrow_mut().process(held);
+        manager += 1;
+        let mid = owner.read(&peer, id, false, &counts);
+        assert_eq!(mid.state, Some(ApplicationState::Accepted), "{trade}");
+        assert_eq!(mid.manager, manager, "{trade}");
+    }
+    let finish = peer.private.finish_retained(&mut peer.receiver);
+    let end = owner.read(
+        &peer,
+        TradeId::from("fill-a"),
+        is_complete(&finish.outcome),
+        &counts,
+    );
+    assert!(
+        end.complete && end.ready,
+        "P completes while the next read is unsent: {finish:?}"
+    );
+    assert_eq!(end.manager, 3);
+    assert_eq!(end.filled, Decimal::from(10));
+    assert_eq!(end.cache_trades, 3);
+    drop(owner);
+    peer.shutdown().await;
+}
+
+/// B's own one-lot fill is released between A's partials. Design:106, Design:144, root 2.
+async fn b_fill_between_a_releases() {
+    let mut peer = ProofPeer::open_book("10.00", "3.00", "7.00").await;
+    let counts = Counts::new();
+    let owner = Owner::new(&peer, &counts, true);
+    let outcome = peer.recover().await;
+    let events = peer.drain();
+    assert_eq!(count_trade(&events, peer.trade_id), 1);
+    let (_others, held) = split_held(events, peer.trade_id);
+    owner.engine.borrow_mut().process(&held.expect("fill-a"));
+    let first = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_eq!(first.manager, 1);
+    assert_eq!(first.filled, Decimal::from(3));
+
+    let client_b = restore_sibling(&peer, "client-b", "order-b", "1.00");
+    install_sibling(&owner, &peer, client_b, "order-b", "1.00");
+    {
+        let mut books = peer.books.lock().unwrap();
+        let mut row = books.orders["orders"][0].clone();
+        row["client_order_id"] = "client-b".into();
+        row["order_id"] = "order-b".into();
+        row["fill_count_fp"] = "1.00".into();
+        row["remaining_count_fp"] = "0.00".into();
+        row["initial_count_fp"] = "1.00".into();
+        books.orders["orders"].as_array_mut().unwrap().push(row);
+        let mut fill = books.fills["fills"][0].clone();
+        fill["fill_id"] = "fill-u".into();
+        fill["trade_id"] = "fill-u".into();
+        fill["order_id"] = "order-b".into();
+        fill["count_fp"] = "1.00".into();
+        fill["created_time"] = "2026-10-17T03:31:35Z".into();
+        books.fills["fills"].as_array_mut().unwrap().push(fill);
+        books.positions["market_positions"][0]["position_fp"] = "4.00".into();
+    }
+    let covered_b = peer.recover().await;
+    let b_events = peer.drain();
+    let fill_u = TradeId::from("fill-u");
+    assert_eq!(count_trade(&b_events, peer.trade_id), 0, "A is not resent");
+    assert_eq!(
+        count_trade(&b_events, fill_u),
+        1,
+        "B/U is the fill between A's releases"
+    );
+    let (_others, u_held) = split_held(b_events, fill_u);
+    let before_u = owner.read(&peer, fill_u, is_complete(&covered_b), &counts);
+    assert_eq!(before_u.manager, 1);
+    assert!(!before_u.complete);
+    owner.engine.borrow_mut().process(&u_held.expect("fill-u"));
+    let after_u = owner.read(&peer, fill_u, is_complete(&covered_b), &counts);
+    assert_eq!(after_u.manager, 2);
+
+    let rest = [
+        (
+            "fill-b",
+            "3.00",
+            "6.00",
+            "4.00",
+            "7.00",
+            "2026-10-17T03:31:40Z",
+        ),
+        (
+            "fill-c",
+            "4.00",
+            "10.00",
+            "0.00",
+            "11.00",
+            "2026-10-17T03:31:50Z",
+        ),
+    ];
+    let mut manager = 2_u64;
+    for (trade, qty, filled, remaining, position, created) in rest {
+        peer.push_fill(trade, qty, created);
+        {
+            let mut books = peer.books.lock().unwrap();
+            books.orders["orders"][0]["fill_count_fp"] = filled.into();
+            books.orders["orders"][0]["remaining_count_fp"] = remaining.into();
+            books.positions["market_positions"][0]["position_fp"] = position.into();
+        }
+        let step = peer.recover().await;
+        let step_events = peer.drain();
+        let id = TradeId::from(trade);
+        assert_eq!(count_trade(&step_events, id), 1, "{trade}");
+        assert_eq!(count_trade(&step_events, fill_u), 0, "{trade}");
+        let (_others, step_held) = split_held(step_events, id);
+        let pre = owner.read(&peer, id, is_complete(&step), &counts);
+        assert_eq!(pre.manager, manager, "{trade}");
+        assert!(!pre.complete, "{trade}");
+        owner.engine.borrow_mut().process(&step_held.expect(trade));
+        manager += 1;
+        let mid = owner.read(&peer, id, is_complete(&step), &counts);
+        assert_eq!(mid.state, Some(ApplicationState::Accepted), "{trade}");
+        assert_eq!(mid.manager, manager, "{trade}");
+    }
+    let finish = peer.private.finish_retained(&mut peer.receiver);
+    let end = owner.read(
+        &peer,
+        TradeId::from("fill-c"),
+        is_complete(&finish.outcome),
+        &counts,
+    );
+    assert!(end.complete && end.ready, "{finish:?}");
+    assert_eq!(end.manager, 4, "three A fills plus B's one");
+    assert_eq!(end.filled, Decimal::from(10));
+    assert_eq!(end.cache_trades, 3);
+    let b_filled = owner.cache.borrow().order(&client_b).unwrap().filled_qty();
+    assert_eq!(b_filled, Quantity::from("1.00"));
+    drop(owner);
+    let replay = peer.recover().await;
+    let replay_events = peer.drain();
+    assert_eq!(count_trade(&replay_events, TradeId::from("fill-a")), 0);
+    assert_eq!(count_trade(&replay_events, TradeId::from("fill-b")), 0);
+    assert_eq!(count_trade(&replay_events, TradeId::from("fill-c")), 0);
+    assert_eq!(count_trade(&replay_events, fill_u), 0);
+    assert!(is_complete(&replay));
+    peer.shutdown().await;
+}
+
+/// Bootstrap keeps the original fill held. The new worker opens only after release.
+/// Design:102, Design:144, root 8.
+async fn accepted_drain_on_the_new_worker() {
+    let mut peer = ProofPeer::open().await;
+    let outcome = peer.recover().await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, true);
+    let (_others, held) = split_held(events, peer.trade_id);
+    let held = held.expect("held T");
+    let pre = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_eq!(pre.state, Some(ApplicationState::Pending));
+    assert_eq!(pre.manager, 0);
+    assert!(!pre.complete && !pre.ready);
+    peer.ws.stop().await.unwrap();
+    peer.ws.connect().await.unwrap();
+    let parked = peer.recover().await;
+    assert_eq!(
+        count_trade(&peer.drain(), peer.trade_id),
+        0,
+        "bootstrap with T held sends nothing new"
+    );
+    let waiting = owner.read(&peer, peer.trade_id, is_complete(&parked), &counts);
+    assert_eq!(waiting.state, Some(ApplicationState::Pending));
+    assert_eq!(waiting.manager, 0);
+    assert!(
+        !waiting.complete && !waiting.ready,
+        "the new worker stays parked: {parked:?}"
+    );
+    owner.engine.borrow_mut().process(&held);
+    let accepted = owner.read(&peer, peer.trade_id, is_complete(&parked), &counts);
+    assert_eq!(accepted.state, Some(ApplicationState::Accepted));
+    assert_eq!(accepted.manager, 1);
+    assert_eq!(accepted.cache_trades, 1);
+    assert!(!accepted.ready, "process does not open the parked worker");
+    let finish = peer.private.finish_retained(&mut peer.receiver);
+    let post = owner.read(&peer, peer.trade_id, is_complete(&finish.outcome), &counts);
+    assert!(
+        post.complete && post.ready,
+        "releasing the new worker opens: {finish:?}"
+    );
+    assert_eq!(post.manager, 1);
+    drop(owner);
+    let replay = peer.recover().await;
+    assert_eq!(count_trade(&peer.drain(), peer.trade_id), 0);
+    assert!(is_complete(&replay));
+    peer.shutdown().await;
+}
+
+/// The first rejection is delivered on the watch that reconnects. Design:108, Design:144, root 8.
+async fn declined_on_the_new_watch() {
+    let mut peer = ProofPeer::open().await;
+    peer.books.lock().unwrap().orders["orders"][0]["status"] = "canceled".into();
+    let outcome = peer.recover().await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, false);
+    let (_others, held) = split_held(events, peer.trade_id);
+    let held = held.expect("held T");
+    let pre = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_eq!(pre.state, Some(ApplicationState::Pending));
+    assert_eq!(pre.manager, 0);
+    let lookback = pre.lookback;
+    peer.ws.stop().await.unwrap();
+    peer.ws.connect().await.unwrap();
+    let parked = peer.recover().await;
+    assert_eq!(
+        count_trade(&peer.drain(), peer.trade_id),
+        0,
+        "the held attempt is not resent"
+    );
+    owner.engine.borrow_mut().process(&held);
+    let declined = owner.read(&peer, peer.trade_id, is_complete(&parked), &counts);
+    assert_eq!(declined.state, Some(ApplicationState::Declined));
+    assert_eq!(declined.manager, 0);
+    assert_eq!(declined.positives, 0);
+    assert_eq!(declined.lookback, lookback);
+    assert!(!declined.ready);
+    let again = peer.recover().await;
+    let retry = peer.drain();
+    assert_eq!(
+        count_trade(&retry, peer.trade_id),
+        1,
+        "a fresh scoped row reoffers once"
+    );
+    let (_others, retry_held) = split_held(retry, peer.trade_id);
+    owner
+        .engine
+        .borrow_mut()
+        .process(&retry_held.expect("retry"));
+    let after = owner.read(&peer, peer.trade_id, is_complete(&again), &counts);
+    assert_eq!(after.state, Some(ApplicationState::Declined));
+    assert_eq!(after.manager, 0);
+    let closed = peer.private.finish_retained(&mut peer.receiver);
+    assert!(!is_complete(&closed.outcome));
+    assert!(!peer.private.ready.load(Ordering::Acquire));
+    drop(owner);
+    peer.shutdown().await;
+}
+
+/// One fence test at a time. The fence slot is process-wide, and these three tests arm it.
+/// Drop clears the slot so the next test cannot inherit a closed sender or a wait.
+struct FenceGuard {
+    _serial: std::sync::MutexGuard<'static, ()>,
+}
+
+impl FenceGuard {
+    fn enter() -> Self {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        Self {
+            _serial: LOCK.lock().unwrap_or_else(|error| error.into_inner()),
+        }
+    }
+}
+
+impl Drop for FenceGuard {
+    fn drop(&mut self) {
+        crate::execution::context::disarm_send_fence();
+    }
+}
+
+fn arm_closed_sender(peer: &ProofPeer) {
+    let mut emitter = peer.private.emitter.clone();
+    let registry = Arc::clone(&peer.private.state.lock().expect("state").registry);
+    // Design:42, Design:56, root 1. The hook runs after `begin_send` and before `try_send`,
+    // while the registry lock is held. Closing the sender there is the channel failure.
+    // The fence is bound to this registry so a parallel test cannot enter it.
+    crate::execution::context::arm_send_failure(&registry, move || {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        drop(receiver);
+        emitter.set_sender(sender);
+    });
+}
+
+fn replace_sender(peer: &mut ProofPeer) {
+    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+    peer.private.emitter.set_sender(sender);
+    peer.emitted = receiver;
+}
+
+fn wait_until(mut ready: impl FnMut() -> bool, label: &str) {
+    let start = std::time::Instant::now();
+    while !ready() {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(8),
+            "{label}"
+        );
+        std::thread::yield_now();
+    }
+}
+
+/// Gap 2. A failed first send restores Noticed, keeps an earlier Pending send, and emits nothing
+/// for the failed trade. A later pass with a live sender needs a fresh scoped row.
+/// Design:42, Design:56, root 1.
+#[tokio::test]
+async fn proof_send_channel_failure_restores_noticed_three_readings() {
+    let _fence = FenceGuard::enter();
+    let mut peer = ProofPeer::open_book("3.00", "1.00", "2.00").await;
+    let first = peer.recover().await;
+    let first_events = peer.drain();
+    assert_eq!(count_trade(&first_events, peer.trade_id), 1);
+    let counts = Counts {
+        adapter: 1,
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, true);
+    let (_others, held) = split_held(first_events, peer.trade_id);
+    let held_first = held.expect("fill-a stays held");
+    let before_fail = owner.read(&peer, peer.trade_id, is_complete(&first), &counts);
+    assert_eq!(before_fail.state, Some(ApplicationState::Pending));
+    assert_eq!(before_fail.manager, 0);
+    let preserved_attempt = before_fail
+        .attempt
+        .expect("earlier send keeps its event id");
+    let preserved_lookback = before_fail.lookback;
+
+    peer.push_fill("fill-b", "1.00", "2026-10-17T03:31:40Z");
+    {
+        let mut books = peer.books.lock().expect("books");
+        books.orders["orders"][0]["fill_count_fp"] = "2.00".into();
+        books.orders["orders"][0]["remaining_count_fp"] = "1.00".into();
+        books.positions["market_positions"][0]["position_fp"] = "2.00".into();
+    }
+    let fill_b = TradeId::from("fill-b");
+    arm_closed_sender(&peer);
+    let failed = peer
+        .private
+        .recover(&mut peer.receiver, &mut peer.requests, &peer.refresh_again)
+        .await;
+    let error = failed.expect_err("the closed sender restores the predecessor");
+    assert!(format!("{error:#}").contains("Failed to send"), "{error:#}");
+    let closed_channel = peer.private.note_pass_error(&error);
+    assert!(
+        !closed_channel,
+        "an order-event send failure is not a closed command channel"
+    );
+    let failed_events = peer.drain();
+    assert_eq!(
+        count_trade(&failed_events, fill_b),
+        0,
+        "the failed send emits nothing"
+    );
+    assert_eq!(
+        count_trade(&failed_events, peer.trade_id),
+        0,
+        "the earlier send is not repeated"
+    );
+    let pre = owner.read(&peer, fill_b, false, &counts);
+    assert_eq!(
+        pre.state,
+        Some(ApplicationState::Noticed),
+        "channel failure restores Noticed"
+    );
+    assert!(pre.lookback.is_some(), "lookback survives the failed send");
+    assert!(
+        !pre.order_included && !pre.net_included,
+        "the failed send installs no private effect"
+    );
+    assert_eq!(pre.manager, 0);
+    assert!(!pre.ready);
+    assert!(
+        pre.generation.is_none(),
+        "the failed plan revokes the grant"
+    );
+    let preserved = owner.read(&peer, peer.trade_id, false, &counts);
+    assert_eq!(preserved.state, Some(ApplicationState::Pending));
+    assert_eq!(preserved.attempt, Some(preserved_attempt));
+    assert_eq!(preserved.lookback, preserved_lookback);
+    let finish = peer.private.finish_retained(&mut peer.receiver);
+    assert!(!is_complete(&finish.outcome), "{finish:?}");
+    let mid = owner.read(&peer, fill_b, is_complete(&finish.outcome), &counts);
+    assert_eq!(mid.state, Some(ApplicationState::Noticed));
+    assert_eq!(mid.manager, 0);
+    assert_eq!(mid.adapter_fills, 1);
+    // No event was emitted for fill-b. Processing the earlier held fill must not change fill-b.
+    owner.engine.borrow_mut().process(&held_first);
+    let after_process = owner.read(&peer, fill_b, is_complete(&finish.outcome), &counts);
+    assert_eq!(after_process.state, Some(ApplicationState::Noticed));
+    assert_eq!(
+        after_process.manager, 1,
+        "only the earlier fill reaches the manager"
+    );
+    assert_eq!(
+        owner.read(&peer, peer.trade_id, false, &counts).state,
+        Some(ApplicationState::Accepted)
+    );
+
+    replace_sender(&mut peer);
+    let retried = peer.recover().await;
+    let retry_events = peer.drain();
+    assert_eq!(
+        count_trade(&retry_events, fill_b),
+        1,
+        "fresh scoped evidence sends once"
+    );
+    assert_eq!(
+        count_trade(&retry_events, peer.trade_id),
+        0,
+        "the accepted fill is not resent"
+    );
+    let (_others, retry_held) = split_held(retry_events, fill_b);
+    let retry_held = retry_held.expect("fill-b retry");
+    let retry_id = match &retry_held {
+        OrderEventAny::Filled(fill) => fill.event_id,
+        _ => panic!("retry is a fill"),
+    };
+    assert_ne!(retry_id, preserved_attempt);
+    let retry_pre = owner.read(&peer, fill_b, is_complete(&retried), &counts);
+    assert_eq!(retry_pre.state, Some(ApplicationState::Pending));
+    assert!(!retry_pre.complete && !retry_pre.ready);
+    owner.engine.borrow_mut().process(&retry_held);
+    let retry_mid = owner.read(&peer, fill_b, is_complete(&retried), &counts);
+    assert_eq!(retry_mid.state, Some(ApplicationState::Accepted));
+    assert_eq!(retry_mid.manager, 2);
+    let retry_finish = peer.private.finish_retained(&mut peer.receiver);
+    let retry_post = owner.read(&peer, fill_b, is_complete(&retry_finish.outcome), &counts);
+    assert!(retry_post.complete && retry_post.ready, "{retry_finish:?}");
+    assert_eq!(retry_post.manager, 2);
+    drop(owner);
+    peer.shutdown().await;
+}
+
+/// Gap 2. A failed retry send restores Declined and emits nothing. Design:42, Design:56, root 1.
+#[tokio::test]
+async fn proof_retry_channel_failure_restores_declined_three_readings() {
+    let _fence = FenceGuard::enter();
+    let mut peer = ProofPeer::open().await;
+    let outcome = peer.recover().await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, false);
+    let (_others, held) = split_held(events, peer.trade_id);
+    owner
+        .engine
+        .borrow_mut()
+        .process(&held.expect("first decline"));
+    let declined = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_eq!(declined.state, Some(ApplicationState::Declined));
+    assert_eq!(declined.manager, 0);
+    assert_eq!(declined.declines, 1);
+    let lookback = declined.lookback;
+    let first_attempt = declined.attempt;
+
+    arm_closed_sender(&peer);
+    let failed = peer
+        .private
+        .recover(&mut peer.receiver, &mut peer.requests, &peer.refresh_again)
+        .await;
+    let error = failed.expect_err("the retry sender is closed");
+    assert!(format!("{error:#}").contains("Failed to send"), "{error:#}");
+    let _ = peer.private.note_pass_error(&error);
+    let failed_events = peer.drain();
+    assert_eq!(count_trade(&failed_events, peer.trade_id), 0);
+    let pre = owner.read(&peer, peer.trade_id, false, &counts);
+    assert_eq!(
+        pre.state,
+        Some(ApplicationState::Declined),
+        "channel failure restores Declined"
+    );
+    assert_eq!(pre.lookback, lookback);
+    assert_eq!(pre.manager, 0);
+    assert_eq!(pre.declines, 1);
+    assert_eq!(pre.positives, 0);
+    assert!(!pre.ready);
+    let finish = peer.private.finish_retained(&mut peer.receiver);
+    assert!(!is_complete(&finish.outcome), "{finish:?}");
+    let mid = owner.read(&peer, peer.trade_id, is_complete(&finish.outcome), &counts);
+    assert_eq!(mid.state, Some(ApplicationState::Declined));
+    assert_eq!(mid.manager, 0);
+    assert_eq!(mid.attempt, first_attempt);
+    let after = owner.read(&peer, peer.trade_id, is_complete(&finish.outcome), &counts);
+    assert_eq!(after.state, mid.state);
+    assert_eq!(after.manager, 0);
+    assert_eq!(after.lookback, lookback);
+
+    replace_sender(&mut peer);
+    let again = peer.recover().await;
+    let retry_events = peer.drain();
+    assert_eq!(
+        count_trade(&retry_events, peer.trade_id),
+        1,
+        "fresh evidence reoffers once"
+    );
+    let (_others, retry_held) = split_held(retry_events, peer.trade_id);
+    let retry_held = retry_held.expect("retry");
+    let retry_id = match &retry_held {
+        OrderEventAny::Filled(fill) => fill.event_id,
+        _ => panic!("retry is a fill"),
+    };
+    assert_ne!(Some(retry_id), first_attempt);
+    let retry_pre = owner.read(&peer, peer.trade_id, is_complete(&again), &counts);
+    assert_eq!(retry_pre.state, Some(ApplicationState::Pending));
+    assert_eq!(retry_pre.manager, 0);
+    owner.engine.borrow_mut().process(&retry_held);
+    let retry_mid = owner.read(&peer, peer.trade_id, is_complete(&again), &counts);
+    assert_eq!(retry_mid.state, Some(ApplicationState::Declined));
+    assert_eq!(retry_mid.manager, 0);
+    assert_eq!(retry_mid.declines, 2);
+    let closed = peer.private.finish_retained(&mut peer.receiver);
+    assert!(!is_complete(&closed.outcome));
+    assert!(!peer.private.ready.load(Ordering::Acquire));
+    drop(owner);
+    peer.shutdown().await;
+}
+
+/// Gap 2. Both allowed lock orderings. A positive that wins before reservation emits no copy.
+/// Worker-first still sends once, then the three readings follow the real event.
+/// Design:42, Design:45-46, Design:56, root 1.
+#[tokio::test]
+async fn proof_contended_lock_orderings_three_readings() {
+    let _fence = FenceGuard::enter();
+    {
+        let mut peer = ProofPeer::open().await;
+        let state = Arc::clone(&peer.private.state);
+        let registry = Arc::clone(&state.lock().expect("state").registry);
+        let client = peer.client_id;
+        let trade = peer.trade_id;
+        crate::execution::context::arm_owner_first(&registry);
+        let owner_thread = std::thread::spawn(move || {
+            wait_until(
+                || crate::execution::context::send_fence_entered(),
+                "owner-first fence",
+            );
+            assert!(
+                state.try_lock().is_err(),
+                "the worker holds private state; the owner must not take it"
+            );
+            let mut guard = registry.lock().expect("registry");
+            crate::execution::context::release_send_fence();
+            wait_until(
+                || crate::execution::context::registry_wait_started(),
+                "worker did not block on the registry lock",
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            assert!(
+                crate::execution::context::registry_wait_started(),
+                "the worker is blocked on the registry lock the owner holds"
+            );
+            guard.record_positive(
+                client,
+                trade,
+                ProofSource::Publication,
+                UnixNanos::from(1),
+                true,
+            );
+            drop(guard);
+        });
+        let outcome = peer.recover().await;
+        owner_thread.join().expect("owner-first thread");
+        let events = peer.drain();
+        assert_eq!(
+            count_trade(&events, peer.trade_id),
+            0,
+            "a positive before reservation emits nothing"
+        );
+        let counts = Counts::new();
+        let owner = Owner::new(&peer, &counts, true);
+        let pre = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+        assert_eq!(pre.state, Some(ApplicationState::Accepted));
+        assert_eq!(pre.proof, Some(ProofSource::Publication));
+        assert_eq!(pre.manager, 0);
+        assert_eq!(pre.adapter_fills, 0);
+        assert_eq!(pre.positives, 0);
+        let finish = peer.private.finish_retained(&mut peer.receiver);
+        let post = owner.read(&peer, peer.trade_id, is_complete(&finish.outcome), &counts);
+        assert_eq!(post.state, Some(ApplicationState::Accepted));
+        assert_eq!(post.manager, 0, "no engine event ran");
+        assert_eq!(post.adapter_fills, 0);
+        assert_eq!(post.filled, pre.filled);
+        assert_eq!(post.cache_trades, 0);
+        drop(owner);
+        peer.shutdown().await;
+    }
+
+    {
+        let mut peer = ProofPeer::open().await;
+        let state = Arc::clone(&peer.private.state);
+        let registry = Arc::clone(&state.lock().expect("state").registry);
+        crate::execution::context::arm_send_contention(&registry);
+        let owner_thread = std::thread::spawn(move || {
+            wait_until(
+                || crate::execution::context::send_fence_entered(),
+                "worker-first fence",
+            );
+            let state_held = state.try_lock().is_err();
+            let registry_held = registry.try_lock().is_err();
+            crate::execution::context::release_send_fence();
+            assert!(state_held, "worker-first holds private state");
+            assert!(registry_held, "worker-first holds the registry");
+        });
+        let outcome = peer.recover().await;
+        owner_thread.join().expect("worker-first thread");
+        let events = peer.drain();
+        assert_eq!(count_trade(&events, peer.trade_id), 1);
+        let counts = Counts {
+            adapter: 1,
+            ..Counts::new()
+        };
+        let owner = Owner::new(&peer, &counts, true);
+        let (_others, held) = split_held(events, peer.trade_id);
+        let held = held.expect("held fill");
+        let pre = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+        assert_eq!(pre.state, Some(ApplicationState::Pending));
+        assert!(!pre.complete && !pre.ready);
+        assert_eq!(pre.manager, 0);
+        assert!(pre.attempt.is_some());
+        owner.engine.borrow_mut().process(&held);
+        let mid = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+        assert_eq!(mid.state, Some(ApplicationState::Accepted));
+        assert_eq!(mid.manager, 1);
+        assert_eq!(mid.proof, Some(ProofSource::Publication));
+        assert!(!mid.ready);
+        let finish = peer.private.finish_retained(&mut peer.receiver);
+        let post = owner.read(&peer, peer.trade_id, is_complete(&finish.outcome), &counts);
+        assert!(post.complete && post.ready, "{finish:?}");
+        assert_eq!(post.manager, 1);
+        assert_eq!(post.adapter_fills, 1);
+        drop(owner);
+        peer.shutdown().await;
+    }
+}
+
+/// Gap 3. Explicit Refresh at both receive sites while the retained pass is Waiting.
+/// Exactly one covering read, and it emits nothing new. Design:100, root 7.
+#[tokio::test]
+async fn proof_explicit_refresh_waiting_both_sites_three_readings() {
+    let mut peer = ProofPeer::open().await;
+    let outcome = peer.recover().await;
+    let events = peer.drain();
+    assert_eq!(count_trade(&events, peer.trade_id), 1);
+    let counts = Counts {
+        adapter: 1,
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, true);
+    let (_others, held) = split_held(events, peer.trade_id);
+    let held = held.expect("held fill");
+    let pre = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_closed_pending(&pre);
+
+    let burst_read = peer.private.burst_needs_rest(
+        CommandBurst {
+            application: true,
+            refresh: true,
+        },
+        &mut peer.receiver,
+    );
+    assert!(
+        burst_read,
+        "Refresh plus Application asks for one covering read"
+    );
+    assert_eq!(
+        peer.private
+            .finish_retained(&mut peer.receiver)
+            .continuation,
+        PassContinuation::Waiting,
+        "the retained pass is still waiting on delivery"
+    );
+    let application_only = peer.private.burst_needs_rest(
+        CommandBurst {
+            application: true,
+            refresh: false,
+        },
+        &mut peer.receiver,
+    );
+    assert!(
+        !application_only,
+        "Application alone reads nothing while Waiting"
+    );
+    assert!(
+        !peer.private.refresh_needs_rest(&mut peer.receiver),
+        "the timer does not re-read a Waiting pass"
+    );
+    let refresh_again = AtomicBool::new(false);
+    peer.private.on_inflight_command(
+        PrivateStreamCommand::Refresh,
+        &refresh_again,
+        &mut peer.receiver,
+    );
+    peer.private.on_inflight_command(
+        PrivateStreamCommand::Refresh,
+        &refresh_again,
+        &mut peer.receiver,
+    );
+    assert!(
+        refresh_again.load(Ordering::Acquire),
+        "two parked Refresh commands are one flag"
+    );
+    refresh_again.store(false, Ordering::Release);
+    peer.private.on_inflight_command(
+        PrivateStreamCommand::Application,
+        &refresh_again,
+        &mut peer.receiver,
+    );
+    assert!(
+        !refresh_again.load(Ordering::Acquire),
+        "Application while parked does not request a follow-up read"
+    );
+
+    let covered = peer.recover().await;
+    assert_eq!(
+        count_trade(&peer.drain(), peer.trade_id),
+        0,
+        "the one read emits nothing new"
+    );
+    assert!(!is_complete(&covered));
+    let held_reading = owner.read(&peer, peer.trade_id, is_complete(&covered), &counts);
+    assert_eq!(held_reading.state, Some(ApplicationState::Pending));
+    assert_eq!(held_reading.manager, 0);
+    assert!(!held_reading.ready);
+    owner.engine.borrow_mut().process(&held);
+    let mid = owner.read(&peer, peer.trade_id, is_complete(&covered), &counts);
+    assert_after_process(&mid, peer.trade_id);
+    let finish = peer.private.finish_retained(&mut peer.receiver);
+    let post = owner.read(&peer, peer.trade_id, is_complete(&finish.outcome), &counts);
+    assert!(post.complete && post.ready, "{finish:?}");
+    assert_eq!(post.manager, 1);
+    assert_eq!(post.adapter_fills, 1);
+    drop(owner);
+    peer.shutdown().await;
+}
+
+/// Gap 3. Both receive sites when the retained pass can Complete.
+/// The timer reads nothing. A Refresh beside that pass is one follow-up and emits nothing.
+/// Design:100, root 7.
+#[tokio::test]
+async fn proof_explicit_refresh_complete_both_sites_three_readings() {
+    {
+        let mut peer = ProofPeer::open().await;
+        let outcome = peer.recover().await;
+        let events = peer.drain();
+        let counts = Counts {
+            adapter: count_trade(&events, peer.trade_id),
+            ..Counts::new()
+        };
+        let owner = Owner::new(&peer, &counts, true);
+        let (_others, held) = split_held(events, peer.trade_id);
+        let held = held.expect("held fill");
+        let pre = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+        assert_eq!(pre.state, Some(ApplicationState::Pending));
+        assert_eq!(pre.manager, 0);
+        assert!(!pre.complete);
+        owner.engine.borrow_mut().process(&held);
+        let mid = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+        assert_eq!(mid.state, Some(ApplicationState::Accepted));
+        assert_eq!(mid.manager, 1);
+        assert!(!mid.ready, "process does not open admission");
+        let burst_read = peer.private.burst_needs_rest(
+            CommandBurst {
+                application: true,
+                refresh: true,
+            },
+            &mut peer.receiver,
+        );
+        assert!(burst_read);
+        assert!(
+            peer.private.ready.load(Ordering::Acquire),
+            "the burst finished Complete"
+        );
+        let again = peer.recover().await;
+        assert_eq!(count_trade(&peer.drain(), peer.trade_id), 0);
+        let post = owner.read(&peer, peer.trade_id, is_complete(&again), &counts);
+        assert_eq!(post.state, Some(ApplicationState::Accepted));
+        assert_eq!(post.manager, 1);
+        assert_eq!(post.adapter_fills, 1);
+        assert!(
+            post.complete || peer.private.ready.load(Ordering::Acquire),
+            "{again:?}"
+        );
+        let application_only = peer.private.burst_needs_rest(
+            CommandBurst {
+                application: true,
+                refresh: false,
+            },
+            &mut peer.receiver,
+        );
+        assert!(
+            !application_only,
+            "Application alone after Complete reads nothing"
+        );
+        assert_eq!(count_trade(&peer.drain(), peer.trade_id), 0);
+        drop(owner);
+        peer.shutdown().await;
+    }
+
+    {
+        let mut peer = ProofPeer::open().await;
+        let outcome = peer.recover().await;
+        let events = peer.drain();
+        let counts = Counts {
+            adapter: count_trade(&events, peer.trade_id),
+            ..Counts::new()
+        };
+        let owner = Owner::new(&peer, &counts, true);
+        let (_others, held) = split_held(events, peer.trade_id);
+        owner.engine.borrow_mut().process(&held.expect("held fill"));
+        let mid = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+        assert_eq!(mid.state, Some(ApplicationState::Accepted));
+        assert_eq!(mid.manager, 1);
+        assert!(!mid.ready);
+        assert!(
+            !peer.private.refresh_needs_rest(&mut peer.receiver),
+            "a timer re-evaluates the retained Complete and does not read"
+        );
+        let post = owner.read(&peer, peer.trade_id, true, &counts);
+        assert!(post.ready);
+        assert_eq!(post.state, Some(ApplicationState::Accepted));
+        assert_eq!(post.manager, 1);
+        assert_eq!(post.cache_trades, 1);
+        drop(owner);
+        peer.shutdown().await;
+    }
+    {
+        let mut peer = ProofPeer::open().await;
+        let outcome = peer.recover().await;
+        let events = peer.drain();
+        let counts = Counts {
+            adapter: count_trade(&events, peer.trade_id),
+            ..Counts::new()
+        };
+        let owner = Owner::new(&peer, &counts, true);
+        let (_others, held) = split_held(events, peer.trade_id);
+        let pre = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+        assert_eq!(pre.state, Some(ApplicationState::Pending));
+        assert_eq!(pre.manager, 0);
+        owner.engine.borrow_mut().process(&held.expect("held fill"));
+        let mid = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+        assert_eq!(mid.state, Some(ApplicationState::Accepted));
+        assert_eq!(mid.manager, 1);
+        let refresh_again = AtomicBool::new(false);
+        peer.private.on_inflight_command(
+            PrivateStreamCommand::Application,
+            &refresh_again,
+            &mut peer.receiver,
+        );
+        assert!(!refresh_again.load(Ordering::Acquire));
+        assert!(
+            peer.private.ready.load(Ordering::Acquire),
+            "parked Application completed the pass"
+        );
+        peer.private.on_inflight_command(
+            PrivateStreamCommand::Refresh,
+            &refresh_again,
+            &mut peer.receiver,
+        );
+        peer.private.on_inflight_command(
+            PrivateStreamCommand::Refresh,
+            &refresh_again,
+            &mut peer.receiver,
+        );
+        assert!(refresh_again.load(Ordering::Acquire), "one follow-up flag");
+        let follow_up = peer.recover().await;
+        assert_eq!(
+            count_trade(&peer.drain(), peer.trade_id),
+            0,
+            "the follow-up emits nothing"
+        );
+        let post = owner.read(&peer, peer.trade_id, is_complete(&follow_up), &counts);
+        assert_eq!(post.state, Some(ApplicationState::Accepted));
+        assert_eq!(post.manager, 1);
+        assert_eq!(post.filled, Decimal::ONE);
+        assert_eq!(post.adapter_fills, 1);
+        drop(owner);
+        peer.shutdown().await;
+    }
+}
+
+fn guard_outstanding(peer: &ProofPeer) -> Vec<Vec<String>> {
+    peer.private
+        .state
+        .lock()
+        .expect("state")
+        .batches_blocking_admission
+        .iter()
+        .map(|guard| guard.outstanding.iter().map(|id| id.to_string()).collect())
+        .collect()
+}
+
+/// Gap 3. Partial chunks, overlapping guards, and a 429-style outstanding set.
+/// Only a covering `finish` reopens. Design:70, Design:72, roots 4 and 5.
+///
+/// `resolve_submissions` keeps every child on HTTP 429 and does not call `resolve_child`.
+/// This pass is that membership. It does not poll `is_connected`.
+#[tokio::test]
+async fn proof_partial_chunks_and_429_guard_three_readings() {
+    let mut peer = ProofPeer::open().await;
+    let outcome = peer.recover().await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, true);
+    let (_others, held) = split_held(events, peer.trade_id);
+    let pre = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_eq!(pre.state, Some(ApplicationState::Pending));
+    assert_eq!(pre.manager, 0);
+    assert!(!pre.complete && !pre.ready);
+    owner.engine.borrow_mut().process(&held.expect("held fill"));
+    let mid = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert_eq!(mid.state, Some(ApplicationState::Accepted));
+    assert_eq!(mid.manager, 1);
+    assert!(!mid.ready);
+    assert!(
+        !peer
+            .private
+            .state
+            .lock()
+            .expect("state")
+            .registry
+            .lock()
+            .expect("registry")
+            .has_unresolved_owned(),
+        "the accepted fill is not what keeps the next decision closed"
+    );
+
+    let child_a = ClientOrderId::from("child-a");
+    let child_b = ClientOrderId::from("child-b");
+    let child_c = ClientOrderId::from("child-c");
+    let first = UUID4::new();
+    let overlapping = UUID4::new();
+    let rate_limited = UUID4::new();
+    {
+        let mut state = peer.private.state.lock().expect("state");
+        state.insert_batch_guard(first, 0, vec![child_a, child_b]);
+        state.insert_batch_guard(overlapping, 1, vec![child_b, child_c]);
+        // The 429 chunk. No child is resolved, matching the rate-limit arm. Design:72, root 5.
+        state.insert_batch_guard(rate_limited, 2, vec![child_a, child_c]);
+    }
+    // The flag is forced true so this decision, not a manual clear, is what revokes it.
+    peer.private.ready.store(true, Ordering::Release);
+    let blocked = peer.private.finish_retained(&mut peer.receiver);
+    assert_eq!(blocked.continuation, PassContinuation::NeedsVenue);
+    assert!(!is_complete(&blocked.outcome), "{blocked:?}");
+    assert!(!peer.private.ready.load(Ordering::Acquire));
+    let blocked_reading = owner.read(&peer, peer.trade_id, false, &counts);
+    assert_eq!(blocked_reading.state, Some(ApplicationState::Accepted));
+    assert_eq!(blocked_reading.manager, 1);
+    assert_eq!(blocked_reading.cache_trades, 1);
+    assert_eq!(
+        guard_outstanding(&peer),
+        vec![
+            vec!["child-a".to_string(), "child-b".to_string()],
+            vec!["child-b".to_string(), "child-c".to_string()],
+            vec!["child-a".to_string(), "child-c".to_string()],
+        ]
+    );
+
+    {
+        let mut state = peer.private.state.lock().expect("state");
+        state.resolve_guard_child(first, child_a);
+    }
+    let still = peer.private.finish_retained(&mut peer.receiver);
+    assert!(
+        !is_complete(&still.outcome),
+        "the missing child keeps the chunk closed"
+    );
+    assert!(!peer.private.ready.load(Ordering::Acquire));
+    assert_eq!(owner.read(&peer, peer.trade_id, false, &counts).manager, 1);
+
+    {
+        let mut state = peer.private.state.lock().expect("state");
+        state.resolve_guard_child(first, child_b);
+        state.resolve_guard_child(overlapping, child_b);
+    }
+    let overlap = peer.private.finish_retained(&mut peer.receiver);
+    assert!(
+        !is_complete(&overlap.outcome),
+        "child-c and the 429 chunk are still outstanding"
+    );
+    assert!(guard_outstanding(&peer)
+        .iter()
+        .any(|guard| guard.iter().any(|id| id == "child-c")));
+    assert_eq!(owner.read(&peer, peer.trade_id, false, &counts).manager, 1);
+
+    {
+        let mut state = peer.private.state.lock().expect("state");
+        state.resolve_guard_child(overlapping, child_c);
+        state.resolve_guard_child(rate_limited, child_a);
+        state.resolve_guard_child(rate_limited, child_c);
+    }
+    let opened = peer.private.finish_retained(&mut peer.receiver);
+    let post = owner.read(&peer, peer.trade_id, is_complete(&opened.outcome), &counts);
+    assert!(
+        post.complete && post.ready,
+        "the covering decision reopens: {opened:?}"
+    );
+    assert_eq!(post.state, Some(ApplicationState::Accepted));
+    assert_eq!(post.manager, 1);
+    assert_eq!(post.adapter_fills, 1);
+    assert!(guard_outstanding(&peer).is_empty());
+    drop(owner);
+    peer.shutdown().await;
+}
+
+/// Gap 3. A flat poll against a timestamped +1 revokes the old grant and leaves the fill.
+/// `recover` itself does not revoke. The run-loop arm does. Design:97-100, root 4.
+#[tokio::test]
+async fn proof_flat_poll_revokes_timestamped_grant_three_readings() {
+    let mut peer = ProofPeer::open().await;
+    // The first pass is still waiting on the held fill. The grant is the later finish.
+    let _outcome = peer.recover().await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, true);
+    let (_others, held) = split_held(events, peer.trade_id);
+    owner.engine.borrow_mut().process(&held.expect("held fill"));
+    let finish = peer.private.finish_retained(&mut peer.receiver);
+    let open = owner.read(&peer, peer.trade_id, is_complete(&finish.outcome), &counts);
+    assert!(open.complete && open.ready, "{finish:?}");
+    assert_eq!(open.state, Some(ApplicationState::Accepted));
+    assert_eq!(open.manager, 1);
+    assert_eq!(open.position, Decimal::ONE);
+    assert!(open.generation.is_some());
+    let session = open.session.clone();
+
+    peer.books.lock().expect("books").positions["market_positions"][0]["position_fp"] =
+        "0.00".into();
+    let failed = peer
+        .private
+        .recover(&mut peer.receiver, &mut peer.requests, &peer.refresh_again)
+        .await;
+    let error = failed.expect_err("the flat poll contradicts the timestamped net");
+    assert!(
+        format!("{error:#}").contains("position cycle lacks cached opening authority"),
+        "{error:#}"
+    );
+    assert!(
+        peer.private.ready.load(Ordering::Acquire),
+        "recover() alone leaves the old grant usable"
+    );
+    let still_open = owner.read(&peer, peer.trade_id, true, &counts);
+    assert_eq!(still_open.state, Some(ApplicationState::Accepted));
+    assert_eq!(still_open.manager, 1);
+    assert_eq!(still_open.session, session);
+    assert!(still_open.generation.is_some());
+    assert_eq!(count_trade(&peer.drain(), peer.trade_id), 0);
+
+    let closed_channel = peer.private.note_pass_error(&error);
+    assert!(!closed_channel);
+    let revoked = owner.read(&peer, peer.trade_id, false, &counts);
+    assert!(!revoked.ready, "the run-loop arm revokes the grant");
+    assert!(revoked.generation.is_none());
+    assert_ne!(revoked.session, session);
+    assert_eq!(
+        revoked.state,
+        Some(ApplicationState::Accepted),
+        "the fill application is not undone"
+    );
+    assert_eq!(revoked.manager, 1);
+    assert_eq!(revoked.filled, Decimal::ONE);
+    assert_eq!(revoked.cache_trades, 1);
+    let after_arm = peer.private.finish_retained(&mut peer.receiver);
+    assert!(!is_complete(&after_arm.outcome), "{after_arm:?}");
+    assert!(!peer.private.ready.load(Ordering::Acquire));
+    let after_process = owner.read(
+        &peer,
+        peer.trade_id,
+        is_complete(&after_arm.outcome),
+        &counts,
+    );
+    assert_eq!(after_process.state, Some(ApplicationState::Accepted));
+    assert_eq!(after_process.manager, 1);
+    assert_eq!(after_process.adapter_fills, 1);
+    assert!(!after_process.ready);
+    drop(owner);
+    peer.shutdown().await;
+}

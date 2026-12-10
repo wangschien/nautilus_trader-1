@@ -434,6 +434,24 @@ impl KalshiWsHandler {
                     .desired
                     .contains_key(topic)
             {
+                // Record under the producer guard before the wake is queued.
+                // The hook locks only the registry, never private state. Design:55, root 3.
+                {
+                    let _producer = self
+                        .shared
+                        .state
+                        .lock()
+                        .expect("client state lock is not poisoned");
+                    if let Some(intake) = self
+                        .shared
+                        .fill_intake
+                        .lock()
+                        .expect("fill intake lock is not poisoned")
+                        .clone()
+                    {
+                        intake(&decoded);
+                    }
+                }
                 let _ = self.shared.events.send(KalshiWsEvent::Message {
                     generation: self.generation,
                     message: decoded,

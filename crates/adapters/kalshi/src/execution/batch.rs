@@ -20,8 +20,9 @@ use std::{
 };
 
 use anyhow::Context;
+use nautilus_core::UUID4;
 use nautilus_live::execution::failure::CommandFailure;
-use nautilus_model::{enums::OrderStatus, orders::Order};
+use nautilus_model::{enums::OrderStatus, identifiers::ClientOrderId, orders::Order};
 use nautilus_network::http::Method;
 use rust_decimal::Decimal;
 
@@ -69,7 +70,7 @@ impl SubmissionBatch {
         }
 
         let mut blocked = false;
-        for chunk in self.submissions.chunks(size) {
+        for (ordinal, chunk) in self.submissions.chunks(size).enumerate() {
             if blocked {
                 for child in chunk {
                     child.reject(submit::NOT_SENT_REASON, false);
@@ -78,7 +79,7 @@ impl SubmissionBatch {
                 continue;
             }
 
-            blocked = !submit_orders(chunk, epoch).await;
+            blocked = !submit_orders(chunk, epoch, ordinal as u32).await;
         }
     }
 
@@ -229,7 +230,7 @@ impl CancellationBatch {
     }
 }
 
-async fn submit_orders(chunk: &[Submission], epoch: Option<(u64, u64)>) -> bool {
+async fn submit_orders(chunk: &[Submission], epoch: Option<(u64, u64)>, ordinal: u32) -> bool {
     let first = &chunk[0];
 
     let current = epoch.is_some() && first.ws_client.connection_epoch() == epoch;
@@ -238,8 +239,9 @@ async fn submit_orders(chunk: &[Submission], epoch: Option<(u64, u64)>) -> bool 
         return false;
     }
 
-    // Close reduce-only admission independently of the recovery state
-    let admission = BatchAdmissionBlock::new(first);
+    // Membership is every child of this HTTP chunk. Insertion revokes ready.
+    // Design:70, root 5.
+    let admission = BatchAdmissionBlock::new(chunk, ordinal);
 
     let request = BatchCreateRequest {
         orders: chunk.iter().map(|child| child.request.clone()).collect(),
@@ -258,50 +260,50 @@ async fn submit_orders(chunk: &[Submission], epoch: Option<(u64, u64)>) -> bool 
     resolve_submissions(chunk, result, &admission)
 }
 
-struct BatchAdmissionBlock<'a>(&'a Submission);
+struct BatchAdmissionBlock<'a> {
+    first: &'a Submission,
+    command: UUID4,
+}
 
 impl<'a> BatchAdmissionBlock<'a> {
-    fn new(first: &'a Submission) -> Self {
+    fn new(chunk: &'a [Submission], ordinal: u32) -> Self {
+        let first = &chunk[0];
+        let command = UUID4::new();
+        let children = chunk
+            .iter()
+            .map(|child| child.order.client_order_id())
+            .collect();
         first
             .state
             .lock()
             .expect("private state lock is not poisoned")
-            .batches_blocking_admission
-            .insert(first.order.client_order_id());
-        Self(first)
+            .insert_batch_guard(command, ordinal, children);
+        // Insertion revokes ready under the decision lock. Design:70, root 5.
+        first.ready.store(false, Ordering::Release);
+        Self { first, command }
     }
 
-    fn defer_to_recovery(&self) {
-        let first = self.0;
-        let state = first
+    fn resolve_child(&self, child: ClientOrderId) {
+        self.first
             .state
             .lock()
-            .expect("private state lock is not poisoned");
-
-        // A completed recovery may already have superseded this batch's admission block
-        if state
-            .batches_blocking_admission
-            .contains(&first.order.client_order_id())
-        {
-            first.ready.store(false, Ordering::Release);
-        }
+            .expect("private state lock is not poisoned")
+            .resolve_guard_child(self.command, child);
     }
 }
 
 impl Drop for BatchAdmissionBlock<'_> {
     fn drop(&mut self) {
-        let first = self.0;
-        let registry = {
-            let mut state = first
+        // The response and its destructor never open admission and never drop membership.
+        // Design:72, root 5. The worker releases a guard only after it proves the children.
+        let registry = Arc::clone(
+            &self
+                .first
                 .state
                 .lock()
-                .expect("private state lock is not poisoned");
-            state
-                .batches_blocking_admission
-                .remove(&first.order.client_order_id());
-            Arc::clone(&state.registry)
-        };
-        // The response itself does not open admission. The worker re-checks the retained pass.
+                .expect("private state lock is not poisoned")
+                .registry,
+        );
         registry.lock().expect("fill registry").wake_application();
     }
 }
@@ -313,11 +315,10 @@ fn resolve_submissions(
 ) -> bool {
     let first = &chunk[0];
     if result.as_ref().is_err_and(submit::is_rate_limited) {
+        // The venue outcome is unknown. Keep every child outstanding. Design:72, root 5.
         reject_submissions(chunk, submit::RATE_LIMITED_REASON);
         return true;
     }
-
-    admission.defer_to_recovery();
 
     let response = match result {
         Ok(response) => response,
@@ -325,6 +326,9 @@ fn resolve_submissions(
             if matches!(submit::classify_failure(&e), CommandFailure::NotSent(_)) {
                 let reason = submit::rejection_reason(&e);
                 reject_submissions(chunk, &reason);
+                for child in chunk {
+                    admission.resolve_child(child.order.client_order_id());
+                }
             } else {
                 first.invalidate();
                 log::warn!("Kalshi batch submission requires recovery: {e}");
@@ -358,7 +362,14 @@ fn resolve_submissions(
         let unique = matches!(&item.order_id, Field::Value(id)
             if venue_ids.get(id.as_str()).copied().flatten().is_some());
 
-        complete &= resolve_submission(child, item, unique);
+        let resolved = resolve_submission(child, item, unique);
+        // A definitive local rejection is not an open venue obligation.
+        // A successful accept stays outstanding until recovery proves the child.
+        // Design:72, root 5.
+        if resolved && matches!(&item.error, Field::Value(_)) {
+            admission.resolve_child(child.order.client_order_id());
+        }
+        complete &= resolved;
     }
 
     if !complete {
@@ -688,8 +699,6 @@ fn correlate<'a, T>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use nautilus_common::messages::ExecutionEvent;
     use nautilus_model::events::OrderEventAny;
     use rstest::rstest;
@@ -729,7 +738,7 @@ mod tests {
         };
 
         let chunk = [submission];
-        let admission = BatchAdmissionBlock::new(&chunk[0]);
+        let admission = BatchAdmissionBlock::new(&chunk, 0);
 
         let complete = resolve_submissions(&chunk, response, &admission);
         drop(admission);
@@ -766,13 +775,15 @@ mod tests {
 
         let chunk = [first, second];
         chunk[0].ready.store(true, Ordering::Release);
-        let admission = BatchAdmissionBlock::new(&chunk[0]);
+        let admission = BatchAdmissionBlock::new(&chunk, 0);
+        assert!(!chunk[0].ready.load(Ordering::Acquire));
         let (mut other, _other_output, _other_refresh) = pending_with_id("overlapping-batch");
         other.state = Arc::clone(&chunk[0].state);
         other.ready = Arc::clone(&chunk[0].ready);
-        let other_admission = BatchAdmissionBlock::new(&other);
+        let other_admission = BatchAdmissionBlock::new(std::slice::from_ref(&other), 1);
 
-        // A concurrent amendment can clear readiness without changing the epoch
+        // A concurrent amendment can clear readiness without changing the epoch.
+        // It cannot reopen admission while either guard is outstanding. Design:70, root 5.
         chunk[0].ready.store(ready, Ordering::Release);
         let epoch = recovered.then_some(chunk[0].epoch);
         chunk[0].state.lock().unwrap().epoch = epoch;
@@ -785,25 +796,27 @@ mod tests {
         drop(admission);
 
         assert!(first_refresh.try_recv().is_err());
+        // 429 does not change readiness. The outstanding guard is what blocks admission.
         assert_eq!(chunk[0].ready.load(Ordering::Acquire), ready);
 
         {
             let state = chunk[0].state.lock().unwrap();
             assert_eq!(state.epoch, epoch);
-            assert_eq!(
-                state.batches_blocking_admission,
-                HashSet::from([other.order.client_order_id()])
-            );
+            assert_eq!(state.batches_blocking_admission.len(), 2);
+            assert!(state.batches_blocking_admission.iter().any(|guard| {
+                guard.outstanding.len() == 2
+            }));
         }
 
         drop(other_admission);
-        assert!(
+        assert_eq!(
             chunk[0]
                 .state
                 .lock()
                 .unwrap()
                 .batches_blocking_admission
-                .is_empty()
+                .len(),
+            2
         );
 
         for (submission, output) in [

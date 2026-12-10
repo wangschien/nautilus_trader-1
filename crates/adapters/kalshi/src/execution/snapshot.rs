@@ -18,6 +18,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
+    sync::{Arc, Mutex},
 };
 
 use nautilus_core::{
@@ -27,6 +28,7 @@ use nautilus_core::{
 };
 use nautilus_model::{identifiers::InstrumentId, instruments::BinaryOption, orders::OrderAny};
 
+use super::fill_registry::FillRegistry;
 use crate::{
     common::enums::{OrderStatusFilter, PositionSettlementStatus},
     http::{
@@ -195,6 +197,7 @@ pub(super) async fn collect_recovery_snapshot(
     start: UnixNanos,
     tracked: &[InstrumentId],
     owned: &[OrderAny],
+    intake: Option<&Arc<Mutex<FillRegistry>>>,
 ) -> Result<KalshiExecutionSnapshot, KalshiHttpError> {
     use nautilus_model::orders::Order as _;
 
@@ -225,7 +228,7 @@ pub(super) async fn collect_recovery_snapshot(
         merge(&mut orders, order.order_id.clone(), order)?;
     }
 
-    let mut fills = collect_fills(
+    let mut fills = collect_fills_with(
         http,
         &FillsQuery {
             exchange_index: account.exchange_index,
@@ -236,6 +239,7 @@ pub(super) async fn collect_recovery_snapshot(
         get_atomic_clock_realtime().get_time_ns(),
         &cutoff,
         max_pages,
+        intake,
     )
     .await?;
 
@@ -265,7 +269,8 @@ pub(super) async fn collect_recovery_snapshot(
         .await?;
     }
 
-    recover_order_fills(http, account, &orders, owned, &cutoff, &mut fills).await?;
+    // Targeted pages record before the next await. Design:33, root 3.
+    recover_order_fills(http, account, &orders, owned, &cutoff, &mut fills, intake).await?;
     let orders = retain_orders(orders, &fills, Some(start), owned)?;
     let positions = collect_positions_current(http, account, None, max_pages).await?;
     let mut targets: HashSet<_> = tracked.iter().map(|id| id.symbol.to_string()).collect();
@@ -334,6 +339,7 @@ async fn recover_order_fills(
     owned: &[OrderAny],
     cutoff: &HistoricalCutoff,
     fills: &mut Vec<Fill>,
+    intake: Option<&Arc<Mutex<FillRegistry>>>,
 ) -> Result<(), KalshiHttpError> {
     use nautilus_model::orders::Order as _;
     let mut retained: HashMap<_, _> = fills
@@ -362,13 +368,14 @@ async fn recover_order_fills(
             ..Default::default()
         };
 
-        for fill in collect_fills(
+        for fill in collect_fills_with(
             http,
             &query,
             Some(context.ts_init()),
             get_atomic_clock_realtime().get_time_ns(),
             cutoff,
             RECOVERY_MAX_PAGES,
+            intake,
         )
         .await?
         {
@@ -494,6 +501,27 @@ pub(super) async fn collect_fills(
     cutoff: &HistoricalCutoff,
     max_pages: u32,
 ) -> Result<Vec<Fill>, KalshiHttpError> {
+    collect_fills_with(
+        http,
+        query,
+        lookback_start,
+        ts_init,
+        cutoff,
+        max_pages,
+        None,
+    )
+    .await
+}
+
+pub(super) async fn collect_fills_with(
+    http: &KalshiHttpClient,
+    query: &FillsQuery,
+    lookback_start: Option<UnixNanos>,
+    ts_init: UnixNanos,
+    cutoff: &HistoricalCutoff,
+    max_pages: u32,
+    intake: Option<&Arc<Mutex<FillRegistry>>>,
+) -> Result<Vec<Fill>, KalshiHttpError> {
     let account = AccountQuery {
         subaccount: query.subaccount,
         exchange_index: query.exchange_index,
@@ -510,7 +538,8 @@ pub(super) async fn collect_fills(
             .saturating_sub(1)
             .max(0),
     );
-    collect_pages(
+    let account_for_page = account.clone();
+    collect_pages_with(
         max_pages,
         &mut fills,
         |fill: &Fill| format!("{}:{}", fill.exchange_index, fill.fill_id),
@@ -531,6 +560,16 @@ pub(super) async fn collect_fills(
             let empty = page.fills.is_empty();
             Ok((page.fills, page.cursor, empty))
         },
+        |page| {
+            retain_fill_page(
+                intake,
+                &account_for_page,
+                page,
+                false,
+                lookback_start,
+                ts_init,
+            )
+        },
     )
     .await?;
 
@@ -539,7 +578,8 @@ pub(super) async fn collect_fills(
     }
 
     let mut archived_fills = HashMap::new();
-    collect_pages(
+    let account_for_archive = account.clone();
+    collect_pages_with(
         max_pages,
         &mut archived_fills,
         |fill: &Fill| format!("{}:{}", fill.exchange_index, fill.fill_id),
@@ -557,6 +597,16 @@ pub(super) async fn collect_fills(
 
             let empty = page.fills.is_empty();
             Ok((page.fills, page.cursor, empty))
+        },
+        |page| {
+            retain_fill_page(
+                intake,
+                &account_for_archive,
+                page,
+                true,
+                lookback_start,
+                ts_init,
+            )
         },
     )
     .await?;
@@ -708,18 +758,36 @@ async fn collect_pages<T, F, Fut>(
     max_pages: u32,
     records: &mut HashMap<String, T>,
     identity: fn(&T) -> String,
-    mut fetch: F,
+    fetch: F,
 ) -> Result<(), KalshiHttpError>
 where
     T: PartialEq,
     F: FnMut(Option<String>) -> Fut,
     Fut: Future<Output = Result<(Vec<T>, Field<String>, bool), KalshiHttpError>>,
 {
+    collect_pages_with(max_pages, records, identity, fetch, |_| Ok(())).await
+}
+
+async fn collect_pages_with<T, F, Fut, H>(
+    max_pages: u32,
+    records: &mut HashMap<String, T>,
+    identity: fn(&T) -> String,
+    mut fetch: F,
+    mut on_page: H,
+) -> Result<(), KalshiHttpError>
+where
+    T: PartialEq,
+    F: FnMut(Option<String>) -> Fut,
+    Fut: Future<Output = Result<(Vec<T>, Field<String>, bool), KalshiHttpError>>,
+    H: FnMut(&[T]) -> Result<(), KalshiHttpError>,
+{
     let mut cursor = None;
     let mut pagination = Pagination::new(None);
 
     for _ in 0..max_pages {
         let (page, next, empty) = fetch(cursor).await?;
+        // Record a validated page before the next await can drop it. Design:33, root 3.
+        on_page(&page)?;
         for record in page {
             let key = identity(&record);
             if key.is_empty() {
@@ -740,6 +808,41 @@ where
     Err(KalshiHttpError::Pagination(
         "execution snapshot page budget exhausted",
     ))
+}
+
+fn retain_fill_page(
+    intake: Option<&Arc<Mutex<FillRegistry>>>,
+    account: &AccountQuery,
+    page: &[Fill],
+    archived: bool,
+    lookback_start: Option<UnixNanos>,
+    ts_init: UnixNanos,
+) -> Result<(), KalshiHttpError> {
+    for fill in page {
+        validate_fill_scope(fill, account, archived)?;
+        let Some(registry) = intake else {
+            continue;
+        };
+        // Record the row before the next page await. A row outside this pass's
+        // lookback is not an obligation of the pass: the same filter drops it
+        // from the snapshot. An in-window row stays even if a later page fails.
+        // Design:33, root 3.
+        let Ok(ts) = timestamp(&fill.created_time) else {
+            continue;
+        };
+        if lookback_start.is_some_and(|start| ts < start) || ts > ts_init {
+            continue;
+        }
+        registry.lock().expect("fill registry").retain_rest(
+            &fill.fill_id,
+            &fill.trade_id,
+            &fill.ticker,
+            &fill.order_id,
+            ts,
+            None,
+        );
+    }
+    Ok(())
 }
 
 fn merge<T: PartialEq>(

@@ -33,14 +33,16 @@
 //! public `TradeId`; a row where `fill_id` and `trade_id` disagree is rejected before it gets here.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
+    enums::OrderSide,
     identifiers::{ClientOrderId, InstrumentId, TradeId, VenueOrderId},
     orders::{Order, OrderAny},
+    types::{Money, Price, Quantity},
 };
 
 /// Worker wake. `true` asks the worker to finish the retained pass without a new REST read.
@@ -74,6 +76,20 @@ pub(super) enum ProofSource {
     CacheReceipt,
 }
 
+/// One bound row with the attempt id and lookback kept precise. Design:144.
+#[derive(Clone, Debug)]
+pub(super) struct DecisionRow {
+    pub client: String,
+    pub trade: String,
+    pub state: String,
+    pub attempt: String,
+    pub proof: String,
+    pub lookback: u64,
+    pub order_included: bool,
+    pub net_included: bool,
+    pub verification_due: bool,
+}
+
 /// What an owner-thread Cache read found for a declined event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CacheLookup {
@@ -88,6 +104,19 @@ pub(super) enum CacheLookup {
     Missing,
 }
 
+/// Validated economics for one fill. An id match without these terms is not a receipt.
+///
+/// Design:45-46, root 6. Cache order events are the receipt (Nautilus structure §§3 and 6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FillTerms {
+    pub side: OrderSide,
+    pub quantity: Quantity,
+    pub price: Price,
+    pub commission: Money,
+    pub venue_order_id: VenueOrderId,
+    pub instrument_id: InstrumentId,
+}
+
 /// Retained WebSocket or pre-bind venue evidence. This is not an application state.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct FillNotice {
@@ -97,6 +126,19 @@ pub(super) struct FillNotice {
     pub sequence: u64,
     /// REST has validated this notice. It stays until the bound key is `Accepted`.
     pub rest_covered: bool,
+    /// A supplied order id was present but not a usable venue id. Do not treat that as a legacy omit.
+    ///
+    /// Design:55, Design:68, root 3.
+    pub malformed_order: bool,
+}
+
+/// A REST or owner-report row recorded before binding. Design:33, root 3.
+#[derive(Clone, Debug)]
+pub(super) struct RestIntake {
+    pub ticker: String,
+    pub venue_order_id: String,
+    pub ts_event: UnixNanos,
+    pub terms: Option<FillTerms>,
 }
 
 #[derive(Clone, Debug)]
@@ -107,7 +149,10 @@ struct BoundFill {
     /// Set between reservation and commit/abort. Not visible as `Pending`.
     reserved: Option<ApplicationState>,
     reserved_attempt: Option<UUID4>,
-    included: bool,
+    /// The private order already has this fill applied. Design:106, root 2.
+    order_included: bool,
+    /// The private signed net already has this fill's quantity. Design:106, root 2.
+    net_included: bool,
     /// Strategy-owned delivery. External report rows do not block admission.
     owned: bool,
     proof: Option<ProofSource>,
@@ -115,6 +160,7 @@ struct BoundFill {
     lookback: UnixNanos,
     venue_order_id: Option<VenueOrderId>,
     instrument_id: Option<InstrumentId>,
+    economics: Option<FillTerms>,
 }
 
 impl BoundFill {
@@ -124,13 +170,15 @@ impl BoundFill {
             attempt: None,
             reserved: None,
             reserved_attempt: None,
-            included: false,
+            order_included: false,
+            net_included: false,
             owned,
             proof: None,
             verification_due: false,
             lookback,
             venue_order_id: None,
             instrument_id: None,
+            economics: None,
         }
     }
 }
@@ -140,6 +188,10 @@ impl BoundFill {
 pub(super) struct FillRegistry {
     bound: HashMap<(ClientOrderId, TradeId), BoundFill>,
     notices: HashMap<TradeId, FillNotice>,
+    /// REST and owner-report rows retained before the worker binds them. Design:33, root 3.
+    rest: HashMap<TradeId, RestIntake>,
+    /// `fill_id` disagreed with `trade_id`, or another identity conflict. Never guessed.
+    identity_conflict: bool,
     /// Instrument time of retired fill evidence, for position-notice checks only.
     coverage: HashMap<InstrumentId, UnixNanos>,
     wake: Option<Wake>,
@@ -185,28 +237,260 @@ impl FillRegistry {
         self.bound.get(&(client, trade)).map(|row| row.state)
     }
 
-    /// True when this fill is already in the private projection or positively proved.
+    /// Outstanding attempt recorded with the send. Design:144, proof contract.
+    #[cfg(test)]
+    pub(super) fn attempt_id(&self, client: ClientOrderId, trade: TradeId) -> Option<UUID4> {
+        self.bound.get(&(client, trade)).and_then(|row| row.attempt)
+    }
+
+    /// Publication or exact Cache receipt. A private send is not a proof. Design:144.
+    #[cfg(test)]
+    pub(super) fn proof_of(&self, client: ClientOrderId, trade: TradeId) -> Option<ProofSource> {
+        self.bound.get(&(client, trade)).and_then(|row| row.proof)
+    }
+
+    /// Inclusive lookback pinned on the bound row. Design:144.
+    #[cfg(test)]
+    pub(super) fn lookback_of(&self, client: ClientOrderId, trade: TradeId) -> Option<UnixNanos> {
+        self.bound.get(&(client, trade)).map(|row| row.lookback)
+    }
+
+    /// Full row facts for one proof reading. Not a readiness API. Design:144.
+    pub(super) fn decision_rows(&self) -> Vec<DecisionRow> {
+        let mut rows: Vec<_> = self
+            .bound
+            .iter()
+            .map(|((client, trade), row)| DecisionRow {
+                client: client.to_string(),
+                trade: trade.to_string(),
+                state: format!("{:?}", row.state),
+                attempt: row
+                    .attempt
+                    .map(|id| id.to_string())
+                    .unwrap_or_default(),
+                proof: row
+                    .proof
+                    .map(|proof| format!("{proof:?}"))
+                    .unwrap_or_default(),
+                lookback: row.lookback.as_u64(),
+                order_included: row.order_included,
+                net_included: row.net_included,
+                verification_due: row.verification_due,
+            })
+            .collect();
+        rows.sort_by(|left, right| {
+            (&left.client, &left.trade).cmp(&(&right.client, &right.trade))
+        });
+        rows
+    }
+
+    /// Accepted keys for one order. Final accounting is this set. Design:144.
+    #[cfg(test)]
+    pub(super) fn accepted_trades(&self, client: ClientOrderId) -> Vec<TradeId> {
+        let mut trades: Vec<_> = self
+            .bound
+            .iter()
+            .filter_map(|((id, trade), row)| {
+                (*id == client && row.state == ApplicationState::Accepted).then_some(*trade)
+            })
+            .collect();
+        trades.sort();
+        trades
+    }
+
+    /// True when this fill is already in the private order projection or positively proved.
     ///
-    /// A successful send sets `included` and contributes nothing to final accounting.
-    /// Final accounting is the set of `Accepted` keys.
+    /// A successful send sets order inclusion and contributes nothing to final accounting.
+    /// Final accounting is the set of `Accepted` keys. Design:106.
     pub(super) fn is_projected(&self, client: ClientOrderId, trade: TradeId) -> bool {
-        self.bound
-            .get(&(client, trade))
-            .is_some_and(|row| row.included || row.state == ApplicationState::Accepted)
+        self.bound.get(&(client, trade)).is_some_and(|row| {
+            row.order_included || row.state == ApplicationState::Accepted
+        })
     }
 
-    /// The private order or net base already contains this fill's quantity.
+    /// The private order already contains this fill.
+    pub(super) fn is_order_included(&self, client: ClientOrderId, trade: TradeId) -> bool {
+        self.bound
+            .get(&(client, trade))
+            .is_some_and(|row| row.order_included)
+    }
+
+    /// The private signed net already contains this fill.
+    pub(super) fn is_net_included(&self, client: ClientOrderId, trade: TradeId) -> bool {
+        self.bound
+            .get(&(client, trade))
+            .is_some_and(|row| row.net_included)
+    }
+
+    /// Both projections. Kept for callers that mean "the base already counted this fill".
     pub(super) fn is_included(&self, client: ClientOrderId, trade: TradeId) -> bool {
-        self.bound
-            .get(&(client, trade))
-            .is_some_and(|row| row.included)
+        self.is_order_included(client, trade) && self.is_net_included(client, trade)
     }
 
-    /// Mark the private projection. This does not change the application discriminant.
-    pub(super) fn mark_included(&mut self, client: ClientOrderId, trade: TradeId) {
+    pub(super) fn mark_order_included(&mut self, client: ClientOrderId, trade: TradeId) {
         if let Some(row) = self.bound.get_mut(&(client, trade)) {
-            row.included = true;
+            row.order_included = true;
         }
+    }
+
+    pub(super) fn mark_net_included(&mut self, client: ClientOrderId, trade: TradeId) {
+        if let Some(row) = self.bound.get_mut(&(client, trade)) {
+            row.net_included = true;
+        }
+    }
+
+    /// Bootstrap import: the cached order and the canonical position both contain the fill.
+    ///
+    /// Design:106. This does not change the application discriminant.
+    pub(super) fn mark_included(&mut self, client: ClientOrderId, trade: TradeId) {
+        self.mark_order_included(client, trade);
+        self.mark_net_included(client, trade);
+    }
+
+    pub(super) fn note_economics(
+        &mut self,
+        client: ClientOrderId,
+        trade: TradeId,
+        terms: FillTerms,
+    ) {
+        let Some(row) = self.bound.get_mut(&(client, trade)) else {
+            return;
+        };
+        match row.economics {
+            Some(existing) if existing != terms => {
+                // Two observations of the same fill disagree. Recovery investigates. Design:57.
+                row.verification_due = true;
+            }
+            _ => row.economics = Some(terms),
+        }
+    }
+
+    pub(super) fn economics(&self, client: ClientOrderId, trade: TradeId) -> Option<FillTerms> {
+        self.bound.get(&(client, trade)).and_then(|row| row.economics)
+    }
+
+    /// Conflicting economics stay unresolved until a later exact receipt. Design:57, root 6.
+    pub(super) fn mark_verification_due(&mut self, client: ClientOrderId, trade: TradeId) {
+        if let Some(row) = self.bound.get_mut(&(client, trade))
+            && row.state != ApplicationState::Accepted
+        {
+            row.verification_due = true;
+        }
+    }
+
+    /// Declined rows whose provisional order or net effect is still installed. Design:108.
+    pub(super) fn declined_provisional(&self) -> Vec<(ClientOrderId, TradeId, bool, bool)> {
+        self.bound
+            .iter()
+            .filter(|(_, row)| {
+                row.state == ApplicationState::Declined
+                    && (row.order_included || row.net_included)
+                    && !row.verification_due
+            })
+            .map(|((client, trade), row)| (*client, *trade, row.order_included, row.net_included))
+            .collect()
+    }
+
+    /// Clears provisional flags after the order, net, and hold were rebuilt together.
+    pub(super) fn commit_rollback(&mut self, client: ClientOrderId, trade: TradeId) {
+        if let Some(row) = self.bound.get_mut(&(client, trade))
+            && row.state == ApplicationState::Declined
+        {
+            row.order_included = false;
+            row.net_included = false;
+        }
+    }
+
+    pub(super) fn has_identity_conflict(&self) -> bool {
+        self.identity_conflict
+    }
+
+    pub(super) fn has_unclassified_intake(&self) -> bool {
+        self.identity_conflict || !self.rest_rows().is_empty()
+    }
+
+    pub(super) fn has_uncovered_notice(&self) -> bool {
+        self.notices.values().any(|notice| !notice.rest_covered)
+    }
+
+    /// Unresolved fill instruments. Settlement reads this instead of `SettlementBarrier.reports`.
+    ///
+    /// Design:592, root 3.
+    pub(super) fn open_fill_instruments(&self) -> HashSet<InstrumentId> {
+        let mut ids = HashSet::new();
+        for notice in self.notices.values().filter(|notice| !notice.rest_covered) {
+            if let Some(id) = notice.instrument {
+                ids.insert(id);
+            }
+        }
+        for row in self.rest.values() {
+            if let Ok(id) = crate::common::parse::parse_instrument_id(&row.ticker) {
+                ids.insert(id);
+            }
+        }
+        for row in self.bound.values() {
+            if row.owned
+                && row.state != ApplicationState::Accepted
+                && let Some(id) = row.instrument_id
+            {
+                ids.insert(id);
+            }
+        }
+        ids
+    }
+
+    /// A fill obligation still pins the recovery window. Design:592, Design:68.
+    pub(super) fn has_open_fill_debt(&self) -> bool {
+        self.has_uncovered_notice() || self.has_application_debt()
+    }
+
+    /// Unaccepted bound rows and REST intake. These refuse to move the window forward
+    /// until canonical consumption. A REST-covered notice is not this debt. Design:57, Design:68.
+    pub(super) fn has_application_debt(&self) -> bool {
+        !self.rest.is_empty()
+            || self
+                .bound
+                .values()
+                .any(|row| row.owned && row.state != ApplicationState::Accepted)
+    }
+
+    /// Drop REST intake whose bound key is already `Accepted`. Design:33, Design:57.
+    pub(super) fn adopt_accepted_rest(&mut self) {
+        let done: Vec<TradeId> = self
+            .rest
+            .keys()
+            .copied()
+            .filter(|trade| {
+                self.bound.iter().any(|((_, id), row)| {
+                    id == trade && row.state == ApplicationState::Accepted
+                })
+            })
+            .collect();
+        for trade in done {
+            self.rest.remove(&trade);
+        }
+    }
+
+    /// Earliest unresolved fill time. Design:68.
+    pub(super) fn obligation_floor(&self) -> Option<UnixNanos> {
+        let notice = self.earliest_notice();
+        let rest = self.rest.values().map(|row| row.ts_event).min();
+        let bound = self
+            .bound
+            .values()
+            .filter(|row| row.owned && row.state != ApplicationState::Accepted)
+            .map(|row| row.lookback)
+            .min();
+        [notice, rest, bound].into_iter().flatten().min()
+    }
+
+    /// Earliest retained notice time. A later position timestamp must not raise it. Design:68.
+    pub(super) fn earliest_notice(&self) -> Option<UnixNanos> {
+        self.notices
+            .values()
+            .filter(|notice| !notice.rest_covered)
+            .map(|notice| notice.ts_event)
+            .min()
     }
 
     pub(super) fn is_accepted(&self, client: ClientOrderId, trade: TradeId) -> bool {
@@ -266,9 +550,88 @@ impl FillRegistry {
         if row.attempt.is_some() || row.reserved.is_some() {
             return;
         }
-        if row.state == ApplicationState::Declined && row.included {
+        if row.state == ApplicationState::Declined && (row.order_included || row.net_included) {
             return;
         }
+    }
+
+    /// Record a validated REST or report row before the next await can drop it. Design:33, root 3.
+    ///
+    /// `fill_id` must equal `trade_id`. A disagreement is a conflict, never a guess.
+    pub(super) fn retain_rest(
+        &mut self,
+        fill_id: &str,
+        trade_id: &str,
+        ticker: &str,
+        venue_order_id: &str,
+        ts_event: UnixNanos,
+        terms: Option<FillTerms>,
+    ) {
+        if !fill_id.is_empty() && fill_id != trade_id {
+            self.identity_conflict = true;
+            return;
+        }
+        let Ok(trade) = TradeId::new_checked(trade_id) else {
+            self.identity_conflict = true;
+            return;
+        };
+        if self
+            .bound
+            .iter()
+            .any(|((_, id), row)| *id == trade && row.state == ApplicationState::Accepted)
+        {
+            return;
+        }
+        let entry = self.rest.entry(trade).or_insert_with(|| RestIntake {
+            ticker: ticker.to_string(),
+            venue_order_id: venue_order_id.to_string(),
+            ts_event,
+            terms,
+        });
+        if entry.venue_order_id.is_empty() && !venue_order_id.is_empty() {
+            entry.venue_order_id = venue_order_id.to_string();
+        }
+        if entry.terms.is_none() {
+            entry.terms = terms;
+        }
+        entry.ts_event = entry.ts_event.min(ts_event);
+        if entry.ticker.is_empty() {
+            entry.ticker = ticker.to_string();
+        }
+    }
+
+    pub(super) fn rest_rows(&self) -> &HashMap<TradeId, RestIntake> {
+        &self.rest
+    }
+
+    /// The worker adopted the row onto a bound key. One copy of the obligation remains.
+    pub(super) fn adopt_rest(&mut self, trade: TradeId) {
+        self.rest.remove(&trade);
+    }
+
+    /// Preserve a named venue id when a later legacy notice omits it. Design:55, root 3.
+    pub(super) fn record_ws_notice(&mut self, trade: TradeId, mut notice: FillNotice) {
+        if notice.malformed_order
+            && let Some(existing) = self.notices.get(&trade)
+        {
+            let mut kept = *existing;
+            kept.rest_covered = false;
+            kept.sequence = kept.sequence.max(notice.sequence);
+            self.notices.insert(trade, kept);
+            return;
+        }
+        if let Some(existing) = self.notices.get(&trade)
+            && existing.order.is_some()
+            && notice.order.is_none()
+        {
+            notice.order = existing.order;
+            notice.instrument = notice.instrument.or(existing.instrument);
+            notice.malformed_order = existing.malformed_order;
+            if existing.ts_event != UnixNanos::default() {
+                notice.ts_event = existing.ts_event.min(notice.ts_event);
+            }
+        }
+        self.notices.insert(trade, notice);
     }
 
     /// Worker: reserve `Pending` without publishing it. Returns false when a positive or an
@@ -300,18 +663,28 @@ impl FillRegistry {
         true
     }
 
-    /// Worker: publish `Pending` after the channel accepted the event.
-    pub(super) fn commit_send(&mut self, client: ClientOrderId, trade: TradeId) {
+    /// Worker: publish `Pending` after `try_send_order_event` accepted the event.
+    ///
+    /// Called in the same critical section as the reservation and the send. Design:42, Design:56.
+    /// A positive that already owns the key is not demoted to `Pending`.
+    pub(super) fn commit_send(&mut self, client: ClientOrderId, trade: TradeId) -> bool {
         let Some(row) = self.bound.get_mut(&(client, trade)) else {
-            return;
+            return false;
         };
+        if row.state == ApplicationState::Accepted || row.reserved.is_none() {
+            row.reserved = None;
+            row.reserved_attempt = None;
+            return false;
+        }
         row.attempt = row.reserved_attempt.take();
         row.reserved = None;
         row.state = ApplicationState::Pending;
-        row.included = true;
+        true
     }
 
     /// Worker: channel rejection restores the exact predecessor. No private effect is installed.
+    ///
+    /// Design:42. Inclusion from an earlier successful send is left for the decline rollback.
     pub(super) fn abort_send(&mut self, client: ClientOrderId, trade: TradeId) {
         let Some(row) = self.bound.get_mut(&(client, trade)) else {
             return;
@@ -320,7 +693,6 @@ impl FillRegistry {
             row.state = previous;
         }
         row.reserved_attempt = None;
-        row.included = false;
     }
 
     /// Owner thread: record a scoped positive. Duplicate positives leave `Accepted` in place.
@@ -417,23 +789,79 @@ impl FillRegistry {
                 continue;
             };
             let trade = fill.trade_id;
+            // A cache fill with no commission cannot match validated terms. Design:45-46, root 6.
+            let Some(commission) = fill.commission else {
+                let row = self
+                    .bound
+                    .entry((order.client_order_id(), trade))
+                    .or_insert_with(|| BoundFill::noticed(fill.ts_event, owned));
+                if row.state != ApplicationState::Accepted {
+                    row.verification_due = true;
+                }
+                continue;
+            };
             let row = self
                 .bound
                 .entry((order.client_order_id(), trade))
                 .or_insert_with(|| BoundFill::noticed(fill.ts_event, owned));
-            if row.reserved.is_some() || row.state == ApplicationState::Pending {
+            let terms = FillTerms {
+                side: fill.order_side,
+                quantity: fill.last_qty,
+                price: fill.last_px,
+                commission,
+                venue_order_id: fill.venue_order_id,
+                instrument_id: fill.instrument_id,
+            };
+            if let Some(expected) = row.economics
+                && expected != terms
+            {
+                // Conflicting economics stay unresolved. Design:57, root 6.
+                row.verification_due = true;
                 continue;
             }
-            // Acceptance does not mean the private base already contains the quantity.
-            // A restored order can be proved while the projection still owes the delta.
-            row.state = ApplicationState::Accepted;
-            row.proof = Some(ProofSource::CacheReceipt);
-            row.owned = owned;
-            row.verification_due = false;
-            row.attempt = None;
-            row.lookback = row.lookback.min(fill.ts_event);
-            row.venue_order_id = Some(fill.venue_order_id);
-            row.instrument_id = Some(fill.instrument_id);
+            // Pending is not skipped. Reconnect hydration records the exact receipt.
+            // Design:45-46, root 6. A timer must not enqueue another copy.
+            let client = order.client_order_id();
+            self.record_positive(client, trade, ProofSource::CacheReceipt, fill.ts_event, owned);
+            if let Some(row) = self.bound.get_mut(&(client, trade)) {
+                if row.economics.is_none() {
+                    row.economics = Some(terms);
+                }
+                row.venue_order_id = Some(fill.venue_order_id);
+                row.instrument_id = Some(fill.instrument_id);
+            }
+        }
+    }
+
+    /// Compare a bound order's retained fill with the validated terms. Design:45-46, root 6.
+    ///
+    /// A missing order that was readable is `Missing`. The caller reports `Unavailable` when
+    /// the cache borrow itself fails. An id hit with different economics is `Conflict`.
+    pub(super) fn classify_receipt(order: &OrderAny, trade: TradeId, terms: Option<FillTerms>) -> CacheLookup {
+        use nautilus_model::events::OrderEventAny;
+
+        let Some(found) = order.events().iter().find_map(|event| {
+            let OrderEventAny::Filled(fill) = event else {
+                return None;
+            };
+            (fill.trade_id == trade).then_some(fill)
+        }) else {
+            return CacheLookup::Missing;
+        };
+        let Some(terms) = terms else {
+            // The order carries the trade, but no validated terms exist to match. Design:57.
+            return CacheLookup::Conflict;
+        };
+        let exact = found.order_side == terms.side
+            && found.last_qty == terms.quantity
+            && found.last_px == terms.price
+            && found.commission == Some(terms.commission)
+            && found.venue_order_id == terms.venue_order_id
+            && found.instrument_id == terms.instrument_id;
+        if exact {
+            CacheLookup::Exact
+        } else {
+            CacheLookup::Conflict
         }
     }
 
