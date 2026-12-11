@@ -193,10 +193,11 @@ impl KalshiExecutionClientFactory {
             config.account_id,
             AccountType::Cash,
             Some(Currency::USD()),
-            cache,
+            // Same CacheView the owner paths borrow. Design:29, Design:173.
+            cache.clone(),
         );
 
-        KalshiExecutionClient::new(core, config.clone())
+        KalshiExecutionClient::new(core, config.clone(), cache)
     }
 }
 

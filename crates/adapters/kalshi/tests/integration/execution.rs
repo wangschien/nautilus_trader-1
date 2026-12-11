@@ -2189,7 +2189,7 @@ fn report_client(
     );
 
     (
-        KalshiExecutionClient::new(core, config).unwrap(),
+        KalshiExecutionClient::new(core, config, Rc::clone(&cache).into()).unwrap(),
         instrument,
         cache,
     )

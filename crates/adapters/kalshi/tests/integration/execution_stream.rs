@@ -593,7 +593,8 @@ fn client(
         Rc::clone(&cache),
     );
 
-    let mut client = KalshiExecutionClient::new(core, peer.config.clone()).unwrap();
+    let mut client =
+        KalshiExecutionClient::new(core, peer.config.clone(), Rc::clone(&cache).into()).unwrap();
     client.start().unwrap();
     (client, cache, output)
 }
@@ -3563,7 +3564,12 @@ async fn reconcile_bootstrap(
             harness.cache().clone(),
         );
 
-        let mut restarted = KalshiExecutionClient::new(core, peer.config.clone()).unwrap();
+        let mut restarted = KalshiExecutionClient::new(
+            core,
+            peer.config.clone(),
+            harness.cache().clone().into(),
+        )
+        .unwrap();
         let queued = connect_consuming_accounts(&mut restarted, &mut output).await;
         assert!(
             queued
@@ -3873,7 +3879,12 @@ fn bootstrap_consumer(
         harness.cache().clone(),
     );
 
-    let client = KalshiExecutionClient::new(core, peer.config.clone()).unwrap();
+    let client = KalshiExecutionClient::new(
+        core,
+        peer.config.clone(),
+        harness.cache().clone().into(),
+    )
+    .unwrap();
     (harness, client, output, data)
 }
 

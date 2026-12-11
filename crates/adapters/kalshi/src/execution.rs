@@ -41,7 +41,7 @@ use std::{
 use anyhow::Context;
 use async_trait::async_trait;
 use nautilus_common::{
-    cache::{Cache, external_netting_position_id},
+    cache::{Cache, CacheView, external_netting_position_id},
     clients::ExecutionClient,
     live::{
         runner::{try_get_data_event_sender, try_get_exec_event_sender},
@@ -147,6 +147,11 @@ impl std::fmt::Debug for AccountWatch {
 #[derive(Debug)]
 pub struct KalshiExecutionClient {
     core: ExecutionClientCore,
+    /// Same handle the factory passed into [`ExecutionClientCore`].
+    ///
+    /// Owner paths call [`CacheView::try_borrow`] on this clone. A borrow conflict is
+    /// unavailable evidence, never a missing order. Design:29, Design:45-46, Design:173.
+    cache: CacheView,
     clock: &'static AtomicTime,
     config: KalshiExecutionClientConfig,
     http: KalshiHttpClient,
@@ -178,6 +183,7 @@ impl KalshiExecutionClient {
     pub fn new(
         core: ExecutionClientCore,
         config: KalshiExecutionClientConfig,
+        cache: CacheView,
     ) -> anyhow::Result<Self> {
         config.validate()?;
         anyhow::ensure!(
@@ -225,6 +231,7 @@ impl KalshiExecutionClient {
         core.set_disconnected();
         Ok(Self {
             core,
+            cache,
             clock,
             config,
             http,
@@ -265,7 +272,7 @@ impl KalshiExecutionClient {
 
         let filled_registry = Arc::clone(&registry);
         let filled_ready = Arc::clone(&ready);
-        let filled_core = core.clone();
+        let filled_cache = self.cache.clone();
         let filled_account = account_id;
         let filled_venue = venue;
         let filled_client = self.core.client_id;
@@ -280,7 +287,8 @@ impl KalshiExecutionClient {
             };
             // Filter by routed client and instrument when the cache can be read.
             // An unavailable borrow does not drop a scoped publication. Design:45-46, root 6.
-            if let Ok(cache) = filled_core.try_cache() {
+            // CacheView::try_borrow is the existing accessor. Design:29, Design:173.
+            if let Ok(cache) = filled_cache.try_borrow() {
                 if cache
                     .client_id(&fill.client_order_id)
                     .is_some_and(|id| *id != filled_client)
@@ -311,6 +319,7 @@ impl KalshiExecutionClient {
 
         let declined_registry = registry;
         let declined_ready = ready;
+        let declined_cache = self.cache.clone();
         let declined_core = core;
         let declined_account = account_id;
         let declined_venue = venue;
@@ -325,7 +334,8 @@ impl KalshiExecutionClient {
             };
             // Readable absence is Missing. A borrow conflict is Unavailable.
             // Drop the cache borrow before the registry lock. Design:45-46, root 6.
-            let prepared = match declined_core.try_cache() {
+            // CacheView::try_borrow is the existing accessor. Design:29, Design:173.
+            let prepared = match declined_cache.try_borrow() {
                 Err(_) => Err(CacheLookup::Unavailable),
                 Ok(cache) => {
                     if cache
@@ -393,7 +403,7 @@ impl KalshiExecutionClient {
 
         let account_id = self.core.account_id;
         let private = Arc::clone(&self.private);
-        let core = self.core.clone();
+        let cache_view = self.cache.clone();
         let handler = TypedHandler::from(move |event: &AccountState| {
             if event.account_id != account_id {
                 return;
@@ -406,7 +416,9 @@ impl KalshiExecutionClient {
                     .expect("fill registry")
                     .open_fill_instruments()
             };
-            let Ok(cache) = core.try_cache() else {
+            // CacheView::try_borrow. An unavailable borrow skips this observation.
+            // Design:29, Design:45-46, Design:173.
+            let Ok(cache) = cache_view.try_borrow() else {
                 return;
             };
             {
@@ -807,7 +819,9 @@ impl KalshiExecutionClient {
         };
 
         for (client_order_id, trade_id) in pending {
-            let Ok(cache) = self.core.try_cache() else {
+            // CacheView::try_borrow. A conflict skips this key; it is not a missing order.
+            // Design:29, Design:45-46, Design:173.
+            let Ok(cache) = self.cache.try_borrow() else {
                 continue;
             };
             let Some(order) = cache
@@ -879,6 +893,7 @@ impl KalshiExecutionClient {
         };
 
         let core = self.core.clone();
+        let cache_view = self.cache.clone();
         let private = Arc::downgrade(&self.private);
         let ready = Arc::clone(&self.ready);
         let callback = TimeEventCallback::RustLocal(Rc::new(move |_| {
@@ -886,7 +901,7 @@ impl KalshiExecutionClient {
             // Design:57, Design:100, Design:148, root 6.
             if let Some(private) = private.upgrade() {
                 // Owner timer verifies exact receipts. Design:57, root 6.
-                confirm_owned_receipts(&core, &private, &ready);
+                confirm_owned_receipts(&cache_view, &private, &ready);
                 let private = private.lock().expect("private state lock is not poisoned");
                 // Registry fill debt, not SettlementBarrier.reports. Design:592.
                 private.observe_cached(&core.cache(), core.account_id);
@@ -985,7 +1000,7 @@ impl KalshiExecutionClient {
 }
 
 fn confirm_owned_receipts(
-    core: &ExecutionClientCore,
+    cache_view: &CacheView,
     private: &std::sync::Arc<std::sync::Mutex<context::PrivateState>>,
     ready: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
@@ -998,7 +1013,9 @@ fn confirm_owned_receipts(
             .unverified_owned()
     };
     for (client_order_id, trade_id) in pending {
-        let Ok(cache) = core.try_cache() else {
+        // CacheView::try_borrow. A conflict skips this key; it is not a missing order.
+        // Design:29, Design:45-46, Design:173.
+        let Ok(cache) = cache_view.try_borrow() else {
             continue;
         };
         let Some(order) = cache
@@ -2853,6 +2870,7 @@ mod tests {
             ..Default::default()
         };
 
+        let cache = Rc::new(RefCell::new(Cache::default()));
         let core = ExecutionClientCore::new(
             "TRADER-001".into(),
             "KALSHI".into(),
@@ -2861,10 +2879,11 @@ mod tests {
             config.account_id,
             AccountType::Cash,
             Some(Currency::USD()),
-            Rc::new(RefCell::new(Cache::default())),
+            Rc::clone(&cache),
         );
 
-        let execution = KalshiExecutionClient::new(core, config).unwrap();
+        let execution =
+            KalshiExecutionClient::new(core, config, Rc::clone(&cache).into()).unwrap();
         let (data_batch, execution_batch) = tokio::join!(
             data.batch_size(Method::POST),
             execution.http.batch_size(Method::POST)
@@ -3031,6 +3050,7 @@ mod tests {
             ..Default::default()
         };
 
+        let cache = Rc::new(RefCell::new(Cache::default()));
         let core = ExecutionClientCore::new(
             "TRADER-001".into(),
             "KALSHI".into(),
@@ -3039,10 +3059,11 @@ mod tests {
             config.account_id,
             AccountType::Cash,
             Some(Currency::USD()),
-            Rc::new(RefCell::new(Cache::default())),
+            Rc::clone(&cache),
         );
 
-        let execution = KalshiExecutionClient::new(core, config).unwrap();
+        let execution =
+            KalshiExecutionClient::new(core, config, Rc::clone(&cache).into()).unwrap();
         let (data_batch, execution_batch) = tokio::join!(
             data.batch_size(Method::POST),
             execution.http.batch_size(Method::POST)
@@ -3184,6 +3205,7 @@ mod tests {
             ..Default::default()
         };
 
+        let cache = Rc::new(RefCell::new(Cache::default()));
         let core = ExecutionClientCore::new(
             "TRADER-001".into(),
             "KALSHI".into(),
@@ -3192,10 +3214,11 @@ mod tests {
             config.account_id,
             AccountType::Cash,
             Some(Currency::USD()),
-            Rc::new(RefCell::new(Cache::default())),
+            Rc::clone(&cache),
         );
 
-        let execution = KalshiExecutionClient::new(core, config).unwrap();
+        let execution =
+            KalshiExecutionClient::new(core, config, Rc::clone(&cache).into()).unwrap();
 
         let create_batch = |count: usize| {
             let orders = (0..count)
@@ -3285,7 +3308,8 @@ mod tests {
             Rc::clone(&cache),
         );
 
-        let mut client = KalshiExecutionClient::new(core, config).unwrap();
+        let mut client =
+            KalshiExecutionClient::new(core, config, Rc::clone(&cache).into()).unwrap();
         let mut order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id("RESET.KALSHI".into())
             .client_order_id("reset-order".into())
@@ -3377,7 +3401,8 @@ mod tests {
             Rc::clone(&cache),
         );
 
-        let mut client = KalshiExecutionClient::new(core, config).unwrap();
+        let mut client =
+            KalshiExecutionClient::new(core, config, Rc::clone(&cache).into()).unwrap();
         let order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id("QUERY.KALSHI".into())
             .client_order_id("query-order".into())
@@ -3496,7 +3521,8 @@ mod tests {
                 Rc::clone(&cache),
             );
 
-            let mut client = KalshiExecutionClient::new(core, config).unwrap();
+            let mut client =
+                KalshiExecutionClient::new(core, config, Rc::clone(&cache).into()).unwrap();
             let (ws_client, _events) =
                 KalshiWebSocketClient::new(client.transport.clone()).unwrap();
             ws_client.connect().await.unwrap();
@@ -3802,7 +3828,8 @@ mod tests {
                 Some(Currency::USD()),
                 Rc::clone(&cache),
             );
-            let mut client = KalshiExecutionClient::new(core, config).unwrap();
+            let mut client =
+                KalshiExecutionClient::new(core, config, Rc::clone(&cache).into()).unwrap();
             cache
                 .borrow_mut()
                 .add_instrument(instrument.clone().into())
@@ -4372,5 +4399,338 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    /// A matching `OrderFilled` rejection whose `CacheView::try_borrow` fails records
+    /// verification-due and leaves the attempt `Pending`. It is not a missing order.
+    ///
+    /// The borrow is a real `RefCell` conflict. The same retained pass is read before the
+    /// conflict, while the conflict is held, and after `confirm_cached_receipts` resolves
+    /// the receipt. Design:45-46, root 6. Split piece 3.
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[test]
+    fn unavailable_cache_borrow_sets_verification_due_and_stays_pending() {
+        use std::sync::atomic::AtomicU64;
+
+        use nautilus_common::{
+            clock::{Clock, VirtualClock},
+            msgbus::{self, TypedHandler, switchboard},
+        };
+        use nautilus_execution::{
+            engine::ExecutionEngine, order_manager::manager::OrderManager,
+        };
+        use nautilus_model::{
+            enums::{LiquiditySide, OrderSide, OrderStatus},
+            events::{OrderAccepted, OrderFilled, OrderSubmitted},
+            identifiers::{StrategyId, TradeId, VenueOrderId},
+            types::{Currency, Money},
+        };
+        use rust_decimal::Decimal;
+
+        use super::context::{PassContinuation, RecoveryOutcome};
+        use super::fill_registry::{ApplicationState, FillTerms};
+
+        struct Unsubscribe {
+            topic: String,
+            handler: Option<TypedHandler<OrderEventAny>>,
+        }
+        impl Drop for Unsubscribe {
+            fn drop(&mut self) {
+                if let Some(handler) = self.handler.take() {
+                    msgbus::unsubscribe_order_events(self.topic.as_str().into(), &handler);
+                }
+            }
+        }
+
+        let definitions: serde_json::Value =
+            serde_json::from_str(include_str!("../test_data/instruments.json")).unwrap();
+        let mut market_json = definitions["definitions"]["live"]["market"].clone();
+        let mut event_json = definitions["definitions"]["live"]["event"].clone();
+        market_json["exchange_index"] = serde_json::json!(3);
+        event_json["exchange_index"] = serde_json::json!(3);
+        let market: crate::http::models::Market =
+            serde_json::from_value(market_json).unwrap();
+        let event: crate::http::models::Event = serde_json::from_value(event_json).unwrap();
+        let instrument =
+            crate::http::parse::parse_instrument(&market, &event, UnixNanos::from(1)).unwrap();
+        let instrument_id = instrument.id;
+
+        let mut config = KalshiExecutionClientConfig {
+            api_key_id: Some("borrow-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            ..Default::default()
+        };
+        config.exchange_index = 3;
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let core = ExecutionClientCore::new(
+            "TRADER-001".into(),
+            "KALSHI".into(),
+            *KALSHI_VENUE,
+            OmsType::Netting,
+            config.account_id,
+            AccountType::Cash,
+            Some(Currency::USD()),
+            Rc::clone(&cache),
+        );
+        let mut client =
+            KalshiExecutionClient::new(core, config, Rc::clone(&cache).into()).unwrap();
+
+        let client_order_id = nautilus_model::identifiers::ClientOrderId::from("client-borrow");
+        let strategy_id = StrategyId::from("BORROW-326");
+        let trade_id = TradeId::from("fill-borrow");
+        let qty = Quantity::from_decimal_dp(
+            Decimal::from_str_exact("1.00").unwrap(),
+            instrument.size_precision,
+        )
+        .unwrap();
+        let px = Price::from_decimal_dp(
+            Decimal::from_str_exact("0.600000").unwrap(),
+            instrument.price_precision,
+        )
+        .unwrap();
+        let commission = Money::from_decimal_exact(
+            Decimal::from_str_exact("0.0001").unwrap(),
+            Currency::USD(),
+        )
+        .unwrap();
+        let ts_event = UnixNanos::from(30);
+
+        let clock = Rc::new(RefCell::new(VirtualClock::new()));
+        let engine = Rc::new(RefCell::new(ExecutionEngine::new(
+            Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+            Rc::clone(&cache),
+            None,
+        )));
+        let zero = Money::zero(Currency::USD());
+        let balance = nautilus_model::types::AccountBalance::new(zero, zero, zero);
+        cache
+            .borrow_mut()
+            .add_account(nautilus_model::accounts::AccountAny::from(
+                nautilus_model::events::AccountState::new(
+                    client.account_id(),
+                    AccountType::Cash,
+                    vec![balance],
+                    Vec::new(),
+                    true,
+                    UUID4::new(),
+                    UnixNanos::from(1),
+                    UnixNanos::from(2),
+                    Some(Currency::USD()),
+                ),
+            ))
+            .unwrap();
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.clone().into())
+            .unwrap();
+
+        // One order, one fill. fill_id == trade_id. OpenAPI 3.40.0 / AsyncAPI 2.0.0.
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(client.core.trader_id)
+            .strategy_id(strategy_id)
+            .instrument_id(instrument_id)
+            .client_order_id(client_order_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("2.00"))
+            .price(Price::from("0.600000"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(client.client_id()), false)
+            .unwrap();
+
+        engine.borrow_mut().process(&OrderEventAny::Submitted(
+            OrderSubmitted::new(
+                order.trader_id(),
+                order.strategy_id(),
+                instrument_id,
+                client_order_id,
+                client.account_id(),
+                UUID4::new(),
+                UnixNanos::from(1),
+                UnixNanos::from(1),
+            ),
+        ));
+        engine.borrow_mut().process(&OrderEventAny::Accepted(
+            OrderAccepted::new(
+                order.trader_id(),
+                order.strategy_id(),
+                instrument_id,
+                client_order_id,
+                VenueOrderId::from("order-borrow"),
+                client.account_id(),
+                UUID4::new(),
+                UnixNanos::from(2),
+                UnixNanos::from(3),
+                false,
+            ),
+        ));
+
+        let manager_fills = Arc::new(AtomicU64::new(0));
+        let manager = Rc::new(RefCell::new(OrderManager::new(
+            Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+            Rc::clone(&cache),
+            false,
+        )));
+        let counter = Arc::clone(&manager_fills);
+        let manager_for_handler = Rc::clone(&manager);
+        let handler = TypedHandler::from(move |event: &OrderEventAny| {
+            if let OrderEventAny::Filled(fill) = event
+                && fill.trade_id == TradeId::from("fill-borrow")
+            {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+            // OrderManager::handle_event -> handle_order_filled. Nautilus structure §2.
+            manager_for_handler.borrow_mut().handle_event(event);
+        });
+        let topic = format!("events.order.{strategy_id}");
+        msgbus::subscribe_order_events(topic.clone().into(), handler.clone(), None);
+        let _unsubscribe = Unsubscribe {
+            topic,
+            handler: Some(handler),
+        };
+        let _manager = manager;
+
+        let applied = OrderFilled::new(
+            client.core.trader_id,
+            strategy_id,
+            instrument_id,
+            client_order_id,
+            VenueOrderId::from("order-borrow"),
+            client.account_id(),
+            trade_id,
+            OrderSide::Buy,
+            OrderType::Limit,
+            qty,
+            px,
+            Currency::USD(),
+            LiquiditySide::Taker,
+            UUID4::new(),
+            ts_event,
+            ts_event,
+            false,
+            None,
+            Some(commission),
+            None,
+        );
+        // ExecutionEngine::process writes the receipt onto Cache.order. Structure §5.
+        engine
+            .borrow_mut()
+            .process(&OrderEventAny::Filled(applied));
+        assert_eq!(manager_fills.load(Ordering::SeqCst), 1);
+
+        let cached_fill = {
+            let cached = cache.borrow();
+            let cached = cached.order(&client_order_id).expect("order");
+            assert_eq!(cached.status(), OrderStatus::PartiallyFilled);
+            cached
+                .events()
+                .iter()
+                .find_map(|event| match event {
+                    OrderEventAny::Filled(fill) if fill.trade_id == trade_id => {
+                        Some(fill.clone())
+                    }
+                    _ => None,
+                })
+                .expect("retained fill")
+        };
+        let attempt = UUID4::new();
+        let epoch = (7_u64, 7_u64);
+        {
+            let mut state = client.private.lock().expect("private state");
+            state.epoch = Some(epoch);
+            let mut registry = state.registry.lock().expect("fill registry");
+            registry.observe_bound(
+                client_order_id,
+                trade_id,
+                cached_fill.ts_event,
+                true,
+                Some(cached_fill.venue_order_id),
+                Some(cached_fill.instrument_id),
+            );
+            registry.note_economics(
+                client_order_id,
+                trade_id,
+                FillTerms {
+                    side: cached_fill.order_side,
+                    quantity: cached_fill.last_qty,
+                    price: cached_fill.last_px,
+                    commission: cached_fill.commission.expect("commission"),
+                    venue_order_id: cached_fill.venue_order_id,
+                    instrument_id: cached_fill.instrument_id,
+                },
+            );
+            assert!(registry.begin_send(client_order_id, trade_id, attempt));
+            assert!(registry.commit_send(client_order_id, trade_id));
+            drop(registry);
+            state.retain_pass(epoch, UnixNanos::from(1), true, true);
+        }
+
+        // Production decline subscription. Not installed during the engine fill, so that
+        // publication is the manager's one count and does not accept the registry row.
+        client.install_fill_watch();
+
+        let read = |client: &KalshiExecutionClient| {
+            let mut state = client.private.lock().expect("private state");
+            let decision = state.finish(Some(epoch), true);
+            let registry = state.registry.lock().expect("fill registry");
+            let row_state = registry.state(client_order_id, trade_id);
+            let retry = registry.has_retry_obligation();
+            (
+                matches!(decision.outcome, RecoveryOutcome::Complete),
+                decision.continuation,
+                row_state,
+                registry.attempt_id(client_order_id, trade_id),
+                // Pending plus a retry obligation is verification-due.
+                row_state == Some(ApplicationState::Pending) && retry,
+                manager_fills.load(Ordering::SeqCst),
+            )
+        };
+
+        let (complete, continuation, row_state, row_attempt, verification_due, manager) =
+            read(&client);
+        assert!(!complete);
+        assert_eq!(continuation, PassContinuation::Waiting);
+        assert_eq!(row_state, Some(ApplicationState::Pending));
+        assert_eq!(row_attempt, Some(attempt));
+        assert!(!verification_due);
+        assert_eq!(manager, 1);
+
+        let mut rejection = cached_fill.clone();
+        rejection.event_id = attempt;
+        {
+            // Genuine conflict: the owner thread already holds the cache mutably.
+            let _contended = cache.borrow_mut();
+            msgbus::publish_order_event(
+                switchboard::get_order_fill_declined_topic(instrument_id),
+                &OrderEventAny::Filled(rejection),
+            );
+            let (complete, continuation, row_state, row_attempt, verification_due, manager) =
+                read(&client);
+            assert!(
+                !complete,
+                "RecoveryOutcome stays Incomplete while verification is due"
+            );
+            assert_eq!(continuation, PassContinuation::NeedsVenue);
+            assert_eq!(row_state, Some(ApplicationState::Pending));
+            assert_ne!(row_state, Some(ApplicationState::Declined));
+            assert_eq!(row_attempt, Some(attempt));
+            assert!(verification_due);
+            assert_eq!(manager, 1, "OrderManager count unchanged while unresolved");
+        }
+
+        // Borrow released. The receipt that was already on the order resolves the attempt.
+        client.confirm_cached_receipts();
+        let (complete, continuation, row_state, row_attempt, verification_due, manager) =
+            read(&client);
+        assert!(complete);
+        assert_eq!(continuation, PassContinuation::Settled);
+        assert_eq!(row_state, Some(ApplicationState::Accepted));
+        assert_eq!(row_attempt, None);
+        assert!(!verification_due);
+        assert_eq!(manager, 1, "resolution does not add a manager fill");
+
+        client.release_fill_watch();
     }
 }

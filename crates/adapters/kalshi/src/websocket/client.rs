@@ -298,7 +298,10 @@ impl KalshiWebSocketClient {
     /// Records scoped fill evidence on the execution connection before a message is queued.
     ///
     /// Market-data connections leave this unset. Design:55, Design:68, root 3.
-    pub fn set_fill_intake(&self, intake: Arc<dyn Fn(&crate::websocket::messages::KalshiWsMessage) + Send + Sync>) {
+    pub(crate) fn set_fill_intake(
+        &self,
+        intake: Arc<dyn Fn(&crate::websocket::messages::KalshiWsMessage) + Send + Sync>,
+    ) {
         *self
             .inner
             .fill_intake
