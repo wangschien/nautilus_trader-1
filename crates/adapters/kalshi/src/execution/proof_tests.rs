@@ -4069,6 +4069,327 @@ async fn stale_terminal_row_omitting_a_known_fill_stays_outstanding() {
     peer.shutdown().await;
 }
 
+/// Finding A. A resting child keeps its guard when the releasing collection
+/// omits a fill the registry already bound. Admission is already closed.
+///
+/// The partial response acknowledges B and omits A. The next collection
+/// validates T and loses the opening check, so `(B, T)` stays `Noticed` and
+/// B's order is not updated. The collection after that covers A's cancel and
+/// repeats B's last installed zero-fill row without T. A later coherent
+/// collection corroborates T and the guard can retire while delivery is still
+/// pending. `ExecutionEngine::process(OrderEventAny::Filled)` is the
+/// application path. `Cache::order(B)` and `Order::events` are the retained
+/// receipt. Design:68, Design:70.
+#[tokio::test]
+async fn known_resting_fill_omitted_by_a_later_collection_keeps_the_guard() {
+    let mut peer = ProofPeer::open().await;
+    // Prior position is flat, and this pass records that opening. The later
+    // buy is then one contract above a still-flat venue read.
+    peer.set_fill("0.00", "2.00", "0.00");
+    let bootstrap = peer.recover().await;
+    assert!(
+        is_complete(&bootstrap),
+        "flat bootstrap completes: {bootstrap:?}"
+    );
+    let _ = peer.drain();
+    let counts = Counts::new();
+    let owner = Owner::new(&peer, &counts, true);
+    assert_eq!(counts.manager.load(Ordering::SeqCst), 0);
+
+    let child_a = ClientOrderId::from("omit-a");
+    let child_b = ClientOrderId::from("omit-b");
+    let trade = TradeId::from("omit-b-fill");
+    let venue = "venue-omit-b";
+    let command = UUID4::new();
+    let first = guard_order(&peer, "omit-a", "1.00", None);
+    let second = guard_order(&peer, "omit-b", "2.00", None);
+    assert!(first.state.lock().unwrap().batches.insert(command));
+    owner
+        .cache
+        .borrow_mut()
+        .add_order(first.order.clone(), None, None, false)
+        .unwrap();
+    owner
+        .cache
+        .borrow_mut()
+        .add_order(second.order.clone(), None, None, false)
+        .unwrap();
+    let ts_ms = i64::try_from(second.order.ts_last().as_u64() / 1_000_000).unwrap() + 1;
+    let item = crate::http::models::BatchCreateOrder {
+        order_id: crate::http::models::Field::Value(venue.into()),
+        client_order_id: crate::http::models::Field::Value(child_b.to_string()),
+        fill_count: crate::http::models::Field::Value(crate::http::models::FixedPoint(
+            Decimal::ZERO,
+        )),
+        remaining_count: crate::http::models::Field::Value(crate::http::models::FixedPoint(
+            Decimal::from(2),
+        )),
+        average_fill_price: crate::http::models::Field::Missing,
+        average_fee_paid: crate::http::models::Field::Missing,
+        ts_ms: crate::http::models::Field::Value(ts_ms),
+        error: crate::http::models::Field::Missing,
+    };
+    let chunk = [first, second];
+    let admission = super::super::batch::BatchAdmissionBlock::new(&chunk, 0, command);
+    assert!(!super::super::batch::resolve_submissions(
+        &chunk,
+        Ok(crate::http::models::BatchCreateResponse { orders: vec![item] }),
+        &admission,
+    ));
+    drop(admission);
+    let acknowledged = peer.drain();
+    for event in &acknowledged {
+        if let nautilus_common::messages::ExecutionEvent::Order(event) = event
+            && event.client_order_id() == child_b
+        {
+            owner.engine.borrow_mut().process(event);
+        }
+    }
+    {
+        let state = peer.private.state.lock().unwrap();
+        let guard = state
+            .batches_blocking_admission
+            .iter()
+            .find(|guard| guard.command == command && guard.ordinal == 0)
+            .expect("the zero-fill acknowledgement leaves the guard");
+        assert_eq!(guard.children, vec![child_a, child_b]);
+        assert_eq!(guard.outstanding, vec![child_a, child_b]);
+        assert_eq!(
+            state.orders[&child_b].order.filled_qty(),
+            Quantity::from("0")
+        );
+        assert_eq!(
+            state.orders[&child_b]
+                .order
+                .venue_order_id()
+                .map(|id| id.to_string()),
+            Some(venue.to_string())
+        );
+    }
+    assert_eq!(
+        owner.cache.borrow().order(&child_b).unwrap().status(),
+        nautilus_model::enums::OrderStatus::Accepted,
+        "Cache::order(B) is the engine-applied acknowledgement"
+    );
+
+    let accepted_at = {
+        let state = peer.private.state.lock().unwrap();
+        state.orders[&child_b].order.ts_last()
+    };
+    // T is one second after the acknowledgement. The row's update is one
+    // second after that, so the plan is fresh. The position read stays flat.
+    let fill_at = UnixNanos::from(accepted_at.as_u64().saturating_add(1_000_000_000));
+    let lagged_update = UnixNanos::from(accepted_at.as_u64().saturating_add(2_000_000_000));
+    push_child_row(
+        &peer, "omit-b", venue, "resting", "1.00", "1.00", "2.00", "limit", None, true,
+    );
+    patch_venue_times(&peer, venue, rfc3339(fill_at), rfc3339(lagged_update));
+    peer.push_fill("omit-b-fill", "1.00", &rfc3339(fill_at));
+    {
+        let mut books = peer.books.lock().expect("books");
+        let fills = books.fills["fills"].as_array_mut().unwrap();
+        let fill = fills
+            .iter_mut()
+            .find(|row| row["trade_id"] == "omit-b-fill")
+            .expect("T");
+        fill["order_id"] = venue.into();
+    }
+    let lagged = peer
+        .private
+        .recover(&mut peer.receiver, &mut peer.requests, &peer.refresh_again)
+        .await;
+    let lagged_error = lagged.expect_err("the flat read cannot open the new buy");
+    assert!(
+        format!("{lagged_error:#}").contains("position cycle lacks cached opening authority"),
+        "{lagged_error:#}"
+    );
+    assert_eq!(fills_for(&peer.drain(), &child_b), 0);
+    {
+        let state = peer.private.state.lock().unwrap();
+        let registry = state.registry.lock().unwrap();
+        assert_eq!(
+            registry.state(child_b, trade),
+            Some(ApplicationState::Noticed),
+            "intake binds T before the opening check"
+        );
+        assert_eq!(
+            state.orders[&child_b].order.filled_qty(),
+            Quantity::from("0"),
+            "the failed pass does not install T"
+        );
+        assert_eq!(state.orders[&child_b].order.ts_last(), accepted_at);
+        assert!(
+            state
+                .batches_blocking_admission
+                .iter()
+                .any(|guard| guard.command == command)
+        );
+    }
+
+    // A is canceled. B repeats the installed zero-fill row and the fill list
+    // omits T. Both cumulative totals are zero. The equal timestamp is current.
+    push_child_row(
+        &peer,
+        "omit-a",
+        "venue-omit-a",
+        "canceled",
+        "0.00",
+        "0.00",
+        "1.00",
+        "limit",
+        None,
+        true,
+    );
+    patch_venue_times(&peer, venue, rfc3339(accepted_at), rfc3339(accepted_at));
+    patch_venue_counts(&peer, venue, "resting", "2.00", "0.00");
+    clear_book_fills(&peer);
+    let window = peer.private.state.lock().unwrap().start;
+    let outcome = peer.recover().await;
+    let pass_events = peer.drain();
+    let manager = counts.manager.load(Ordering::SeqCst);
+    assert!(
+        !is_complete(&outcome),
+        "unresolved T keeps the worker Incomplete: {outcome:?}"
+    );
+    assert!(
+        !peer.private.ready.load(Ordering::Acquire),
+        "public admission stays closed: {outcome:?}"
+    );
+    let (guard_children, guard_outstanding, noticed, filled) = {
+        let state = peer.private.state.lock().unwrap();
+        let registry = state.registry.lock().unwrap();
+        let guard = state
+            .batches_blocking_admission
+            .iter()
+            .find(|guard| guard.command == command && guard.ordinal == 0)
+            .unwrap_or_else(|| {
+                panic!("omitting T keeps the token while admission is closed: {outcome:?}")
+            });
+        (
+            guard.children.clone(),
+            guard.outstanding.clone(),
+            registry.state(child_b, trade),
+            state.orders[&child_b].order.filled_qty(),
+        )
+    };
+    assert_eq!(peer.private.state.lock().unwrap().start, window);
+    assert_eq!(guard_children, vec![child_a, child_b]);
+    assert_eq!(guard_outstanding, vec![child_a, child_b]);
+    assert_eq!(noticed, Some(ApplicationState::Noticed));
+    assert_eq!(filled, Quantity::from("0"));
+    assert_eq!(fills_for(&pass_events, &child_b), 0);
+    assert_eq!(manager, 0, "OrderManager::handle_event saw no fill");
+    for event in &pass_events {
+        if let nautilus_common::messages::ExecutionEvent::Order(event) = event
+            && event.client_order_id() == child_a
+        {
+            owner.engine.borrow_mut().process(event);
+        }
+    }
+    let cached_a = owner.cache.borrow().order(&child_a).unwrap().clone();
+    assert_eq!(
+        cached_a.status(),
+        nautilus_model::enums::OrderStatus::Canceled,
+        "Cache::order(A) is the engine-applied cancel"
+    );
+    assert!(
+        cached_a
+            .events()
+            .iter()
+            .any(|event| matches!(event, OrderEventAny::Canceled(_)))
+    );
+    {
+        let state = peer.private.state.lock().unwrap();
+        assert!(!state.ledger.holds_client(child_a));
+        assert!(state.ledger.holds_client(child_b));
+    }
+
+    // The same T, the resting order, a position of +1 and the open hold.
+    patch_venue_times(&peer, venue, rfc3339(accepted_at), rfc3339(lagged_update));
+    patch_venue_counts(&peer, venue, "resting", "1.00", "1.00");
+    peer.push_fill("omit-b-fill", "1.00", &rfc3339(fill_at));
+    {
+        let mut books = peer.books.lock().expect("books");
+        let fills = books.fills["fills"].as_array_mut().unwrap();
+        let fill = fills
+            .iter_mut()
+            .find(|row| row["trade_id"] == "omit-b-fill")
+            .expect("T");
+        fill["order_id"] = venue.into();
+        books.positions["market_positions"][0]["position_fp"] = "1.00".into();
+    }
+    let covered = peer.recover().await;
+    let covered_events = peer.drain();
+    let manager_before_delivery = counts.manager.load(Ordering::SeqCst);
+    let pending = {
+        let state = peer.private.state.lock().unwrap();
+        let registry = state.registry.lock().unwrap();
+        registry.state(child_b, trade)
+    };
+    assert!(
+        !guard_still(&peer, command),
+        "a row for T retires the guard while delivery is pending: {covered:?}"
+    );
+    assert!(
+        !is_complete(&covered),
+        "owner delivery is still pending: {covered:?}"
+    );
+    assert!(
+        matches!(
+            pending,
+            Some(ApplicationState::Noticed | ApplicationState::Pending)
+        ),
+        "venue coverage does not require Accepted: {pending:?}"
+    );
+    assert_eq!(manager_before_delivery, 0);
+    assert_eq!(fills_for(&covered_events, &child_b), 1);
+    for event in &covered_events {
+        if let nautilus_common::messages::ExecutionEvent::Order(event) = event
+            && event.client_order_id() == child_b
+        {
+            owner.engine.borrow_mut().process(event);
+        }
+    }
+    let cached_b = owner.cache.borrow().order(&child_b).unwrap().clone();
+    assert!(
+        cached_b.events().iter().any(|event| {
+            matches!(event, OrderEventAny::Filled(fill) if fill.trade_id == trade)
+        }),
+        "Cache::order(B) retains the OrderFilled applied by ExecutionEngine::process"
+    );
+    assert_eq!(cached_b.filled_qty(), Quantity::from("1.00"));
+    assert_eq!(counts.manager.load(Ordering::SeqCst), 1);
+    drop(owner);
+    peer.shutdown().await;
+}
+
+fn patch_venue_times(peer: &ProofPeer, venue: &str, created: String, updated: String) {
+    let mut books = peer.books.lock().expect("books");
+    let orders = books.orders["orders"].as_array_mut().unwrap();
+    let row = orders
+        .iter_mut()
+        .find(|row| row["order_id"] == venue)
+        .expect("venue row");
+    row["created_time"] = created.into();
+    row["last_update_time"] = updated.into();
+}
+
+fn patch_venue_counts(peer: &ProofPeer, venue: &str, status: &str, remaining: &str, filled: &str) {
+    let mut books = peer.books.lock().expect("books");
+    let orders = books.orders["orders"].as_array_mut().unwrap();
+    let row = orders
+        .iter_mut()
+        .find(|row| row["order_id"] == venue)
+        .expect("venue row");
+    row["status"] = status.into();
+    row["remaining_count_fp"] = remaining.into();
+    row["fill_count_fp"] = filled.into();
+}
+
+fn clear_book_fills(peer: &ProofPeer) {
+    peer.books.lock().expect("books").fills["fills"] = serde_json::json!([]);
+}
+
 /// Finding 8. A reduced-then-canceled child retires on its proved current
 /// quantity. `initial_count_fp` stays the historical size.
 #[tokio::test]

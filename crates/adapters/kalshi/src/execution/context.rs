@@ -850,6 +850,11 @@ impl PrivateState {
         if !fills_belong_to_child(venue, fills) {
             return false;
         }
+        // Both totals above can be zero when the opening check never applied
+        // the fill. The bound key is still owed. Design:68, Design:70.
+        if !self.collection_corroborates_bound_fills(child, &venue.order_id, fills) {
+            return false;
+        }
         let reserved = super::account::ReservationId::Client(child);
         // The collection map is the proof. `holds_client` only checks that refresh
         // installed that same map: an open child keeps its hold, a terminal child
@@ -878,6 +883,42 @@ impl PrivateState {
             }
             VenueStatus::Unknown => false,
         }
+    }
+
+    /// This collection's fills on `venue_order_id` include every unresolved
+    /// owned trade already bound to `child`.
+    ///
+    /// `FillRegistry::unverified_owned` is the production query. A fresh row
+    /// corroborates the trade while owner delivery is still pending. A key
+    /// bound to another order is not this child's debt, so a covered guard
+    /// can retire while that debt blocks admission. Design:68, Design:70.
+    ///
+    /// Application of the fill is `ExecutionEngine::process(OrderEventAny::Filled)`
+    /// or `ExecutionEngine::reconcile_fill_report`. This check does not read
+    /// `Cache::order` or `Order::events`: a `Noticed` row is owed before either
+    /// observation exists.
+    fn collection_corroborates_bound_fills(
+        &self,
+        child: ClientOrderId,
+        venue_order_id: &str,
+        fills: &[Fill],
+    ) -> bool {
+        let owed = {
+            let registry = self.registry.lock().expect("fill registry");
+            registry
+                .unverified_owned()
+                .into_iter()
+                .filter_map(|(owner, trade)| (owner == child).then_some(trade))
+                .collect::<Vec<_>>()
+        };
+        owed.iter().all(|trade| {
+            fills.iter().any(|fill| {
+                fill.order_id == venue_order_id
+                    && fill.trade_id == trade.as_str()
+                    && !fill.fill_id.is_empty()
+                    && fill.fill_id == fill.trade_id
+            })
+        })
     }
 
     /// The scoped row for `child`. An empty wire client id is valid when the
