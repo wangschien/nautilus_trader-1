@@ -267,10 +267,13 @@ pub(super) struct RetainedAdmission {
     ///
     /// A discarded or unmapped plan is absent. Guard release reads this set.
     /// The whole-pass `mapped` flag still blocks admission and does not veto
-    /// a different guard. Finding 2.
+    /// a different guard. Finding 2. An empty plan list is not a mapped child.
     mapped_children: HashSet<ClientOrderId>,
-    /// Versions this collection matched. Applied once under the final registry guard.
-    validated_fills: Vec<(TradeId, u64, UnixNanos)>,
+    /// Exact versions staged by this pass, with the post-dispatch source binding.
+    ///
+    /// `finish` rechecks the binding under the registry guard before coverage.
+    /// A provisional fill-row match is not this list. Design:101.
+    staged_fills: Vec<StagedCoverage>,
     /// Position notices cleared with this collection. Their summary is removed
     /// when coverage is applied, then an Accepted retirement may restore it.
     position_instruments: Vec<InstrumentId>,
@@ -321,6 +324,36 @@ impl OrderEvidence {
             && self.filled == order.filled_qty()
             && self.ts_last == order.ts_last()
     }
+}
+
+/// A fill row matched during `check_notices`, before this pass stages.
+///
+/// Not retirement authority and not a market-notice excuse. Only
+/// [`StagedCoverage`] from a successful stage may excuse the pre-publication
+/// check, and only a row bound to a mapped current source may retire.
+/// Design:101.
+#[derive(Clone, Debug)]
+struct ProvisionalFill {
+    trade: TradeId,
+    version: u64,
+    rest_ts: UnixNanos,
+    venue_order: Option<VenueOrderId>,
+}
+
+/// One exact version copied when this pass successfully staged notices.
+///
+/// `client` and `post_dispatch` are set only when the fill's venue order is a
+/// surviving mapped plan after `apply_plans`. The market check uses the trade
+/// and version. `finish` retires only when that post-dispatch evidence still
+/// matches. A fill-row match or a snapshot of every local order is not a
+/// substitute. Design:101.
+#[derive(Clone, Debug)]
+struct StagedCoverage {
+    trade: TradeId,
+    version: u64,
+    rest_ts: UnixNanos,
+    client: Option<ClientOrderId>,
+    post_dispatch: Option<OrderEvidence>,
 }
 
 /// Local identity of one HTTP chunk. Design:70, root 5. Not a fresh UUID.
@@ -507,11 +540,17 @@ pub struct PrivateState {
     notices_sequence: u64,
     notices_start: Option<UnixNanos>,
     pub(super) reports_admitted: bool,
-    /// Versions matched to this collection's scoped fill rows. Not a cutoff.
+    /// Fill rows matched by `check_notices` before coverage succeeds.
     ///
-    /// `finish` copies these onto the retained pass and applies them under the
-    /// final registry guard. They survive `invalidate` so that copy is intact.
-    validated_fills: Vec<(TradeId, u64, UnixNanos)>,
+    /// Provisional only. A failed position check leaves them populated and they
+    /// must not excuse a market notice. `invalidate` keeps them so a later
+    /// successful stage in this same pass can still bind. Design:101.
+    validated_fills: Vec<ProvisionalFill>,
+    /// Exact versions bound by the successful stage of this pass.
+    ///
+    /// Cleared at the start of `check_notices` and again when coverage does not
+    /// stage. The pre-publication market check reads only this set.
+    staged_fills: Vec<StagedCoverage>,
     /// Position instruments staged for the final coverage apply.
     staged_positions: Vec<InstrumentId>,
     /// Replacement balance waiting for `Portfolio::update_account` delivery.
@@ -635,6 +674,7 @@ impl PrivateState {
             notices_start: None,
             reports_admitted: false,
             validated_fills: Vec::new(),
+            staged_fills: Vec::new(),
             staged_positions: Vec::new(),
             due_account: None,
             observed_account: None,
@@ -721,6 +761,18 @@ impl PrivateState {
         self.worker_generation != 0 && self.spawned_generation == self.worker_generation
     }
 
+    /// The spawned worker's connect future was dropped before `disarm`.
+    ///
+    /// `stop_session` is skipped on that path, so the spawned and current
+    /// generations would otherwise stay equal. Bump only when a worker is
+    /// actually installed. A guard drop before spawn does not move the counter.
+    /// Design:102.
+    pub(super) fn retire_installed_worker(&mut self) {
+        if self.worker_installed() {
+            self.install_worker_generation();
+        }
+    }
+
     /// A timer may re-read while the due account mark is still unlatched.
     ///
     /// A released installed worker that is only waiting for its Cash event stays
@@ -802,7 +854,7 @@ impl PrivateState {
             order_evidence,
             guards,
             mapped_children,
-            validated_fills: self.validated_fills.clone(),
+            staged_fills: self.staged_fills.clone(),
             position_instruments: self.staged_positions.clone(),
             coverage_applied: false,
         });
@@ -840,6 +892,35 @@ impl PrivateState {
 
     pub(super) fn has_retained_pass(&self) -> bool {
         self.retained.is_some()
+    }
+
+    /// Staged rows whose source order is still the mapped post-dispatch order.
+    ///
+    /// A fill-row match with no mapped child, or a local order that no longer
+    /// matches the captured terms, is dropped. The whole-order snapshot is not
+    /// consulted. Design:101.
+    fn authorized_staged(
+        &self,
+        staged: &[StagedCoverage],
+        mapped_children: &HashSet<ClientOrderId>,
+    ) -> Vec<(TradeId, u64, UnixNanos)> {
+        staged
+            .iter()
+            .filter_map(|row| {
+                if row.version == 0 {
+                    return None;
+                }
+                let client = row.client?;
+                if !mapped_children.contains(&client) {
+                    return None;
+                }
+                let evidence = row.post_dispatch.as_ref()?;
+                let order = self.orders.get(&client)?;
+                evidence
+                    .matches(&order.order)
+                    .then_some((row.trade, row.version, row.rest_ts))
+            })
+            .collect()
     }
 
     /// `finish(P)`. Ordinary recovery and a retained wake both call this.
@@ -880,22 +961,29 @@ impl PrivateState {
         // Coverage and exact retirement run under this registry guard, after the
         // epoch, session, and sequence exclusion above. A lost epoch returned
         // before this lock and did not retire. Staging the comparison earlier
-        // is not this apply. Design:101. Frozen commit clause.
+        // is not this apply. The candidate must still be bound to a surviving
+        // mapped source order at its post-dispatch terms. A fill-row match or
+        // the local-order snapshot is not authority. Design:101. Frozen commit clause.
         if self
             .retained
             .as_ref()
             .is_some_and(|current| !current.coverage_applied)
         {
-            let (validated, positions) = self
+            let (staged, mapped, positions) = self
                 .retained
                 .as_ref()
                 .map(|current| {
                     (
-                        current.validated_fills.clone(),
+                        current.staged_fills.clone(),
+                        current.mapped_children.clone(),
                         current.position_instruments.clone(),
                     )
                 })
                 .unwrap_or_default();
+            // Recheck under this registry guard, before any cover or retirement.
+            // The row must name a mapped child whose post-dispatch terms still
+            // match. Design:101.
+            let validated = self.authorized_staged(&staged, &mapped);
             registry.cover_validated(&validated, &positions);
             if let Some(current) = self.retained.as_mut() {
                 current.coverage_applied = true;
@@ -1942,10 +2030,13 @@ impl PrivateState {
         self.retained = None;
         self.due_account = None;
         self.observed_account = None;
-        // `validated_fills` survives this call. `apply_collected` invalidates
-        // when the pass has events, then stages the notices and copies the list
-        // onto the retained pass. `finish` covers those versions under the final
-        // registry guard. Dropping the list here would leave them uncovered.
+        // Provisional `validated_fills` survive this call. `apply_collected`
+        // invalidates when the pass has events, then a successful stage binds
+        // them and copies that staged set onto the retained pass. `finish`
+        // rechecks the binding under the final registry guard. Dropping the
+        // provisional list here would leave a successful pass uncovered.
+        // Staged authority is not preserved: the next `check_notices` clears it,
+        // and a failed coverage result does not bind a new set. Design:101.
         self.barrier
             .lock()
             .expect("settlement barrier lock")
@@ -2317,6 +2408,9 @@ impl PrivateState {
             .collect();
 
         self.validated_fills.clear();
+        // A previous pass's staged versions must not excuse this attempt, and a
+        // failed cutoff retry must not keep the MAX attempt's candidates.
+        self.staged_fills.clear();
         {
             let mut registry = self.registry.lock().expect("fill registry");
             let mut validated = Vec::new();
@@ -2373,7 +2467,12 @@ impl PrivateState {
                 } else {
                     notice.ts_event = notice.ts_event.min(rest_ts);
                 }
-                validated.push((*id, notice.version, rest_ts));
+                validated.push(ProvisionalFill {
+                    trade: *id,
+                    version: notice.version,
+                    rest_ts,
+                    venue_order: VenueOrderId::new_checked(&fill.order_id).ok(),
+                });
             }
             drop(registry);
             self.validated_fills = validated;
@@ -2534,8 +2633,57 @@ impl PrivateState {
     pub(super) fn record_execution(&mut self, plans: &[OrderPlan]) {
         let mut registry = self.registry.lock().expect("fill registry");
         for plan in plans {
+            // A zero-fill cancel is not a contributing order. Its source time
+            // must not become the instrument maximum that later skips the volume
+            // check. A replay whose fills are already on the order still
+            // contributes through `filled_qty`. Design:117.
+            let contributes =
+                plan.result.filled_qty().as_decimal() > Decimal::ZERO || !plan.fresh.is_empty();
+            if !contributes {
+                continue;
+            }
             registry.note_execution_time(plan.result.instrument_id(), plan.source_ts);
         }
+    }
+
+    /// Copy provisional matches into the staged set for this successful pass.
+    ///
+    /// Called only after `stage_notices`. The market check may use every exact
+    /// version here. Retirement additionally requires the mapped post-dispatch
+    /// binding, which is captured now and rechecked in `finish`. Design:101.
+    pub(super) fn bind_staged_coverage(&mut self, mapped_children: &HashSet<ClientOrderId>) {
+        self.staged_fills = self
+            .validated_fills
+            .iter()
+            .filter(|fill| fill.version != 0)
+            .map(|fill| {
+                let resolved = fill.venue_order.as_ref().and_then(|venue| {
+                    self.bindings.get(venue).copied().or_else(|| {
+                        self.orders.iter().find_map(|(id, context)| {
+                            (context.order.venue_order_id() == Some(*venue)).then_some(*id)
+                        })
+                    })
+                });
+                let client = resolved.filter(|id| mapped_children.contains(id));
+                let post_dispatch = client.and_then(|id| {
+                    self.orders
+                        .get(&id)
+                        .map(|context| OrderEvidence::capture(&context.order))
+                });
+                StagedCoverage {
+                    trade: fill.trade,
+                    version: fill.version,
+                    rest_ts: fill.rest_ts,
+                    client,
+                    post_dispatch,
+                }
+            })
+            .collect();
+    }
+
+    /// A failed or unmapped coverage result staged nothing.
+    pub(super) fn drop_staged_coverage(&mut self) {
+        self.staged_fills.clear();
     }
 
     pub(super) fn has_fill_notice(&self, instrument_id: InstrumentId) -> bool {
@@ -2572,8 +2720,15 @@ impl PrivateState {
     #[cfg(test)]
     pub(super) fn clear_notices(&mut self, cutoff: u64) {
         self.stage_notices(cutoff);
-        let validated = std::mem::take(&mut self.validated_fills);
+        let validated: Vec<(TradeId, u64, UnixNanos)> = std::mem::take(&mut self.validated_fills)
+            .into_iter()
+            .map(|fill| (fill.trade, fill.version, fill.rest_ts))
+            .collect();
         let positions = std::mem::take(&mut self.staged_positions);
+        // Unit tests apply the provisional list directly. They do not require a
+        // mapped source order. Production retirement does. Drop any staged set
+        // so this helper cannot excuse a market notice the test did not stage.
+        self.staged_fills.clear();
         self.registry
             .lock()
             .expect("fill registry")
@@ -2592,8 +2747,10 @@ impl PrivateState {
 
     /// A fill notice blocks settlement until it is covered or staged for this pass.
     ///
-    /// Staging is not retirement. The pre-publication check still sees an
-    /// unmatched notice. The final guard is what marks and retires.
+    /// Only an exact version successfully staged by this pass excuses it.
+    /// Provisional matches filled in before a failed coverage result do not.
+    /// Staging is not retirement. The final guard is what marks and retires.
+    /// Design:101.
     fn uncovered_market_fill(&self, instrument_id: InstrumentId) -> bool {
         let registry = self.registry.lock().expect("fill registry");
         registry.notices().iter().any(|(trade, notice)| {
@@ -2603,10 +2760,9 @@ impl PrivateState {
             if notice.instrument.is_some_and(|id| id != instrument_id) {
                 return false;
             }
-            let staged = self
-                .validated_fills
-                .iter()
-                .any(|(id, version, _)| id == trade && *version != 0 && notice.version == *version);
+            let staged = self.staged_fills.iter().any(|row| {
+                row.trade == *trade && row.version != 0 && notice.version == row.version
+            });
             !staged
         })
     }
@@ -7618,6 +7774,425 @@ mod tests {
         state
             .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
             .expect("the remembered order source covers the position without the plan");
+    }
+
+    fn plan_at(order: OrderAny, source_ts: UnixNanos, fresh: Vec<PlannedFill>) -> OrderPlan {
+        OrderPlan {
+            original: order.clone(),
+            result: order,
+            venue_id: VenueOrderId::from("order-b"),
+            before: Vec::new(),
+            fresh,
+            after: Vec::new(),
+            external: None,
+            external_before: None,
+            source_ts,
+            mapped: true,
+        }
+    }
+
+    /// Piece-4 control. A time recorded before any notice exists must not skip the
+    /// volume check. A later time from a contributing order still can.
+    /// Design:117.
+    #[rstest]
+    fn instrument_time_before_any_notice_does_not_skip_the_volume_check() {
+        let instrument = instrument();
+        let owned = submitted(&instrument, OrderSide::Buy, "flat");
+        let mut state = state(owned.clone(), &instrument);
+        let discarded = UnixNanos::from(1_792_134_000_000_000_000);
+        let contributing = UnixNanos::from(1_792_112_400_000_000_000);
+        {
+            let mut registry = state.registry.lock().expect("fill registry");
+            registry.note_execution_time(instrument.id, discarded);
+            assert!(
+                registry.position_source_time(instrument.id).is_none(),
+                "B's 06:00 maximum has no notice or summary to attach to"
+            );
+        }
+        let venue = source(&instrument, OrderSide::Buy);
+        let fill_report = report(&venue, &instrument, AccountId::from("KALSHI-007"));
+        state.record_execution(&[plan_at(
+            owned.clone(),
+            discarded,
+            vec![PlannedFill {
+                event: None,
+                report: fill_report,
+                send: false,
+                net: false,
+            }],
+        )]);
+        assert!(
+            state
+                .registry
+                .lock()
+                .expect("fill registry")
+                .position_source_time(instrument.id)
+                .is_none(),
+            "record_execution before any notice does not store an instrument maximum"
+        );
+
+        let mut fill_notice =
+            serde_json::from_str::<Value>(include_str!("../../test_data/websocket_messages.json"))
+                .unwrap()["fill"]
+                .clone();
+        fill_notice["msg"]["trade_id"] = serde_json::json!("source-fill");
+        fill_notice["msg"]["market_ticker"] = serde_json::json!(instrument.id.symbol.as_str());
+        let fill_notice = serde_json::from_value(fill_notice).unwrap();
+        state.notice(&fill_notice, false).unwrap();
+        let trade = TradeId::from("source-fill");
+        state.record_execution(&[plan_at(owned.clone(), discarded, Vec::new())]);
+        assert!(
+            state
+                .registry
+                .lock()
+                .expect("fill registry")
+                .position_source_time(instrument.id)
+                .is_none(),
+            "a zero-fill cancel is not a contributing order"
+        );
+        let fill_report = report(&venue, &instrument, AccountId::from("KALSHI-007"));
+        state.record_execution(&[plan_at(
+            owned,
+            contributing,
+            vec![PlannedFill {
+                event: None,
+                report: fill_report,
+                send: false,
+                net: false,
+            }],
+        )]);
+        assert_eq!(
+            state
+                .registry
+                .lock()
+                .expect("fill registry")
+                .position_source_time(instrument.id),
+            Some(contributing),
+            "first coverage keeps the later contributing order source time"
+        );
+
+        let version = state.registry.lock().expect("fill registry").notices()[&trade].version;
+        {
+            let mut registry = state.registry.lock().expect("fill registry");
+            registry.cover_validated(&[(trade, version, contributing)], &[]);
+            registry.notices_mut().remove(&trade);
+            assert_eq!(registry.coverage_time(instrument.id), Some(contributing));
+            assert_eq!(
+                registry.position_source_time(instrument.id),
+                Some(contributing)
+            );
+        }
+
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut position: crate::http::models::MarketPosition =
+            serde_json::from_value(fixtures["positions"]["market_positions"][0].clone()).unwrap();
+        position.ticker = instrument.id.symbol.to_string();
+        position.position_fp = FixedPoint(Decimal::ONE);
+        position.realized_pnl_dollars = FixedPoint(Decimal::ZERO);
+        position.fees_paid_dollars = FixedPoint(Decimal::ZERO);
+        position.last_updated_ts = "2026-10-16T04:00:00Z".parse().unwrap();
+        let between = timestamp(&Field::Value(position.last_updated_ts)).unwrap();
+        assert!(contributing < between && between < discarded);
+        state.notices_positions.insert(
+            instrument.id,
+            PositionNotice {
+                volume: Decimal::new(500, 2),
+                economics: Some(PositionEconomics {
+                    position_fp: position.position_fp,
+                    realized_pnl_dollars: position.realized_pnl_dollars,
+                    fees_paid_dollars: position.fees_paid_dollars,
+                }),
+                sequence: 0,
+            },
+        );
+        let snapshot = super::super::KalshiExecutionSnapshot {
+            orders: Vec::new(),
+            fills: Vec::new(),
+            positions: vec![position],
+            positions_settled: Vec::new(),
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+            lookback_start: Some(state.start),
+            ts_init: UnixNanos::from(543),
+        };
+        assert_eq!(
+            state
+                .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
+                .unwrap_err()
+                .to_string(),
+            "REST recovery does not yet cover notified traded volume"
+        );
+    }
+
+    fn notice_trade(state: &mut PrivateState, instrument: &BinaryOption, trade: &str) {
+        let mut fill_notice =
+            serde_json::from_str::<Value>(include_str!("../../test_data/websocket_messages.json"))
+                .unwrap()["fill"]
+                .clone();
+        fill_notice["msg"]["trade_id"] = serde_json::json!(trade);
+        fill_notice["msg"]["market_ticker"] = serde_json::json!(instrument.id.symbol.as_str());
+        let fill_notice = serde_json::from_value(fill_notice).unwrap();
+        state.notice(&fill_notice, false).unwrap();
+    }
+
+    fn accept_trade(
+        state: &mut PrivateState,
+        instrument: InstrumentId,
+        trade: TradeId,
+        client: ClientOrderId,
+    ) {
+        let mut registry = state.registry.lock().expect("fill registry");
+        registry.observe_bound(
+            client,
+            trade,
+            UnixNanos::from(100),
+            true,
+            None,
+            Some(instrument),
+        );
+        assert!(registry.record_positive(
+            client,
+            trade,
+            super::super::fill_registry::ProofSource::CacheReceipt,
+            UnixNanos::from(100),
+            true,
+        ));
+    }
+
+    fn retain_and_finish(
+        state: &mut PrivateState,
+        mapped: std::collections::HashSet<ClientOrderId>,
+    ) -> PassFinish {
+        use std::sync::atomic::AtomicBool;
+        let epoch = (4, 4);
+        state.epoch = Some(epoch);
+        let revision = state.mutation_revision();
+        state.retain_pass(
+            epoch,
+            UnixNanos::from(1),
+            true,
+            false,
+            Vec::new(),
+            mapped,
+            std::collections::HashSet::new(),
+            Vec::new(),
+            revision,
+        );
+        let ready = AtomicBool::new(false);
+        state.finish(Some(epoch), None, &ready)
+    }
+
+    /// Accepted T1 plus uncovered T2, with one provisional replay of T1.
+    fn prepared_replay() -> (PrivateState, ClientOrderId, TradeId, TradeId) {
+        let instrument = instrument();
+        let client = ClientOrderId::from("client-a");
+        let venue = VenueOrderId::from("order-a");
+        let order = submitted(&instrument, OrderSide::Buy, "client-a");
+        let mut state = state(order, &instrument);
+        notice_trade(&mut state, &instrument, "t1");
+        notice_trade(&mut state, &instrument, "t2");
+        let t1 = TradeId::from("t1");
+        let t2 = TradeId::from("t2");
+        accept_trade(&mut state, instrument.id, t1, client);
+        let version = state.registry.lock().expect("fill registry").notices()[&t1].version;
+        state.bindings.insert(venue, client);
+        state.validated_fills.push(super::ProvisionalFill {
+            trade: t1,
+            version,
+            rest_ts: UnixNanos::from(200),
+            venue_order: Some(venue),
+        });
+        (state, client, t1, t2)
+    }
+
+    /// Finding 2a. Retirement needs the mapped post-dispatch source, not the fill row.
+    /// Selective retirement of Accepted T1 still leaves uncovered T2 closed.
+    #[rstest]
+    fn finish_retires_only_a_mapped_current_source_order() {
+        use std::collections::HashSet;
+
+        let (mut stale, _client, t1, t2) = prepared_replay();
+        stale.bind_staged_coverage(&HashSet::new());
+        assert!(
+            stale.staged_fills.iter().all(|row| row.client.is_none()),
+            "a discarded plan is not a mapped source"
+        );
+        let stale_finish = retain_and_finish(&mut stale, HashSet::new());
+        assert!(matches!(
+            stale_finish.outcome,
+            RecoveryOutcome::Incomplete(_)
+        ));
+        let stale_registry = stale.registry.lock().expect("fill registry");
+        assert!(
+            stale_registry.notices().contains_key(&t1),
+            "a stale source must not retire the replay notice"
+        );
+        assert!(stale_registry.notices().contains_key(&t2));
+        drop(stale_registry);
+
+        let (mut moved, client, t1, _t2) = prepared_replay();
+        moved.bind_staged_coverage(&HashSet::from([client]));
+        // The submitted order's last event is already at 1 ns. A distinct
+        // post-dispatch timestamp is what the recheck must reject.
+        {
+            let evidence = moved.staged_fills[0]
+                .post_dispatch
+                .as_mut()
+                .expect("post-dispatch evidence");
+            assert_ne!(evidence.ts_last, UnixNanos::from(99));
+            evidence.ts_last = UnixNanos::from(99);
+        }
+        let moved_finish = retain_and_finish(&mut moved, HashSet::from([client]));
+        assert!(matches!(
+            moved_finish.outcome,
+            RecoveryOutcome::Incomplete(_)
+        ));
+        assert!(
+            moved
+                .registry
+                .lock()
+                .expect("fill registry")
+                .notices()
+                .contains_key(&t1),
+            "a changed post-dispatch order is not authority"
+        );
+
+        let (mut state, client, t1, t2) = prepared_replay();
+        state.bind_staged_coverage(&HashSet::from([client]));
+        assert_eq!(state.staged_fills[0].client, Some(client));
+        let current = retain_and_finish(&mut state, HashSet::from([client]));
+        assert!(matches!(current.outcome, RecoveryOutcome::Incomplete(_)));
+        let registry = state.registry.lock().expect("fill registry");
+        assert!(
+            registry.notices().get(&t1).is_none(),
+            "the mapped current version of Accepted T1 retires"
+        );
+        assert!(
+            registry.notices().contains_key(&t2),
+            "uncovered T2 keeps admission closed"
+        );
+        assert!(registry.is_accepted(client, t1));
+    }
+
+    #[rstest]
+    fn provisional_matches_do_not_clear_the_market_check() {
+        use std::collections::HashSet;
+
+        let instrument = instrument();
+        let ticker = instrument.id.symbol.as_str().to_string();
+        let mut state = PrivateState::new();
+        notice_trade(&mut state, &instrument, "covered-fill");
+        let other = parse_instrument_id("OTHER-MARKET").unwrap();
+        state.notices_positions.insert(
+            other,
+            PositionNotice {
+                volume: Decimal::ONE,
+                economics: Some(PositionEconomics {
+                    position_fp: FixedPoint(Decimal::ONE),
+                    realized_pnl_dollars: FixedPoint(Decimal::ZERO),
+                    fees_paid_dollars: FixedPoint(Decimal::ZERO),
+                }),
+                sequence: 1,
+            },
+        );
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut fill: Fill = serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
+        fill.fill_id = "covered-fill".into();
+        fill.trade_id = "covered-fill".into();
+        fill.order_id = "order-a".into();
+        fill.ticker = ticker.clone();
+        let snapshot = super::super::KalshiExecutionSnapshot {
+            orders: Vec::new(),
+            fills: vec![fill.clone()],
+            positions: Vec::new(),
+            positions_settled: Vec::new(),
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+            lookback_start: Some(state.start),
+            ts_init: UnixNanos::from(543),
+        };
+        let failed = state
+            .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            failed.contains("notified position"),
+            "the position check on Y fails after X matched: {failed}"
+        );
+        assert!(
+            !state.validated_fills.is_empty(),
+            "the failed pass still holds provisional candidates"
+        );
+        assert!(state.staged_fills.is_empty());
+        assert!(
+            state.has_market_notice(instrument.id),
+            "provisional candidates do not excuse X"
+        );
+
+        state.notices_positions.clear();
+        state
+            .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
+            .unwrap();
+        assert!(
+            state.has_market_notice(instrument.id),
+            "a successful check is provisional until this pass stages"
+        );
+        state.bind_staged_coverage(&HashSet::new());
+        assert!(
+            !state.has_market_notice(instrument.id),
+            "the staged exact version excuses the uncovered notice"
+        );
+
+        notice_trade(&mut state, &instrument, "late-fill");
+        let cutoff = state.notices_sequence.saturating_sub(1);
+        let max_failed = state
+            .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
+            .unwrap_err();
+        assert!(state.staged_fills.is_empty());
+        assert!(state.has_market_notice(instrument.id));
+        state
+            .check_notices(&snapshot, &[], &RecoveryNotices::default(), cutoff)
+            .expect("the cutoff retry covers the earlier fill");
+        assert!(
+            state.staged_fills.is_empty(),
+            "the cutoff retry does not stage until bind"
+        );
+        assert!(state.has_market_notice(instrument.id));
+        state.bind_staged_coverage(&HashSet::new());
+        assert!(
+            state
+                .staged_fills
+                .iter()
+                .any(|row| row.trade == TradeId::from("covered-fill"))
+        );
+        assert!(
+            state
+                .staged_fills
+                .iter()
+                .all(|row| row.trade != TradeId::from("late-fill"))
+        );
+        assert!(
+            state.has_market_notice(instrument.id),
+            "the notice above the cutoff stays blocking: {max_failed}"
+        );
+        let _ = ticker;
+    }
+
+    #[rstest]
+    fn retire_installed_worker_drops_only_a_spawned_generation() {
+        let mut state = PrivateState::new();
+        assert!(!state.worker_installed());
+        state.retire_installed_worker();
+        assert_eq!(state.worker_generation, 0);
+        state.install_worker_generation();
+        let bumped = state.worker_generation;
+        assert!(!state.worker_installed());
+        state.retire_installed_worker();
+        assert_eq!(state.worker_generation, bumped);
+        state.note_worker_spawned();
+        assert!(state.worker_installed());
+        state.retire_installed_worker();
+        assert!(!state.worker_installed());
     }
 
     #[rstest]

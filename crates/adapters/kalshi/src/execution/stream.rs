@@ -490,8 +490,13 @@ impl PrivateStream {
         state.apply_plans(plans, &self.emitter)?;
         if mapped && let Ok(covered) = coverage {
             // Stage only. `commit_pass` applies coverage and retires under the
-            // final registry guard, after the epoch exclusion. Design:101.
+            // final registry guard, after the epoch exclusion. A failed coverage
+            // result, including the cutoff retry, does not reach this bind, so
+            // its provisional matches cannot excuse the market check. Design:101.
             state.stage_notices(covered);
+            state.bind_staged_coverage(&mapped_children);
+        } else {
+            state.drop_staged_coverage();
         }
 
         for Settlement {

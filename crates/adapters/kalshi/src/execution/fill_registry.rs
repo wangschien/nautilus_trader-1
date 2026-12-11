@@ -192,8 +192,10 @@ pub(super) struct FillRegistry {
     coverage: HashMap<InstrumentId, UnixNanos>,
     /// Later contributing order source time. Independent of a fill's searchable floor.
     ///
-    /// Remembered even when `coverage` has no entry yet, so the first summary is
-    /// not the only place a later order time can survive. Design:117.
+    /// Recorded only while this instrument already has a fill notice or a coverage
+    /// summary, so the first summary can keep a later contributing time. A maximum
+    /// taken before either exists is not evidence and must not skip a later volume
+    /// check. Design:117.
     position_source: HashMap<InstrumentId, UnixNanos>,
     /// Next notice version. Zero is never assigned.
     notice_version: u64,
@@ -915,10 +917,19 @@ impl FillRegistry {
     /// Position-coverage summary only. A later execution time must not raise a fill's
     /// searchable timestamp, including a partial that arrived after the summary.
     ///
-    /// The source time is kept even when no summary exists yet. The first REST
-    /// seed must not be the only timestamp a later position check can see when
-    /// the order plan is absent from that read. Design:117.
+    /// The source time is kept when a notice exists and no summary exists yet, so
+    /// the first REST seed is not the only timestamp a later position check can see
+    /// when the order plan is absent. It is not recorded before either a notice or
+    /// a summary exists. Design:117.
     pub(super) fn note_execution_time(&mut self, instrument: InstrumentId, source_ts: UnixNanos) {
+        let noticed = self
+            .notices
+            .values()
+            .any(|notice| notice.instrument == Some(instrument));
+        let summarized = self.coverage.contains_key(&instrument);
+        if !noticed && !summarized {
+            return;
+        }
         let slot = self.position_source.entry(instrument).or_insert(source_ts);
         *slot = (*slot).max(source_ts);
         if let Some(timestamp) = self.coverage.get_mut(&instrument) {
@@ -1103,6 +1114,29 @@ mod tests {
         );
         let version = registry.notices()[&trade].version;
         (trade, version)
+    }
+
+    #[test]
+    fn execution_time_before_any_notice_or_summary_is_not_recorded() {
+        let mut registry = FillRegistry::new();
+        let instrument = InstrumentId::from("POS.KALSHI");
+        registry.note_execution_time(instrument, UnixNanos::from(6_000));
+        assert!(
+            registry.position_source_time(instrument).is_none(),
+            "an instrument-wide maximum before any notice or summary is not evidence"
+        );
+        assert!(registry.coverage_time(instrument).is_none());
+        let (_trade, _version) = noticed(&mut registry, "T1", 100);
+        registry.note_execution_time(instrument, UnixNanos::from(332));
+        assert_eq!(
+            registry.position_source_time(instrument),
+            Some(UnixNanos::from(332)),
+            "a contributing time is kept once a notice exists"
+        );
+        assert_ne!(
+            registry.position_source_time(instrument),
+            Some(UnixNanos::from(6_000))
+        );
     }
 
     #[test]

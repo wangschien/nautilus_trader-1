@@ -1402,9 +1402,18 @@ impl ExecutionClient for KalshiExecutionClient {
 
         let (requests, pending) = tokio::sync::mpsc::unbounded_channel();
         let (startup, initialized) = tokio::sync::oneshot::channel();
+        let private = Arc::clone(&self.private);
         let ready = Arc::clone(&self.ready);
         let guard = TaskGroupGuard::new(&[&self.session_tasks, &self.command_tasks], move || {
             ready.store(false, Ordering::Release);
+            // Dropped `connect` after spawn skips `stop_session`. Retire this
+            // installation so the account callback does not wait on a departed
+            // worker. A guard drop before spawn is not installed and does not
+            // bump. Design:102.
+            private
+                .lock()
+                .expect("private state lock is not poisoned")
+                .retire_installed_worker();
         });
 
         let stream = PrivateStream {
