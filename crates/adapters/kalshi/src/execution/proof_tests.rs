@@ -2568,16 +2568,31 @@ async fn declined_on_the_new_watch() {
 }
 
 /// One fence test at a time. The fence slot is process-wide, and these three tests arm it.
+///
+/// `readiness_read_does_not_promote_a_pending_receipt` arms the same slot. Both take this
+/// file lock, so one process-wide fence is armed at a time. Design:42, root 1.
 /// Drop clears the slot so the next test cannot inherit a closed sender or a wait.
 struct FenceGuard {
     _serial: std::sync::MutexGuard<'static, ()>,
+    _file: std::fs::File,
 }
 
 impl FenceGuard {
     fn enter() -> Self {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let serial = LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        // Same path the readiness test locks. Design:42, root 1.
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open("/tmp/kalshi-326-send-fence.lock")
+            .expect("send fence lock");
+        file.lock().expect("send fence lock");
         Self {
-            _serial: LOCK.lock().unwrap_or_else(|error| error.into_inner()),
+            _serial: serial,
+            _file: file,
         }
     }
 }

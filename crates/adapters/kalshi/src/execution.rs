@@ -3568,11 +3568,12 @@ mod tests {
 
     /// A public readiness read must not promote a receipt-only Pending row.
     ///
-    /// The fill is a genuine engine receipt: a covering `OrderFilled` goes through
-    /// `ExecutionEngine::process`, then `reconcile_fill_report` writes T on the bound
-    /// order. The worker is frozen after its Incomplete return. Reconnect hydration
-    /// (`restore_cache`) is the first `CacheReceipt`.
-    /// Design:45, Design:57, Design:99, Design:100, Design:148, root 6.
+    /// The reported Cash account and initialized orders are in place before either fill.
+    /// Lifecycle events go through `ExecutionEngine::process`. The covering position exists
+    /// before T, and `reconcile_fill_report` writes T while the worker is between preparation
+    /// and enqueue. Reconnect hydration (`restore_cache`) is the first `CacheReceipt`.
+    /// Design:42, Design:64, Design:68, Design:97, Design:144, Design:146, Design:148,
+    /// Design:167, roots 1, 3, 4, and 6.
     #[cfg(not(all(feature = "simulation", madsim)))]
     #[tokio::test(flavor = "current_thread")]
     async fn readiness_read_does_not_promote_a_pending_receipt() {
@@ -3582,9 +3583,12 @@ mod tests {
             clock::{Clock, VirtualClock},
             msgbus::{self, TypedHandler},
         };
-        use nautilus_execution::{engine::ExecutionEngine, order_manager::manager::OrderManager};
+        use nautilus_execution::{
+            engine::ExecutionEngine, order_manager::manager::OrderManager,
+            reconciliation::fill_precedes_snapshot_reconciled_position,
+        };
         use nautilus_model::{
-            enums::{LiquiditySide, OrderSide},
+            enums::{LiquiditySide, OrderSide, OrderStatus},
             events::{OrderAccepted, OrderFilled, OrderSubmitted},
             identifiers::{ClientOrderId, StrategyId, TradeId, VenueOrderId},
             types::{Currency, Money},
@@ -3604,7 +3608,98 @@ mod tests {
             }
         }
 
-        tokio::time::timeout(Duration::from_secs(25), async {
+        // The hook runs on this current-thread task, between prepare and enqueue, while the
+        // worker holds the registry lock. The engine is `Rc` and cannot cross a `Send` hook,
+        // so the gap lives in a function-local thread local. Design:167, root 6.
+        thread_local! {
+            static READINESS_GAP: RefCell<Option<ReadinessGap>> = const { RefCell::new(None) };
+        }
+
+        struct ReadinessGap {
+            engine: Rc<RefCell<ExecutionEngine>>,
+            cache: Rc<RefCell<Cache>>,
+            held: tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+            stash: Vec<ExecutionEvent>,
+            report: FillReport,
+            account_id: nautilus_model::identifiers::AccountId,
+            instrument_id: nautilus_model::identifiers::InstrumentId,
+            queued_fill_a_before: u64,
+            precedes: bool,
+            staged: bool,
+            net_before: Decimal,
+            net_after: Decimal,
+        }
+
+        /// Same exclusive path as `stream::tests::FenceGuard`. Design:42, root 1.
+        struct SendFenceFile {
+            _file: std::fs::File,
+        }
+
+        impl SendFenceFile {
+            fn enter() -> Self {
+                let file = std::fs::OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .read(true)
+                    .write(true)
+                    .open("/tmp/kalshi-326-send-fence.lock")
+                    .expect("send fence lock");
+                file.lock().expect("send fence lock");
+                Self { _file: file }
+            }
+        }
+
+        impl Drop for SendFenceFile {
+            fn drop(&mut self) {
+                super::context::disarm_send_fence();
+                READINESS_GAP.with(|slot| {
+                    slot.borrow_mut().take();
+                });
+            }
+        }
+
+        fn open_signed_net(
+            cache: &Cache,
+            instrument_id: nautilus_model::identifiers::InstrumentId,
+            account_id: nautilus_model::identifiers::AccountId,
+        ) -> Decimal {
+            cache
+                .positions_open(
+                    Some(&*KALSHI_VENUE),
+                    Some(&instrument_id),
+                    None,
+                    Some(&account_id),
+                    None,
+                )
+                .into_iter()
+                .map(|position| position.signed_decimal_qty())
+                .fold(Decimal::ZERO, |total, qty| total + qty)
+        }
+
+        fn held_fill_ids(
+            events: &[ExecutionEvent],
+            client_order_id: ClientOrderId,
+            trade_id: TradeId,
+        ) -> Vec<UUID4> {
+            events
+                .iter()
+                .filter_map(|event| match event {
+                    ExecutionEvent::Order(OrderEventAny::Filled(fill))
+                        if fill.client_order_id == client_order_id && fill.trade_id == trade_id =>
+                    {
+                        Some(fill.event_id)
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        // The file lock is outside the 10s. A peer fence test waiting on the same slot must
+        // not consume the budget that identifies the recovery decision. Design:64, root 4.
+        let _send_fence = SendFenceFile::enter();
+        // 10s bounds this acceptance check, matching the parent. The decision identifier is
+        // the inner 10s on the single `recover` call. 25s is not used. Design:64, root 4.
+        tokio::time::timeout(Duration::from_secs(10), async {
             let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let http_address = http_listener.local_addr().unwrap();
             let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3771,7 +3866,57 @@ mod tests {
 
             let client_order_id = ClientOrderId::from("client-a");
             let strategy_id = StrategyId::from("PROOF-001");
-            let mut order = OrderTestBuilder::new(OrderType::Limit)
+            let trade_id = TradeId::from("fill-a");
+            let qty = Quantity::from_decimal_dp(
+                Decimal::from_str_exact("1.00").unwrap(),
+                instrument.size_precision,
+            )
+            .unwrap();
+            let px = Price::from_decimal_dp(
+                Decimal::from_str_exact("0.600000").unwrap(),
+                instrument.price_precision,
+            )
+            .unwrap();
+            let commission = Money::from_decimal_exact(
+                Decimal::from_str_exact("0.0001").unwrap(),
+                Currency::USD(),
+            )
+            .unwrap();
+            let ts_event = <jiff::Timestamp as std::str::FromStr>::from_str("2026-10-17T03:31:30Z")
+                .map(|stamp| UnixNanos::from(stamp))
+                .unwrap();
+            let ts_cover = UnixNanos::from(ts_event.as_u64().saturating_add(1_000_000_000));
+
+            let clock = Rc::new(RefCell::new(VirtualClock::new()));
+            let engine = Rc::new(RefCell::new(ExecutionEngine::new(
+                Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+                Rc::clone(&cache),
+                None,
+            )));
+
+            // Reported Cash is in the cache before either fill, so handle_order_fill can
+            // apply the covering position. Design:144, Design:146, Design:167, root 6.
+            let zero = Money::zero(Currency::USD());
+            let balance = AccountBalance::new(zero, zero, zero);
+            let reported = AccountState::new(
+                client.account_id(),
+                AccountType::Cash,
+                vec![balance],
+                Vec::new(),
+                true,
+                UUID4::new(),
+                UnixNanos::from(1),
+                UnixNanos::from(2),
+                Some(Currency::USD()),
+            );
+            cache
+                .borrow_mut()
+                .add_account(AccountAny::from(reported))
+                .unwrap();
+
+            // Initialized order, cached, then engine-routed lifecycle. No Order::apply
+            // before add_order. Design:144, Design:146, Design:148, root 6.
+            let order = OrderTestBuilder::new(OrderType::Limit)
                 .trader_id(client.core.trader_id)
                 .strategy_id(strategy_id)
                 .instrument_id(instrument_id)
@@ -3781,118 +3926,48 @@ mod tests {
                 .price(Price::from("0.600000"))
                 .time_in_force(TimeInForce::Gtc)
                 .build();
-            order
-                .apply(OrderEventAny::Accepted(OrderAccepted::new(
-                    order.trader_id(),
-                    order.strategy_id(),
-                    instrument_id,
-                    client_order_id,
-                    VenueOrderId::from("order-a"),
-                    client.account_id(),
-                    UUID4::new(),
-                    UnixNanos::from(2),
-                    UnixNanos::from(3),
-                    false,
-                )))
-                .unwrap();
             cache
                 .borrow_mut()
                 .add_order(order.clone(), None, Some(client.client_id()), false)
                 .unwrap();
+            engine.borrow_mut().process(&OrderEventAny::Submitted(
+                OrderSubmitted::new(
+                    order.trader_id(),
+                    order.strategy_id(),
+                    instrument_id,
+                    client_order_id,
+                    client.account_id(),
+                    UUID4::new(),
+                    UnixNanos::from(1),
+                    UnixNanos::from(1),
+                ),
+            ));
+            engine.borrow_mut().process(&OrderEventAny::Accepted(OrderAccepted::new(
+                order.trader_id(),
+                order.strategy_id(),
+                instrument_id,
+                client_order_id,
+                VenueOrderId::from("order-a"),
+                client.account_id(),
+                UUID4::new(),
+                UnixNanos::from(2),
+                UnixNanos::from(3),
+                false,
+            )));
             {
-                let mut state = client.private.lock().unwrap();
-                state.start = UnixNanos::from(1);
-                state.positions.insert(instrument_id, Decimal::ZERO);
-                state.restore(order);
-            }
-
-            // One real recover return is this populated pass. The adapter copy stays
-            // on an instance channel, so the engine receipt is reconcile_fill_report.
-            // The settlement timer is not started. No second pass is invoked.
-            // Design:57, Design:144, roots 3 and 8.
-            let manager_fills = Arc::new(AtomicU64::new(0));
-            let (held_tx, _held_rx) = tokio::sync::mpsc::unbounded_channel();
-            client.emitter.set_sender(held_tx);
-            client.install_fill_watch();
-
-            let (ws_client, mut receiver) =
-                KalshiWebSocketClient::new(client.transport.clone()).unwrap();
-            ws_client.connect().await.unwrap();
-            let (_commands, mut requests) = tokio::sync::mpsc::unbounded_channel();
-            let refresh_again = AtomicBool::new(false);
-            let worker = PrivateStream {
-                config: client.config.clone(),
-                http: client.http.clone(),
-                emitter: client.emitter.clone(),
-                data_sender: None,
-                state: Arc::clone(&client.private),
-                definitions: Arc::clone(&client.definitions),
-                instruments: HashSet::from([instrument_id]),
-                ready: Arc::clone(&client.ready),
-                ws_client: ws_client.clone(),
-            };
-            let trade_id = TradeId::from("fill-a");
-            // Connect can queue Ready while the first read is parked. The run loop
-            // invalidates that pass and reads again. Take that one successful return.
-            // Design:64, root 4.
-            let mut transport_retries = 0;
-            let outcome = loop {
-                match worker
-                    .recover(&mut receiver, &mut requests, &refresh_again)
-                    .await
-                {
-                    Ok(outcome) => break outcome,
-                    Err(error)
-                        if transport_retries < 3
-                            && error
-                                .chain()
-                                .any(|cause| {
-                                    let text = cause.to_string();
-                                    text.contains("private transport changed")
-                                        || text.contains("private connection changed")
-                                }) =>
-                    {
-                        transport_retries += 1;
-                        client.ready.store(false, Ordering::Release);
-                        client.private.lock().unwrap().invalidate();
-                    }
-                    Err(error) => panic!("populated pass: {error:#}"),
-                }
-            };
-            let outcome_text = match &outcome {
-                super::context::RecoveryOutcome::Complete => "Complete".to_string(),
-                super::context::RecoveryOutcome::Incomplete(error) => {
-                    format!("Incomplete: {error:#}")
-                }
-            };
-            let complete = matches!(outcome, super::context::RecoveryOutcome::Complete);
-            // The pass was invoked once. A later reading that still shows this count
-            // did not get a second worker return.
-            let decisions = 1usize;
-            // The getter has no poll counter. A readiness read still observes zero.
-            let polls = 0u64;
-            let worker_gated = true;
-            {
-                let state = client.private.lock().unwrap();
-                let registry = state.registry.lock().unwrap();
-                let row_state = registry.state(client_order_id, trade_id);
-                let attempt = registry.attempt_id(client_order_id, trade_id);
-                assert!(
-                    outcome_text.starts_with("Incomplete")
-                        && !complete
-                        && row_state == Some(super::fill_registry::ApplicationState::Pending)
-                        && attempt.is_some(),
-                    "worker Incomplete with Pending fill-a: {outcome_text} {row_state:?} {attempt:?}"
+                let cached = cache.borrow();
+                let cached = cached.order(&client_order_id).expect("order A");
+                assert_eq!(cached.status(), OrderStatus::Accepted);
+                assert!(cached.trade_ids().is_empty(), "no fill on A before T");
+                assert_eq!(
+                    cached.venue_order_id(),
+                    Some(VenueOrderId::from("order-a"))
                 );
             }
-            assert!(worker_gated, "the next decision stays gated");
 
-            let clock = Rc::new(RefCell::new(VirtualClock::new()));
-            let engine = Rc::new(RefCell::new(ExecutionEngine::new(
-                Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
-                Rc::clone(&cache),
-                None,
-            )));
+            let manager_fills = Arc::new(AtomicU64::new(0));
+            let fill_a_positives = Arc::new(AtomicU64::new(0));
+            let snapshot_positives = Arc::new(AtomicU64::new(0));
             let manager = Rc::new(RefCell::new(OrderManager::new(
                 Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
                 Rc::clone(&cache),
@@ -3914,30 +3989,36 @@ mod tests {
                 topic,
                 handler: Some(handler),
             };
+            let fill_a_count = Arc::clone(&fill_a_positives);
+            let snapshot_count = Arc::clone(&snapshot_positives);
+            let instrument_handler = TypedHandler::from(move |event: &OrderEventAny| {
+                if let OrderEventAny::Filled(fill) = event {
+                    if fill.trade_id == TradeId::from("fill-a") {
+                        fill_a_count.fetch_add(1, Ordering::SeqCst);
+                    } else if fill.trade_id == TradeId::from("fill-snapshot") {
+                        snapshot_count.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+            });
+            let instrument_topic = format!("events.order_filled.{instrument_id}");
+            msgbus::subscribe_order_events(
+                instrument_topic.clone().into(),
+                instrument_handler.clone(),
+                None,
+            );
+            let instrument_cleanup = Cleanup {
+                topic: instrument_topic,
+                handler: Some(instrument_handler),
+            };
             let _manager = manager;
+            // The fill watch is installed before the covering fill. An external publication
+            // is not owned debt. Design:146, root 6.
+            client.install_fill_watch();
 
-            // LiveNode receipt path. The covering fill is processed. T lands on the
-            // bound order through reconcile_fill_report, not Order::apply.
-            // Design:45, Design:57, Design:148, root 6.
-            let qty = Quantity::from_decimal_dp(
-                Decimal::from_str_exact("1.00").unwrap(),
-                instrument.size_precision,
-            )
-            .unwrap();
-            let px = Price::from_decimal_dp(
-                Decimal::from_str_exact("0.600000").unwrap(),
-                instrument.price_precision,
-            )
-            .unwrap();
-            let commission =
-                Money::from_decimal_exact(Decimal::from_str_exact("0.0001").unwrap(), Currency::USD())
-                    .unwrap();
-            let ts_event = <jiff::Timestamp as std::str::FromStr>::from_str("2026-10-17T03:31:30Z")
-                .map(|stamp| UnixNanos::from(stamp))
-                .unwrap();
-            let ts_cover = UnixNanos::from(ts_event.as_u64().saturating_add(1_000_000_000));
+            // Covering position: initialized external order, engine-routed submit, then the
+            // synthetic fill. Its ts_event is strictly later than T. Design:167, root 6.
             let snapshot_id = ClientOrderId::from("client-snapshot");
-            let mut snapshot = OrderTestBuilder::new(OrderType::Market)
+            let snapshot = OrderTestBuilder::new(OrderType::Market)
                 .trader_id(client.core.trader_id)
                 .strategy_id(StrategyId::external())
                 .instrument_id(instrument_id)
@@ -3948,8 +4029,12 @@ mod tests {
                     nautilus_execution::reconciliation::RECONCILIATION_ORDER_TAG,
                 )])
                 .build();
-            snapshot
-                .apply(OrderEventAny::Submitted(OrderSubmitted::new(
+            cache
+                .borrow_mut()
+                .add_order(snapshot.clone(), None, None, false)
+                .unwrap();
+            engine.borrow_mut().process(&OrderEventAny::Submitted(
+                OrderSubmitted::new(
                     snapshot.trader_id(),
                     snapshot.strategy_id(),
                     instrument_id,
@@ -3958,12 +4043,12 @@ mod tests {
                     UUID4::new(),
                     UnixNanos::from(1),
                     UnixNanos::from(1),
-                )))
-                .unwrap();
-            cache
-                .borrow_mut()
-                .add_order(snapshot, None, None, false)
-                .unwrap();
+                ),
+            ));
+            assert_eq!(
+                cache.borrow().order(&snapshot_id).expect("snapshot").status(),
+                OrderStatus::Submitted
+            );
             let covering = OrderFilled::new(
                 client.core.trader_id,
                 StrategyId::external(),
@@ -3989,11 +4074,36 @@ mod tests {
             engine
                 .borrow_mut()
                 .process(&OrderEventAny::Filled(covering));
+            let expected_net = qty.as_decimal();
+            assert_eq!(
+                open_signed_net(&cache.borrow(), instrument_id, client.account_id()),
+                expected_net,
+                "covering position is open before T"
+            );
+            assert_eq!(snapshot_positives.load(Ordering::SeqCst), 1);
+            assert_eq!(fill_a_positives.load(Ordering::SeqCst), 0, "no instrument positive for T");
+            assert_eq!(manager_fills.load(Ordering::SeqCst), 0);
+
+            // Restore A while it is Accepted and unfilled, so hydration does not mark T
+            // Accepted. Private net stays zero so the worker still plans the send.
+            // Design:144, Design:167, root 6.
+            {
+                let cached = cache
+                    .borrow()
+                    .order(&client_order_id)
+                    .expect("order A")
+                    .clone();
+                let mut state = client.private.lock().unwrap();
+                state.restore(cached);
+                state.start = UnixNanos::from(1);
+                state.positions.insert(instrument_id, Decimal::ZERO);
+            }
+
             let report = FillReport::new(
                 client.account_id(),
                 instrument_id,
                 VenueOrderId::from("order-a"),
-                TradeId::from("fill-a"),
+                trade_id,
                 OrderSide::Buy,
                 qty,
                 px,
@@ -4005,7 +4115,172 @@ mod tests {
                 ts_event,
                 None,
             );
-            engine.borrow_mut().reconcile_fill_report(&report);
+            assert!(
+                fill_precedes_snapshot_reconciled_position(&cache.borrow(), &report),
+                "T precedes the synthetic correction"
+            );
+
+            let (held_tx, held_rx) = tokio::sync::mpsc::unbounded_channel();
+            client.emitter.set_sender(held_tx);
+            READINESS_GAP.with(|slot| {
+                *slot.borrow_mut() = Some(ReadinessGap {
+                    engine: Rc::clone(&engine),
+                    cache: Rc::clone(&cache),
+                    held: held_rx,
+                    stash: Vec::new(),
+                    report,
+                    account_id: client.account_id(),
+                    instrument_id,
+                    queued_fill_a_before: 0,
+                    precedes: false,
+                    staged: false,
+                    net_before: Decimal::ZERO,
+                    net_after: Decimal::ZERO,
+                });
+            });
+
+            let (ws_client, mut receiver) =
+                KalshiWebSocketClient::new(client.transport.clone()).unwrap();
+            ws_client.connect().await.unwrap();
+            // Every event discarded before the pass is this connect's initial Ready.
+            // The handler publishes the generation it captured with fetch_add; the wrapper
+            // epoch is that value plus one. No error text is matched. Design:64, Design:97, root 4.
+            let epoch_at_connect = ws_client.connection_epoch().expect("active transport");
+            let mut ready_seen = 0u32;
+            while let Ok(event) = receiver.try_recv() {
+                match event {
+                    crate::websocket::client::KalshiWsEvent::Ready { generation } => {
+                        assert_eq!(
+                            generation.saturating_add(1),
+                            epoch_at_connect.0,
+                            "discarded event is not this connect's initial Ready"
+                        );
+                        ready_seen += 1;
+                    }
+                    other => panic!("discarded invocation was not the initial Ready: {other:?}"),
+                }
+            }
+            assert_eq!(ready_seen, 1, "connect published one initial Ready");
+            assert!(
+                receiver.try_recv().is_err(),
+                "the Ready queue is empty before recover"
+            );
+            client.ready.store(false, Ordering::Release);
+            client.private.lock().unwrap().invalidate();
+
+            let (_commands, mut requests) = tokio::sync::mpsc::unbounded_channel();
+            let refresh_again = AtomicBool::new(false);
+            let worker = PrivateStream {
+                config: client.config.clone(),
+                http: client.http.clone(),
+                emitter: client.emitter.clone(),
+                data_sender: None,
+                state: Arc::clone(&client.private),
+                definitions: Arc::clone(&client.definitions),
+                instruments: HashSet::from([instrument_id]),
+                ready: Arc::clone(&client.ready),
+                ws_client: ws_client.clone(),
+            };
+            let registry = Arc::clone(&client.private.lock().unwrap().registry);
+            let owned_client = client_order_id;
+            let owned_trade = trade_id;
+            // After begin_send and before try_send. Reconcile T only when the snapshot
+            // predicate holds, so the fill watch does not take the registry lock the worker
+            // already holds. Design:42, Design:167, root 1 and root 6.
+            super::context::arm_send_failure(&registry, move || {
+                READINESS_GAP.with(|slot| {
+                    let mut guard = slot.borrow_mut();
+                    let gap = guard.as_mut().expect("readiness gap");
+                    while let Ok(event) = gap.held.try_recv() {
+                        if held_fill_ids(std::slice::from_ref(&event), owned_client, owned_trade)
+                            .len()
+                            == 1
+                        {
+                            gap.queued_fill_a_before += 1;
+                        }
+                        gap.stash.push(event);
+                    }
+                    let precedes = {
+                        let cache = gap.cache.borrow();
+                        fill_precedes_snapshot_reconciled_position(&cache, &gap.report)
+                    };
+                    gap.precedes = precedes;
+                    if !precedes {
+                        return;
+                    }
+                    gap.net_before =
+                        open_signed_net(&gap.cache.borrow(), gap.instrument_id, gap.account_id);
+                    gap.engine.borrow_mut().reconcile_fill_report(&gap.report);
+                    gap.net_after =
+                        open_signed_net(&gap.cache.borrow(), gap.instrument_id, gap.account_id);
+                    gap.staged = true;
+                });
+            });
+
+            // 10s identifies this one recovery decision. The parent used the same bound.
+            // Design:64, root 4.
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(10),
+                worker.recover(&mut receiver, &mut requests, &refresh_again),
+            )
+            .await
+            .expect("recovery decision within 10s")
+            .expect("populated pass");
+            let recover_returns = 1usize;
+            let mut gap = READINESS_GAP
+                .with(|slot| slot.borrow_mut().take())
+                .expect("readiness gap");
+            while let Ok(event) = gap.held.try_recv() {
+                gap.stash.push(event);
+            }
+            let held_ids = held_fill_ids(&gap.stash, client_order_id, trade_id);
+            assert_eq!(
+                gap.queued_fill_a_before, 0,
+                "T was not queued before the prepare-to-enqueue gap"
+            );
+            assert!(gap.precedes, "covering position precedes T");
+            assert!(
+                gap.staged,
+                "reconcile_fill_report ran between preparation and enqueue"
+            );
+            assert_eq!(gap.net_before, expected_net);
+            assert_eq!(gap.net_after, expected_net, "T does not change the covered net");
+            assert_eq!(held_ids.len(), 1, "one held OrderFilled for A");
+            let held_event_id = held_ids[0];
+            assert_eq!(
+                open_signed_net(&cache.borrow(), instrument_id, client.account_id()),
+                expected_net
+            );
+
+            let outcome_text = match &outcome {
+                super::context::RecoveryOutcome::Complete => "Complete".to_string(),
+                super::context::RecoveryOutcome::Incomplete(error) => {
+                    format!("Incomplete: {error:#}")
+                }
+            };
+            let complete = matches!(outcome, super::context::RecoveryOutcome::Complete);
+            {
+                let state = client.private.lock().unwrap();
+                let registry = state.registry.lock().unwrap();
+                let row_state = registry.state(client_order_id, trade_id);
+                let attempt = registry.attempt_id(client_order_id, trade_id);
+                assert!(
+                    outcome_text.starts_with("Incomplete")
+                        && !complete
+                        && row_state == Some(super::fill_registry::ApplicationState::Pending)
+                        && attempt == Some(held_event_id),
+                    "worker Incomplete with Pending fill-a: {outcome_text} {row_state:?} {attempt:?} held {held_event_id}"
+                );
+                assert!(
+                    registry.obligation_floor().is_some(),
+                    "recovery floor is present"
+                );
+            }
+            // The grant is the ready flag the pass left, not a literal. Design:100, Design:148, root 6.
+            assert!(
+                !client.ready.load(Ordering::Acquire),
+                "Incomplete pass leaves the grant closed"
+            );
 
             #[derive(Debug)]
             struct Reading {
@@ -4021,8 +4296,9 @@ mod tests {
                 ready: bool,
                 included: (bool, bool),
                 manager: u64,
-                decisions: usize,
-                polls: u64,
+                recover_returns: usize,
+                fill_a_topic: u64,
+                snapshot_topic: u64,
             }
             let reading = || {
                 let state = client.private.lock().unwrap();
@@ -4055,8 +4331,9 @@ mod tests {
                         registry.is_net_included(client_order_id, trade_id),
                     ),
                     manager: manager_fills.load(Ordering::SeqCst),
-                    decisions,
-                    polls,
+                    recover_returns,
+                    fill_a_topic: fill_a_positives.load(Ordering::SeqCst),
+                    snapshot_topic: snapshot_positives.load(Ordering::SeqCst),
                 }
             };
 
@@ -4067,12 +4344,18 @@ mod tests {
                 before.outcome
             );
             assert!(!before.complete, "worker still gated");
+            assert!(!before.ready, "observed grant stays closed");
+            assert_eq!(before.recover_returns, 1, "one recover return");
             assert_eq!(before.state, "Pending");
-            assert!(!before.attempt.is_empty(), "attempt intact");
+            // Exact UUID of the held adapter event. Design:42, root 1.
+            assert_eq!(before.attempt, held_event_id.to_string());
             assert!(before.proof.is_empty(), "{before:?}");
             assert!(before.debt);
+            // Nonempty floor while debt is open. Design:68, Design:148, roots 3 and 6.
+            assert!(before.floor.is_some(), "{before:?}");
             assert_eq!(before.manager, 1, "raw OrderManager count");
-            assert_eq!(before.polls, 0);
+            assert_eq!(before.fill_a_topic, 0, "zero instrument positives for T");
+            assert_eq!(before.snapshot_topic, 1);
             assert!(
                 cache.borrow().order(&client_order_id).is_some_and(|order| {
                     order
@@ -4093,13 +4376,19 @@ mod tests {
             assert_eq!(stopped.proof, before.proof);
             assert_eq!(stopped.lookback, before.lookback);
             assert_eq!(stopped.debt, before.debt);
+            assert!(stopped.floor.is_some(), "{stopped:?}");
             assert_eq!(stopped.floor, before.floor);
             assert_eq!(stopped.window, before.window);
             assert_eq!(stopped.ready, before.ready);
             assert_eq!(stopped.included, before.included);
             assert_eq!(stopped.manager, before.manager);
-            assert_eq!(stopped.decisions, before.decisions);
-            assert_eq!(stopped.polls, 0);
+            assert_eq!(stopped.recover_returns, before.recover_returns);
+            assert_eq!(stopped.fill_a_topic, before.fill_a_topic);
+            assert_eq!(stopped.snapshot_topic, before.snapshot_topic);
+            assert_eq!(
+                open_signed_net(&cache.borrow(), instrument_id, client.account_id()),
+                expected_net
+            );
 
             let epoch = ws_client.connection_epoch().unwrap();
             client.ws_client = Some(ws_client.clone());
@@ -4113,12 +4402,10 @@ mod tests {
             let info = Params::new(
                 [("kalshi_session".into(), serde_json::Value::String(session))].into(),
             );
-            let zero = Money::zero(Currency::USD());
-            let balance = AccountBalance::new(zero, zero, zero);
-            let event = AccountState::new(
+            let marked = AccountState::new(
                 client.account_id(),
                 AccountType::Cash,
-                vec![balance],
+                vec![AccountBalance::new(zero, zero, zero)],
                 Vec::new(),
                 true,
                 UUID4::new(),
@@ -4127,29 +4414,39 @@ mod tests {
                 Some(Currency::USD()),
             )
             .with_info(Some(info));
+            // Replacing the account does not touch positions. Design:146, root 6.
             cache
                 .borrow_mut()
-                .add_account(AccountAny::from(event))
+                .add_account(AccountAny::from(marked))
                 .unwrap();
 
             let armed = reading();
+            // Pre-poll ready. Design:148, root 6.
+            assert!(armed.ready);
+            assert!(armed.floor.is_some(), "{armed:?}");
             assert!(client.is_connected());
             let connected = reading();
             assert_eq!(connected.outcome, armed.outcome);
             assert!(!connected.complete);
             assert_eq!(connected.state, "Pending");
             assert_eq!(connected.attempt, armed.attempt);
+            assert_eq!(connected.attempt, held_event_id.to_string());
             assert!(connected.proof.is_empty(), "{connected:?}");
             assert_eq!(connected.lookback, armed.lookback);
             assert_eq!(connected.debt, armed.debt);
+            assert!(connected.floor.is_some(), "{connected:?}");
             assert_eq!(connected.floor, armed.floor);
             assert_eq!(connected.window, armed.window);
             assert_eq!(connected.ready, armed.ready);
             assert_eq!(connected.included, armed.included);
             assert_eq!(connected.manager, armed.manager);
-            assert_eq!(connected.decisions, armed.decisions);
-            assert_eq!(connected.polls, 0);
-            assert!(worker_gated, "the next decision stays gated");
+            assert_eq!(connected.recover_returns, 1);
+            assert_eq!(connected.fill_a_topic, 0);
+            assert_eq!(connected.snapshot_topic, armed.snapshot_topic);
+            assert_eq!(
+                open_signed_net(&cache.borrow(), instrument_id, client.account_id()),
+                expected_net
+            );
 
             // Reconnect hydration alone. The getter did not promote.
             // Design:45, Design:57, Design:100, Design:148, root 6.
@@ -4160,14 +4457,20 @@ mod tests {
             assert!(promoted.attempt.is_empty(), "{promoted:?}");
             assert!(!promoted.debt, "{promoted:?}");
             assert_eq!(promoted.manager, connected.manager);
+            assert_eq!(promoted.fill_a_topic, 0, "restore publishes no instrument positive for T");
+            assert_eq!(promoted.recover_returns, 1);
             assert!(
                 promoted.outcome.starts_with("Incomplete") && !promoted.complete,
                 "promotion is restore, not a new worker Complete: {promoted:?}"
             );
-            assert_eq!(promoted.polls, 0);
+            assert_eq!(
+                open_signed_net(&cache.borrow(), instrument_id, client.account_id()),
+                expected_net
+            );
 
             client.release_fill_watch();
             drop(cleanup);
+            drop(instrument_cleanup);
             ws_client.stop().await.unwrap();
             http_task.abort();
             ws_task.abort();
