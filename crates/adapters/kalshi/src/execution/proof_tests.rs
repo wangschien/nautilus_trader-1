@@ -5404,13 +5404,30 @@ async fn piece5_later_partial_arrives_before_retirement() {
 }
 
 fn take_account(peer: &mut ProofPeer) -> AccountState {
+    take_account_and_fills(peer, TradeId::from(TRADE)).0
+}
+
+/// Last reported `AccountState` on this pass, plus raw `OrderFilled` events
+/// still queued for `trade`. Counting here is the emission, before
+/// `ExecutionEngine::process` and `OrderManager::handle_event`.
+fn take_account_and_fills(peer: &mut ProofPeer, trade: TradeId) -> (AccountState, u64) {
     let mut found = None;
+    let mut fills = 0u64;
     while let Ok(event) = peer.emitted.try_recv() {
-        if let nautilus_common::messages::ExecutionEvent::Account(state) = event {
-            found = Some(state);
+        match event {
+            nautilus_common::messages::ExecutionEvent::Account(state) => found = Some(state),
+            nautilus_common::messages::ExecutionEvent::Order(OrderEventAny::Filled(fill))
+                if fill.trade_id == trade =>
+            {
+                fills += 1;
+            }
+            _ => {}
         }
     }
-    found.expect("the worker enqueued the reported Cash account")
+    (
+        found.expect("the worker enqueued the reported Cash account"),
+        fills,
+    )
 }
 
 fn session_info(session: &str) -> nautilus_core::Params {
@@ -6748,4 +6765,402 @@ async fn piece5_stop_before_dequeue_body() {
 struct StopGate {
     stop_done: Mutex<bool>,
     cv: std::sync::Condvar,
+}
+
+const SOURCE_0332: u64 = 1_792_207_920_000_000_000;
+const SOURCE_0600: u64 = 1_792_216_800_000_000_000;
+
+fn position_frame(peer: &ProofPeer, volume: &str, position_fp: &str) -> KalshiWsMessage {
+    serde_json::from_value(serde_json::json!({
+        "type": "market_position",
+        "sid": 3,
+        "msg": {
+            "market_ticker": peer.instrument_id.symbol.as_str(),
+            "position_fp": position_fp,
+            "realized_pnl_dollars": "0.00",
+            "fees_paid_dollars": "0.00",
+            "volume_fp": volume
+        }
+    }))
+    .unwrap()
+}
+
+fn zero_position_economics(peer: &ProofPeer) {
+    let mut books = peer.books.lock().expect("books");
+    let position = &mut books.positions["market_positions"][0];
+    position["realized_pnl_dollars"] = "0.00".into();
+    position["fees_paid_dollars"] = "0.00".into();
+}
+
+/// Finding 1. B's 06:00 source is consumed with the position summary.
+/// An A-only replay at 03:32 leaves the 04:00 volume check Closed after Cash.
+///
+/// `ExecutionEngine::process` applies each `OrderFilled`. `Cache::order(A).events()`
+/// is the receipt. `OrderManager::handle_event` is the raw count.
+/// Design:117. Nautilus structure sections 2, 3, 5 and 7.
+#[tokio::test(flavor = "current_thread")]
+async fn piece5_consumed_summary_stays_closed_on_insufficient_volume() {
+    let mut peer = ProofPeer::open().await;
+    zero_position_economics(&peer);
+    let sibling = restore_sibling(&peer, "client-b", "order-b", "2.00");
+    {
+        let mut books = peer.books.lock().expect("books");
+        let mut order_b = books.orders["orders"][0].clone();
+        order_b["client_order_id"] = "client-b".into();
+        order_b["order_id"] = "order-b".into();
+        order_b["remaining_count_fp"] = "0.00".into();
+        order_b["status"] = "canceled".into();
+        order_b["last_update_time"] = "2026-10-17T06:00:00Z".into();
+        books.orders["orders"].as_array_mut().unwrap().push(order_b);
+        let mut fill_b = books.fills["fills"][0].clone();
+        fill_b["order_id"] = "order-b".into();
+        fill_b["trade_id"] = "fill-b".into();
+        fill_b["fill_id"] = "fill-b".into();
+        books.fills["fills"].as_array_mut().unwrap().push(fill_b);
+        let position = &mut books.positions["market_positions"][0];
+        position["position_fp"] = "2.00".into();
+    }
+    peer.notice_trade(TRADE, 1_792_207_890);
+    let _ = recover_socket(&mut peer).await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, true);
+    install_sibling(&owner, &peer, sibling, "order-b", "2.00");
+    for event in &events {
+        if let nautilus_common::messages::ExecutionEvent::Order(order) = event {
+            owner.engine.borrow_mut().process(order);
+        }
+    }
+    let first = finish_socket(&mut peer);
+    let setup = owner.read(&peer, peer.trade_id, is_complete(&first.outcome), &counts);
+    assert!(setup.complete && setup.ready, "{first:?}");
+    assert_eq!(setup.manager, 2, "A and B each deliver one OrderFilled");
+    assert_eq!(
+        exact_receipts(&owner.cache, &peer.client_id),
+        vec![peer.trade_id]
+    );
+    {
+        let state = peer.private.state.lock().expect("private state");
+        let registry = state.registry.lock().expect("fill registry");
+        assert_eq!(
+            registry.coverage_time(peer.instrument_id),
+            Some(UnixNanos::from(SOURCE_0600)),
+            "B's filled order legitimately contributes 06:00 while A's notice is live"
+        );
+    }
+
+    {
+        let mut books = peer.books.lock().expect("books");
+        books.orders["orders"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|order| order["order_id"] == VENUE_ORDER);
+        books.fills["fills"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|fill| fill["order_id"] == VENUE_ORDER);
+        books.positions["market_positions"][0]["last_updated_ts"] = "2026-10-17T03:50:00Z".into();
+    }
+    assert!(
+        peer.private
+            .notice(&position_frame(&peer, "2.00", "2.00"), None)
+            .unwrap()
+    );
+    let consumed = recover_socket(&mut peer).await;
+    peer.drain();
+    let consumed_finish = finish_socket(&mut peer);
+    {
+        let state = peer.private.state.lock().expect("private state");
+        let registry = state.registry.lock().expect("fill registry");
+        assert!(
+            registry.notices().is_empty(),
+            "the position pass leaves no fill notice"
+        );
+        assert!(registry.coverage_time(peer.instrument_id).is_none());
+        assert!(
+            registry.position_source_time(peer.instrument_id).is_none(),
+            "consuming the summary expires 06:00; outcome={consumed:?} finish={consumed_finish:?}"
+        );
+    }
+
+    peer.notice_trade(TRADE, 1_792_207_890);
+    let replay = recover_socket(&mut peer).await;
+    let replay_finish = finish_socket(&mut peer);
+    {
+        let state = peer.private.state.lock().expect("private state");
+        let registry = state.registry.lock().expect("fill registry");
+        assert_eq!(
+            registry.coverage_time(peer.instrument_id),
+            Some(UnixNanos::from(SOURCE_0332)),
+            "the A-only replay establishes 03:32, not the consumed 06:00; {replay:?} {replay_finish:?}"
+        );
+        assert_ne!(
+            registry.position_source_time(peer.instrument_id),
+            Some(UnixNanos::from(SOURCE_0600))
+        );
+    }
+
+    arm_worker(&peer, true);
+    install_worker_wake(&peer);
+    let cache = Rc::clone(&owner.cache);
+    let mut client = admission_client(&peer, Rc::clone(&cache));
+    client.install_account_watch();
+    assert!(
+        peer.private
+            .notice(&position_frame(&peer, "5.00", "2.00"), None)
+            .unwrap()
+    );
+    peer.books.lock().expect("books").positions["market_positions"][0]["last_updated_ts"] =
+        "2026-10-17T04:00:00Z".into();
+    let window_before = peer.private.state.lock().expect("private state").start;
+    let next = recover_socket(&mut peer).await;
+    let text = match &next {
+        RecoveryOutcome::Incomplete(error) => error.to_string(),
+        other => panic!("the 04:00 volume check must stay Closed, got {other:?}"),
+    };
+    assert!(
+        text.contains("traded volume"),
+        "volume 5.00 against local 2.00 stays Incomplete: {text}"
+    );
+    assert!(
+        !passive_connected(&client),
+        "public admission is closed on the volume failure"
+    );
+    let window_closed = peer.private.state.lock().expect("private state").start;
+    assert!(
+        window_closed <= window_before,
+        "a Closed volume failure may rewind and must not advance the window"
+    );
+    let reading = owner.read(&peer, peer.trade_id, false, &counts);
+    assert!(!reading.ready);
+    assert_eq!(reading.manager, 2);
+    assert_eq!(reading.cache_trades, 1);
+    assert_eq!(
+        exact_receipts(&owner.cache, &peer.client_id),
+        vec![peer.trade_id],
+        "Cache::order(A).events() still has the one OrderFilled"
+    );
+
+    let trade_id = peer.trade_id;
+    let (due, replay_fills) = take_account_and_fills(&mut peer, trade_id);
+    assert_eq!(
+        replay_fills, 0,
+        "the A-only replay emits no second OrderFilled"
+    );
+    let mut portfolio = portfolio_on(&cache);
+    stage_account(&cache, &due);
+    let private = &peer.private;
+    let requests = &mut peer.requests;
+    let events = &mut peer.ws_events;
+    let decision = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| drive_wakes(private, requests, events, 1));
+        portfolio.update_account(&due);
+        worker.join().expect("account driver")
+    });
+    let wake = &decision[0];
+    assert!(
+        !is_complete(&wake.outcome),
+        "the due Cash observation does not open the volume failure: {wake:?}"
+    );
+    assert!(!passive_connected(&client));
+    assert_eq!(
+        peer.private.state.lock().expect("private state").start,
+        window_closed,
+        "the due Cash observation does not advance the window"
+    );
+    let end = owner.read(&peer, peer.trade_id, false, &counts);
+    assert_eq!(end.state, Some(ApplicationState::Accepted));
+    assert_eq!(end.manager, 2);
+    assert_eq!(
+        exact_receipts(&owner.cache, &peer.client_id),
+        vec![peer.trade_id]
+    );
+    assert_eq!(end.cache_trades, 1);
+    client.release_account_watch();
+    drop(portfolio);
+    drop(client);
+    drop(owner);
+    peer.shutdown().await;
+}
+
+/// Finding 2a. Q discarded A's stale source, so P's saved match cannot retire
+/// version 2. A later current collection retires that same version.
+///
+/// One `OrderFilled` is applied once through `ExecutionEngine::process`.
+/// The receipt is `Cache::order(A).events()`. The raw count is
+/// `OrderManager::handle_event`. Design:101.
+#[tokio::test(flavor = "current_thread")]
+async fn piece5_stale_collection_cannot_retire_another_pass() {
+    let mut peer = ProofPeer::open().await;
+    zero_position_economics(&peer);
+    peer.notice_trade(TRADE, 1_792_207_890);
+    let first = recover_socket(&mut peer).await;
+    assert!(!is_complete(&first), "{first:?}");
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    assert_eq!(counts.adapter, 1, "the first pass emits T once");
+    let owner = Owner::new(&peer, &counts, true);
+    let (_others, held) = split_held(events, peer.trade_id);
+    let initial = notice_facts(&peer, TRADE).expect("the first notice");
+    assert!(
+        initial.2,
+        "P's first collection covered the original version"
+    );
+
+    peer.notice_trade(TRADE, 1_792_207_890);
+    let replay = notice_facts(&peer, TRADE).expect("the replay notice");
+    assert!(!replay.2 && replay.0 > initial.0);
+    let covered = recover_socket(&mut peer).await;
+    assert!(!is_complete(&covered), "{covered:?}");
+    assert_eq!(
+        count_trade(&peer.drain(), peer.trade_id),
+        0,
+        "the replay emits nothing"
+    );
+    let pending = notice_facts(&peer, TRADE).expect("version 2 is still live");
+    assert_eq!(pending.0, replay.0);
+    assert!(pending.2, "P covered version 2 while the fill was Pending");
+    assert_eq!(
+        peer.registry_state(peer.trade_id),
+        Some(ApplicationState::Pending)
+    );
+
+    peer.books.lock().expect("books").orders["orders"][0]["last_update_time"] =
+        "2026-10-17T03:31:50Z".into();
+    assert!(
+        peer.private
+            .notice(&position_frame(&peer, "1.00", "1.00"), None)
+            .unwrap()
+    );
+    assert!(!peer.private.state.lock().unwrap().has_retained_pass());
+    owner
+        .engine
+        .borrow_mut()
+        .process(&held.expect("the held OrderFilled"));
+    let applied = owner.read(&peer, peer.trade_id, false, &counts);
+    assert_eq!(applied.state, Some(ApplicationState::Accepted));
+    assert_eq!(applied.manager, 1);
+    assert_eq!(
+        exact_receipts(&owner.cache, &peer.client_id),
+        vec![peer.trade_id]
+    );
+    let version_before_q = notice_facts(&peer, TRADE).expect("version 2 survived the position");
+    assert_eq!(version_before_q.0, replay.0);
+    assert!(
+        !version_before_q.2,
+        "discarding P expires its coverage before Q collects"
+    );
+
+    arm_worker(&peer, true);
+    install_worker_wake(&peer);
+    let cache = Rc::clone(&owner.cache);
+    let mut client = admission_client(&peer, Rc::clone(&cache));
+    client.install_account_watch();
+    let prepared = peer
+        .private
+        .prepare_pass(&mut peer.ws_events, &mut peer.requests, &peer.refresh_again)
+        .await
+        .expect("Q collects");
+    assert!(
+        prepared.plans.is_empty(),
+        "the 03:31:50 order is older than A's recorded source"
+    );
+    let before = notice_facts(&peer, TRADE).expect("version 2 is present before Q finishes");
+    assert_eq!(before.0, replay.0);
+    let window_before = peer.private.state.lock().expect("private state").start;
+    let q = peer
+        .private
+        .apply_collected(&mut peer.ws_events, prepared)
+        .expect("Q decides");
+    let after = notice_facts(&peer, TRADE).expect("Q keeps version 2");
+    assert_eq!(after.0, replay.0);
+    assert!(
+        !after.2,
+        "Q did not cover the version whose source it discarded"
+    );
+    assert_eq!(
+        obligation_floor(&peer),
+        Some(after.3),
+        "the inclusive search floor survives Q"
+    );
+    assert!(!is_complete(&q), "{q:?}");
+    let q_reading = owner.read(&peer, peer.trade_id, false, &counts);
+    assert_eq!(q_reading.state, Some(ApplicationState::Accepted));
+    assert_eq!(q_reading.manager, 1);
+    assert_eq!(q_reading.cache_trades, 1);
+    assert!(!passive_connected(&client));
+
+    let trade_id = peer.trade_id;
+    let (due, q_fills) = take_account_and_fills(&mut peer, trade_id);
+    assert_eq!(q_fills, 0, "Q emits no second OrderFilled");
+    let mut portfolio = portfolio_on(&cache);
+    stage_account(&cache, &due);
+    let private = &peer.private;
+    let requests = &mut peer.requests;
+    let events = &mut peer.ws_events;
+    let decision = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| drive_wakes(private, requests, events, 1));
+        portfolio.update_account(&due);
+        worker.join().expect("account driver")
+    });
+    let wake = &decision[0];
+    assert!(
+        !is_complete(&wake.outcome),
+        "Q's account wake stays Closed: {wake:?}"
+    );
+    assert!(!passive_connected(&client));
+    assert_eq!(
+        peer.private.state.lock().expect("private state").start,
+        window_before
+    );
+    let still = notice_facts(&peer, TRADE).expect("the wake does not retire version 2");
+    assert_eq!(still.0, replay.0);
+    assert_eq!(obligation_floor(&peer), Some(still.3));
+    let wake_reading = owner.read(&peer, peer.trade_id, false, &counts);
+    assert_eq!(wake_reading.manager, 1);
+    assert_eq!(
+        exact_receipts(&owner.cache, &peer.client_id),
+        vec![peer.trade_id]
+    );
+
+    peer.books.lock().expect("books").orders["orders"][0]["last_update_time"] =
+        "2026-10-17T03:32:00Z".into();
+    let current = recover_socket(&mut peer).await;
+    let mut reemitted = 0u64;
+    while let Ok(event) = peer.emitted.try_recv() {
+        if let nautilus_common::messages::ExecutionEvent::Order(OrderEventAny::Filled(fill)) = event
+        {
+            if fill.trade_id == peer.trade_id {
+                reemitted += 1;
+            }
+        }
+    }
+    assert!(
+        notice_facts(&peer, TRADE).is_none(),
+        "the current collection retires version 2 on its own evidence: {current:?}"
+    );
+    assert_eq!(
+        peer.registry_state(peer.trade_id),
+        Some(ApplicationState::Accepted)
+    );
+    assert_eq!(reemitted, 0, "retirement does not emit T again");
+    let retired = owner.read(&peer, peer.trade_id, is_complete(&current), &counts);
+    assert_eq!(retired.manager, 1);
+    assert_eq!(retired.cache_trades, 1);
+    assert_eq!(
+        exact_receipts(&owner.cache, &peer.client_id),
+        vec![peer.trade_id],
+        "Cache::order(A).events() is the same one OrderFilled"
+    );
+    client.release_account_watch();
+    drop(portfolio);
+    drop(client);
+    drop(owner);
+    peer.shutdown().await;
 }

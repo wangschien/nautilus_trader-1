@@ -126,6 +126,11 @@ pub(super) struct FillNotice {
     ///
     /// Design:55, Design:68, root 3.
     pub malformed_order: bool,
+    /// Contributing order source time this notice owns. Not the searchable floor.
+    ///
+    /// A time lives only while this notice or the instrument summary holds it.
+    /// A cleared summary does not leave its time here for a later notice to inherit.
+    pub contributed: Option<UnixNanos>,
 }
 
 /// A REST or owner-report row recorded before binding. Design:33, root 3.
@@ -190,13 +195,12 @@ pub(super) struct FillRegistry {
     identity_conflict: bool,
     /// Instrument time of retired fill evidence, for position-notice checks only.
     coverage: HashMap<InstrumentId, UnixNanos>,
-    /// Later contributing order source time. Independent of a fill's searchable floor.
+    /// Contributing order source time owned by the live coverage summary.
     ///
-    /// Recorded only while this instrument already has a fill notice or a coverage
-    /// summary, so the first summary can keep a later contributing time. A maximum
-    /// taken before either exists is not evidence and must not skip a later volume
-    /// check. Design:117.
-    position_source: HashMap<InstrumentId, UnixNanos>,
+    /// Independent of a fill's searchable floor. Absent when the summary is gone,
+    /// so a spent time cannot raise the next summary or skip a volume check.
+    /// Design:117.
+    summary_source: HashMap<InstrumentId, UnixNanos>,
     /// Next notice version. Zero is never assigned.
     notice_version: u64,
     wake: Option<Wake>,
@@ -614,6 +618,10 @@ impl FillRegistry {
             self.notices.insert(trade, kept);
             return;
         }
+        let carried = self
+            .notices
+            .get(&trade)
+            .and_then(|existing| existing.contributed);
         if let Some(existing) = self.notices.get(&trade) {
             if existing.order.is_some() && notice.order.is_none() {
                 notice.order = existing.order;
@@ -636,6 +644,11 @@ impl FillRegistry {
         notice.version = version;
         notice.covered_version = None;
         notice.rest_covered = false;
+        // The replacement is the same fill's surviving notice, so it keeps the
+        // contribution it already owned. It does not pick up a summary-only time.
+        if notice.contributed.is_none() {
+            notice.contributed = carried;
+        }
         self.notices.insert(trade, notice);
     }
 
@@ -901,9 +914,31 @@ impl FillRegistry {
         self.coverage.get(&instrument).copied()
     }
 
-    /// Order source time retained for a later position check. Not a fill floor.
+    /// Order source time still owned by a live notice or the live summary.
+    ///
+    /// A time with neither owner has expired. Callers must not treat a missing
+    /// value as an older timestamp that can skip the volume check. Design:117.
     pub(super) fn position_source_time(&self, instrument: InstrumentId) -> Option<UnixNanos> {
-        self.position_source.get(&instrument).copied()
+        let summary = self
+            .coverage
+            .contains_key(&instrument)
+            .then(|| self.summary_source.get(&instrument).copied())
+            .flatten();
+        let notices = self.notice_contribution(instrument);
+        match (summary, notices) {
+            (Some(summary), Some(notices)) => Some(summary.max(notices)),
+            (Some(summary), None) => Some(summary),
+            (None, Some(notices)) => Some(notices),
+            (None, None) => None,
+        }
+    }
+
+    fn notice_contribution(&self, instrument: InstrumentId) -> Option<UnixNanos> {
+        self.notices
+            .values()
+            .filter(|notice| notice.instrument == Some(instrument))
+            .filter_map(|notice| notice.contributed)
+            .max()
     }
 
     pub(super) fn has_fill_notice(&self, instrument: InstrumentId) -> bool {
@@ -917,10 +952,10 @@ impl FillRegistry {
     /// Position-coverage summary only. A later execution time must not raise a fill's
     /// searchable timestamp, including a partial that arrived after the summary.
     ///
-    /// The source time is kept when a notice exists and no summary exists yet, so
-    /// the first REST seed is not the only timestamp a later position check can see
-    /// when the order plan is absent. It is not recorded before either a notice or
-    /// a summary exists. Design:117.
+    /// The source time is written onto evidence that is live now: each current
+    /// notice on the instrument, and the summary when one exists. A notice does
+    /// not copy a time that only the summary holds. Nothing is recorded before
+    /// either a notice or a summary exists. Design:117.
     pub(super) fn note_execution_time(&mut self, instrument: InstrumentId, source_ts: UnixNanos) {
         let noticed = self
             .notices
@@ -930,10 +965,18 @@ impl FillRegistry {
         if !noticed && !summarized {
             return;
         }
-        let slot = self.position_source.entry(instrument).or_insert(source_ts);
-        *slot = (*slot).max(source_ts);
-        if let Some(timestamp) = self.coverage.get_mut(&instrument) {
-            *timestamp = (*timestamp).max(source_ts);
+        if summarized {
+            let slot = self.summary_source.entry(instrument).or_insert(source_ts);
+            *slot = (*slot).max(source_ts);
+        }
+        for notice in self.notices.values_mut() {
+            if notice.instrument == Some(instrument) {
+                notice.contributed = Some(
+                    notice
+                        .contributed
+                        .map_or(source_ts, |held| held.max(source_ts)),
+                );
+            }
         }
     }
 
@@ -951,67 +994,115 @@ impl FillRegistry {
             if *version == 0 {
                 continue;
             }
-            let Some(notice) = self.notices.get_mut(trade) else {
-                continue;
+            let instrument = {
+                let Some(notice) = self.notices.get_mut(trade) else {
+                    continue;
+                };
+                if notice.version != *version {
+                    continue;
+                }
+                notice.rest_covered = true;
+                notice.covered_version = Some(*version);
+                // Position-coverage summary uses the REST time. The notice keeps
+                // its earlier searchable timestamp. A later partial must not lose
+                // that floor when this summary moves forward.
+                notice.instrument
             };
-            if notice.version != *version {
-                continue;
-            }
-            notice.rest_covered = true;
-            notice.covered_version = Some(*version);
-            // Position-coverage summary uses the REST time. The notice keeps
-            // its earlier searchable timestamp. A later partial must not lose
-            // that floor when this summary moves forward.
-            if let Some(instrument) = notice.instrument {
-                // The REST seed stays the summary when no position instrument is
-                // cleared and the notice is not yet Accepted. A later order source
-                // is `position_source`, not this seed and not `notice.ts_event`.
+            if let Some(instrument) = instrument {
+                // The REST seed stays the summary timestamp when the notice is not
+                // yet Accepted and this pass does not clear the position. A later
+                // order source stays on the notice and is copied onto the summary
+                // so a later read can omit the order plan. Design:117.
                 self.coverage
                     .entry(instrument)
                     .and_modify(|timestamp| *timestamp = (*timestamp).max(*rest_ts))
                     .or_insert(*rest_ts);
+                if let Some(held) = self.notice_contribution(instrument) {
+                    let slot = self.summary_source.entry(instrument).or_insert(held);
+                    *slot = (*slot).max(held);
+                }
             }
         }
-        // Clear the position summary first. Accepted retirement restores it.
-        // Retiring first and erasing last drops a time the next position replay needs.
+        // Clear the position summary and the source times it owns. A surviving
+        // notice keeps only the contribution recorded on itself. Retiring an
+        // Accepted notice afterwards may seed the next summary from that notice.
         for instrument in position_instruments {
             self.coverage.remove(instrument);
+            self.summary_source.remove(instrument);
         }
-        self.retire_covered_accepted();
+        self.retire_authorized(validated);
     }
 
-    /// Drop notices whose current version was covered and whose bound key is `Accepted`.
+    /// Drop coverage that this pass did not just authorize.
     ///
-    /// A newer version of the same fill is not this retirement. Unaccepted notices stay.
-    pub(super) fn retire_covered_accepted(&mut self) {
-        let accepted: Vec<(TradeId, Option<InstrumentId>, UnixNanos)> =
-            self.notices
+    /// `rest_covered` left by an earlier pass is not a source order, a lookback
+    /// exemption, or a grant. The same pass's staged rows stay covered. Design:101.
+    pub(super) fn restrict_coverage_to(&mut self, authorized: &[(TradeId, u64, UnixNanos)]) {
+        for (trade, notice) in &mut self.notices {
+            let allowed = notice.version != 0
+                && authorized
+                    .iter()
+                    .any(|(id, version, _)| id == trade && *version == notice.version);
+            if !allowed {
+                notice.rest_covered = false;
+                notice.covered_version = None;
+            }
+        }
+    }
+
+    /// A discarded, replaced, or stale pass no longer covers any notice.
+    ///
+    /// The next query can then see the inclusive floor. Retirement does not use
+    /// the flags this clears. Design:101.
+    pub(super) fn expire_coverage_authority(&mut self) {
+        for notice in self.notices.values_mut() {
+            notice.rest_covered = false;
+            notice.covered_version = None;
+        }
+    }
+
+    /// Retire only the versions `authorized` names, and only when the bound fill is `Accepted`.
+    ///
+    /// Scanning every saved `rest_covered` flag would let a later pass erase a
+    /// notice whose source order that pass discarded. An Accepted notice retired
+    /// here may seed the next position summary from its own contribution.
+    pub(super) fn retire_authorized(&mut self, authorized: &[(TradeId, u64, UnixNanos)]) {
+        let accepted: Vec<(TradeId, Option<InstrumentId>, UnixNanos, Option<UnixNanos>)> =
+            authorized
                 .iter()
-                .filter(|(_, notice)| {
-                    notice.version != 0
-                        && notice.rest_covered
-                        && notice.covered_version == Some(notice.version)
-                })
-                .filter_map(|(trade, notice)| {
+                .filter_map(|(trade, version, _)| {
+                    if *version == 0 {
+                        return None;
+                    }
+                    let notice = self.notices.get(trade)?;
+                    if notice.version != *version
+                        || !notice.rest_covered
+                        || notice.covered_version != Some(*version)
+                    {
+                        return None;
+                    }
                     let proved = self.bound.iter().any(|((_, id), row)| {
                         id == trade && row.state == ApplicationState::Accepted
                     });
-                    proved.then_some((*trade, notice.instrument, notice.ts_event))
+                    proved.then_some((
+                        *trade,
+                        notice.instrument,
+                        notice.ts_event,
+                        notice.contributed,
+                    ))
                 })
                 .collect();
 
-        for (trade, instrument, ts_event) in accepted {
+        for (trade, instrument, ts_event, contributed) in accepted {
             self.notices.remove(&trade);
             if let Some(instrument) = instrument {
-                let restored = self
-                    .position_source
-                    .get(&instrument)
-                    .copied()
-                    .map_or(ts_event, |source| source.max(ts_event));
+                let own = contributed.map_or(ts_event, |source| source.max(ts_event));
                 self.coverage
                     .entry(instrument)
-                    .and_modify(|timestamp| *timestamp = (*timestamp).max(restored))
-                    .or_insert(restored);
+                    .and_modify(|timestamp| *timestamp = (*timestamp).max(own))
+                    .or_insert(own);
+                let slot = self.summary_source.entry(instrument).or_insert(own);
+                *slot = (*slot).max(own);
             }
         }
     }
@@ -1110,6 +1201,7 @@ mod tests {
                 covered_version: None,
                 rest_covered: false,
                 malformed_order: false,
+                contributed: None,
             },
         );
         let version = registry.notices()[&trade].version;
@@ -1213,6 +1305,69 @@ mod tests {
         assert_eq!(
             registry.position_source_time(instrument),
             Some(UnixNanos::from(500))
+        );
+    }
+
+    /// A time held only by the summary expires when that summary is consumed.
+    /// A later notice does not inherit it, and retirement cannot put it back.
+    /// Design:117.
+    #[test]
+    fn consumed_summary_expires_a_time_no_notice_owns() {
+        let mut registry = FillRegistry::new();
+        let instrument = InstrumentId::from("POS.KALSHI");
+        let (trade, version) = noticed(&mut registry, "T1", 100);
+        let client = ClientOrderId::from("A");
+        registry.observe_bound(
+            client,
+            trade,
+            UnixNanos::from(100),
+            true,
+            None,
+            Some(instrument),
+        );
+        assert!(registry.record_positive(
+            client,
+            trade,
+            ProofSource::CacheReceipt,
+            UnixNanos::from(100),
+            true,
+        ));
+        registry.note_execution_time(instrument, UnixNanos::from(6_000));
+        registry.cover_validated(&[(trade, version, UnixNanos::from(200))], &[]);
+        assert!(registry.notices().get(&trade).is_none());
+        assert_eq!(
+            registry.coverage_time(instrument),
+            Some(UnixNanos::from(6_000))
+        );
+
+        let (later, _) = noticed(&mut registry, "T2", 332);
+        registry.note_execution_time(instrument, UnixNanos::from(332));
+        assert_eq!(
+            registry.notices()[&later].contributed,
+            Some(UnixNanos::from(332)),
+            "a live notice records the new order, not the summary's 06:00"
+        );
+        registry.cover_validated(&[], &[instrument]);
+        assert!(registry.coverage_time(instrument).is_none());
+        assert!(registry.notices().contains_key(&later));
+        assert_eq!(
+            registry.position_source_time(instrument),
+            Some(UnixNanos::from(332)),
+            "clearing the summary leaves only the notice's own contribution"
+        );
+
+        registry.notices_mut().remove(&later);
+        assert!(
+            registry.position_source_time(instrument).is_none(),
+            "once no notice or summary owns the time, it is gone"
+        );
+        let (replay, replay_version) = noticed(&mut registry, "T1", 332);
+        registry.note_execution_time(instrument, UnixNanos::from(332));
+        registry.cover_validated(&[(replay, replay_version, UnixNanos::from(332))], &[]);
+        assert_eq!(
+            registry.coverage_time(instrument),
+            Some(UnixNanos::from(332)),
+            "the replay's own evidence does not restore the consumed 06:00"
         );
     }
 }

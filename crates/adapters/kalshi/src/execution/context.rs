@@ -841,6 +841,12 @@ impl PrivateState {
         order_evidence: Vec<OrderEvidence>,
         mutation_revision: u64,
     ) {
+        // Replacing P expires coverage P left on notices. This pass marks only
+        // the rows it authorizes in `finish`. Design:101.
+        self.registry
+            .lock()
+            .expect("fill registry")
+            .expire_coverage_authority();
         self.retained = Some(RetainedAdmission {
             epoch,
             session: self.session.clone(),
@@ -876,6 +882,10 @@ impl PrivateState {
 
     pub(super) fn clear_retained(&mut self) {
         self.retained = None;
+        self.registry
+            .lock()
+            .expect("fill registry")
+            .expire_coverage_authority();
     }
 
     /// A command claimed after the snapshot cannot reuse the saved amendment grant.
@@ -946,7 +956,7 @@ impl PrivateState {
             || self.notices_sequence != pass.notices_sequence
             || epoch_now != Some(pass.epoch)
         {
-            self.retained = None;
+            self.clear_retained();
             ready.store(false, std::sync::atomic::Ordering::Release);
             return PassFinish {
                 outcome: RecoveryOutcome::Incomplete(anyhow::anyhow!("retained pass is stale")),
@@ -989,6 +999,19 @@ impl PrivateState {
                 current.coverage_applied = true;
             }
         }
+        // Debt, lookback, and the success sweep see only this pass's rows.
+        // A saved match from an earlier pass is not a source order. Design:101.
+        let authorized = {
+            let current = self.retained.as_ref();
+            let staged = current
+                .map(|pass| pass.staged_fills.clone())
+                .unwrap_or_default();
+            let mapped = current
+                .map(|pass| pass.mapped_children.clone())
+                .unwrap_or_default();
+            self.authorized_staged(&staged, &mapped)
+        };
+        registry.restrict_coverage_to(&authorized);
         // A decline or an unverified receipt is venue work. A pending send is not.
         // A notice recorded after this pass was frozen is venue work too.
         // The saved check result cannot reopen admission: claims are re-read here.
@@ -1034,7 +1057,7 @@ impl PrivateState {
             return closed(PassContinuation::Waiting);
         }
 
-        registry.retire_covered_accepted();
+        registry.retire_authorized(&authorized);
         self.advance_recovery_held(pass.started_at, &registry, &barrier);
         self.retained = None;
         ready.store(true, std::sync::atomic::Ordering::Release);
@@ -2041,6 +2064,12 @@ impl PrivateState {
             .lock()
             .expect("settlement barrier lock")
             .invalidate(&self.session);
+        // Session change discards P. Coverage P recorded cannot hide a fill
+        // floor from the next query or retire that fill for a later pass.
+        self.registry
+            .lock()
+            .expect("fill registry")
+            .expire_coverage_authority();
     }
 
     pub(super) fn notice(
@@ -4484,6 +4513,7 @@ pub(super) fn parse_fill_notice(
             covered_version: None,
             rest_covered: false,
             malformed_order,
+            contributed: None,
         },
         malformed,
     ))
