@@ -399,10 +399,17 @@ impl KalshiWsHandler {
         }
 
         if self.acknowledge(&decoded) {
-            let _ = self.shared.events.send(KalshiWsEvent::Message {
-                generation: self.generation,
-                message: decoded,
-            });
+            {
+                let _producer = self
+                    .shared
+                    .state
+                    .lock()
+                    .expect("client state lock is not poisoned");
+                let _ = self.shared.events.send(KalshiWsEvent::Message {
+                    generation: self.generation,
+                    message: decoded,
+                });
+            }
 
             self.reconcile().await;
         }
@@ -425,23 +432,15 @@ impl KalshiWsHandler {
                 (active.sid == data.sid && active.args.channel == channel).then_some(topic)
             });
 
-            if let Some(topic) = topic
-                && self
+            if let Some(topic) = topic {
+                // Record, revoke, and enqueue under one producer guard.
+                // The hook locks only the registry, never private state. Design:55, root 3.
+                let _producer = self
                     .shared
                     .state
                     .lock()
-                    .expect("client state lock is not poisoned")
-                    .desired
-                    .contains_key(topic)
-            {
-                // Record under the producer guard before the wake is queued.
-                // The hook locks only the registry, never private state. Design:55, root 3.
-                {
-                    let _producer = self
-                        .shared
-                        .state
-                        .lock()
-                        .expect("client state lock is not poisoned");
+                    .expect("client state lock is not poisoned");
+                if _producer.desired.contains_key(topic) {
                     if let Some(intake) = self
                         .shared
                         .fill_intake
@@ -451,11 +450,11 @@ impl KalshiWsHandler {
                     {
                         intake(&decoded);
                     }
+                    let _ = self.shared.events.send(KalshiWsEvent::Message {
+                        generation: self.generation,
+                        message: decoded,
+                    });
                 }
-                let _ = self.shared.events.send(KalshiWsEvent::Message {
-                    generation: self.generation,
-                    message: decoded,
-                });
             }
 
             if snapshot_completed {
@@ -877,6 +876,11 @@ impl KalshiWsHandler {
     fn error(&self, message: &str) {
         log::warn!("{message}");
 
+        let _producer = self
+            .shared
+            .state
+            .lock()
+            .expect("client state lock is not poisoned");
         let _ = self.shared.events.send(KalshiWsEvent::Error {
             generation: self.generation,
             message: message.to_owned(),

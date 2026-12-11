@@ -104,13 +104,23 @@ pub(super) struct FillTerms {
 }
 
 /// Retained WebSocket or pre-bind venue evidence. This is not an application state.
-#[derive(Clone, Copy, Debug)]
+///
+/// Coverage is the validated `(trade, version)` pair. `sequence == 0` is the producer
+/// default and is never a cutoff that marks the row read. A later record of the same
+/// fill gets a new version; an older validation does not cover it.
+#[derive(Clone, Debug)]
 pub(super) struct FillNotice {
     pub instrument: Option<InstrumentId>,
     pub order: Option<VenueOrderId>,
+    /// Supplied market ticker. Empty when the frame omitted it.
+    pub ticker: String,
     pub ts_event: UnixNanos,
     pub sequence: u64,
-    /// REST has validated this notice. It stays until the bound key is `Accepted`.
+    /// Durable identity assigned at intake. Zero means the row was never recorded.
+    pub version: u64,
+    /// The version a scoped collection matched. `None` until that exact version is current.
+    pub covered_version: Option<u64>,
+    /// The current version was matched to a scoped row. It stays until the bound key is `Accepted`.
     pub rest_covered: bool,
     /// A supplied order id was present but not a usable venue id. Do not treat that as a legacy omit.
     ///
@@ -180,6 +190,8 @@ pub(super) struct FillRegistry {
     identity_conflict: bool,
     /// Instrument time of retired fill evidence, for position-notice checks only.
     coverage: HashMap<InstrumentId, UnixNanos>,
+    /// Next notice version. Zero is never assigned.
+    notice_version: u64,
     wake: Option<Wake>,
 }
 
@@ -260,9 +272,9 @@ impl FillRegistry {
     /// A successful send sets order inclusion and contributes nothing to final accounting.
     /// Final accounting is the set of `Accepted` keys. Design:106.
     pub(super) fn is_projected(&self, client: ClientOrderId, trade: TradeId) -> bool {
-        self.bound.get(&(client, trade)).is_some_and(|row| {
-            row.order_included || row.state == ApplicationState::Accepted
-        })
+        self.bound
+            .get(&(client, trade))
+            .is_some_and(|row| row.order_included || row.state == ApplicationState::Accepted)
     }
 
     /// The private order already contains this fill.
@@ -323,7 +335,9 @@ impl FillRegistry {
     }
 
     pub(super) fn economics(&self, client: ClientOrderId, trade: TradeId) -> Option<FillTerms> {
-        self.bound.get(&(client, trade)).and_then(|row| row.economics)
+        self.bound
+            .get(&(client, trade))
+            .and_then(|row| row.economics)
     }
 
     /// Conflicting economics stay unresolved until a later exact receipt. Design:57, root 6.
@@ -418,9 +432,9 @@ impl FillRegistry {
             .keys()
             .copied()
             .filter(|trade| {
-                self.bound.iter().any(|((_, id), row)| {
-                    id == trade && row.state == ApplicationState::Accepted
-                })
+                self.bound
+                    .iter()
+                    .any(|((_, id), row)| id == trade && row.state == ApplicationState::Accepted)
             })
             .collect();
         for trade in done {
@@ -461,8 +475,7 @@ impl FillRegistry {
     /// An in-flight `Pending` delivery does not: the owner outcome finishes the retained pass.
     pub(super) fn has_retry_obligation(&self) -> bool {
         self.bound.values().any(|row| {
-            row.owned
-                && (row.state == ApplicationState::Declined || row.verification_due)
+            row.owned && (row.state == ApplicationState::Declined || row.verification_due)
         })
     }
 
@@ -566,28 +579,56 @@ impl FillRegistry {
         self.rest.remove(&trade);
     }
 
+    fn next_notice_version(&mut self) -> u64 {
+        self.notice_version = self.notice_version.saturating_add(1).max(1);
+        self.notice_version
+    }
+
     /// Preserve a named venue id when a later legacy notice omits it. Design:55, root 3.
+    ///
+    /// Every record takes a new nonzero version and drops coverage. An earlier
+    /// validation does not cover this arrival, including a sequence-zero producer row.
     pub(super) fn record_ws_notice(&mut self, trade: TradeId, mut notice: FillNotice) {
+        let version = self.next_notice_version();
         if notice.malformed_order
             && let Some(existing) = self.notices.get(&trade)
         {
-            let mut kept = *existing;
+            let mut kept = existing.clone();
             kept.rest_covered = false;
+            kept.covered_version = None;
+            kept.version = version;
             kept.sequence = kept.sequence.max(notice.sequence);
+            if notice.ts_event != UnixNanos::default() {
+                kept.ts_event = kept.ts_event.min(notice.ts_event);
+            }
+            if kept.ticker.is_empty() {
+                kept.ticker = notice.ticker;
+            }
             self.notices.insert(trade, kept);
             return;
         }
-        if let Some(existing) = self.notices.get(&trade)
-            && existing.order.is_some()
-            && notice.order.is_none()
-        {
-            notice.order = existing.order;
-            notice.instrument = notice.instrument.or(existing.instrument);
-            notice.malformed_order = existing.malformed_order;
+        if let Some(existing) = self.notices.get(&trade) {
+            if existing.order.is_some() && notice.order.is_none() {
+                notice.order = existing.order;
+                notice.instrument = notice.instrument.or(existing.instrument);
+                notice.malformed_order = existing.malformed_order;
+                if notice.ticker.is_empty() {
+                    notice.ticker.clone_from(&existing.ticker);
+                }
+            }
             if existing.ts_event != UnixNanos::default() {
                 notice.ts_event = existing.ts_event.min(notice.ts_event);
             }
+            if notice.ticker.is_empty() {
+                notice.ticker.clone_from(&existing.ticker);
+            }
+            if notice.sequence == 0 {
+                notice.sequence = existing.sequence;
+            }
         }
+        notice.version = version;
+        notice.covered_version = None;
+        notice.rest_covered = false;
         self.notices.insert(trade, notice);
     }
 
@@ -779,7 +820,13 @@ impl FillRegistry {
             // Pending is not skipped. Reconnect hydration records the exact receipt.
             // Design:45-46, root 6. A timer must not enqueue another copy.
             let client = order.client_order_id();
-            self.record_positive(client, trade, ProofSource::CacheReceipt, fill.ts_event, owned);
+            self.record_positive(
+                client,
+                trade,
+                ProofSource::CacheReceipt,
+                fill.ts_event,
+                owned,
+            );
             if let Some(row) = self.bound.get_mut(&(client, trade)) {
                 if row.economics.is_none() {
                     row.economics = Some(terms);
@@ -794,7 +841,11 @@ impl FillRegistry {
     ///
     /// A missing order that was readable is `Missing`. The caller reports `Unavailable` when
     /// the cache borrow itself fails. An id hit with different economics is `Conflict`.
-    pub(super) fn classify_receipt(order: &OrderAny, trade: TradeId, terms: Option<FillTerms>) -> CacheLookup {
+    pub(super) fn classify_receipt(
+        order: &OrderAny,
+        trade: TradeId,
+        terms: Option<FillTerms>,
+    ) -> CacheLookup {
         use nautilus_model::events::OrderEventAny;
 
         let Some(found) = order.events().iter().find_map(|event| {
@@ -858,53 +909,64 @@ impl FillRegistry {
         })
     }
 
+    /// Position-coverage summary only. A later execution time must not raise a fill's
+    /// searchable timestamp, including a partial that arrived after the summary.
     pub(super) fn note_execution_time(&mut self, instrument: InstrumentId, source_ts: UnixNanos) {
-        for notice in self.notices.values_mut() {
-            if notice.instrument == Some(instrument) {
-                notice.ts_event = notice.ts_event.max(source_ts);
-            }
-        }
         if let Some(timestamp) = self.coverage.get_mut(&instrument) {
             *timestamp = (*timestamp).max(source_ts);
         }
     }
 
-    /// Record REST coverage for notices at or below `cutoff`. Accepted keys may retire.
+    /// Cover only the versions a scoped collection just matched.
     ///
-    /// A position notice cleared in the same cutoff drops the instrument summary so the next
-    /// volume check uses orders. Unaccepted notices stay.
-    pub(super) fn mark_rest_covered(&mut self, cutoff: u64, position_instruments: &[InstrumentId]) {
-        let staged: Vec<(Option<InstrumentId>, UnixNanos)> = self
-            .notices
-            .values()
-            .filter(|notice| notice.sequence <= cutoff)
-            .map(|notice| (notice.instrument, notice.ts_event))
-            .collect();
-        for (instrument, ts_event) in staged {
-            if let Some(instrument) = instrument {
+    /// `version == 0` is not evidence. A sequence-zero row is not covered by being zero,
+    /// and a version that is no longer current stays uncovered. Position instruments
+    /// drop their summary so the next volume check uses orders. Unaccepted notices stay.
+    pub(super) fn cover_validated(
+        &mut self,
+        validated: &[(TradeId, u64, UnixNanos)],
+        position_instruments: &[InstrumentId],
+    ) {
+        for (trade, version, rest_ts) in validated {
+            if *version == 0 {
+                continue;
+            }
+            let Some(notice) = self.notices.get_mut(trade) else {
+                continue;
+            };
+            if notice.version != *version {
+                continue;
+            }
+            notice.rest_covered = true;
+            notice.covered_version = Some(*version);
+            // Position-coverage summary uses the REST time. The notice keeps
+            // its earlier searchable timestamp. A later partial must not lose
+            // that floor when this summary moves forward.
+            if let Some(instrument) = notice.instrument {
                 self.coverage
                     .entry(instrument)
-                    .and_modify(|timestamp| *timestamp = (*timestamp).max(ts_event))
-                    .or_insert(ts_event);
+                    .and_modify(|timestamp| *timestamp = (*timestamp).max(*rest_ts))
+                    .or_insert(*rest_ts);
             }
         }
-        for notice in self.notices.values_mut() {
-            if notice.sequence <= cutoff {
-                notice.rest_covered = true;
-            }
-        }
+        self.retire_covered_accepted();
         for instrument in position_instruments {
             self.coverage.remove(instrument);
         }
-        self.retire_accepted_notices(cutoff);
     }
 
-    /// Drop covered notices whose bound key is already `Accepted`. Unaccepted notices stay.
-    pub(super) fn retire_accepted_notices(&mut self, cutoff: u64) {
+    /// Drop notices whose current version was covered and whose bound key is `Accepted`.
+    ///
+    /// A newer version of the same fill is not this retirement. Unaccepted notices stay.
+    pub(super) fn retire_covered_accepted(&mut self) {
         let accepted: Vec<(TradeId, Option<InstrumentId>, UnixNanos)> =
             self.notices
                 .iter()
-                .filter(|(_, notice)| notice.sequence <= cutoff)
+                .filter(|(_, notice)| {
+                    notice.version != 0
+                        && notice.rest_covered
+                        && notice.covered_version == Some(notice.version)
+                })
                 .filter_map(|(trade, notice)| {
                     let proved = self.bound.iter().any(|((_, id), row)| {
                         id == trade && row.state == ApplicationState::Accepted

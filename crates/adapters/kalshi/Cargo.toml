@@ -101,6 +101,7 @@ madsim = { workspace = true, optional = true }
 nautilus-data = { workspace = true }
 nautilus-execution = { workspace = true }
 nautilus-live = { workspace = true, features = ["node", "test-support"] }
+nautilus-portfolio = { workspace = true }
 nautilus-testkit = { workspace = true, default-features = false, features = [
   "testers",
 ] }

@@ -445,6 +445,16 @@ impl PrivateStream {
                 Some(e.context("REST lacks notices received after its reads began")),
             ),
         };
+        // Validation has finished and the registry lock is not held. A producer
+        // can record a later partial here. Retirement below covers only the
+        // versions this check matched. The production build has no yield.
+        #[cfg(test)]
+        if coverage.is_ok() {
+            let hook = state.take_notice_gap();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
 
         holds.extend(pending_holds(&state, &snapshot)?);
         // Same map `ledger.refresh` checks. Coverage must not read the ledger afterwards.
@@ -513,94 +523,152 @@ impl PrivateStream {
         state.external_leaves = external_leaves;
         if let Err(e) = coverage {
             state.clear_retained();
-            state.publish_balance(&self.emitter, ts_event)?;
+            state.publish_balance(&self.emitter, ts_event, false)?;
             return Ok(RecoveryOutcome::Incomplete(e));
         }
 
         if let Some(e) = pending {
             state.clear_retained();
-            state.publish_balance(&self.emitter, ts_event)?;
+            state.publish_balance(&self.emitter, ts_event, false)?;
             return Ok(RecoveryOutcome::Incomplete(e));
         }
         state.epoch = Some(epoch);
-        state.publish_balance(&self.emitter, ts_event)?;
+        state.publish_balance(&self.emitter, ts_event, true)?;
+        // The replacement balance closes any older grant before the owner applies it.
+        // An observed older balance in this session does not satisfy it. Frozen clause 1.
+        self.ready.store(false, Ordering::Release);
 
         if let Err(e) = &amendments {
             log::debug!("Kalshi command admission remains blocked: {e}");
         }
 
-        // Release the private-state lock, ingest anything already queued, then decide.
-        // notice() takes that lock itself. Design:64, Design:66, root 4.
-        drop(state);
-        let receiver_clear = self.drain_receiver_for_decision(receiver)?;
-        let mut state = self
-            .state
-            .lock()
-            .expect("private state lock is not poisoned");
-        // Re-sample the underlying socket under the private-state lock. Design:77-94, root 4.
-        let session_current = state.epoch == Some(epoch) && !state.reports_admitted;
-        // Both paths call finish(P). A second decision type does not open admission.
-        // Design:64, roots 4 and 7.
-        if !session_current {
-            state.clear_retained();
-            drop(state);
-            self.ready.store(false, Ordering::Release);
-            return Ok(RecoveryOutcome::Incomplete(anyhow::anyhow!(
-                "recovery admission remains closed"
-            )));
-        }
+        // P is addressable before the lock is released. A claim in the gap hits this pass.
+        let seen_commands = state.seen_mutation_commands();
+        let order_evidence = state.order_evidence_snapshot();
+        let mutation_revision = state.mutation_revision();
         state.retain_pass(
             epoch,
             started_at,
             mapped,
-            amendments.is_ok(),
+            amendments.is_err(),
             captured_guards,
             mapped_children,
+            seen_commands,
+            order_evidence,
+            mutation_revision,
         );
-        let decision = state.finish(
-            self.ws_client.guarded_active_epoch(),
-            receiver_clear,
+        drop(state);
+        // The claim hook runs after P is addressable and before the decision.
+        // It is absent unless a test armed it. Production does not yield here.
+        #[cfg(test)]
+        self.fire_commit_gap();
+        let decision = self.commit_pass(
+            receiver,
             Some(GuardEvidence {
                 orders: &snapshot.orders,
                 fills: &snapshot.fills,
                 holds: &coverage_holds,
             }),
-        );
-        drop(state);
-        Ok(self.publish_admission(decision).outcome)
+        )?;
+        Ok(decision.outcome)
     }
 
-    /// Store ready only for `RecoveryOutcome::Complete`. Design:64.
-    fn publish_admission(&self, decision: PassFinish) -> PassFinish {
-        match &decision.outcome {
-            RecoveryOutcome::Complete => self.ready.store(true, Ordering::Release),
-            RecoveryOutcome::Incomplete(_) if decision.continuation != PassContinuation::Absent => {
-                self.ready.store(false, Ordering::Release);
-            }
-            RecoveryOutcome::Incomplete(_) => {}
+    /// A test claim runs after the private guard is dropped, then locks it again.
+    #[cfg(test)]
+    fn fire_commit_gap(&self) {
+        let hook = self
+            .state
+            .lock()
+            .expect("private state lock is not poisoned")
+            .take_commit_gap();
+        if let Some(hook) = hook {
+            hook();
         }
-        // The worker return stays `RecoveryOutcome`. Design:64. No diagnostic is formatted here.
-        decision
     }
 
-    /// Ingest queued socket messages before a completion decision. A disconnected receiver
-    /// cannot certify the pass. Design:64, root 4.
-    fn drain_receiver_for_decision(
+    /// One decision for ordinary recovery and a retained wake.
+    ///
+    /// Lock order is private state, then the producer guard, then `finish` takes
+    /// the barrier and the registry. `try_recv` and the ready store both run
+    /// before that producer guard drops. Only `Empty` can succeed. A message
+    /// releases the guards and is ingested by `notice`, which makes P stale.
+    fn commit_pass(
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
-    ) -> anyhow::Result<bool> {
+        evidence: Option<GuardEvidence<'_>>,
+    ) -> anyhow::Result<PassFinish> {
+        // The producer guard must cover `try_recv` and `finish` together. Releasing
+        // it between them lets a fill record revoke ready and then lose to this store.
+        enum Step {
+            Done(PassFinish),
+            Ingest(crate::websocket::messages::KalshiWsMessage),
+            Again,
+        }
+
         loop {
-            match receiver.try_recv() {
-                Ok(KalshiWsEvent::Message { message, .. }) => {
+            let mut state = self
+                .state
+                .lock()
+                .expect("private state lock is not poisoned");
+            if !state.has_retained_pass() {
+                state.note_decision();
+                return Ok(PassFinish {
+                    outcome: RecoveryOutcome::Incomplete(anyhow::anyhow!("no retained pass")),
+                    continuation: PassContinuation::Absent,
+                });
+            }
+            let ready = &self.ready;
+            let step = self
+                .ws_client
+                .with_producer_epoch(|epoch| match receiver.try_recv() {
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                        let decision = state.finish(epoch, evidence.as_ref(), ready);
+                        state.note_decision();
+                        Step::Done(decision)
+                    }
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        state.clear_retained();
+                        ready.store(false, Ordering::Release);
+                        state.note_decision();
+                        Step::Done(PassFinish {
+                            outcome: RecoveryOutcome::Incomplete(anyhow::anyhow!(
+                                "receiver is not connected and empty"
+                            )),
+                            continuation: PassContinuation::Stale,
+                        })
+                    }
+                    Ok(KalshiWsEvent::Message { message, .. }) => {
+                        ready.store(false, Ordering::Release);
+                        state.note_decision();
+                        Step::Ingest(message)
+                    }
+                    Ok(KalshiWsEvent::Ready { .. } | KalshiWsEvent::Error { .. }) => {
+                        ready.store(false, Ordering::Release);
+                        state.invalidate();
+                        state.note_decision();
+                        Step::Done(PassFinish {
+                            outcome: RecoveryOutcome::Incomplete(anyhow::anyhow!(
+                                "retained pass is stale"
+                            )),
+                            continuation: PassContinuation::Stale,
+                        })
+                    }
+                    Ok(_) => Step::Again,
+                });
+            match step {
+                Step::Done(decision) => return Ok(decision),
+                Step::Ingest(message) => {
+                    // `notice` locks private state. Release both commit guards first.
+                    drop(state);
                     self.notice(&message, None)?;
+                    return Ok(PassFinish {
+                        outcome: RecoveryOutcome::Incomplete(anyhow::anyhow!(
+                            "recovery admission remains closed"
+                        )),
+                        continuation: PassContinuation::Stale,
+                    });
                 }
-                Ok(KalshiWsEvent::Ready { .. } | KalshiWsEvent::Error { .. }) => {
-                    self.invalidate();
-                    return Ok(false);
-                }
-                Ok(_) => {}
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => return Ok(true),
-                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => return Ok(false),
+                Step::Again => {}
             }
         }
     }
@@ -619,7 +687,16 @@ impl PrivateStream {
         // Scheduling only. Complete is the admission decision and needs no extra read.
         // Design:100, root 7.
         match decision.continuation {
-            PassContinuation::Settled | PassContinuation::Waiting => false,
+            PassContinuation::Settled => false,
+            // Fill delivery and a settlement block stay on the Application wake.
+            // An unlatched account mark still re-reads cash so a superseded
+            // startup balance cannot satisfy connect. A latched mark waits for
+            // the wake, which does not collect. Frozen clause 1.
+            PassContinuation::Waiting => self
+                .state
+                .lock()
+                .expect("private state lock is not poisoned")
+                .waiting_rereads_cash(),
             PassContinuation::Absent | PassContinuation::NeedsVenue | PassContinuation::Stale => {
                 true
             }
@@ -683,31 +760,19 @@ impl PrivateStream {
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
     ) -> PassFinish {
-        // Ingest before deciding. A queued fill must not lose to this wake. Design:64, root 4.
-        if self.drain_receiver_for_decision(receiver).ok() != Some(true) {
-            return self.publish_admission(PassFinish {
-                outcome: RecoveryOutcome::Incomplete(anyhow::anyhow!(
-                    "receiver is not connected and empty"
-                )),
+        // Same decision as ordinary recovery. No fresh snapshot, so a child is not
+        // covered by absence. Design:64, Design:72, root 4 and root 5.
+        self.commit_pass(receiver, None).unwrap_or_else(|error| {
+            self.ready.store(false, Ordering::Release);
+            self.state
+                .lock()
+                .expect("private state lock is not poisoned")
+                .note_decision();
+            PassFinish {
+                outcome: RecoveryOutcome::Incomplete(error),
                 continuation: PassContinuation::Stale,
-            });
-        }
-        let mut state = self
-            .state
-            .lock()
-            .expect("private state lock is not poisoned");
-        if !state.has_retained_pass() {
-            return PassFinish {
-                outcome: RecoveryOutcome::Incomplete(anyhow::anyhow!("no retained pass")),
-                continuation: PassContinuation::Absent,
-            };
-        }
-        // Private state, then the transport. Sample the socket without re-locking it.
-        let epoch = self.ws_client.guarded_active_epoch();
-        // No fresh snapshot. Do not cover a child by absence. Design:72, root 5.
-        let decision = state.finish(epoch, true, None);
-        drop(state);
-        self.publish_admission(decision)
+            }
+        })
     }
 
     fn prepare_positions(
@@ -2662,7 +2727,7 @@ mod tests {
                 state.reports_admitted = true;
             }
 
-            let (output, _events) = tokio::sync::mpsc::unbounded_channel();
+            let (output, mut events) = tokio::sync::mpsc::unbounded_channel();
             private.emitter.set_sender(output);
             let (_pending, mut receiver) = tokio::sync::mpsc::unbounded_channel();
             let (_commands, mut requests) = tokio::sync::mpsc::unbounded_channel();
@@ -2678,9 +2743,34 @@ mod tests {
                     outcome.as_ref().err().map(ToString::to_string),
                     admitted.then(|| "execution reports were admitted during recovery".to_owned())
                 );
-                assert_eq!(matches!(outcome, Ok(RecoveryOutcome::Complete)), settles);
+                assert!(
+                    !matches!(outcome, Ok(RecoveryOutcome::Complete)),
+                    "the due account keeps the covered pass closed: {outcome:?}"
+                );
                 assert_eq!(state.barrier.lock().unwrap().sealed(id), settles);
                 assert_eq!(state.notices_positions.contains_key(&id), !settles);
+            }
+
+            if settles {
+                let event = events.try_recv().expect("due account");
+                let nautilus_common::messages::ExecutionEvent::Account(state) = event else {
+                    panic!("due event is the reported Cash account");
+                };
+                let mut cache = Cache::default();
+                cache
+                    .add_account(AccountAny::from(state.clone()))
+                    .expect("due account");
+                private
+                    .state
+                    .lock()
+                    .unwrap()
+                    .note_owner_account(&cache, state.account_id, &state);
+                let opened = private.finish_retained(&mut receiver);
+                assert!(
+                    matches!(opened.outcome, RecoveryOutcome::Complete),
+                    "observing the due account opens the sealed pass: {opened:?}"
+                );
+                assert!(private.state.lock().unwrap().barrier.lock().unwrap().sealed(id));
             }
 
             ws_client.stop().await.unwrap();

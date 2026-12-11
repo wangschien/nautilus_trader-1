@@ -269,16 +269,29 @@ impl KalshiWebSocketClient {
             })
     }
 
-    /// Sample the network epoch on both sides of the active-mode read, under one state lock.
+    /// Run `operation` while the producer mutex is held.
     ///
-    /// Does not call the wrapper `is_active`, which would lock this state again.
-    /// Design:77-94, root 4.
-    pub(crate) fn guarded_active_epoch(&self) -> Option<(u64, u64)> {
+    /// The argument is the active epoch sampled on that guard. Calling
+    /// [`Self::connection_epoch`] or [`Self::is_active`] from inside `operation`
+    /// would lock this mutex again.
+    pub(crate) fn with_producer_epoch<R>(
+        &self,
+        operation: impl FnOnce(Option<(u64, u64)>) -> R,
+    ) -> R {
         let state = self
             .inner
             .state
             .lock()
             .expect("client state lock is not poisoned");
+        let epoch = self.active_epoch_while_held(&state);
+        operation(epoch)
+    }
+
+    /// Active mode and epoch sampled on an already-held producer guard.
+    ///
+    /// The network epoch is read before and after the active-mode check. A change
+    /// between those reads is not an active epoch.
+    fn active_epoch_while_held(&self, state: &ClientState) -> Option<(u64, u64)> {
         let ws_client = state.ws_client.as_ref()?;
         let before = ws_client.connection_epoch_atomic().load(Ordering::Acquire);
         let active = self.inner.ready.load(Ordering::Acquire)
@@ -286,10 +299,7 @@ impl KalshiWebSocketClient {
             && ws_client.is_active();
         let after = ws_client.connection_epoch_atomic().load(Ordering::Acquire);
         if active && before == after {
-            Some((
-                self.inner.generation.load(Ordering::Acquire),
-                after,
-            ))
+            Some((self.inner.generation.load(Ordering::Acquire), after))
         } else {
             None
         }
@@ -594,7 +604,8 @@ pub(super) struct Shared {
     pub events: tokio::sync::mpsc::UnboundedSender<KalshiWsEvent>,
     /// Execution fill intake. Called under the producer state lock before enqueue.
     /// Design:55, Design:68, root 3.
-    pub fill_intake: Mutex<Option<Arc<dyn Fn(&crate::websocket::messages::KalshiWsMessage) + Send + Sync>>>,
+    pub fill_intake:
+        Mutex<Option<Arc<dyn Fn(&crate::websocket::messages::KalshiWsMessage) + Send + Sync>>>,
 }
 
 #[derive(Default)]

@@ -606,6 +606,12 @@ fn account(event: ExecutionEvent, cache: &Rc<RefCell<Cache>>) -> AccountState {
         .borrow_mut()
         .add_account(AccountAny::from(state.clone()))
         .unwrap();
+    // `Portfolio::update_account` writes Cache, then publishes `events.account.<account_id>`.
+    // The execution client's `msgbus::subscribe_account_state` handler latches that mark.
+    nautilus_common::msgbus::publish_account_state(
+        format!("events.account.{}", state.account_id).into(),
+        &state,
+    );
     state
 }
 
@@ -7742,6 +7748,18 @@ async fn native_reduce_only_stops_when_recovery_session_changes_before_dispatch(
         replay_bootstrap(&queued);
         harness.register_client(Box::new(client)).unwrap();
         let discovery = native_hold_quota_discovery(&peer).await;
+        // A timer collection after connect publishes a replacement Cash mark.
+        // Apply it through `Portfolio::update_account` before the reduce-only
+        // submit reads `ExecutionClient::is_connected`. Frozen clause 1.
+        native_wait(&mut output, || {
+            harness
+                .exec_engine()
+                .borrow()
+                .get_client(&harness.client_id())
+                .unwrap()
+                .is_connected()
+        })
+        .await;
 
         let order = native_order_builder(&harness, "reduce-session", OrderSide::Sell)
             .strategy_id("OWNER-001".into())

@@ -295,25 +295,29 @@ impl KalshiExecutionClient {
                 {
                     return;
                 }
-                if cache.order_ref(&fill.client_order_id).is_some_and(|order| {
-                    order.instrument_id() != fill.instrument_id
-                }) {
+                if cache
+                    .order_ref(&fill.client_order_id)
+                    .is_some_and(|order| order.instrument_id() != fill.instrument_id)
+                {
                     return;
                 }
             }
             // Owner publication records the proof. It does not wait. Design:45, root 6.
-            let close = filled_registry
-                .lock()
-                .expect("fill registry")
-                .record_positive(
+            // The false store stays inside this guard. `record_positive` wakes the worker
+            // before returning; dropping the guard first lets that wake publish Complete
+            // and then this store overwrite it.
+            {
+                let mut registry = filled_registry.lock().expect("fill registry");
+                let close = registry.record_positive(
                     fill.client_order_id,
                     fill.trade_id,
                     self::fill_registry::ProofSource::Publication,
                     fill.ts_event,
                     !fill.strategy_id.is_external(),
                 );
-            if close {
-                filled_ready.store(false, Ordering::Release);
+                if close {
+                    filled_ready.store(false, Ordering::Release);
+                }
             }
         });
 
@@ -422,14 +426,29 @@ impl KalshiExecutionClient {
                 return;
             };
             {
-                let private = private.lock().expect("private state lock is not poisoned");
+                let mut private = private.lock().expect("private state lock is not poisoned");
                 private
                     .barrier
                     .lock()
                     .expect("settlement barrier lock")
                     .observe(&cache, account_id, &open);
+                // The due mark is latched only for this event. A later same-session
+                // update keeps the latch when no replacement is due.
+                private.note_owner_account(&cache, account_id, event);
             }
             drop(cache);
+            // Latch first, then wake. The worker stores ready under the commit
+            // exclusion. Wait for that decision so `ExecutionClient::is_connected`
+            // is current when `Portfolio::update_account` returns. The wait holds
+            // neither private state, the producer guard, the barrier, nor the registry.
+            // Frozen clause 1. `msgbus::subscribe_account_state`.
+            let (wait, seen) = {
+                let state = private.lock().expect("private state lock is not poisoned");
+                let seen = state
+                    .worker_installed()
+                    .then(|| state.decision_wait().current());
+                (state.decision_wait(), seen)
+            };
             private
                 .lock()
                 .expect("private state lock is not poisoned")
@@ -437,6 +456,9 @@ impl KalshiExecutionClient {
                 .lock()
                 .expect("fill registry")
                 .wake_application();
+            if let Some(seen) = seen {
+                wait.wait_after(seen);
+            }
         });
         let topic = format!("events.account.{account_id}");
         nautilus_common::msgbus::subscribe_account_state(topic.into(), handler.clone(), None);
@@ -1055,13 +1077,17 @@ fn confirm_owned_receipts(
             }
             continue;
         }
-        let close = private.registry.lock().expect("fill registry").record_positive(
-            client_order_id,
-            trade_id,
-            fill_registry::ProofSource::CacheReceipt,
-            ts_event,
-            true,
-        );
+        let close = private
+            .registry
+            .lock()
+            .expect("fill registry")
+            .record_positive(
+                client_order_id,
+                trade_id,
+                fill_registry::ProofSource::CacheReceipt,
+                ts_event,
+                true,
+            );
         if close {
             ready.store(false, std::sync::atomic::Ordering::Release);
         }
@@ -1123,6 +1149,8 @@ impl KalshiExecutionClient {
                 .expect("private state lock is not poisoned");
             state.startup_cash = None;
             state.invalidate();
+            // This installation's release does not apply to the next worker.
+            state.install_worker_generation();
         }
 
         if let Some(mut timer) = self.settlement_timer.take() {
@@ -1328,6 +1356,7 @@ impl ExecutionClient for KalshiExecutionClient {
                     .expect("private state lock is not poisoned")
                     .registry,
             );
+            let intake_ready = Arc::clone(&self.ready);
             ws_client.set_fill_intake(Arc::new(move |message| {
                 let crate::websocket::messages::KalshiWsMessage::Fill(data) = message else {
                     return;
@@ -1335,10 +1364,13 @@ impl ExecutionClient for KalshiExecutionClient {
                 let Ok((trade, notice, _)) = context::parse_fill_notice(&data.msg) else {
                     return;
                 };
+                // Record and revoke before the handler enqueues. The caller holds the
+                // producer guard across this hook and the nonblocking send.
                 registry
                     .lock()
                     .expect("fill registry")
                     .record_ws_notice(trade, notice);
+                intake_ready.store(false, Ordering::Release);
             }));
         }
         for channel in [
@@ -1378,10 +1410,16 @@ impl ExecutionClient for KalshiExecutionClient {
         };
 
         let cash = StartupCash::new(started_at);
-        self.private
-            .lock()
-            .expect("private state lock is not poisoned")
-            .startup_cash = Some(cash);
+        {
+            let mut state = self
+                .private
+                .lock()
+                .expect("private state lock is not poisoned");
+            state.startup_cash = Some(cash);
+            // `stop_session` already retired the previous installation. This bump
+            // is the generation the connect loop releases.
+            state.install_worker_generation();
+        }
 
         self.install_fill_watch();
         // Design:99, root 6. Account observation is owner delivery, not the readiness getter.
@@ -1448,8 +1486,40 @@ impl ExecutionClient for KalshiExecutionClient {
                                 })
                             {
                                 state.startup_cash = None;
+                                state.release_worker_generation();
+                                let tick = state.release_tick();
                                 self.core.set_started();
                                 self.core.set_connected();
+                                drop(state);
+                                // The worker holds the decision. Drop private state before the
+                                // wake so finish can store ready, then wait until that decision
+                                // is visible. A pass that stays closed does not fail connect.
+                                if let Some(wake) = &self.refresh {
+                                    let _ = wake.send(PrivateStreamCommand::Application);
+                                }
+                                nautilus_common::live::dst::time::timeout(
+                                    Duration::from_secs(self.config.ws_timeout_secs),
+                                    async {
+                                        loop {
+                                            if self
+                                                .private
+                                                .lock()
+                                                .expect("private state lock is not poisoned")
+                                                .decision_tick()
+                                                == tick
+                                            {
+                                                break;
+                                            }
+                                            nautilus_common::live::dst::time::sleep(
+                                                Duration::from_millis(1),
+                                            )
+                                            .await;
+                                        }
+                                        Ok::<(), anyhow::Error>(())
+                                    },
+                                )
+                                .await
+                                .context("Kalshi bootstrap release was not decided")??;
                                 break;
                             }
                         }
@@ -2692,12 +2762,13 @@ impl KalshiExecutionClient {
                     terms: None,
                 },
             );
-            // The saved pass must not open over a command it did not see. Design:64, root 4.
+            // Claim, pass invalidation, and revocation stay under this guard.
+            // An undispatched claim closes admission before dispatch can mask it.
             state.note_uncovered_mutation();
+            self.ready.store(false, Ordering::Release);
 
             order
         };
-        self.ready.store(false, Ordering::Release);
 
         let mutation = Mutation {
             command: command.clone(),
@@ -2885,8 +2956,7 @@ mod tests {
             Rc::clone(&cache),
         );
 
-        let execution =
-            KalshiExecutionClient::new(core, config, Rc::clone(&cache).into()).unwrap();
+        let execution = KalshiExecutionClient::new(core, config, Rc::clone(&cache).into()).unwrap();
         let (data_batch, execution_batch) = tokio::join!(
             data.batch_size(Method::POST),
             execution.http.batch_size(Method::POST)
@@ -3065,8 +3135,7 @@ mod tests {
             Rc::clone(&cache),
         );
 
-        let execution =
-            KalshiExecutionClient::new(core, config, Rc::clone(&cache).into()).unwrap();
+        let execution = KalshiExecutionClient::new(core, config, Rc::clone(&cache).into()).unwrap();
         let (data_batch, execution_batch) = tokio::join!(
             data.batch_size(Method::POST),
             execution.http.batch_size(Method::POST)
@@ -3220,8 +3289,7 @@ mod tests {
             Rc::clone(&cache),
         );
 
-        let execution =
-            KalshiExecutionClient::new(core, config, Rc::clone(&cache).into()).unwrap();
+        let execution = KalshiExecutionClient::new(core, config, Rc::clone(&cache).into()).unwrap();
 
         let create_batch = |count: usize| {
             let orders = (0..count)
