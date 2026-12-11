@@ -3570,10 +3570,12 @@ mod tests {
     ///
     /// The reported Cash account and initialized orders are in place before either fill.
     /// Lifecycle events go through `ExecutionEngine::process`. The covering position exists
-    /// before T, and `reconcile_fill_report` writes T while the worker is between preparation
-    /// and enqueue. Reconnect hydration (`restore_cache`) is the first `CacheReceipt`.
-    /// Design:42, Design:64, Design:68, Design:97, Design:144, Design:146, Design:148,
-    /// Design:167, roots 1, 3, 4, and 6.
+    /// before T. One `recover` returns Incomplete and leaves its copy undelivered. The test
+    /// then calls `reconcile_fill_report` outside the send locks, before either getter read.
+    /// `restore_cache` is the first `CacheReceipt`. Receipt after preparation and before
+    /// reservation (Design:159, Design:167) is piece 9, not this test.
+    /// Design:42, Design:56, Design:64, Design:68, Design:97, Design:100, Design:144,
+    /// Design:146, Design:148, roots 1, 3, 4, and 6.
     #[cfg(not(all(feature = "simulation", madsim)))]
     #[tokio::test(flavor = "current_thread")]
     async fn readiness_read_does_not_promote_a_pending_receipt() {
@@ -3605,56 +3607,6 @@ mod tests {
                 if let Some(handler) = self.handler.take() {
                     msgbus::unsubscribe_order_events(self.topic.as_str().into(), &handler);
                 }
-            }
-        }
-
-        // The hook runs on this current-thread task, between prepare and enqueue, while the
-        // worker holds the registry lock. The engine is `Rc` and cannot cross a `Send` hook,
-        // so the gap lives in a function-local thread local. Design:167, root 6.
-        thread_local! {
-            static READINESS_GAP: RefCell<Option<ReadinessGap>> = const { RefCell::new(None) };
-        }
-
-        struct ReadinessGap {
-            engine: Rc<RefCell<ExecutionEngine>>,
-            cache: Rc<RefCell<Cache>>,
-            held: tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
-            stash: Vec<ExecutionEvent>,
-            report: FillReport,
-            account_id: nautilus_model::identifiers::AccountId,
-            instrument_id: nautilus_model::identifiers::InstrumentId,
-            queued_fill_a_before: u64,
-            precedes: bool,
-            staged: bool,
-            net_before: Decimal,
-            net_after: Decimal,
-        }
-
-        /// Same exclusive path as `stream::tests::FenceGuard`. Design:42, root 1.
-        struct SendFenceFile {
-            _file: std::fs::File,
-        }
-
-        impl SendFenceFile {
-            fn enter() -> Self {
-                let file = std::fs::OpenOptions::new()
-                    .create(true)
-                    .truncate(false)
-                    .read(true)
-                    .write(true)
-                    .open("/tmp/kalshi-326-send-fence.lock")
-                    .expect("send fence lock");
-                file.lock().expect("send fence lock");
-                Self { _file: file }
-            }
-        }
-
-        impl Drop for SendFenceFile {
-            fn drop(&mut self) {
-                super::context::disarm_send_fence();
-                READINESS_GAP.with(|slot| {
-                    slot.borrow_mut().take();
-                });
             }
         }
 
@@ -3694,9 +3646,6 @@ mod tests {
                 .collect()
         }
 
-        // The file lock is outside the 10s. A peer fence test waiting on the same slot must
-        // not consume the budget that identifies the recovery decision. Design:64, root 4.
-        let _send_fence = SendFenceFile::enter();
         // 10s bounds this acceptance check, matching the parent. The decision identifier is
         // the inner 10s on the single `recover` call. 25s is not used. Design:64, root 4.
         tokio::time::timeout(Duration::from_secs(10), async {
@@ -4086,7 +4035,7 @@ mod tests {
 
             // Restore A while it is Accepted and unfilled, so hydration does not mark T
             // Accepted. Private net stays zero so the worker still plans the send.
-            // Design:144, Design:167, root 6.
+            // Design:144, root 6.
             {
                 let cached = cache
                     .borrow()
@@ -4120,24 +4069,8 @@ mod tests {
                 "T precedes the synthetic correction"
             );
 
-            let (held_tx, held_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (held_tx, mut held_rx) = tokio::sync::mpsc::unbounded_channel();
             client.emitter.set_sender(held_tx);
-            READINESS_GAP.with(|slot| {
-                *slot.borrow_mut() = Some(ReadinessGap {
-                    engine: Rc::clone(&engine),
-                    cache: Rc::clone(&cache),
-                    held: held_rx,
-                    stash: Vec::new(),
-                    report,
-                    account_id: client.account_id(),
-                    instrument_id,
-                    queued_fill_a_before: 0,
-                    precedes: false,
-                    staged: false,
-                    net_before: Decimal::ZERO,
-                    net_after: Decimal::ZERO,
-                });
-            });
 
             let (ws_client, mut receiver) =
                 KalshiWebSocketClient::new(client.transport.clone()).unwrap();
@@ -4181,44 +4114,9 @@ mod tests {
                 ready: Arc::clone(&client.ready),
                 ws_client: ws_client.clone(),
             };
-            let registry = Arc::clone(&client.private.lock().unwrap().registry);
-            let owned_client = client_order_id;
-            let owned_trade = trade_id;
-            // After begin_send and before try_send. Reconcile T only when the snapshot
-            // predicate holds, so the fill watch does not take the registry lock the worker
-            // already holds. Design:42, Design:167, root 1 and root 6.
-            super::context::arm_send_failure(&registry, move || {
-                READINESS_GAP.with(|slot| {
-                    let mut guard = slot.borrow_mut();
-                    let gap = guard.as_mut().expect("readiness gap");
-                    while let Ok(event) = gap.held.try_recv() {
-                        if held_fill_ids(std::slice::from_ref(&event), owned_client, owned_trade)
-                            .len()
-                            == 1
-                        {
-                            gap.queued_fill_a_before += 1;
-                        }
-                        gap.stash.push(event);
-                    }
-                    let precedes = {
-                        let cache = gap.cache.borrow();
-                        fill_precedes_snapshot_reconciled_position(&cache, &gap.report)
-                    };
-                    gap.precedes = precedes;
-                    if !precedes {
-                        return;
-                    }
-                    gap.net_before =
-                        open_signed_net(&gap.cache.borrow(), gap.instrument_id, gap.account_id);
-                    gap.engine.borrow_mut().reconcile_fill_report(&gap.report);
-                    gap.net_after =
-                        open_signed_net(&gap.cache.borrow(), gap.instrument_id, gap.account_id);
-                    gap.staged = true;
-                });
-            });
-
             // 10s identifies this one recovery decision. The parent used the same bound.
-            // Design:64, root 4.
+            // Design:64, root 4. The returned outcome is the decision. No return counter.
+            // Design:100, Design:148, R2:120, R2:128, Split:63, Split:81.
             let outcome = tokio::time::timeout(
                 Duration::from_secs(10),
                 worker.recover(&mut receiver, &mut requests, &refresh_again),
@@ -4226,30 +4124,33 @@ mod tests {
             .await
             .expect("recovery decision within 10s")
             .expect("populated pass");
-            let recover_returns = 1usize;
-            let mut gap = READINESS_GAP
-                .with(|slot| slot.borrow_mut().take())
-                .expect("readiness gap");
-            while let Ok(event) = gap.held.try_recv() {
-                gap.stash.push(event);
+            // Drain the copy and leave it undelivered. Apply the owner receipt only after
+            // recover has released the send locks, and before the first getter read.
+            // Reservation and try_send stay under one lock (Design:42). Unlocking after
+            // begin_send is rejected (R2:29-31, Split:79). The receipt-before-reservation
+            // schedule is piece 9 (Design:159, Design:167, R2:152, R5:42, Split:233).
+            // Design:56, Design:97, R2:95, R5:30, Split:39.
+            let mut stash = Vec::new();
+            while let Ok(event) = held_rx.try_recv() {
+                stash.push(event);
             }
-            let held_ids = held_fill_ids(&gap.stash, client_order_id, trade_id);
-            assert_eq!(
-                gap.queued_fill_a_before, 0,
-                "T was not queued before the prepare-to-enqueue gap"
-            );
-            assert!(gap.precedes, "covering position precedes T");
-            assert!(
-                gap.staged,
-                "reconcile_fill_report ran between preparation and enqueue"
-            );
-            assert_eq!(gap.net_before, expected_net);
-            assert_eq!(gap.net_after, expected_net, "T does not change the covered net");
+            let held_ids = held_fill_ids(&stash, client_order_id, trade_id);
             assert_eq!(held_ids.len(), 1, "one held OrderFilled for A");
             let held_event_id = held_ids[0];
             assert_eq!(
                 open_signed_net(&cache.borrow(), instrument_id, client.account_id()),
-                expected_net
+                expected_net,
+                "covering position is open before T"
+            );
+            assert!(
+                fill_precedes_snapshot_reconciled_position(&cache.borrow(), &report),
+                "T precedes the synthetic correction"
+            );
+            engine.borrow_mut().reconcile_fill_report(&report);
+            assert_eq!(
+                open_signed_net(&cache.borrow(), instrument_id, client.account_id()),
+                expected_net,
+                "T does not change the covered net"
             );
 
             let outcome_text = match &outcome {
@@ -4296,7 +4197,6 @@ mod tests {
                 ready: bool,
                 included: (bool, bool),
                 manager: u64,
-                recover_returns: usize,
                 fill_a_topic: u64,
                 snapshot_topic: u64,
             }
@@ -4331,7 +4231,6 @@ mod tests {
                         registry.is_net_included(client_order_id, trade_id),
                     ),
                     manager: manager_fills.load(Ordering::SeqCst),
-                    recover_returns,
                     fill_a_topic: fill_a_positives.load(Ordering::SeqCst),
                     snapshot_topic: snapshot_positives.load(Ordering::SeqCst),
                 }
@@ -4345,7 +4244,6 @@ mod tests {
             );
             assert!(!before.complete, "worker still gated");
             assert!(!before.ready, "observed grant stays closed");
-            assert_eq!(before.recover_returns, 1, "one recover return");
             assert_eq!(before.state, "Pending");
             // Exact UUID of the held adapter event. Design:42, root 1.
             assert_eq!(before.attempt, held_event_id.to_string());
@@ -4382,7 +4280,6 @@ mod tests {
             assert_eq!(stopped.ready, before.ready);
             assert_eq!(stopped.included, before.included);
             assert_eq!(stopped.manager, before.manager);
-            assert_eq!(stopped.recover_returns, before.recover_returns);
             assert_eq!(stopped.fill_a_topic, before.fill_a_topic);
             assert_eq!(stopped.snapshot_topic, before.snapshot_topic);
             assert_eq!(
@@ -4440,7 +4337,6 @@ mod tests {
             assert_eq!(connected.ready, armed.ready);
             assert_eq!(connected.included, armed.included);
             assert_eq!(connected.manager, armed.manager);
-            assert_eq!(connected.recover_returns, 1);
             assert_eq!(connected.fill_a_topic, 0);
             assert_eq!(connected.snapshot_topic, armed.snapshot_topic);
             assert_eq!(
@@ -4458,7 +4354,6 @@ mod tests {
             assert!(!promoted.debt, "{promoted:?}");
             assert_eq!(promoted.manager, connected.manager);
             assert_eq!(promoted.fill_a_topic, 0, "restore publishes no instrument positive for T");
-            assert_eq!(promoted.recover_returns, 1);
             assert!(
                 promoted.outcome.starts_with("Incomplete") && !promoted.complete,
                 "promotion is restore, not a new worker Complete: {promoted:?}"
