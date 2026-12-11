@@ -489,7 +489,9 @@ impl PrivateStream {
             plans.iter().filter_map(OrderPlan::covered_client).collect();
         state.apply_plans(plans, &self.emitter)?;
         if mapped && let Ok(covered) = coverage {
-            state.clear_notices(covered);
+            // Stage only. `commit_pass` applies coverage and retires under the
+            // final registry guard, after the epoch exclusion. Design:101.
+            state.stage_notices(covered);
         }
 
         for Settlement {
@@ -692,6 +694,9 @@ impl PrivateStream {
             // An unlatched account mark still re-reads cash so a superseded
             // startup balance cannot satisfy connect. A latched mark waits for
             // the wake, which does not collect. Frozen clause 1.
+            // A released worker waiting on its Cash event rechecks P in place.
+            // Cold start has not released, so `waiting_rereads_cash` still reads.
+            // Explicit Refresh is `burst_needs_rest`, not this arm. Design:99.
             PassContinuation::Waiting => self
                 .state
                 .lock()

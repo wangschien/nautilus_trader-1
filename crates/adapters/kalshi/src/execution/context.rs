@@ -269,6 +269,14 @@ pub(super) struct RetainedAdmission {
     /// The whole-pass `mapped` flag still blocks admission and does not veto
     /// a different guard. Finding 2.
     mapped_children: HashSet<ClientOrderId>,
+    /// Versions this collection matched. Applied once under the final registry guard.
+    validated_fills: Vec<(TradeId, u64, UnixNanos)>,
+    /// Position notices cleared with this collection. Their summary is removed
+    /// when coverage is applied, then an Accepted retirement may restore it.
+    position_instruments: Vec<InstrumentId>,
+    /// `finish` has already applied the staged versions. A later wake must not
+    /// remove the restored position summary again.
+    coverage_applied: bool,
 }
 
 /// Reported Cash mark the owner must observe before this session can open.
@@ -427,10 +435,13 @@ impl std::fmt::Debug for TestGaps {
     }
 }
 
-/// Wakes the owner after the worker stores a decision.
+/// Counts worker decisions. Connect polls `decision_tick`.
 ///
-/// The generation lives in this mutex so a notify cannot be lost between the
-/// read and the wait. `PrivateState`'s own mutex is not held while waiting.
+/// The account callback waits on this count only when a worker is installed, so
+/// `ExecutionClient::is_connected` is current when `Portfolio::update_account`
+/// returns. A stopped generation is not installed and is not awaited. This
+/// mutex is not `PrivateState`, and the wait does not hold the commit guards.
+/// Design:102.
 #[derive(Debug)]
 pub(super) struct DecisionWait {
     generation: Mutex<u64>,
@@ -497,13 +508,22 @@ pub struct PrivateState {
     notices_start: Option<UnixNanos>,
     pub(super) reports_admitted: bool,
     /// Versions matched to this collection's scoped fill rows. Not a cutoff.
+    ///
+    /// `finish` copies these onto the retained pass and applies them under the
+    /// final registry guard. They survive `invalidate` so that copy is intact.
     validated_fills: Vec<(TradeId, u64, UnixNanos)>,
+    /// Position instruments staged for the final coverage apply.
+    staged_positions: Vec<InstrumentId>,
     /// Replacement balance waiting for `Portfolio::update_account` delivery.
     due_account: Option<AccountMark>,
     /// Owner observation of the due mark. Reused only while no replacement is due.
     observed_account: Option<AccountMark>,
     /// Connect's worker installation. Zero means connect has not installed one.
     worker_generation: u64,
+    /// Generation whose `stream.run` task was spawned. Stop bumps
+    /// `worker_generation` without spawning, so the two differ until the next
+    /// successful spawn. A failed spawn never sets this.
+    spawned_generation: u64,
     /// Release for `worker_generation`. Stop and failed start leave these unequal.
     released_generation: u64,
     /// Increments when connect releases this installation and wakes the worker.
@@ -615,9 +635,11 @@ impl PrivateState {
             notices_start: None,
             reports_admitted: false,
             validated_fills: Vec::new(),
+            staged_positions: Vec::new(),
             due_account: None,
             observed_account: None,
             worker_generation: 0,
+            spawned_generation: 0,
             released_generation: 0,
             release_tick: 0,
             decided_tick: 0,
@@ -656,6 +678,14 @@ impl PrivateState {
         self.worker_generation = self.worker_generation.wrapping_add(1);
     }
 
+    /// `stream.run` was spawned for the current installation.
+    ///
+    /// Stop bumps the generation and does not spawn. A failed spawn never calls this,
+    /// so that generation is not an installed worker. Design:102.
+    pub(super) fn note_worker_spawned(&mut self) {
+        self.spawned_generation = self.worker_generation;
+    }
+
     /// The owner finished connect for the current installation.
     ///
     /// The tick lets connect observe the Application wake it sends. The worker
@@ -682,18 +712,28 @@ impl PrivateState {
         Arc::clone(&self.decision_wait)
     }
 
-    /// Connect has installed a worker for this state. Direct recovery stays at zero.
+    /// A spawned worker is running for this generation. Direct recovery stays at zero.
+    ///
+    /// Stop and a failed start leave `spawned_generation` behind `worker_generation`.
+    /// The account callback must not treat that stopped generation as installed.
+    /// Design:102. Frozen clause 2.
     pub(super) fn worker_installed(&self) -> bool {
-        self.worker_generation != 0
+        self.worker_generation != 0 && self.spawned_generation == self.worker_generation
     }
 
     /// A timer may re-read while the due account mark is still unlatched.
     ///
-    /// Unresolved fills and a blocked settlement stay on the Application wake.
-    /// Once the owner has latched the mark, a new read would replace it; the
-    /// wake opens that same pass with no further REST. Frozen clause 1.
+    /// A released installed worker that is only waiting for its Cash event stays
+    /// on that pass. Another collection would publish a replacement. Cold start
+    /// has not released this generation, and direct recovery has no worker, so
+    /// those still re-read. An explicit Refresh, a stale pass, and missing venue
+    /// evidence are decided by the caller and do not come through here.
+    /// Design:99. Frozen clause 1.
     pub(super) fn waiting_rereads_cash(&self) -> bool {
         if self.due_account.is_none() {
+            return false;
+        }
+        if self.bootstrap_released() && self.worker_installed() {
             return false;
         }
         let blocked = self
@@ -762,6 +802,9 @@ impl PrivateState {
             order_evidence,
             guards,
             mapped_children,
+            validated_fills: self.validated_fills.clone(),
+            position_instruments: self.staged_positions.clone(),
+            coverage_applied: false,
         });
     }
 
@@ -834,6 +877,30 @@ impl PrivateState {
         let registry_handle = Arc::clone(&self.registry);
         let barrier = barrier_handle.lock().expect("settlement barrier lock");
         let mut registry = registry_handle.lock().expect("fill registry");
+        // Coverage and exact retirement run under this registry guard, after the
+        // epoch, session, and sequence exclusion above. A lost epoch returned
+        // before this lock and did not retire. Staging the comparison earlier
+        // is not this apply. Design:101. Frozen commit clause.
+        if self
+            .retained
+            .as_ref()
+            .is_some_and(|current| !current.coverage_applied)
+        {
+            let (validated, positions) = self
+                .retained
+                .as_ref()
+                .map(|current| {
+                    (
+                        current.validated_fills.clone(),
+                        current.position_instruments.clone(),
+                    )
+                })
+                .unwrap_or_default();
+            registry.cover_validated(&validated, &positions);
+            if let Some(current) = self.retained.as_mut() {
+                current.coverage_applied = true;
+            }
+        }
         // A decline or an unverified receipt is venue work. A pending send is not.
         // A notice recorded after this pass was frozen is venue work too.
         // The saved check result cannot reopen admission: claims are re-read here.
@@ -927,7 +994,7 @@ impl PrivateState {
         false
     }
 
-    fn owner_account_ready(&self) -> bool {
+    pub(super) fn owner_account_ready(&self) -> bool {
         self.due_account.is_none()
             && self
                 .observed_account
@@ -1844,17 +1911,27 @@ impl PrivateState {
             Some(Currency::USD()),
         )
         .with_info(info);
-        emitter.try_send_account_state(account)?;
-        // Only the recovery pass arms a replacement. A submit or rejection balance
-        // is not that mark, so it does not clear an observation the owner already latched.
-        // An older observation in the same session does not satisfy the replacement.
-        if arm_replacement && self.epoch.is_some() {
+        // Arm before enqueue. `try_send_account_state` only queues `AccountState`.
+        // The owner task can apply it before this function continues. Arming
+        // afterwards lets that apply see no due id, consume the event, and leave
+        // the replacement with nothing to latch. A released worker does not read
+        // again while the mark is outstanding. A failed send clears the arm.
+        // Design:99. Frozen clause 1.
+        let armed = arm_replacement && self.epoch.is_some();
+        if armed {
             self.due_account = Some(AccountMark {
                 event_id,
                 ts_event,
                 session: self.session.clone(),
             });
+            // An older observation in the same session does not satisfy the replacement.
             self.observed_account = None;
+        }
+        if let Err(error) = emitter.try_send_account_state(account) {
+            if armed {
+                self.due_account = None;
+            }
+            return Err(error);
         }
         Ok(())
     }
@@ -1866,8 +1943,9 @@ impl PrivateState {
         self.due_account = None;
         self.observed_account = None;
         // `validated_fills` survives this call. `apply_collected` invalidates
-        // when the pass has events, then `clear_notices` covers those versions.
-        // Dropping the list here would leave the matched notices uncovered.
+        // when the pass has events, then stages the notices and copies the list
+        // onto the retained pass. `finish` covers those versions under the final
+        // registry guard. Dropping the list here would leave them uncovered.
         self.barrier
             .lock()
             .expect("settlement barrier lock")
@@ -2385,6 +2463,11 @@ impl PrivateState {
             let registry = self.registry.lock().expect("fill registry");
             let fills_notified = registry.fill_notice_pending(*id, cutoff);
             let covered_at = registry.coverage_time(*id);
+            // A later contributing order source is remembered even when the
+            // summary was first seeded from an earlier REST fill time, and even
+            // when that order plan is absent from this read. The searchable
+            // fill floor is a different timestamp. Design:117.
+            let source_at = registry.position_source_time(*id);
             drop(registry);
 
             // Only retained coverage is bounded by newer execution evidence.
@@ -2400,6 +2483,7 @@ impl PrivateState {
 
                 let latest = Some(covered_at)
                     .into_iter()
+                    .chain(source_at)
                     .chain(
                         plans
                             .iter()
@@ -2461,46 +2545,80 @@ impl PrivateState {
             .has_fill_notice(instrument_id)
     }
 
-    pub(super) fn clear_notices(&mut self, cutoff: u64) {
-        let positions: Vec<InstrumentId> = self
+    /// Drop order and position notices at or below `cutoff` and remember which
+    /// position summaries the final guard will clear.
+    ///
+    /// This does not cover or retire fill notices. `finish` does that while it
+    /// still holds the registry, after the epoch exclusion. A direct caller that
+    /// is not a commit uses [`Self::clear_notices`].
+    pub(super) fn stage_notices(&mut self, cutoff: u64) {
+        self.staged_positions = self
             .notices_positions
             .iter()
             .filter(|(_, notice)| notice.sequence <= cutoff)
             .map(|(instrument, _)| *instrument)
             .collect();
-        let validated = std::mem::take(&mut self.validated_fills);
-        self.registry
-            .lock()
-            .expect("fill registry")
-            .cover_validated(&validated, &positions);
         self.notices_orders
             .retain(|_, notice| notice.sequence > cutoff);
         self.notices_positions
             .retain(|_, notice| notice.sequence > cutoff);
     }
 
+    /// Stage notice maps and apply coverage immediately.
+    ///
+    /// Unit tests that never reach `finish` use this. Ordinary recovery stages
+    /// in `apply_collected` and applies under the final registry guard. The
+    /// helper is test-only so a non-test build does not keep an unused path.
+    #[cfg(test)]
+    pub(super) fn clear_notices(&mut self, cutoff: u64) {
+        self.stage_notices(cutoff);
+        let validated = std::mem::take(&mut self.validated_fills);
+        let positions = std::mem::take(&mut self.staged_positions);
+        self.registry
+            .lock()
+            .expect("fill registry")
+            .cover_validated(&validated, &positions);
+    }
+
     // A notice without market identity can describe execution on any market
     pub(super) fn has_market_notice(&self, instrument_id: InstrumentId) -> bool {
         self.notices_positions.contains_key(&instrument_id)
-            || self
-                .registry
-                .lock()
-                .expect("fill registry")
-                .has_market_fill_notice(instrument_id)
+            || self.uncovered_market_fill(instrument_id)
             || self
                 .notices_orders
                 .values()
                 .any(|notice| notice.instrument.is_none_or(|id| id == instrument_id))
     }
 
-    /// Context tests lock the registry and then the barrier. Commit uses
-    /// [`Self::advance_recovery_held`] so it does not lock either again.
+    /// A fill notice blocks settlement until it is covered or staged for this pass.
+    ///
+    /// Staging is not retirement. The pre-publication check still sees an
+    /// unmatched notice. The final guard is what marks and retires.
+    fn uncovered_market_fill(&self, instrument_id: InstrumentId) -> bool {
+        let registry = self.registry.lock().expect("fill registry");
+        registry.notices().iter().any(|(trade, notice)| {
+            if notice.rest_covered {
+                return false;
+            }
+            if notice.instrument.is_some_and(|id| id != instrument_id) {
+                return false;
+            }
+            let staged = self
+                .validated_fills
+                .iter()
+                .any(|(id, version, _)| id == trade && *version != 0 && notice.version == *version);
+            !staged
+        })
+    }
+
+    /// Commit's inner order is SettlementBarrier then FillRegistry. This test
+    /// wrapper takes that same order and then calls the held-guard calculation.
     #[cfg(test)]
     pub(super) fn advance_recovery(&mut self, start: UnixNanos) {
-        let registry_handle = Arc::clone(&self.registry);
         let barrier_handle = Arc::clone(&self.barrier);
-        let registry = registry_handle.lock().expect("fill registry");
+        let registry_handle = Arc::clone(&self.registry);
         let barrier = barrier_handle.lock().expect("settlement barrier lock");
+        let registry = registry_handle.lock().expect("fill registry");
         self.advance_recovery_held(start, &registry, &barrier);
     }
 
@@ -7435,6 +7553,71 @@ mod tests {
                 .to_string(),
             "REST recovery does not yet cover notified traded volume"
         );
+    }
+
+    #[rstest]
+    fn later_order_source_covers_a_position_when_the_plan_is_absent() {
+        let instrument = instrument();
+        let owned = submitted(&instrument, OrderSide::Buy, "flat");
+        let mut state = state(owned, &instrument);
+        let mut fill_notice =
+            serde_json::from_str::<Value>(include_str!("../../test_data/websocket_messages.json"))
+                .unwrap()["fill"]
+                .clone();
+        fill_notice["msg"]["trade_id"] = serde_json::json!("source-fill");
+        fill_notice["msg"]["market_ticker"] = serde_json::json!(instrument.id.symbol.as_str());
+        let fill_notice = serde_json::from_value(fill_notice).unwrap();
+        state.notice(&fill_notice, false).unwrap();
+        let trade = TradeId::from("source-fill");
+        let version = state.registry.lock().expect("fill registry").notices()[&trade].version;
+        let rest = UnixNanos::from(1_792_112_400_000_000_000);
+        let source = UnixNanos::from(1_792_134_000_000_000_000);
+        {
+            let mut registry = state.registry.lock().expect("fill registry");
+            registry.note_execution_time(instrument.id, source);
+            let searchable = registry.notices()[&trade].ts_event;
+            registry.cover_validated(&[(trade, version, rest)], &[]);
+            assert_eq!(registry.coverage_time(instrument.id), Some(rest));
+            assert_eq!(registry.notices()[&trade].ts_event, searchable);
+            registry.notices_mut().remove(&trade);
+        }
+
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut position: crate::http::models::MarketPosition =
+            serde_json::from_value(fixtures["positions"]["market_positions"][0].clone()).unwrap();
+        position.ticker = instrument.id.symbol.to_string();
+        position.position_fp = FixedPoint(Decimal::ONE);
+        position.realized_pnl_dollars = FixedPoint(Decimal::ZERO);
+        position.fees_paid_dollars = FixedPoint(Decimal::ZERO);
+        position.last_updated_ts = "2026-10-16T04:00:00Z".parse().unwrap();
+        let between = timestamp(&Field::Value(position.last_updated_ts)).unwrap();
+        assert!(rest < between && between < source);
+
+        state.notices_positions.insert(
+            instrument.id,
+            PositionNotice {
+                volume: Decimal::new(500, 2),
+                economics: Some(PositionEconomics {
+                    position_fp: position.position_fp,
+                    realized_pnl_dollars: position.realized_pnl_dollars,
+                    fees_paid_dollars: position.fees_paid_dollars,
+                }),
+                sequence: 0,
+            },
+        );
+        let snapshot = super::super::KalshiExecutionSnapshot {
+            orders: Vec::new(),
+            fills: Vec::new(),
+            positions: vec![position],
+            positions_settled: Vec::new(),
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+            lookback_start: Some(state.start),
+            ts_init: UnixNanos::from(543),
+        };
+        state
+            .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
+            .expect("the remembered order source covers the position without the plan");
     }
 
     #[rstest]

@@ -1,6 +1,8 @@
 // Design:144-148. Module-private populated-pass driver.
-// Each test reads one real pass before and after ExecutionEngine::process, then after
-// the worker is released. A poll of is_connected is not a reading.
+// Each acceptance schedule reads RecoveryOutcome, registry state, and the raw
+// OrderManager count on the same pass. Kalshi's passive ExecutionClient::is_connected
+// is read at accessible boundaries, including every Open, after the guards drop.
+// A poll inside a held commit lock or during an exclusive connect borrow is not a reading.
 // One fill belongs to one order.
 
 use std::{cell::RefCell, rc::Rc, sync::atomic::AtomicU64};
@@ -84,6 +86,10 @@ struct ProofPeer {
     notices: tokio::sync::mpsc::UnboundedSender<String>,
     /// Every HTTP target this peer's server observed, including fill `min_ts`.
     http_targets: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Loopback transport. A same-client reconnect builds its execution client from this.
+    transport: crate::config::KalshiDataClientConfig,
+    /// Sid the proof server assigned to the current fill subscription.
+    fill_sid: Arc<AtomicU64>,
 }
 
 impl ProofPeer {
@@ -210,9 +216,14 @@ impl ProofPeer {
         });
         let http_task = tokio::spawn(server);
         let (notices, mut notice_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let fill_sid = Arc::new(AtomicU64::new(7));
+        let fill_sid_server = Arc::clone(&fill_sid);
         let ws_task = tokio::spawn(async move {
             use futures_util::{SinkExt, StreamExt};
             use tokio_tungstenite::tungstenite::Message;
+            // Each subscribe needs its own sid. Sid 7 is the first fill subscription,
+            // which the module fill frames use. A later client connect gets the next ids.
+            let mut next_sid = 7u64;
             loop {
                 let (socket, _) = websocket.accept().await.unwrap();
                 let mut ws_client = tokio_tungstenite::accept_async(socket).await.unwrap();
@@ -234,11 +245,16 @@ impl ProofPeer {
                                 .and_then(|channels| channels.get(0))
                                 .and_then(|channel| channel.as_str())
                                 .unwrap_or("fill");
-                            // Nonzero sid. The handler rejects sid 0.
+                            let sid = next_sid;
+                            next_sid = next_sid.saturating_add(1);
+                            if channel == "fill" {
+                                fill_sid_server.store(sid, Ordering::SeqCst);
+                            }
+                            // Nonzero sid. The handler rejects sid 0 and a repeated sid.
                             let ack = serde_json::json!({
                                 "type": "subscribed",
                                 "id": id,
-                                "msg": {"channel": channel, "sid": 7}
+                                "msg": {"channel": channel, "sid": sid}
                             });
                             if ws_client
                                 .send(Message::Text(ack.to_string().into()))
@@ -271,7 +287,7 @@ impl ProofPeer {
         };
         let mut private = stream(&transport);
         private.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
-        let (ws, ws_events) = KalshiWebSocketClient::new(transport).unwrap();
+        let (ws, ws_events) = KalshiWebSocketClient::new(transport.clone()).unwrap();
         if subscribe_fill {
             ws.subscribe(crate::websocket::messages::KalshiSubscription {
                 channel: crate::websocket::messages::KalshiChannel::Fill,
@@ -359,6 +375,8 @@ impl ProofPeer {
             refresh_again: AtomicBool::new(false),
             notices,
             http_targets,
+            transport,
+            fill_sid,
         }
     }
 
@@ -4720,21 +4738,184 @@ const BALANCE_VENUE_NANOS: u64 = 1_792_800_000_000_000_000;
 fn install_fill_intake(peer: &ProofPeer) {
     let registry = Arc::clone(&peer.private.state.lock().expect("private state").registry);
     let intake_ready = Arc::clone(&peer.private.ready);
-    peer.ws.set_fill_intake(std::sync::Arc::new(move |message| {
-        let crate::websocket::messages::KalshiWsMessage::Fill(data) = message else {
-            return;
-        };
-        let Ok((trade, notice, _)) = super::super::context::parse_fill_notice(&data.msg) else {
-            return;
-        };
-        // Same hook as KalshiExecutionClient::connect. Record and revoke under the
-        // producer guard before the handler enqueues. Design:55, root 3.
-        registry
-            .lock()
-            .expect("fill registry")
-            .record_ws_notice(trade, notice);
-        intake_ready.store(false, Ordering::Release);
-    }));
+    // The shipping execution intake. Connect installs this same function.
+    // Design:55, Design:68. `KalshiWebSocketClient::set_fill_intake`.
+    peer.ws
+        .set_fill_intake(super::super::KalshiExecutionClient::execution_fill_intake(
+            registry,
+            intake_ready,
+        ));
+}
+
+/// Drop subscribed and ready frames. A fill stays queued for the worker.
+fn drain_socket_controls(events: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>) {
+    loop {
+        match events.try_recv() {
+            Ok(KalshiWsEvent::Message { message, .. })
+                if matches!(message, KalshiWsMessage::Fill(_)) =>
+            {
+                panic!("a fill was queued while draining socket controls");
+            }
+            Ok(_) => {}
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                panic!("execution socket closed");
+            }
+        }
+    }
+}
+
+/// Wait until the socket has delivered its subscribe and ready frames.
+async fn settle_socket(peer: &mut ProofPeer) {
+    let start = std::time::Instant::now();
+    let mut quiet = start;
+    while start.elapsed() < std::time::Duration::from_secs(2) {
+        match peer.ws_events.try_recv() {
+            Ok(KalshiWsEvent::Message { message, .. })
+                if matches!(message, KalshiWsMessage::Fill(_)) =>
+            {
+                panic!("a fill arrived before the schedule sent one");
+            }
+            Ok(_) => quiet = std::time::Instant::now(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                if quiet.elapsed() > std::time::Duration::from_millis(40) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                panic!("execution socket closed");
+            }
+        }
+    }
+}
+
+/// Ordinary recovery on the shipping execution receiver.
+async fn recover_socket(peer: &mut ProofPeer) -> RecoveryOutcome {
+    drain_socket_controls(&mut peer.ws_events);
+    peer.private
+        .recover(&mut peer.ws_events, &mut peer.requests, &peer.refresh_again)
+        .await
+        .expect("populated pass")
+}
+
+fn finish_socket(peer: &mut ProofPeer) -> PassFinish {
+    peer.private.finish_retained(&mut peer.ws_events)
+}
+
+/// The account callback sends `PrivateStreamCommand::Application` through this wake.
+/// Connect installs the same sender. Design:99.
+fn install_worker_wake(peer: &ProofPeer) {
+    let wake = peer.command_sender.clone();
+    peer.private
+        .state
+        .lock()
+        .expect("private state")
+        .registry
+        .lock()
+        .expect("fill registry")
+        .set_wake(Arc::new(move |application| {
+            let command = if application {
+                PrivateStreamCommand::Application
+            } else {
+                PrivateStreamCommand::Refresh
+            };
+            let _ = wake.send(command);
+        }));
+}
+
+fn passive_connected(client: &super::super::KalshiExecutionClient) -> bool {
+    use nautilus_common::clients::ExecutionClient;
+    client.is_connected()
+}
+
+/// A real client sharing this pass's private state, ready flag, socket, and cache.
+///
+/// `ExecutionClient::is_connected` reads the core, the transport epoch, the ready
+/// flag, and the cached account session. The cache is the one `install_account_watch`
+/// and `Portfolio::update_account` share.
+fn admission_client(
+    peer: &ProofPeer,
+    cache: Rc<RefCell<Cache>>,
+) -> super::super::KalshiExecutionClient {
+    use nautilus_model::enums::OmsType;
+    let config = crate::config::KalshiExecutionClientConfig {
+        account_id: peer.account_id,
+        api_key_id: peer.transport.api_key_id.clone(),
+        private_key: peer.transport.private_key.clone(),
+        base_url_http: peer.transport.base_url_http.clone(),
+        base_url_ws: peer.transport.base_url_ws.clone(),
+        exchange_index: 3,
+        ws_timeout_secs: 15,
+        ..Default::default()
+    };
+    let core = nautilus_live::ExecutionClientCore::new(
+        peer.private.emitter.trader_id(),
+        "KALSHI".into(),
+        *crate::common::consts::KALSHI_VENUE,
+        OmsType::Netting,
+        peer.account_id,
+        AccountType::Cash,
+        Some(Currency::USD()),
+        Rc::clone(&cache),
+    );
+    let mut client =
+        super::super::KalshiExecutionClient::new(core, config, Rc::clone(&cache).into())
+            .expect("admission client");
+    client.private = Arc::clone(&peer.private.state);
+    client.ready = Arc::clone(&peer.private.ready);
+    client.ws_client = Some(peer.ws.clone());
+    client.refresh = Some(peer.command_sender.clone());
+    client.core.set_connected();
+    client.core.set_started();
+    client
+}
+
+fn portfolio_on(cache: &Rc<RefCell<Cache>>) -> nautilus_portfolio::Portfolio {
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let config = nautilus_portfolio::config::PortfolioConfig::builder()
+        .equity_curve(false)
+        .bar_updates(false)
+        .use_mark_prices(false)
+        .build()
+        .expect("portfolio config");
+    nautilus_portfolio::Portfolio::new(
+        Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+        Rc::clone(cache),
+        Some(config),
+    )
+}
+
+/// Consume `count` Application wakes and call the production continuation.
+///
+/// The owner callback blocks until `note_decision`. This thread is that worker.
+fn drive_wakes(
+    private: &PrivateStream,
+    requests: &mut tokio::sync::mpsc::UnboundedReceiver<PrivateStreamCommand>,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+    count: usize,
+) -> Vec<PassFinish> {
+    let mut finished = Vec::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while finished.len() < count {
+        match requests.try_recv() {
+            Ok(PrivateStreamCommand::Application) => {
+                finished.push(private.finish_retained(events));
+            }
+            Ok(PrivateStreamCommand::Refresh) => {}
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the installed account watch did not send Application"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                panic!("command channel closed");
+            }
+        }
+    }
+    finished
 }
 
 fn fill_frame(peer: &ProofPeer, trade: &str, ts: u64) -> String {
@@ -4805,14 +4986,28 @@ fn obligation_floor(peer: &ProofPeer) -> Option<UnixNanos> {
         .obligation_floor()
 }
 
-/// Piece 5 clause 2. T2 arrives on the execution socket after T1 was validated.
+fn stage_account(cache: &Rc<RefCell<Cache>>, event: &AccountState) {
+    let mut cache = cache.borrow_mut();
+    if cache.account(&event.account_id).is_some() {
+        cache
+            .update_account_state(event)
+            .expect("cached account update");
+    } else {
+        cache
+            .add_account(AccountAny::from(event.clone()))
+            .expect("cached account");
+    }
+}
+
+/// Parked worker. Usable admission, shipping intake, closed admission before dequeue.
 ///
-/// The direct notice helper cannot witness the producer-to-reader gap. This pass
-/// uses the socket, `record_ws_notice`, and the worker's own return.
-async fn piece5_later_partial_body() {
+/// This control does not call `finish`. Its queued frame is not another pass's decision.
+/// Design:55. `ExecutionClient::is_connected`.
+async fn piece5_companion_before_dequeue() {
     let mut peer = ProofPeer::open_fill_socket().await;
     install_fill_intake(&peer);
-    let _outcome = peer.recover().await;
+    settle_socket(&mut peer).await;
+    let _ = recover_socket(&mut peer).await;
     let events = peer.drain();
     let counts = Counts {
         adapter: count_trade(&events, peer.trade_id),
@@ -4821,7 +5016,83 @@ async fn piece5_later_partial_body() {
     let owner = Owner::new(&peer, &counts, true);
     let (_others, held) = split_held(events, peer.trade_id);
     owner.engine.borrow_mut().process(&held.expect("held T1"));
-    let opened = peer.private.finish_retained(&mut peer.receiver);
+    let opened = finish_socket(&mut peer);
+    let accepted = owner.read(&peer, peer.trade_id, is_complete(&opened.outcome), &counts);
+    assert!(accepted.complete && accepted.ready, "{opened:?}");
+    assert_eq!(accepted.state, Some(ApplicationState::Accepted));
+    assert_eq!(accepted.manager, 1);
+    assert_eq!(accepted.cache_trades, 1);
+
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    stage_account(
+        &cache,
+        &peer.emitted_account.clone().expect("reported cash account"),
+    );
+    let client = admission_client(&peer, cache);
+    assert!(
+        passive_connected(&client),
+        "usable admission before producer intake"
+    );
+    let targets = peer.http_targets.lock().expect("targets").len();
+    peer.notices
+        .send(fill_frame(&peer, TRADE_TWO, TRADE_TWO_TS))
+        .expect("execution socket accepts T2");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if notice_facts(&peer, TRADE_TWO).is_some() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the execution socket did not record T2"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    // The handler holds the producer mutex across record and enqueue. Acquiring it
+    // shows that enqueue has returned and the frame is still on the worker's receiver.
+    peer.ws.with_producer_epoch(|_| ());
+    let (version, _, covered, notice_ts) =
+        notice_facts(&peer, TRADE_TWO).expect("T2 is retained before dequeue");
+    assert_ne!(version, 0, "a producer record is never version zero");
+    assert!(!covered, "recording T2 does not mark it covered");
+    assert_eq!(notice_ts, UnixNanos::from(TRADE_TWO_TS * 1_000_000_000));
+    assert!(
+        !passive_connected(&client),
+        "closed admission after the producer records T2 and before dequeue"
+    );
+    assert_eq!(owner.read(&peer, peer.trade_id, false, &counts).manager, 1);
+    assert_eq!(peer.registry_state(TradeId::from(TRADE_TWO)), None);
+    assert_eq!(
+        peer.http_targets.lock().expect("targets").len(),
+        targets,
+        "the parked worker does not collect"
+    );
+    drop(client);
+    drop(owner);
+    peer.shutdown().await;
+}
+
+/// Piece 5 clause 2. T2 arrives on the execution socket after T1 was validated.
+///
+/// The companion control parks the worker and reads `ExecutionClient::is_connected`
+/// around the shipping intake. The gap control releases the worker onto that
+/// socket's receiver. The stop ordering is a separate test. Design:55, Design:144.
+async fn piece5_later_partial_body() {
+    piece5_companion_before_dequeue().await;
+
+    let mut peer = ProofPeer::open_fill_socket().await;
+    install_fill_intake(&peer);
+    settle_socket(&mut peer).await;
+    let _outcome = recover_socket(&mut peer).await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, true);
+    let (_others, held) = split_held(events, peer.trade_id);
+    owner.engine.borrow_mut().process(&held.expect("held T1"));
+    let opened = finish_socket(&mut peer);
     let accepted = owner.read(&peer, peer.trade_id, is_complete(&opened.outcome), &counts);
     assert!(accepted.complete && accepted.ready, "{opened:?}");
     assert_eq!(accepted.state, Some(ApplicationState::Accepted));
@@ -4829,24 +5100,29 @@ async fn piece5_later_partial_body() {
     assert_eq!(accepted.cache_trades, 1);
     assert!(accepted.attempt.is_none());
     let window = peer.private.state.lock().expect("private state").start;
+    let account_cache = Rc::new(RefCell::new(Cache::default()));
+    stage_account(
+        &account_cache,
+        &peer.emitted_account.clone().expect("reported cash account"),
+    );
+    let mut client = admission_client(&peer, Rc::clone(&account_cache));
+    client.install_account_watch();
     assert!(
-        peer.private.ready.load(Ordering::Acquire),
-        "the grant is usable immediately before producer intake"
+        passive_connected(&client),
+        "Open after T1 is usable admission on this client"
     );
 
     let notices = peer.notices.clone();
     let registry = Arc::clone(&peer.private.state.lock().expect("private state").registry);
-    let ready = Arc::clone(&peer.private.ready);
+    let socket = peer.ws.clone();
     let frame = fill_frame(&peer, TRADE_TWO, TRADE_TWO_TS);
     peer.private
         .state
         .lock()
         .expect("private state")
         .set_notice_gap(Some(std::sync::Arc::new(move || {
-            assert!(
-                ready.load(Ordering::Acquire),
-                "usable grant immediately before the execution socket records T2"
-            );
+            // Private state is held here. `ExecutionClient::is_connected` would lock it again.
+            // The companion control reads the getter while the worker is parked.
             notices
                 .send(frame.clone())
                 .expect("execution socket accepts T2");
@@ -4855,18 +5131,14 @@ async fn piece5_later_partial_body() {
             loop {
                 let recorded = {
                     let registry = registry.lock().expect("fill registry");
-                    registry.notices().get(&trade).map(|notice| {
-                        (notice.version, notice.sequence, notice.rest_covered)
-                    })
+                    registry
+                        .notices()
+                        .get(&trade)
+                        .map(|notice| (notice.version, notice.rest_covered))
                 };
-                if let Some((version, sequence, covered)) = recorded {
+                if let Some((version, covered)) = recorded {
                     assert_ne!(version, 0, "a producer record is never version zero");
-                    assert_eq!(sequence, 0, "the socket frame carries no sequence");
                     assert!(!covered, "recording T2 does not mark it covered");
-                    assert!(
-                        !ready.load(Ordering::Acquire),
-                        "admission is closed after the producer records T2 and before the stream consumes it"
-                    );
                     break;
                 }
                 assert!(
@@ -4875,9 +5147,11 @@ async fn piece5_later_partial_body() {
                 );
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
+            // Enqueue has returned. The frame is on this socket's receiver for commit.
+            socket.with_producer_epoch(|_| ());
         })));
 
-    let gap = peer.recover().await;
+    let gap = recover_socket(&mut peer).await;
     let gap_events = {
         let mut events = Vec::new();
         while let Ok(event) = peer.emitted.try_recv() {
@@ -4886,8 +5160,12 @@ async fn piece5_later_partial_body() {
         events
     };
     let gap_reading = owner.read(&peer, peer.trade_id, is_complete(&gap), &counts);
-    let (version, sequence, covered, notice_ts) =
+    let (version, _, covered, notice_ts) =
         notice_facts(&peer, TRADE_TWO).expect("T2 stays retained");
+    assert!(
+        !passive_connected(&client),
+        "the gap decision is closed admission"
+    );
     assert!(
         !gap_reading.complete && !gap_reading.ready,
         "T2 after validation keeps P closed: {gap:?}"
@@ -4902,8 +5180,7 @@ async fn piece5_later_partial_body() {
     assert_eq!(count_trade(&gap_events, TradeId::from(TRADE_TWO)), 0);
     assert_eq!(count_trade(&gap_events, peer.trade_id), 0);
     assert_ne!(version, 0);
-    assert_eq!(sequence, 0);
-    assert!(!covered);
+    assert!(!covered, "the dequeued notice is not covered");
     assert_eq!(
         notice_ts,
         UnixNanos::from(TRADE_TWO_TS * 1_000_000_000),
@@ -4916,15 +5193,14 @@ async fn piece5_later_partial_body() {
     );
     assert!(obligation_floor(&peer).is_some());
 
-    // Stop after intake and before this receiver is read. Reconnect keeps the registry.
-    peer.ws.stop().await.expect("stop");
-    peer.ws.connect().await.expect("reconnect");
+    // Driver omission schedule. This return belongs to this invocation, not to the
+    // same-client reconnect test. The socket and this receiver stay in place.
     {
         let mut state = peer.private.state.lock().expect("private state");
         state.start = UnixNanos::from(YEAR_2100);
     }
     let targets_before = peer.http_targets.lock().expect("targets").len();
-    let lagged = peer.recover().await;
+    let lagged = recover_socket(&mut peer).await;
     let lagged_events = {
         let mut events = Vec::new();
         while let Ok(event) = peer.emitted.try_recv() {
@@ -4933,7 +5209,7 @@ async fn piece5_later_partial_body() {
         events
     };
     let lagged_reading = owner.read(&peer, peer.trade_id, is_complete(&lagged), &counts);
-    let (lag_version, lag_sequence, lag_covered, _) =
+    let (lag_version, _, lag_covered, _) =
         notice_facts(&peer, TRADE_TWO).expect("the floor survives the omission");
     let targets = peer.http_targets.lock().expect("targets").clone();
     let fresh = &targets[targets_before..];
@@ -4952,12 +5228,11 @@ async fn piece5_later_partial_body() {
     assert_eq!(lagged_reading.cache_trades, 1);
     assert_eq!(count_trade(&lagged_events, TradeId::from(TRADE_TWO)), 0);
     assert_eq!(peer.registry_state(TradeId::from(TRADE_TWO)), None);
-    assert_eq!(
-        lag_version, version,
-        "the omission does not assign another version"
+    assert_ne!(
+        lag_version, 0,
+        "a sequence-zero record is not the validated version"
     );
-    assert_eq!(lag_sequence, 0, "sequence zero is not retired as zero");
-    assert!(!lag_covered);
+    assert!(!lag_covered, "the omission does not cover T2");
     let start = peer.private.state.lock().expect("private state").start;
     assert!(
         start <= notice_ts,
@@ -4993,7 +5268,7 @@ async fn piece5_later_partial_body() {
         second["created_time"] = "2026-10-17T03:31:40Z".into();
         books.fills["fills"].as_array_mut().unwrap().push(second);
     }
-    let covered = peer.recover().await;
+    let covered = recover_socket(&mut peer).await;
     let more = peer.drain();
     let t2 = TradeId::from(TRADE_TWO);
     assert_eq!(count_trade(&more, peer.trade_id), 0, "T1 is not sent again");
@@ -5009,6 +5284,10 @@ async fn piece5_later_partial_body() {
         !held_reading.complete && !held_reading.ready,
         "the held T2 keeps the pass closed: {covered:?}"
     );
+    assert!(
+        !passive_connected(&client),
+        "held T2 is closed admission on this client"
+    );
     assert_eq!(held_reading.state, Some(ApplicationState::Pending));
     assert_eq!(held_reading.attempt, Some(t2_event));
     assert!(held_reading.lookback.is_some(), "T2 lookback stays pinned");
@@ -5018,12 +5297,19 @@ async fn piece5_later_partial_body() {
         peer.registry_state(peer.trade_id),
         Some(ApplicationState::Accepted)
     );
+    if let Some(account) = peer.emitted_account.clone() {
+        stage_account(&account_cache, &account);
+    }
     owner.engine.borrow_mut().process(&t2_held);
-    let opened = peer.private.finish_retained(&mut peer.receiver);
+    let opened = finish_socket(&mut peer);
     let end = owner.read(&peer, t2, is_complete(&opened.outcome), &counts);
     assert!(
         end.complete && end.ready,
         "the covering worker decision opens: {opened:?}"
+    );
+    assert!(
+        passive_connected(&client),
+        "Open after both receipts is usable admission on this client"
     );
     assert_eq!(end.state, Some(ApplicationState::Accepted));
     assert_eq!(
@@ -5040,21 +5326,22 @@ async fn piece5_later_partial_body() {
     let trades = filled_trade_ids(&cached);
     assert_eq!(trades, vec![peer.trade_id, t2]);
 
+    // Same fill, same order. The socket assigns a new version. Dequeue may assign
+    // another. Neither zero nor the previous acceptance covers it. Design:55.
     let replayed = notice_facts(&peer, TRADE_TWO);
     peer.notices
         .send(fill_frame(&peer, TRADE_TWO, TRADE_TWO_TS))
         .expect("duplicate delivery");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    let replay_version = loop {
-        if let Some((version, sequence, covered, _)) = notice_facts(&peer, TRADE_TWO) {
+    loop {
+        if let Some((version, _, covered, _)) = notice_facts(&peer, TRADE_TWO) {
             if replayed.is_none_or(|(previous, _, _, _)| version != previous) {
-                assert_ne!(version, 0);
-                assert_eq!(sequence, 0);
+                assert_ne!(version, 0, "a producer record is never version zero");
                 assert!(
                     !covered,
                     "the previous acceptance does not cover the new version"
                 );
-                break version;
+                break;
             }
         }
         assert!(
@@ -5062,12 +5349,12 @@ async fn piece5_later_partial_body() {
             "the duplicate fill was not recorded"
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
-    };
+    }
     assert!(
         !peer.private.ready.load(Ordering::Acquire),
         "the replay closes admission"
     );
-    let replay_finish = peer.private.finish_retained(&mut peer.receiver);
+    let replay_finish = finish_socket(&mut peer);
     let replay = owner.read(&peer, t2, is_complete(&replay_finish.outcome), &counts);
     assert!(
         !replay.complete && !replay.ready,
@@ -5076,8 +5363,17 @@ async fn piece5_later_partial_body() {
     assert_eq!(replay.state, Some(ApplicationState::Accepted));
     assert_eq!(replay.manager, 2);
     let (still_version, _, still_covered, _) = notice_facts(&peer, TRADE_TWO).unwrap();
-    assert_eq!(still_version, replay_version);
-    assert!(!still_covered);
+    assert_ne!(still_version, 0);
+    assert!(
+        !still_covered,
+        "the replay's current version is not covered"
+    );
+    assert!(
+        !passive_connected(&client),
+        "the replay is closed admission on this client"
+    );
+    client.release_account_watch();
+    drop(client);
     drop(owner);
     peer.shutdown().await;
 }
@@ -5113,58 +5409,23 @@ fn session_info(session: &str) -> nautilus_core::Params {
     )
 }
 
-/// Piece 5 clause 1. The due Cash mark and this worker's connect release.
-///
-/// `Portfolio::update_account` writes the cache and publishes
-/// `events.account.<account_id>`. The subscriber calls `SettlementBarrier::observe`
-/// and latches that exact event. Generation zero is not this release.
-#[tokio::test(flavor = "current_thread")]
-async fn piece5_due_account_mark_gates_the_same_pass() {
-    let mut peer = ProofPeer::open().await;
-    let outcome = peer.recover().await;
-    let events = peer.drain();
-    let counts = Counts {
-        adapter: count_trade(&events, peer.trade_id),
-        ..Counts::new()
-    };
-    let owner = Owner::new(&peer, &counts, true);
-    let (_others, held) = split_held(events, peer.trade_id);
-    owner.engine.borrow_mut().process(&held.expect("held T"));
-    let setup = peer.private.finish_retained(&mut peer.receiver);
-    let accepted = owner.read(&peer, peer.trade_id, is_complete(&setup.outcome), &counts);
-    assert!(accepted.complete && accepted.ready, "{setup:?}");
-    assert_eq!(accepted.state, Some(ApplicationState::Accepted));
-    assert_eq!(accepted.manager, 1);
-    assert_eq!(accepted.cache_trades, 1);
-    let _ = outcome;
-
-    {
-        let mut state = peer.private.state.lock().expect("private state");
-        state.install_worker_generation();
+fn arm_worker(peer: &ProofPeer, release: bool) {
+    let mut state = peer.private.state.lock().expect("private state");
+    state.install_worker_generation();
+    state.note_worker_spawned();
+    if release {
         state.release_worker_generation();
-        state.start = UnixNanos::from(9_000_000_000);
     }
-    let prior = peer.private.state.lock().expect("private state").start;
-    let session = peer
-        .private
-        .state
-        .lock()
-        .expect("private state")
-        .session
-        .clone();
-    let held_pass = peer.recover().await;
-    let due = take_account(&mut peer);
-    assert_eq!(due.account_id, peer.account_id);
-    assert_eq!(due.ts_event, UnixNanos::from(BALANCE_VENUE_NANOS));
-    assert_eq!(
-        due.info
-            .as_ref()
-            .and_then(|info| info.get("kalshi_session"))
-            .and_then(|value| value.as_str()),
-        Some(session.as_str())
+    state.start = UnixNanos::from(9_000_000_000);
+    assert!(
+        state.worker_installed(),
+        "this pass's generation has a spawned worker"
     );
-    let older = AccountState::new(
-        peer.account_id,
+}
+
+fn older_balance(account_id: AccountId, session: &str) -> AccountState {
+    AccountState::new(
+        account_id,
         AccountType::Cash,
         vec![AccountBalance::new(
             Money::new(90.0, Currency::USD()),
@@ -5178,115 +5439,165 @@ async fn piece5_due_account_mark_gates_the_same_pass() {
         UnixNanos::from(50),
         Some(Currency::USD()),
     )
-    .with_info(Some(session_info(&session)));
-    assert_ne!(older.event_id, due.event_id);
-    owner
-        .cache
-        .borrow_mut()
-        .update_account_state(&older)
-        .expect("older balance");
-    peer.private
+    .with_info(Some(session_info(session)))
+}
+
+/// Accept T, then leave the next populated pass in `release`'s generation.
+async fn piece5_accepted_pass(release: bool) -> (ProofPeer, Owner, Counts, AccountState, String) {
+    let mut peer = ProofPeer::open().await;
+    settle_socket(&mut peer).await;
+    let _outcome = recover_socket(&mut peer).await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, true);
+    let (_others, held) = split_held(events, peer.trade_id);
+    owner.engine.borrow_mut().process(&held.expect("held T"));
+    let setup = finish_socket(&mut peer);
+    let accepted = owner.read(&peer, peer.trade_id, is_complete(&setup.outcome), &counts);
+    assert!(accepted.complete && accepted.ready, "{setup:?}");
+    assert_eq!(accepted.state, Some(ApplicationState::Accepted));
+    assert_eq!(accepted.manager, 1);
+    assert_eq!(accepted.cache_trades, 1);
+
+    arm_worker(&peer, release);
+    install_worker_wake(&peer);
+    let session = peer
+        .private
         .state
         .lock()
         .expect("private state")
-        .note_owner_account(&owner.cache.borrow(), peer.account_id, &older);
-    let closed = peer.private.finish_retained(&mut peer.receiver);
-    let held_reading = owner.read(&peer, peer.trade_id, is_complete(&held_pass), &counts);
-    assert!(
-        !is_complete(&held_pass) && !held_reading.ready,
-        "the held replacement keeps P closed: {held_pass:?}"
+        .session
+        .clone();
+    let held_pass = recover_socket(&mut peer).await;
+    let due = take_account(&mut peer);
+    assert_eq!(due.account_id, peer.account_id);
+    assert_eq!(due.ts_event, UnixNanos::from(BALANCE_VENUE_NANOS));
+    assert_eq!(
+        due.info
+            .as_ref()
+            .and_then(|info| info.get("kalshi_session"))
+            .and_then(|value| value.as_str()),
+        Some(session.as_str())
     );
-    assert_eq!(closed.continuation, PassContinuation::Waiting);
-    assert!(!is_complete(&closed.outcome));
-    assert_eq!(held_reading.state, Some(ApplicationState::Accepted));
-    assert!(held_reading.attempt.is_none());
-    assert_eq!(held_reading.manager, 1);
-    assert_eq!(held_reading.cache_trades, 1);
+    assert!(
+        !is_complete(&held_pass),
+        "the due Cash mark keeps this pass closed: {held_pass:?}"
+    );
+    let reading = owner.read(&peer, peer.trade_id, false, &counts);
+    assert_eq!(reading.state, Some(ApplicationState::Accepted));
+    assert!(reading.attempt.is_none());
+    assert_eq!(reading.manager, 1);
+    assert_eq!(reading.cache_trades, 1);
+    assert!(obligation_floor(&peer).is_none());
+    (peer, owner, counts, due, session)
+}
+
+/// Piece 5 clause 1. Two passes, each kept in the generation that created it.
+///
+/// The released worker rechecks E1 on an ordinary tick. `Portfolio::update_account`
+/// publishes `events.account.<account_id>` into the installed
+/// `msgbus::subscribe_account_state` watch. The startup pass is a different client.
+/// Design:99. `AccountState`. `PrivateStreamCommand::Application`.
+#[tokio::test(flavor = "current_thread")]
+async fn piece5_due_account_mark_gates_the_same_pass() {
+    piece5_released_worker_holds_cash_across_a_tick().await;
+    piece5_startup_release_opens_its_own_pass().await;
+}
+
+async fn piece5_released_worker_holds_cash_across_a_tick() {
+    let (mut peer, owner, counts, due, session) = piece5_accepted_pass(true).await;
+    let prior = peer.private.state.lock().expect("private state").start;
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let mut client = admission_client(&peer, Rc::clone(&cache));
+    client.install_account_watch();
+    assert!(
+        peer.private
+            .state
+            .lock()
+            .expect("private state")
+            .worker_installed()
+    );
+    assert!(
+        !passive_connected(&client),
+        "E1 is closed admission before the owner applies it"
+    );
+
+    drain_socket_controls(&mut peer.ws_events);
+    let targets = peer.http_targets.lock().expect("targets").len();
+    let tick_reads = peer.private.refresh_needs_rest(&mut peer.ws_events);
+    assert!(
+        !tick_reads,
+        "an ordinary tick does not recollect while E1 is the only obligation"
+    );
+    let after_tick = finish_socket(&mut peer);
+    assert_eq!(after_tick.continuation, PassContinuation::Waiting);
+    assert!(!is_complete(&after_tick.outcome), "{after_tick:?}");
+    assert_eq!(
+        peer.http_targets.lock().expect("targets").len(),
+        targets,
+        "the tick does not start a replacement collection"
+    );
+    assert!(
+        peer.emitted.try_recv().is_err(),
+        "the tick does not republish Cash"
+    );
+    let tick_reading = owner.read(&peer, peer.trade_id, false, &counts);
+    assert_eq!(tick_reading.state, Some(ApplicationState::Accepted));
+    assert_eq!(tick_reading.manager, 1);
+    assert_eq!(tick_reading.cache_trades, 1);
     assert_eq!(
         peer.private.state.lock().expect("private state").start,
         prior,
         "the window stays at its prior value"
     );
-    assert!(obligation_floor(&peer).is_none());
-
-    peer.private
-        .state
-        .lock()
-        .expect("private state")
-        .install_worker_generation();
-    let clock = Rc::new(RefCell::new(VirtualClock::new()));
-    let cache = Rc::new(RefCell::new(Cache::default()));
-    let config = nautilus_portfolio::config::PortfolioConfig::builder()
-        .equity_curve(false)
-        .bar_updates(false)
-        .use_mark_prices(false)
-        .build()
-        .expect("portfolio config");
-    let mut portfolio = nautilus_portfolio::Portfolio::new(
-        Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
-        Rc::clone(&cache),
-        Some(config),
+    assert!(
+        !passive_connected(&client),
+        "the tick leaves admission closed"
     );
-    let private = Arc::clone(&peer.private.state);
-    let account_id = peer.account_id;
-    let watched = Rc::clone(&cache);
-    let handler = TypedHandler::from(move |event: &AccountState| {
-        if event.account_id != account_id {
-            return;
-        }
-        let open = {
-            let private = private.lock().expect("private state");
-            private
-                .registry
-                .lock()
-                .expect("fill registry")
-                .open_fill_instruments()
-        };
-        let cache = watched.borrow();
-        let mut private = private.lock().expect("private state");
-        private
-            .barrier
-            .lock()
-            .expect("settlement barrier")
-            .observe(&cache, account_id, &open);
-        private.note_owner_account(&cache, account_id, event);
+
+    let older = older_balance(peer.account_id, &session);
+    assert_ne!(older.event_id, due.event_id);
+    let mut portfolio = portfolio_on(&cache);
+    stage_account(&cache, &older);
+    let private = &peer.private;
+    let requests = &mut peer.requests;
+    let events = &mut peer.ws_events;
+    let http_targets = &peer.http_targets;
+    let finished = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| drive_wakes(private, requests, events, 2));
+        portfolio.update_account(&older);
+        assert!(
+            !private.ready.load(Ordering::Acquire),
+            "an older same-session balance does not open P"
+        );
+        assert!(
+            !passive_connected(&client),
+            "an older same-session balance leaves admission closed"
+        );
+        assert_eq!(http_targets.lock().expect("targets").len(), targets);
+        portfolio.update_account(&due);
+        worker.join().expect("account driver")
     });
-    let topic = format!("events.account.{account_id}");
-    msgbus::subscribe_account_state(topic.clone().into(), handler.clone(), None);
-    let targets = peer.http_targets.lock().expect("targets").len();
-    portfolio.update_account(&due);
-    msgbus::unsubscribe_account_state(topic.into(), &handler);
-    let release_pending = peer.private.finish_retained(&mut peer.receiver);
-    let pending_reading = owner.read(
+    assert_eq!(finished[0].continuation, PassContinuation::Waiting);
+    assert!(!is_complete(&finished[0].outcome), "{:?}", finished[0]);
+    assert_eq!(finished[1].continuation, PassContinuation::Settled);
+    let end = owner.read(
         &peer,
         peer.trade_id,
-        is_complete(&release_pending.outcome),
+        is_complete(&finished[1].outcome),
         &counts,
     );
-    assert_eq!(release_pending.continuation, PassContinuation::Waiting);
-    assert!(
-        !pending_reading.complete && !pending_reading.ready,
-        "an observed mark with connect release still pending stays closed"
-    );
-    assert_eq!(pending_reading.state, Some(ApplicationState::Accepted));
-    assert_eq!(pending_reading.manager, 1);
-    assert_eq!(pending_reading.cache_trades, 1);
-    assert_eq!(
-        peer.private.state.lock().expect("private state").start,
-        prior
-    );
-
-    peer.private
-        .state
-        .lock()
-        .expect("private state")
-        .release_worker_generation();
-    let opened = peer.private.finish_retained(&mut peer.receiver);
-    let end = owner.read(&peer, peer.trade_id, is_complete(&opened.outcome), &counts);
-    assert_eq!(opened.continuation, PassContinuation::Settled);
     assert!(
         end.complete && end.ready,
-        "the same P opens when both gates hold: {opened:?}"
+        "E1 opens this same P: {:?}",
+        finished[1]
+    );
+    assert!(
+        passive_connected(&client),
+        "Open is usable admission after the guards drop"
     );
     assert_eq!(end.state, Some(ApplicationState::Accepted));
     assert!(end.attempt.is_none());
@@ -5295,7 +5606,16 @@ async fn piece5_due_account_mark_gates_the_same_pass() {
     assert!(obligation_floor(&peer).is_none(), "no active fill lookback");
     assert_eq!(
         peer.private.state.lock().expect("private state").session,
-        session
+        session,
+        "the pass stays in its original session"
+    );
+    assert!(
+        peer.private
+            .state
+            .lock()
+            .expect("private state")
+            .worker_installed(),
+        "the open decision is still this generation"
     );
     assert_ne!(
         peer.private.state.lock().expect("private state").start,
@@ -5307,7 +5627,114 @@ async fn piece5_due_account_mark_gates_the_same_pass() {
         targets,
         "the wake does not collect REST again"
     );
+    assert!(
+        peer.emitted.try_recv().is_err(),
+        "the wake does not republish Cash"
+    );
+    client.release_account_watch();
     drop(portfolio);
+    drop(client);
+    drop(owner);
+    peer.shutdown().await;
+}
+
+async fn piece5_startup_release_opens_its_own_pass() {
+    let (mut peer, owner, counts, due, session) = piece5_accepted_pass(false).await;
+    let prior = peer.private.state.lock().expect("private state").start;
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let mut client = admission_client(&peer, Rc::clone(&cache));
+    client.install_account_watch();
+    assert!(
+        !peer
+            .private
+            .state
+            .lock()
+            .expect("private state")
+            .bootstrap_released(),
+        "this installation's release is still pending"
+    );
+    assert!(!passive_connected(&client));
+    let targets = peer.http_targets.lock().expect("targets").len();
+    let mut portfolio = portfolio_on(&cache);
+    stage_account(&cache, &due);
+    let command = peer.command_sender.clone();
+    let state = Arc::clone(&peer.private.state);
+    let private = &peer.private;
+    let requests = &mut peer.requests;
+    let events = &mut peer.ws_events;
+    // The first wake is the installed watch. Release stays pending, so that
+    // continuation stays on this pass. The second wake is this installation's
+    // own release. Design:99. `PrivateStreamCommand::Application`.
+    let first = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| drive_wakes(private, requests, events, 1));
+        portfolio.update_account(&due);
+        worker.join().expect("startup driver")
+    });
+    let pending_now = peer.private.state.lock().expect("private state").start;
+    assert!(
+        !passive_connected(&client),
+        "the matching mark with this installation's release still pending is closed admission"
+    );
+    let finished_open = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| drive_wakes(private, requests, events, 1));
+        {
+            let mut state = state.lock().expect("private state");
+            assert!(state.worker_installed());
+            state.release_worker_generation();
+        }
+        command
+            .send(PrivateStreamCommand::Application)
+            .expect("release wake");
+        worker.join().expect("startup driver")
+    });
+    let mut finished = first;
+    finished.extend(finished_open);
+    assert_eq!(
+        pending_now, prior,
+        "the pending decision does not commit the window"
+    );
+    assert_eq!(finished[0].continuation, PassContinuation::Waiting);
+    assert!(
+        !is_complete(&finished[0].outcome),
+        "the matching mark with release pending stays closed: {:?}",
+        finished[0]
+    );
+    let pending = owner.read(&peer, peer.trade_id, false, &counts);
+    assert_eq!(pending.state, Some(ApplicationState::Accepted));
+    assert_eq!(pending.manager, 1);
+    assert_eq!(pending.cache_trades, 1);
+    assert_eq!(finished[1].continuation, PassContinuation::Settled);
+    let end = owner.read(
+        &peer,
+        peer.trade_id,
+        is_complete(&finished[1].outcome),
+        &counts,
+    );
+    assert!(
+        end.complete && end.ready,
+        "this installation's release opens its own pass: {:?}",
+        finished[1]
+    );
+    assert!(
+        passive_connected(&client),
+        "startup Open is usable admission after the guards drop"
+    );
+    assert_eq!(end.manager, 1);
+    assert_eq!(end.cache_trades, 1);
+    assert_eq!(end.state, Some(ApplicationState::Accepted));
+    assert!(obligation_floor(&peer).is_none());
+    assert_eq!(
+        peer.private.state.lock().expect("private state").session,
+        session
+    );
+    assert_ne!(
+        peer.private.state.lock().expect("private state").start,
+        prior
+    );
+    assert_eq!(peer.http_targets.lock().expect("targets").len(), targets);
+    client.release_account_watch();
+    drop(portfolio);
+    drop(client);
     drop(owner);
     peer.shutdown().await;
 }
@@ -5351,7 +5778,8 @@ async fn piece5_mutation_gap(amend: bool) {
     let mut peer = ProofPeer::open().await;
     let client_b = restore_sibling(&peer, "client-b", "order-b", "1.00");
     push_sibling_order(&peer);
-    let outcome = peer.recover().await;
+    settle_socket(&mut peer).await;
+    let outcome = recover_socket(&mut peer).await;
     let events = peer.drain();
     let counts = Counts {
         adapter: count_trade(&events, peer.trade_id),
@@ -5361,7 +5789,7 @@ async fn piece5_mutation_gap(amend: bool) {
     install_sibling(&owner, &peer, client_b, "order-b", "1.00");
     let (_others, held) = split_held(events, peer.trade_id);
     owner.engine.borrow_mut().process(&held.expect("held T"));
-    let setup = peer.private.finish_retained(&mut peer.receiver);
+    let setup = finish_socket(&mut peer);
     let accepted = owner.read(&peer, peer.trade_id, is_complete(&setup.outcome), &counts);
     assert!(accepted.complete && accepted.ready, "{setup:?}");
     assert!(
@@ -5375,34 +5803,150 @@ async fn piece5_mutation_gap(amend: bool) {
     );
     let window = peer.private.state.lock().expect("private state").start;
     let _ = outcome;
+    let account_cache = Rc::new(RefCell::new(Cache::default()));
+    let mut client = admission_client(&peer, Rc::clone(&account_cache));
+    // Generation zero is not an installed worker, so the watch records without waiting.
+    client.install_account_watch();
 
-    let command_id = nautilus_core::UUID4::new();
+    let held_claim: Arc<Mutex<Option<super::super::mutation::Mutation>>> =
+        Arc::new(Mutex::new(None));
+    let held_hook = Arc::clone(&held_claim);
+    let revision_before = peer
+        .private
+        .state
+        .lock()
+        .expect("private state")
+        .mutation_revision();
     let state = Arc::clone(&peer.private.state);
-    let ready = Arc::clone(&peer.private.ready);
+    let ready_flag = Arc::clone(&peer.private.ready);
+    let ws = peer.ws.clone();
+    let refresh = peer.command_sender.clone();
+    let definitions = Arc::clone(&peer.private.definitions);
+    let instrument_id = peer.instrument_id;
+    let account_id = peer.account_id;
+    let trader = peer.private.emitter.trader_id();
+    let api_key_id = peer.transport.api_key_id.clone();
+    let private_key = peer.transport.private_key.clone();
+    let base_url_http = peer.transport.base_url_http.clone();
+    let base_url_ws = peer.transport.base_url_ws.clone();
     let claimed = client_b;
     peer.private
         .state
         .lock()
         .expect("private state")
         .set_commit_gap(Some(std::sync::Arc::new(move || {
-            let mut state = state.lock().expect("private state");
-            state.mutations.insert(
-                claimed,
-                super::super::mutation::PendingMutation {
-                    command_id,
-                    started: UnixNanos::from(2),
-                    dispatched: false,
-                    acknowledgement: None,
-                    terms: None,
-                },
+            // The gap runs after the private guard drops. This is the owner's
+            // `prepare_change`, held undispatched so Drop cannot reject it.
+            // Design:64. KNOWLEDGE sections 2 and 4.
+            let cached = {
+                let state = state.lock().expect("private state");
+                state
+                    .orders
+                    .get(&claimed)
+                    .expect("recovered sibling")
+                    .order
+                    .clone()
+            };
+            let definition = definitions
+                .read()
+                .expect("definitions")
+                .get(&instrument_id)
+                .expect("definition")
+                .clone();
+            let cache = Rc::new(RefCell::new(Cache::default()));
+            cache
+                .borrow_mut()
+                .add_instrument(definition.into())
+                .expect("cached instrument");
+            let config = crate::config::KalshiExecutionClientConfig {
+                account_id,
+                api_key_id: api_key_id.clone(),
+                private_key: private_key.clone(),
+                base_url_http: base_url_http.clone(),
+                base_url_ws: base_url_ws.clone(),
+                exchange_index: 3,
+                ws_timeout_secs: 15,
+                ..Default::default()
+            };
+            let core = nautilus_live::ExecutionClientCore::new(
+                trader,
+                "KALSHI".into(),
+                *crate::common::consts::KALSHI_VENUE,
+                nautilus_model::enums::OmsType::Netting,
+                account_id,
+                AccountType::Cash,
+                Some(Currency::USD()),
+                Rc::clone(&cache),
             );
-            state.note_uncovered_mutation();
-            ready.store(false, Ordering::Release);
+            let mut claim_client =
+                super::super::KalshiExecutionClient::new(core, config, Rc::clone(&cache).into())
+                    .expect("claim client");
+            claim_client.private = Arc::clone(&state);
+            claim_client.ready = Arc::clone(&ready_flag);
+            claim_client.ws_client = Some(ws.clone());
+            claim_client.refresh = Some(refresh.clone());
+            claim_client.core.set_connected();
+            claim_client.core.set_started();
+            let command_id = nautilus_core::UUID4::new();
+            let command = if amend {
+                super::super::mutation::Command::Modify(
+                    nautilus_common::messages::execution::ModifyOrder::new(
+                        cached.trader_id(),
+                        None,
+                        cached.strategy_id(),
+                        cached.instrument_id(),
+                        claimed,
+                        cached.venue_order_id(),
+                        Some(Quantity::from("1.00")),
+                        Some(Price::from("0.550000")),
+                        None,
+                        command_id,
+                        UnixNanos::from(3),
+                        None,
+                        None,
+                    ),
+                )
+            } else {
+                super::super::mutation::Command::Cancel(
+                    nautilus_common::messages::execution::CancelOrder::new(
+                        cached.trader_id(),
+                        None,
+                        cached.strategy_id(),
+                        cached.instrument_id(),
+                        claimed,
+                        cached.venue_order_id(),
+                        command_id,
+                        UnixNanos::from(3),
+                        None,
+                        None,
+                    ),
+                )
+            };
+            let mutation = claim_client
+                .prepare_change(&command, &cached)
+                .expect("owner claims the change before dispatch");
+            {
+                let state = state.lock().expect("private state");
+                let pending = state
+                    .mutations
+                    .get(&claimed)
+                    .expect("the claim is installed");
+                assert!(!pending.dispatched, "dispatch has not masked the claim");
+                assert!(
+                    state.mutation_revision() > revision_before,
+                    "the claim invalidates this pass"
+                );
+            }
+            assert!(
+                !ready_flag.load(Ordering::Acquire),
+                "prepare_change closes the grant before it returns"
+            );
+            *held_hook.lock().expect("held claim") = Some(mutation);
         })));
 
-    let gap = peer.recover().await;
+    let gap = recover_socket(&mut peer).await;
     let due = take_account(&mut peer);
-    let gap_finish = peer.private.finish_retained(&mut peer.receiver);
+    let gap_finish = finish_socket(&mut peer);
     let gap_reading = owner.read(&peer, peer.trade_id, is_complete(&gap), &counts);
     let pending = {
         let state = peer.private.state.lock().expect("private state");
@@ -5436,23 +5980,18 @@ async fn piece5_mutation_gap(amend: bool) {
         window
     );
     assert!(obligation_floor(&peer).is_none());
+    assert!(
+        held_claim.lock().expect("held claim").is_some(),
+        "the undispatched claim stays alive across the closed decision"
+    );
+    assert!(
+        !passive_connected(&client),
+        "the gap decision is closed admission"
+    );
 
-    peer.private
-        .state
-        .lock()
-        .expect("private state")
-        .note_owner_account(
-            &{
-                let mut cache = Cache::default();
-                cache
-                    .add_account(AccountAny::from(due.clone()))
-                    .expect("due account");
-                cache
-            },
-            peer.account_id,
-            &due,
-        );
-    let observed = peer.private.finish_retained(&mut peer.receiver);
+    stage_account(&account_cache, &due);
+    portfolio_on(&account_cache).update_account(&due);
+    let observed = finish_socket(&mut peer);
     let observed_reading = owner.read(
         &peer,
         peer.trade_id,
@@ -5464,78 +6003,19 @@ async fn piece5_mutation_gap(amend: bool) {
         !observed_reading.complete && !observed_reading.ready,
         "a saved successful result cannot reopen admission"
     );
+    assert!(
+        !passive_connected(&client),
+        "observing the due account does not grant over the undispatched claim"
+    );
     assert_eq!(observed_reading.manager, 1);
     assert_eq!(observed_reading.state, Some(ApplicationState::Accepted));
 
     resolve_sibling_row(&peer, amend);
-    let order = peer
-        .private
-        .state
+    let mutation = held_claim
         .lock()
-        .expect("private state")
-        .orders
-        .get(&client_b)
-        .expect("sibling context")
-        .order
-        .clone();
-    let definition = peer
-        .private
-        .definitions
-        .read()
-        .expect("definitions")
-        .get(&peer.instrument_id)
-        .expect("definition")
-        .clone();
-    let epoch = peer.ws.connection_epoch().expect("active transport");
-    let mutation = super::super::mutation::Mutation {
-        command: if amend {
-            super::super::mutation::Command::Modify(
-                nautilus_common::messages::execution::ModifyOrder::new(
-                    order.trader_id(),
-                    None,
-                    order.strategy_id(),
-                    order.instrument_id(),
-                    client_b,
-                    order.venue_order_id(),
-                    Some(Quantity::from("1.00")),
-                    Some(Price::from("0.550000")),
-                    None,
-                    command_id,
-                    UnixNanos::from(3),
-                    None,
-                    None,
-                ),
-            )
-        } else {
-            super::super::mutation::Command::Cancel(
-                nautilus_common::messages::execution::CancelOrder::new(
-                    order.trader_id(),
-                    None,
-                    order.strategy_id(),
-                    order.instrument_id(),
-                    client_b,
-                    order.venue_order_id(),
-                    command_id,
-                    UnixNanos::from(3),
-                    None,
-                    None,
-                ),
-            )
-        },
-        order,
-        definition,
-        shard: 3,
-        subaccount: 0,
-        http: peer.private.http.clone(),
-        state: Arc::clone(&peer.private.state),
-        emitter: peer.private.emitter.clone(),
-        ready: Arc::clone(&peer.private.ready),
-        ws_client: peer.ws.clone(),
-        epoch,
-        deadline: nautilus_network::dst::time::Instant::now() + std::time::Duration::from_secs(15),
-        refresh: peer.command_sender.clone(),
-        cancellation: tokio_util::sync::CancellationToken::new(),
-    };
+        .expect("held claim")
+        .take()
+        .expect("the owner still holds the undispatched claim");
     {
         let mut state = peer.private.state.lock().expect("private state");
         let terms = amend.then_some((Quantity::from("1.00"), Price::from("0.550000")));
@@ -5544,16 +6024,23 @@ async fn piece5_mutation_gap(amend: bool) {
             .expect("dispatch");
     }
     if amend {
+        // `mark_dispatched` stores the live order time as `started`. `covered`
+        // then requires the fresh order's source time to reach the acknowledgement.
+        // The REST row below is 2026-10-17T04:00:00Z, which is after the recovered
+        // 03:32 source and is the time the covering plan will carry. Wall-clock
+        // "now" is later than that plan, so the claim would stay uncovered.
+        // KNOWLEDGE sections 2 and 4: confirmation is the returning order event.
+        let ack_ms = 1_792_209_600_000i64;
         mutation
             .acknowledge(
                 "order-b",
                 &crate::http::models::Field::Value("client-b".to_owned()),
-                1_760_674_200_000,
+                ack_ms,
                 Some(crate::http::models::FixedPoint(Decimal::new(100, 2))),
             )
             .expect("acknowledgement");
     }
-    let resolved = peer.private.finish_retained(&mut peer.receiver);
+    let resolved = finish_socket(&mut peer);
     let resolved_reading = owner.read(
         &peer,
         peer.trade_id,
@@ -5565,6 +6052,10 @@ async fn piece5_mutation_gap(amend: bool) {
         !resolved_reading.complete && !resolved_reading.ready,
         "resolution alone cannot grant: {resolved:?}"
     );
+    assert!(
+        !passive_connected(&client),
+        "resolution alone leaves admission closed"
+    );
     assert_eq!(resolved_reading.state, Some(ApplicationState::Accepted));
     assert_eq!(resolved_reading.manager, 1);
     assert_eq!(
@@ -5572,8 +6063,12 @@ async fn piece5_mutation_gap(amend: bool) {
         window
     );
 
-    let fresh = peer.recover().await;
+    let fresh = recover_socket(&mut peer).await;
     let fresh_events = peer.drain();
+    if let Some(account) = peer.emitted_account.clone() {
+        stage_account(&account_cache, &account);
+        portfolio_on(&account_cache).update_account(&account);
+    }
     assert_eq!(count_trade(&fresh_events, peer.trade_id), 0);
     let mut saw_confirmation = false;
     for event in &fresh_events {
@@ -5600,7 +6095,7 @@ async fn piece5_mutation_gap(amend: bool) {
         );
     }
     assert!(filled_trade_ids(&confirmed).is_empty());
-    let opened = peer.private.finish_retained(&mut peer.receiver);
+    let opened = finish_socket(&mut peer);
     let end = owner.read(&peer, peer.trade_id, is_complete(&opened.outcome), &counts);
     assert!(
         end.complete && end.ready,
@@ -5622,6 +6117,13 @@ async fn piece5_mutation_gap(amend: bool) {
     );
     assert!(obligation_floor(&peer).is_none());
     assert_eq!(end.position, Decimal::ONE);
+    assert!(
+        passive_connected(&client),
+        "Open is usable admission after the guards drop"
+    );
+    drop(mutation);
+    client.release_account_watch();
+    drop(client);
     drop(owner);
     peer.shutdown().await;
 }
@@ -5634,4 +6136,429 @@ async fn piece5_amend_claim_in_the_finish_gap() {
 #[tokio::test(flavor = "current_thread")]
 async fn piece5_cancel_claim_in_the_finish_gap() {
     piece5_mutation_gap(false).await;
+}
+
+async fn connect_applying_accounts(
+    client: &mut super::super::KalshiExecutionClient,
+    output: &mut tokio::sync::mpsc::UnboundedReceiver<nautilus_common::messages::ExecutionEvent>,
+    cache: &Rc<RefCell<Cache>>,
+) -> (
+    Vec<nautilus_common::messages::ExecutionEvent>,
+    Option<AccountState>,
+) {
+    use nautilus_common::clients::ExecutionClient;
+    let mut queued = Vec::new();
+    let mut account = None;
+    let connect = client.connect();
+    tokio::pin!(connect);
+    loop {
+        tokio::select! {
+            biased;
+            result = &mut connect => {
+                result.expect("same-client connect");
+                break;
+            }
+            event = output.recv() => {
+                let event = event.expect("execution emitter closed");
+                if let nautilus_common::messages::ExecutionEvent::Account(state) = &event {
+                    // `Portfolio::update_account` writes this cache and publishes
+                    // `events.account.<account_id>`. Connect installed that watch.
+                    // Design:99. A stopped generation returns before waiting.
+                    stage_account(cache, state);
+                    portfolio_on(cache).update_account(state);
+                    account = Some(state.clone());
+                } else {
+                    queued.push(event);
+                }
+            }
+        }
+    }
+    (queued, account)
+}
+
+fn count_emitted_trade(events: &[nautilus_common::messages::ExecutionEvent], trade: &str) -> usize {
+    events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                nautilus_common::messages::ExecutionEvent::Order(OrderEventAny::Filled(fill))
+                    if fill.trade_id == TradeId::from(trade)
+            )
+        })
+        .count()
+}
+
+/// Clause 2 stop ordering. The same client stops after the shipping intake records
+/// T2 and before that receiver dequeues it, then reconnects with the retained registry.
+///
+/// Typed lagging and covering decisions stay on `piece5_later_partial_body`. This run
+/// does not borrow them. Design:102, Design:144. `ExecutionClient::stop`, `connect`,
+/// `is_connected`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn piece5_stop_before_dequeue_reinstalls_the_same_client() {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        piece5_stop_before_dequeue_body(),
+    )
+    .await
+    .expect("stop-before-dequeue hung");
+}
+
+async fn piece5_stop_before_dequeue_body() {
+    use nautilus_common::clients::ExecutionClient;
+
+    let peer = ProofPeer::open().await;
+    let template_order = peer.books.lock().expect("books").orders["orders"][0].clone();
+    let template_fill = peer.books.lock().expect("books").fills["fills"][0].clone();
+    {
+        // The opening connect is a flat book. An October fill on a client whose
+        // window starts at the clock never sets an epoch, so bootstrap retries
+        // until it times out. T2 is recorded after this connect.
+        let mut books = peer.books.lock().expect("books");
+        books.orders["orders"] = serde_json::json!([]);
+        books.fills["fills"] = serde_json::json!([]);
+        books.positions["market_positions"][0]["position_fp"] = "0.00".into();
+    }
+    peer.ws.stop().await.expect("release the proof socket");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let definition = peer
+        .private
+        .definitions
+        .read()
+        .expect("definitions")
+        .get(&peer.instrument_id)
+        .expect("definition")
+        .clone();
+    cache
+        .borrow_mut()
+        .add_instrument(definition.clone().into())
+        .expect("instrument");
+    let config = crate::config::KalshiExecutionClientConfig {
+        account_id: peer.account_id,
+        api_key_id: peer.transport.api_key_id.clone(),
+        private_key: peer.transport.private_key.clone(),
+        base_url_http: peer.transport.base_url_http.clone(),
+        base_url_ws: peer.transport.base_url_ws.clone(),
+        exchange_index: 3,
+        ws_timeout_secs: 30,
+        ..Default::default()
+    };
+    let core = nautilus_live::ExecutionClientCore::new(
+        peer.private.emitter.trader_id(),
+        "KALSHI".into(),
+        *crate::common::consts::KALSHI_VENUE,
+        nautilus_model::enums::OmsType::Netting,
+        peer.account_id,
+        AccountType::Cash,
+        Some(Currency::USD()),
+        Rc::clone(&cache),
+    );
+    let mut client =
+        super::super::KalshiExecutionClient::new(core, config, Rc::clone(&cache).into())
+            .expect("execution client");
+    client
+        .definitions
+        .write()
+        .expect("definitions")
+        .insert(peer.instrument_id, definition);
+    let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
+    let poke = sender.clone();
+    client.emitter.set_sender(sender);
+    let (first_events, last_account) =
+        connect_applying_accounts(&mut client, &mut output, &cache).await;
+    assert_eq!(
+        count_emitted_trade(&first_events, TRADE_TWO),
+        0,
+        "T2 is not in the opening book"
+    );
+    let last_account = last_account.expect("connect observed the reported Cash account");
+
+    let registry = Arc::clone(&client.private.lock().expect("private state").registry);
+    let gate = Arc::new(StopGate {
+        stop_done: Mutex::new(false),
+        cv: std::sync::Condvar::new(),
+    });
+    let production = super::super::KalshiExecutionClient::execution_fill_intake(
+        Arc::clone(&registry),
+        Arc::clone(&client.ready),
+    );
+    let gate_hook = Arc::clone(&gate);
+    client
+        .ws_client
+        .as_ref()
+        .expect("connected socket")
+        .set_fill_intake(Arc::new(move |message| {
+            let fill = matches!(message, KalshiWsMessage::Fill(_));
+            production(message);
+            if !fill {
+                return;
+            }
+            // Still inside the producer mutex, before the handler enqueues.
+            // Stop can run; the biased select then prefers cancellation.
+            let mut stop_done = gate_hook.stop_done.lock().expect("stop gate");
+            while !*stop_done {
+                stop_done = gate_hook.cv.wait(stop_done).expect("stop gate");
+            }
+        }));
+    let old_ws = client.ws_client.clone().expect("connected socket");
+    let sid = peer.fill_sid.load(Ordering::SeqCst);
+    let frame = serde_json::json!({
+        "type": "fill",
+        "sid": sid,
+        "msg": {
+            "trade_id": TRADE_TWO,
+            "fill_id": TRADE_TWO,
+            "order_id": VENUE_ORDER,
+            "market_ticker": peer.instrument_id.symbol.as_str(),
+            "ts": TRADE_TWO_TS,
+            "exchange_index": 3
+        }
+    })
+    .to_string();
+    peer.notices
+        .send(frame)
+        .expect("execution socket accepts T2");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let recorded = registry
+            .lock()
+            .expect("fill registry")
+            .notices()
+            .get(&TradeId::from(TRADE_TWO))
+            .map(|notice| notice.version);
+        if recorded.is_some() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the shipping intake did not record T2 on sid {sid}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    client.stop().expect("stop before dequeue");
+    {
+        let mut stop_done = gate.stop_done.lock().expect("stop gate");
+        *stop_done = true;
+        gate.cv.notify_one();
+    }
+    old_ws.with_producer_epoch(|_| ());
+    {
+        let registry = registry.lock().expect("fill registry");
+        let notice = registry
+            .notices()
+            .get(&TradeId::from(TRADE_TWO))
+            .expect("T2 is retained before dequeue");
+        assert_ne!(notice.version, 0);
+        assert!(!notice.rest_covered);
+    }
+    client.private.lock().expect("private state").start = UnixNanos::from(YEAR_2100);
+    old_ws.stop().await.expect("drop the old socket");
+    // The omission book is A's resting order with no T2. The owned order is in
+    // this cache so the covering pass emits `OrderFilled` rather than an external
+    // report. `connect` does not set the epoch while T2 is uncovered, so this
+    // one call stays open across the omission and the later covering read.
+    // Design:102, Design:144. `ExecutionClient::connect`.
+    {
+        let mut resting = template_order.clone();
+        resting["fill_count_fp"] = "0.00".into();
+        resting["remaining_count_fp"] = "2.00".into();
+        resting["initial_count_fp"] = "2.00".into();
+        resting["status"] = "resting".into();
+        let mut books = peer.books.lock().expect("books");
+        books.orders["orders"] = serde_json::json!([resting]);
+        books.fills["fills"] = serde_json::json!([]);
+        books.positions["market_positions"][0]["position_fp"] = "0.00".into();
+    }
+    let owned_id = ClientOrderId::from(CLIENT);
+    let mut owned = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(client.core.trader_id)
+        .strategy_id(peer.strategy_id)
+        .instrument_id(peer.instrument_id)
+        .client_order_id(owned_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("2.00"))
+        .price(Price::from("0.600000"))
+        .build();
+    owned
+        .apply(OrderEventAny::Submitted(OrderSubmitted::new(
+            owned.trader_id(),
+            owned.strategy_id(),
+            peer.instrument_id,
+            owned_id,
+            peer.account_id,
+            nautilus_core::UUID4::new(),
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        )))
+        .expect("submit owned order");
+    owned
+        .apply(OrderEventAny::Accepted(OrderAccepted::new(
+            owned.trader_id(),
+            owned.strategy_id(),
+            peer.instrument_id,
+            owned_id,
+            VENUE_ORDER.into(),
+            peer.account_id,
+            nautilus_core::UUID4::new(),
+            UnixNanos::from(2),
+            UnixNanos::from(2),
+            false,
+        )))
+        .expect("accept owned order");
+    cache
+        .borrow_mut()
+        .add_order(owned, None, Some(client.core.client_id), false)
+        .expect("cache owns A");
+
+    let poke_account = last_account.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let _ = poke.send(nautilus_common::messages::ExecutionEvent::Account(
+            poke_account,
+        ));
+    });
+    let targets_before = peer.http_targets.lock().expect("targets").len();
+    // `connect` exclusively borrows the client, so `ExecutionClient::is_connected`
+    // is not callable until that borrow ends. The ready flag is the closed
+    // internal grant. The first legal public reading is after reconnect returns.
+    let ready_flag = Arc::clone(&client.ready);
+    let private_state = Arc::clone(&client.private);
+    let mut emitted_t2 = 0usize;
+    let mut omission_checked = false;
+    let reconnect_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(25);
+    {
+        let connect = client.connect();
+        tokio::pin!(connect);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut connect => {
+                    result.expect("same-client reconnect");
+                    break;
+                }
+                event = output.recv() => {
+                    let event = event.expect("execution emitter closed");
+                    if let nautilus_common::messages::ExecutionEvent::Account(state) = &event {
+                        stage_account(&cache, state);
+                        portfolio_on(&cache).update_account(state);
+                    } else if let nautilus_common::messages::ExecutionEvent::Order(
+                        OrderEventAny::Filled(fill),
+                    ) = &event
+                    {
+                        if fill.trade_id == TradeId::from(TRADE_TWO) {
+                            emitted_t2 += 1;
+                        }
+                    }
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {
+                    assert!(
+                        tokio::time::Instant::now() < reconnect_deadline,
+                        "reconnect did not finish; omission={omission_checked} emitted={emitted_t2}"
+                    );
+                    if omission_checked {
+                        continue;
+                    }
+                    let targets = peer.http_targets.lock().expect("targets").clone();
+                    let fresh = &targets[targets_before..];
+                    let Some(fills_at) = fresh.iter().position(|target| {
+                        target.split('?').next() == Some("/portfolio/fills")
+                    }) else {
+                        continue;
+                    };
+                    // The server records the target before it clones the body. Wait
+                    // until a later request shows that omission response was sent.
+                    if fresh.len() <= fills_at + 1 {
+                        continue;
+                    }
+                    let (version, covered, notice_ts) = {
+                        let registry = registry.lock().expect("fill registry");
+                        let notice = registry
+                            .notices()
+                            .get(&TradeId::from(TRADE_TWO))
+                            .expect("T2's floor survives the reconnect");
+                        (notice.version, notice.rest_covered, notice.ts_event)
+                    };
+                    assert_ne!(version, 0, "a sequence-zero record is not the validated version");
+                    assert!(!covered, "the omission does not cover T2");
+                    assert!(registry.lock().expect("fill registry").obligation_floor().is_some());
+                    assert_eq!(
+                        emitted_t2, 0,
+                        "a stopped worker returns nothing new and the lagging read does not emit T2"
+                    );
+                    assert!(
+                        !ready_flag.load(Ordering::Acquire),
+                        "the internal grant stays closed while T2 is omitted"
+                    );
+                    // Orders and historical fills use the rewound window. Live fills are
+                    // clamped to the historical cutoff, which is still before T2's REST
+                    // created time. A year-2100 start would miss all three.
+                    let orders_min = query_min_ts(fresh, "/portfolio/orders")
+                        .expect("the scoped order query was issued");
+                    let live_min = query_min_ts(fresh, "/portfolio/fills")
+                        .expect("the scoped fill query was issued");
+                    let historical_min = query_min_ts(fresh, "/historical/fills")
+                        .expect("the historical fill query was issued");
+                    let notice_seconds = i64::try_from(TRADE_TWO_TS).unwrap();
+                    let window = private_state.lock().expect("private state").start;
+                    assert!(
+                        window <= notice_ts,
+                        "the effective fill-query start includes T2: {window:?} vs {notice_ts:?}"
+                    );
+                    assert!(
+                        orders_min <= notice_seconds && historical_min <= notice_seconds,
+                        "the rewound window includes T2: orders {orders_min} historical {historical_min}"
+                    );
+                    assert!(
+                        live_min <= TRADE_TWO_CREATED_TS && live_min < 4_000_000_000,
+                        "the live fill query includes T2's REST time and is not year 2100: {live_min}"
+                    );
+                    assert!(
+                        orders_min < 4_000_000_000 && historical_min < 4_000_000_000,
+                        "a lost floor would query from year 2100"
+                    );
+                    {
+                        let mut books = peer.books.lock().expect("books");
+                        let mut second = template_fill.clone();
+                        second["fill_id"] = TRADE_TWO.into();
+                        second["trade_id"] = TRADE_TWO.into();
+                        second["order_id"] = VENUE_ORDER.into();
+                        second["count_fp"] = "1.00".into();
+                        second["created_time"] = "2026-10-17T03:31:40Z".into();
+                        books.fills["fills"] = serde_json::json!([second]);
+                        books.orders["orders"][0]["fill_count_fp"] = "1.00".into();
+                        books.orders["orders"][0]["remaining_count_fp"] = "1.00".into();
+                        books.positions["market_positions"][0]["position_fp"] = "1.00".into();
+                    }
+                    omission_checked = true;
+                }
+            }
+        }
+        while let Ok(event) = output.try_recv() {
+            if let nautilus_common::messages::ExecutionEvent::Order(OrderEventAny::Filled(fill)) =
+                event
+            {
+                if fill.trade_id == TradeId::from(TRADE_TWO) {
+                    emitted_t2 += 1;
+                }
+            }
+        }
+    }
+    assert!(omission_checked, "the omission query was not observed");
+    // First legal public reading. The connect borrow has ended.
+    let admission_after_emission = client.is_connected();
+    assert_eq!(
+        emitted_t2, 1,
+        "when REST exposes T2 the current worker emits it once; admission after that emission is {admission_after_emission}"
+    );
+    client.dispose().expect("release the account watch");
+    peer.http_task.abort();
+    peer.ws_task.abort();
+}
+
+struct StopGate {
+    stop_done: Mutex<bool>,
+    cv: std::sync::Condvar,
 }

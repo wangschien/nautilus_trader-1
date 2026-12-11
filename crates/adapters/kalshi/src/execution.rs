@@ -437,17 +437,23 @@ impl KalshiExecutionClient {
                 private.note_owner_account(&cache, account_id, event);
             }
             drop(cache);
-            // Latch first, then wake. The worker stores ready under the commit
-            // exclusion. Wait for that decision so `ExecutionClient::is_connected`
-            // is current when `Portfolio::update_account` returns. The wait holds
-            // neither private state, the producer guard, the barrier, nor the registry.
-            // Frozen clause 1. `msgbus::subscribe_account_state`.
+            // Record first. Wake the current worker only when one is installed,
+            // then wait for that decision so `ExecutionClient::is_connected` is
+            // current when `Portfolio::update_account` returns. The wait holds
+            // neither private state, the producer guard, the barrier, nor the
+            // registry. A stopped or failed generation is not installed, so
+            // same-client stop and reconnect return here and can drain without
+            // waiting for that generation to decide. Open is the worker's
+            // decision. Design:99, Design:102. `msgbus::subscribe_account_state`.
             let (wait, seen) = {
                 let state = private.lock().expect("private state lock is not poisoned");
                 let seen = state
                     .worker_installed()
                     .then(|| state.decision_wait().current());
                 (state.decision_wait(), seen)
+            };
+            let Some(seen) = seen else {
+                return;
             };
             private
                 .lock()
@@ -456,9 +462,7 @@ impl KalshiExecutionClient {
                 .lock()
                 .expect("fill registry")
                 .wake_application();
-            if let Some(seen) = seen {
-                wait.wait_after(seen);
-            }
+            wait.wait_after(seen);
         });
         let topic = format!("events.account.{account_id}");
         nautilus_common::msgbus::subscribe_account_state(topic.into(), handler.clone(), None);
@@ -1162,6 +1166,30 @@ impl KalshiExecutionClient {
         self.refresh.take();
         self.ws_client = None;
     }
+
+    /// Execution-socket fill hook. Record and revoke under the producer guard.
+    ///
+    /// The handler calls this before the nonblocking enqueue and holds the
+    /// producer mutex across both. The hook locks only the registry.
+    /// Design:55, Design:68. `KalshiWebSocketClient::set_fill_intake`.
+    fn execution_fill_intake(
+        registry: Arc<Mutex<fill_registry::FillRegistry>>,
+        ready: Arc<AtomicBool>,
+    ) -> Arc<dyn Fn(&crate::websocket::messages::KalshiWsMessage) + Send + Sync> {
+        Arc::new(move |message| {
+            let crate::websocket::messages::KalshiWsMessage::Fill(data) = message else {
+                return;
+            };
+            let Ok((trade, notice, _)) = context::parse_fill_notice(&data.msg) else {
+                return;
+            };
+            registry
+                .lock()
+                .expect("fill registry")
+                .record_ws_notice(trade, notice);
+            ready.store(false, Ordering::Release);
+        })
+    }
 }
 
 #[async_trait(?Send)]
@@ -1347,7 +1375,7 @@ impl ExecutionClient for KalshiExecutionClient {
 
         let (ws_client, receiver) = KalshiWebSocketClient::new(self.transport.clone())?;
         // Producer records the fill before enqueue. It does not lock private state.
-        // Design:55, Design:68, root 3.
+        // Design:55, Design:68, root 3. Tests install this same hook.
         {
             let registry = Arc::clone(
                 &self
@@ -1356,22 +1384,10 @@ impl ExecutionClient for KalshiExecutionClient {
                     .expect("private state lock is not poisoned")
                     .registry,
             );
-            let intake_ready = Arc::clone(&self.ready);
-            ws_client.set_fill_intake(Arc::new(move |message| {
-                let crate::websocket::messages::KalshiWsMessage::Fill(data) = message else {
-                    return;
-                };
-                let Ok((trade, notice, _)) = context::parse_fill_notice(&data.msg) else {
-                    return;
-                };
-                // Record and revoke before the handler enqueues. The caller holds the
-                // producer guard across this hook and the nonblocking send.
-                registry
-                    .lock()
-                    .expect("fill registry")
-                    .record_ws_notice(trade, notice);
-                intake_ready.store(false, Ordering::Release);
-            }));
+            ws_client.set_fill_intake(Self::execution_fill_intake(
+                registry,
+                Arc::clone(&self.ready),
+            ));
         }
         for channel in [
             KalshiChannel::UserOrders,
@@ -1445,6 +1461,12 @@ impl ExecutionClient for KalshiExecutionClient {
             self.session_tasks.cancellation_token(),
             startup,
         ))?;
+        // The spawned task is the installed worker. Stop already bumped the
+        // generation; a failed spawn never reaches this line. Design:102.
+        self.private
+            .lock()
+            .expect("private state lock is not poisoned")
+            .note_worker_spawned();
         self.refresh = Some(requests);
         self.ws_client = Some(ws_client.clone());
         let result = async {
@@ -1501,13 +1523,20 @@ impl ExecutionClient for KalshiExecutionClient {
                                     Duration::from_secs(self.config.ws_timeout_secs),
                                     async {
                                         loop {
-                                            if self
-                                                .private
-                                                .lock()
-                                                .expect("private state lock is not poisoned")
-                                                .decision_tick()
-                                                == tick
-                                            {
+                                            // A Waiting decision is not startup completion while
+                                            // the due Cash mark is still unlatched. The connect
+                                            // select applies that event before this future ends.
+                                            // A closed pass whose mark is already latched still
+                                            // returns. Design:99. Frozen clause 1.
+                                            let opened = {
+                                                let state = self
+                                                    .private
+                                                    .lock()
+                                                    .expect("private state lock is not poisoned");
+                                                state.decision_tick() == tick
+                                                    && state.owner_account_ready()
+                                            };
+                                            if opened {
                                                 break;
                                             }
                                             nautilus_common::live::dst::time::sleep(

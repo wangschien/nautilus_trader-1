@@ -190,6 +190,11 @@ pub(super) struct FillRegistry {
     identity_conflict: bool,
     /// Instrument time of retired fill evidence, for position-notice checks only.
     coverage: HashMap<InstrumentId, UnixNanos>,
+    /// Later contributing order source time. Independent of a fill's searchable floor.
+    ///
+    /// Remembered even when `coverage` has no entry yet, so the first summary is
+    /// not the only place a later order time can survive. Design:117.
+    position_source: HashMap<InstrumentId, UnixNanos>,
     /// Next notice version. Zero is never assigned.
     notice_version: u64,
     wake: Option<Wake>,
@@ -894,6 +899,11 @@ impl FillRegistry {
         self.coverage.get(&instrument).copied()
     }
 
+    /// Order source time retained for a later position check. Not a fill floor.
+    pub(super) fn position_source_time(&self, instrument: InstrumentId) -> Option<UnixNanos> {
+        self.position_source.get(&instrument).copied()
+    }
+
     pub(super) fn has_fill_notice(&self, instrument: InstrumentId) -> bool {
         self.coverage.contains_key(&instrument)
             || self
@@ -902,16 +912,15 @@ impl FillRegistry {
                 .any(|notice| notice.instrument == Some(instrument))
     }
 
-    /// Uncovered venue evidence still blocks settlement. A REST-covered notice does not.
-    pub(super) fn has_market_fill_notice(&self, instrument: InstrumentId) -> bool {
-        self.notices.values().any(|notice| {
-            !notice.rest_covered && notice.instrument.is_none_or(|id| id == instrument)
-        })
-    }
-
     /// Position-coverage summary only. A later execution time must not raise a fill's
     /// searchable timestamp, including a partial that arrived after the summary.
+    ///
+    /// The source time is kept even when no summary exists yet. The first REST
+    /// seed must not be the only timestamp a later position check can see when
+    /// the order plan is absent from that read. Design:117.
     pub(super) fn note_execution_time(&mut self, instrument: InstrumentId, source_ts: UnixNanos) {
+        let slot = self.position_source.entry(instrument).or_insert(source_ts);
+        *slot = (*slot).max(source_ts);
         if let Some(timestamp) = self.coverage.get_mut(&instrument) {
             *timestamp = (*timestamp).max(source_ts);
         }
@@ -943,16 +952,21 @@ impl FillRegistry {
             // its earlier searchable timestamp. A later partial must not lose
             // that floor when this summary moves forward.
             if let Some(instrument) = notice.instrument {
+                // The REST seed stays the summary when no position instrument is
+                // cleared and the notice is not yet Accepted. A later order source
+                // is `position_source`, not this seed and not `notice.ts_event`.
                 self.coverage
                     .entry(instrument)
                     .and_modify(|timestamp| *timestamp = (*timestamp).max(*rest_ts))
                     .or_insert(*rest_ts);
             }
         }
-        self.retire_covered_accepted();
+        // Clear the position summary first. Accepted retirement restores it.
+        // Retiring first and erasing last drops a time the next position replay needs.
         for instrument in position_instruments {
             self.coverage.remove(instrument);
         }
+        self.retire_covered_accepted();
     }
 
     /// Drop notices whose current version was covered and whose bound key is `Accepted`.
@@ -978,10 +992,15 @@ impl FillRegistry {
         for (trade, instrument, ts_event) in accepted {
             self.notices.remove(&trade);
             if let Some(instrument) = instrument {
+                let restored = self
+                    .position_source
+                    .get(&instrument)
+                    .copied()
+                    .map_or(ts_event, |source| source.max(ts_event));
                 self.coverage
                     .entry(instrument)
-                    .and_modify(|timestamp| *timestamp = (*timestamp).max(ts_event))
-                    .or_insert(ts_event);
+                    .and_modify(|timestamp| *timestamp = (*timestamp).max(restored))
+                    .or_insert(restored);
             }
         }
     }
@@ -989,7 +1008,7 @@ impl FillRegistry {
 
 #[cfg(test)]
 mod tests {
-    use nautilus_model::identifiers::{ClientOrderId, TradeId};
+    use nautilus_model::identifiers::{ClientOrderId, InstrumentId, TradeId};
 
     use super::*;
 
@@ -1064,5 +1083,102 @@ mod tests {
             UnixNanos::default(),
         ));
         assert!(registry.state(client, trade).is_none());
+    }
+
+    fn noticed(registry: &mut FillRegistry, trade: &str, ts: u64) -> (TradeId, u64) {
+        let trade = TradeId::from(trade);
+        registry.record_ws_notice(
+            trade,
+            FillNotice {
+                instrument: Some(InstrumentId::from("POS.KALSHI")),
+                order: None,
+                ticker: "POS".into(),
+                ts_event: UnixNanos::from(ts),
+                sequence: 1,
+                version: 0,
+                covered_version: None,
+                rest_covered: false,
+                malformed_order: false,
+            },
+        );
+        let version = registry.notices()[&trade].version;
+        (trade, version)
+    }
+
+    #[test]
+    fn accepted_retirement_restores_the_later_source_after_the_position_summary_is_cleared() {
+        let mut registry = FillRegistry::new();
+        let instrument = InstrumentId::from("POS.KALSHI");
+        let (trade, version) = noticed(&mut registry, "T1", 100);
+        let client = ClientOrderId::from("A");
+        registry.observe_bound(
+            client,
+            trade,
+            UnixNanos::from(100),
+            true,
+            None,
+            Some(instrument),
+        );
+        assert!(registry.record_positive(
+            client,
+            trade,
+            ProofSource::CacheReceipt,
+            UnixNanos::from(100),
+            true,
+        ));
+        registry.note_execution_time(instrument, UnixNanos::from(500));
+        assert_eq!(
+            registry.notices()[&trade].ts_event,
+            UnixNanos::from(100),
+            "the order source does not raise the searchable floor"
+        );
+        registry.cover_validated(&[(trade, version, UnixNanos::from(200))], &[instrument]);
+        assert!(registry.notices().get(&trade).is_none());
+        assert_eq!(
+            registry.coverage_time(instrument),
+            Some(UnixNanos::from(500)),
+            "Accepted retirement restores the later source after the summary is cleared"
+        );
+        assert!(registry.earliest_notice().is_none());
+    }
+
+    #[test]
+    fn unaccepted_position_clear_drops_the_summary_and_keeps_the_searchable_floor() {
+        let mut registry = FillRegistry::new();
+        let instrument = InstrumentId::from("POS.KALSHI");
+        let (trade, version) = noticed(&mut registry, "T1", 100);
+        let (later, _) = noticed(&mut registry, "T2", 80);
+        registry.note_execution_time(instrument, UnixNanos::from(500));
+        registry.cover_validated(&[(trade, version, UnixNanos::from(200))], &[instrument]);
+        assert!(registry.coverage_time(instrument).is_none());
+        assert_eq!(registry.notices()[&trade].ts_event, UnixNanos::from(100));
+        assert_eq!(
+            registry.notices()[&later].ts_event,
+            UnixNanos::from(80),
+            "a later order source does not raise T2's searchable floor"
+        );
+        assert_eq!(registry.earliest_notice(), Some(UnixNanos::from(80)));
+        assert_eq!(
+            registry.position_source_time(instrument),
+            Some(UnixNanos::from(500))
+        );
+    }
+
+    #[test]
+    fn first_coverage_without_a_position_clear_keeps_the_rest_seed() {
+        let mut registry = FillRegistry::new();
+        let instrument = InstrumentId::from("POS.KALSHI");
+        let (trade, version) = noticed(&mut registry, "T1", 100);
+        registry.note_execution_time(instrument, UnixNanos::from(500));
+        registry.cover_validated(&[(trade, version, UnixNanos::from(200))], &[]);
+        assert_eq!(
+            registry.coverage_time(instrument),
+            Some(UnixNanos::from(200))
+        );
+        assert_eq!(registry.notices()[&trade].ts_event, UnixNanos::from(100));
+        assert_eq!(
+            registry.position_source_time(instrument),
+            Some(UnixNanos::from(500))
+        );
     }
 }

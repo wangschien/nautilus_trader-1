@@ -4246,6 +4246,37 @@ fn native_try_submit(
         .submit_order(cmd)
 }
 
+/// Apply execution events until `signal`.
+///
+/// A released worker does not start another REST read while its due Cash
+/// mark is the only obligation. Applying that mark through
+/// `Portfolio::update_account` and the installed account subscription lets
+/// the same pass complete. The next ordinary tick may then read.
+/// Frozen clause 1. `AsyncRunner::handle_exec_event`.
+async fn apply_until(
+    output: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    signal: impl std::future::Future<Output = ()>,
+) -> Vec<OrderEventAny> {
+    let mut orders = Vec::new();
+    tokio::pin!(signal);
+
+    loop {
+        tokio::select! {
+            biased;
+            event = output.recv() => {
+                let event = event.expect("execution output open");
+                if let ExecutionEvent::Order(order) = &event {
+                    orders.push(order.clone());
+                }
+                AsyncRunner::handle_exec_event(event);
+            }
+            () = &mut signal => break,
+        }
+    }
+
+    orders
+}
+
 async fn native_wait(
     output: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
     done: impl Fn() -> bool,
@@ -6066,8 +6097,13 @@ async fn native_submissions_continue_while_recovery_applies_each_pass(#[case] ac
 
             let retry = peer.cutoff_read.notified();
             peer.cutoff_gate.add_permits(1);
-            retry.await;
-            let events = native_dispatch(std::iter::from_fn(|| output.try_recv().ok()));
+            // The released pass publishes a new Cash mark. Apply it so that
+            // pass can complete; the next ordinary tick then hits cutoff.
+            // Frozen clause 1.
+            let mut events = apply_until(&mut output, retry).await;
+            events.extend(native_dispatch(std::iter::from_fn(|| {
+                output.try_recv().ok()
+            })));
             assert_eq!(events.len(), usize::from(!acknowledge));
             assert!(
                 events
@@ -6447,7 +6483,9 @@ async fn native_external_cancellation_applies_during_local_submissions() {
             assert!(output.is_empty());
             let retry = peer.cutoff_read.notified();
             peer.cutoff_gate.add_permits(1);
-            retry.await;
+            // Apply the released pass's Cash mark so it can complete. The next
+            // ordinary tick hits cutoff and parks. Frozen clause 1.
+            let _applied = apply_until(&mut output, retry).await;
             native_dispatch(std::iter::from_fn(|| output.try_recv().ok()));
             assert_eq!(
                 native_status(&harness, external),
@@ -7869,8 +7907,19 @@ async fn native_queued_submission_stops_when_connection_drops_before_dispatch() 
     .unwrap();
 }
 
-// Expiring quota grants hold every later request on the gated limits discovery
+// Expiring quota grants hold every later request on the gated limits discovery.
+//
+// The next ordinary tick starts one recovery read. Park it on the cutoff, let
+// the shared grant expire while that read is idle, then release the cutoff.
+// The read's next request rediscovers limits and blocks on the returned permit.
+// A released worker does not collect merely because a Cash mark is due, so this
+// does not wait for that forbidden read. Frozen clause 1.
 async fn native_hold_quota_discovery(peer: &Peer) -> tokio::sync::OwnedSemaphorePermit {
+    let started = peer.cutoff_read.notified();
+    peer.cutoff_gate
+        .forget_permits(peer.cutoff_gate.available_permits());
+    started.await;
+
     let transport = KalshiDataClientConfig {
         api_key_id: peer.config.api_key_id.clone(),
         private_key: peer.config.private_key.clone(),
@@ -7882,10 +7931,13 @@ async fn native_hold_quota_discovery(peer: &Peer) -> tokio::sync::OwnedSemaphore
     peer.limits.lock().unwrap()["grants"][0]["expires_ts"] =
         (jiff::Timestamp::now().as_second() + 2).into();
     http.get_account_limits().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
     peer.limits.lock().unwrap()["grants"][0]["expires_ts"] = Value::Null;
     let _ = peer.limits_read.notified().now_or_never();
     let discovery = Arc::clone(&peer.limits_gate).acquire_owned().await.unwrap();
-    peer.limits_read.notified().await;
+    let hit = peer.limits_read.notified();
+    peer.cutoff_gate.add_permits(1);
+    hit.await;
     discovery
 }
 
@@ -11733,6 +11785,19 @@ async fn native_batch_denials_preserve_inflight_recovery() {
         let peer = Peer::with_timeout(None, 10).await;
         let (harness, mut output, _data) = native_consumer(&peer).await;
 
+        let connected = || {
+            harness
+                .exec_engine()
+                .borrow()
+                .get_client(&harness.client_id())
+                .unwrap()
+                .is_connected()
+        };
+        // A post-connect pass may already have published its Cash mark. Apply
+        // it before holding the balance gate, so the next ordinary tick can
+        // read. Frozen clause 1. `Portfolio::update_account`.
+        native_wait(&mut output, connected).await;
+
         peer.balance_gate
             .forget_permits(peer.balance_gate.available_permits());
         let reads = peer.balance_reads.load(Ordering::SeqCst);
@@ -11790,8 +11855,11 @@ async fn native_batch_denials_preserve_inflight_recovery() {
         }
 
         peer.balance_gate.add_permits(2);
+        // The parked read still owes its second balance fetch. It does not
+        // start a replacement collection while that pass's Cash mark is due.
+        // Frozen clause 1.
         wait_until_async(
-            || async { peer.balance_reads.load(Ordering::SeqCst) >= reads + 2 },
+            || async { peer.balance_reads.load(Ordering::SeqCst) >= reads + 1 },
             Duration::from_secs(10),
         )
         .await;
