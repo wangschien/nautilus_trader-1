@@ -15,7 +15,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
 };
 
@@ -29,9 +29,7 @@ use nautilus_model::{
         AccountState, OrderAccepted, OrderCanceled, OrderDenied, OrderEventAny, OrderFilled,
         OrderRejected, OrderSubmitted, OrderUpdated,
     },
-    identifiers::{
-        AccountId, ClientOrderId, InstrumentId, StrategyId, TradeId, VenueOrderId,
-    },
+    identifiers::{AccountId, ClientOrderId, InstrumentId, StrategyId, TradeId, VenueOrderId},
     instruments::BinaryOption,
     orders::{LimitOrder, Order, OrderAny},
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
@@ -245,6 +243,7 @@ use crate::{
 /// Inputs of one coherent pass that is waiting on delivery or a guard.
 ///
 /// An application wake finishes this pass in place. It does not read REST again.
+/// `guards` is the membership captured before this pass's first read. Design:70.
 #[derive(Clone, Debug)]
 pub(super) struct RetainedAdmission {
     epoch: (u64, u64),
@@ -253,6 +252,32 @@ pub(super) struct RetainedAdmission {
     started_at: UnixNanos,
     mapped: bool,
     amendments_ok: bool,
+    guards: Vec<CapturedGuard>,
+}
+
+/// Local identity of one HTTP chunk. Design:70, root 5. Not a fresh UUID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct BatchGuardToken {
+    pub command: UUID4,
+    pub ordinal: u32,
+}
+
+/// Chunk membership frozen before the first recovery read. Design:64, Design:70.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct CapturedGuard {
+    pub token: BatchGuardToken,
+    pub children: Vec<ClientOrderId>,
+}
+
+/// Scoped evidence from the collection that is finishing. Design:70, Design:72.
+///
+/// `orders` and `fills` are the snapshot `ExecutionEngine::reconcile_execution_report`
+/// and `reconcile_fill_report` consume for this gap. `holds` is the same collection's
+/// reservation map. The worker does not borrow `Cache` under the decision lock.
+pub(super) struct GuardEvidence<'a> {
+    pub orders: &'a [VenueOrder],
+    pub fills: &'a [Fill],
+    pub holds: &'a HashMap<super::account::ReservationId, Decimal>,
 }
 
 /// The only recovery decision. Ordinary recovery and a retained wake both return this.
@@ -288,7 +313,8 @@ pub(super) struct PassFinish {
 
 /// One HTTP chunk's admission guard. Membership is the submitted children, not the first id.
 ///
-/// Design:70, Design:72, root 5. The response and its destructor never open admission.
+/// The token is the batch command UUID plus the chunk ordinal. Design:70, Design:72, root 5.
+/// The response and its destructor never open admission.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct BatchGuard {
     pub command: UUID4,
@@ -296,6 +322,47 @@ pub(super) struct BatchGuard {
     pub children: Vec<ClientOrderId>,
     /// Children whose venue outcome is still unknown. A 429 or a partial omission stays here.
     pub outstanding: Vec<ClientOrderId>,
+}
+
+/// Command ids registered by batch submit and batch cancel.
+///
+/// `insert` and `contains` keep the dedup contract. Unclaimed ids stay in insertion
+/// order so a chunk guard can take the real batch command UUID. Design:70, root 5.
+/// A fresh `UUID4` per chunk is not a guard token.
+#[derive(Debug, Default)]
+pub(super) struct BatchCommands {
+    known: HashSet<UUID4>,
+    unclaimed: VecDeque<UUID4>,
+}
+
+impl BatchCommands {
+    /// Returns whether `id` was newly registered. Same contract as `HashSet::insert`.
+    pub(super) fn insert(&mut self, id: UUID4) -> bool {
+        if self.known.insert(id) {
+            self.unclaimed.push_back(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn contains(&self, id: &UUID4) -> bool {
+        self.known.contains(id)
+    }
+
+    /// Drop a cancel-batch command from the unclaimed queue. It stays registered.
+    pub(super) fn claim_known(&mut self, id: UUID4) -> bool {
+        let Some(index) = self.unclaimed.iter().position(|item| *item == id) else {
+            return false;
+        };
+        self.unclaimed.remove(index);
+        true
+    }
+
+    /// Take the oldest batch command that `submit_order_list` registered. Design:70.
+    pub(super) fn claim_oldest(&mut self) -> Option<UUID4> {
+        self.unclaimed.pop_front()
+    }
 }
 
 /// Execution state the private stream uses to turn venue evidence into order events.
@@ -309,7 +376,7 @@ pub struct PrivateState {
     pub(super) start: UnixNanos,
     pub(super) startup_cash: Option<StartupCash>,
     pub(super) submissions: HashSet<ClientOrderId>,
-    pub(super) batches: HashSet<UUID4>,
+    pub(super) batches: BatchCommands,
     pub(super) batches_blocking_admission: Vec<BatchGuard>,
     pub(super) mutations: HashMap<ClientOrderId, PendingMutation>,
     pub(super) mutations_dispatched: HashSet<UUID4>,
@@ -325,6 +392,23 @@ pub struct PrivateState {
     notices_start: Option<UnixNanos>,
     pub(super) reports_admitted: bool,
     retained: Option<RetainedAdmission>,
+}
+
+/// Fills of this venue order belong only to it. `fill_id == trade_id`. Design:55, root 5.
+///
+/// One order may have many fills. One fill never belongs to two orders.
+fn fills_belong_to_child(venue: &VenueOrder, fills: &[Fill]) -> bool {
+    let mut total = Decimal::ZERO;
+    for fill in fills.iter().filter(|fill| fill.order_id == venue.order_id) {
+        if fill.fill_id.is_empty() || fill.fill_id != fill.trade_id {
+            return false;
+        }
+        let Some(sum) = total.checked_add(fill.count_fp.0) else {
+            return false;
+        };
+        total = sum;
+    }
+    total == venue.fill_count_fp.0
 }
 
 #[allow(
@@ -348,7 +432,7 @@ impl PrivateState {
             start: get_atomic_clock_realtime().get_time_ns(),
             startup_cash: None,
             submissions: HashSet::new(),
-            batches: HashSet::new(),
+            batches: BatchCommands::default(),
             batches_blocking_admission: Vec::new(),
             mutations: HashMap::new(),
             mutations_dispatched: HashSet::new(),
@@ -374,6 +458,7 @@ impl PrivateState {
         started_at: UnixNanos,
         mapped: bool,
         amendments_ok: bool,
+        guards: Vec<CapturedGuard>,
     ) {
         self.retained = Some(RetainedAdmission {
             epoch,
@@ -382,7 +467,22 @@ impl PrivateState {
             started_at,
             mapped,
             amendments_ok,
+            guards,
         });
+    }
+
+    /// Membership of the guards present now, before this pass reads. Design:64, Design:70.
+    pub(super) fn capture_guards(&self) -> Vec<CapturedGuard> {
+        self.batches_blocking_admission
+            .iter()
+            .map(|guard| CapturedGuard {
+                token: BatchGuardToken {
+                    command: guard.command,
+                    ordinal: guard.ordinal,
+                },
+                children: guard.children.clone(),
+            })
+            .collect()
     }
 
     pub(super) fn clear_retained(&mut self) {
@@ -411,6 +511,7 @@ impl PrivateState {
         &mut self,
         epoch_now: Option<(u64, u64)>,
         receiver_connected_and_empty: bool,
+        evidence: Option<GuardEvidence<'_>>,
     ) -> PassFinish {
         let Some(pass) = self.retained.clone() else {
             return PassFinish {
@@ -444,9 +545,13 @@ impl PrivateState {
             || registry.has_identity_conflict();
         let unresolved = registry.has_unresolved_owned();
         drop(registry);
-        // Definitive local rejects leave an empty outstanding set. Uncertain children stay.
-        // Design:72, root 5.
-        self.release_covered_guards(&HashSet::new());
+        // Release only the intersection of current tokens with this pass's captured
+        // tokens that meet covered_guard. A retained wake has no fresh evidence.
+        // Design:70, Design:72, Design:94, root 5. Split piece 4.
+        if let Some(evidence) = evidence.as_ref() {
+            let captured = pass.guards.clone();
+            self.release_proved_guards(&captured, evidence);
+        }
         let guards = !self.batches_blocking_admission.is_empty();
         let blocked = self
             .barrier
@@ -530,70 +635,174 @@ impl PrivateState {
         });
     }
 
-    /// A definitive child outcome. An uncertain HTTP result does not call this. Design:72.
-    pub(super) fn resolve_guard_child(&mut self, command: UUID4, child: ClientOrderId) {
-        if let Some(guard) = self
+    /// A definitive outcome for this chunk only. An uncertain HTTP result does not call this.
+    ///
+    /// Design:72, root 5. The guard is removed only when this response has resolved every child.
+    pub(super) fn resolve_guard_child(
+        &mut self,
+        command: UUID4,
+        ordinal: u32,
+        child: ClientOrderId,
+    ) {
+        let Some(index) = self
             .batches_blocking_admission
-            .iter_mut()
-            .find(|guard| guard.command == command)
+            .iter()
+            .position(|guard| guard.command == command && guard.ordinal == ordinal)
+        else {
+            return;
+        };
+        self.batches_blocking_admission[index]
+            .outstanding
+            .retain(|id| *id != child);
+        if self.batches_blocking_admission[index]
+            .outstanding
+            .is_empty()
         {
-            guard.outstanding.retain(|id| *id != child);
+            self.batches_blocking_admission.remove(index);
         }
     }
 
-    /// Release a guard only when this pass proved every still-outstanding child.
+    /// `release(P)`: current tokens that were captured for P and meet [`Self::covered_guard`].
     ///
-    /// Design:70, Design:72. A different guard can stay and keep admission closed.
-    pub(super) fn release_covered_guards(&mut self, covered: &HashSet<ClientOrderId>) {
+    /// Design:72, Design:94, root 5. A later guard stays in `live_guards - release(P)`.
+    pub(super) fn release_proved_guards(
+        &mut self,
+        captured: &[CapturedGuard],
+        evidence: &GuardEvidence<'_>,
+    ) {
+        let proved: Vec<BatchGuardToken> = captured
+            .iter()
+            .filter(|guard| self.covered_guard(guard, evidence))
+            .map(|guard| guard.token)
+            .collect();
         self.batches_blocking_admission.retain(|guard| {
-            guard.outstanding.iter().any(|id| !covered.contains(id))
+            !proved
+                .iter()
+                .any(|token| token.command == guard.command && token.ordinal == guard.ordinal)
         });
     }
 
-    /// Prove batch children from this snapshot, then release only the covered guards.
+    /// `covered_guard(P, G)`. Design:70, Design:72, Design:94, root 5. Split piece 4.
     ///
-    /// An order absent from a complete scoped read is not a live venue child.
-    /// A present child needs matching fills and either a terminal release or an open hold.
-    /// Design:70, Design:72, root 5.
-    pub(super) fn cover_batch_guards(&mut self, orders: &[crate::http::models::Order]) {
-        let mut covered = HashSet::new();
-        for child in self
-            .batches_blocking_admission
-            .iter()
-            .flat_map(|guard| guard.outstanding.iter().copied())
-            .collect::<Vec<_>>()
-        {
-            if self.batch_child_covered(child, orders) {
-                covered.insert(child);
-            }
+    /// The token and child list must be the ones captured before the first read, and
+    /// that same membership must still be the live guard. Every still-outstanding child
+    /// needs this collection's scoped order, owned fills, and reservation evidence.
+    /// A missing row, an absent order, or an order with no venue id is uncovered.
+    /// A closed order counts only with a matching terminal row and a released hold.
+    pub(super) fn covered_guard(
+        &self,
+        captured: &CapturedGuard,
+        evidence: &GuardEvidence<'_>,
+    ) -> bool {
+        let Some(live) = self.batches_blocking_admission.iter().find(|guard| {
+            guard.command == captured.token.command && guard.ordinal == captured.token.ordinal
+        }) else {
+            return false;
+        };
+        if live.children != captured.children || live.outstanding.is_empty() {
+            return false;
         }
-        self.release_covered_guards(&covered);
+        if live
+            .outstanding
+            .iter()
+            .any(|child| !captured.children.contains(child))
+        {
+            return false;
+        }
+        live.outstanding.iter().all(|child| {
+            self.child_scoped_evidence(*child, evidence.orders, evidence.fills, evidence.holds)
+        })
     }
 
-    fn batch_child_covered(
+    /// Authoritative scoped evidence for one child. Design:70, root 5.
+    ///
+    /// The venue row is the order `ExecutionEngine::reconcile_execution_report` would
+    /// receive, and the fills are the rows for `reconcile_fill_report`. The private
+    /// order is the current order after this collection's `apply_plans`. `Cache.order`
+    /// is the owner-side read of that same order; this method does not borrow it.
+    /// `OrderFilled` and `OrderRejected` are the only admission outcomes, and a
+    /// rejection is applied by the response to that child alone.
+    fn child_scoped_evidence(
         &self,
         child: ClientOrderId,
-        orders: &[crate::http::models::Order],
+        orders: &[VenueOrder],
+        fills: &[Fill],
+        holds: &HashMap<super::account::ReservationId, Decimal>,
     ) -> bool {
-        let venue = orders
+        let Some(venue) = orders
             .iter()
-            .find(|order| order.client_order_id == child.to_string());
-        let Some(venue) = venue else {
-            let live = self.orders.get(&child).is_some_and(|context| {
-                !context.order.is_closed() && context.order.venue_order_id().is_some()
-            });
-            return !live;
+            .find(|order| order.client_order_id == child.to_string())
+        else {
+            // Missing from the response or the REST scope. Not covered.
+            return false;
         };
+        if orders
+            .iter()
+            .filter(|order| order.order_id == venue.order_id)
+            .count()
+            != 1
+        {
+            return false;
+        }
         let Some(context) = self.orders.get(&child) else {
             return false;
         };
-        if context.order.filled_qty().as_decimal() < venue.fill_count_fp.0 {
+        let order = &context.order;
+        let Some(bound) = order.venue_order_id() else {
+            return false;
+        };
+        if bound.as_str() != venue.order_id || venue.client_order_id != child.to_string() {
             return false;
         }
-        if context.order.is_closed() {
-            return true;
+        let Ok(side) = reports::direction(venue.book_side, venue.outcome_side) else {
+            return false;
+        };
+        if order.order_side() != side {
+            return false;
         }
-        self.ledger.holds_client(child)
+        let Some(price) = order.price() else {
+            return false;
+        };
+        if price.as_decimal() != venue.yes_price_dollars.0 {
+            return false;
+        }
+        if order.quantity().as_decimal() != venue.initial_count_fp.0 {
+            return false;
+        }
+        if order.filled_qty().as_decimal() < venue.fill_count_fp.0 {
+            return false;
+        }
+        if !fills_belong_to_child(venue, fills) {
+            return false;
+        }
+        let reserved = super::account::ReservationId::Client(child);
+        // The collection map is the proof. `holds_client` only checks that refresh
+        // installed that same map: an open child keeps its hold, a terminal child
+        // has it released. Key presence alone never covers a child. Design:70.
+        // A missing row, a closed order with no row, and an order with no venue id
+        // already returned false above.
+        let installed = self.ledger.holds_client(child);
+        match venue.status {
+            VenueStatus::Resting => {
+                if order.is_closed()
+                    || order.leaves_qty().as_decimal() != venue.remaining_count_fp.0
+                {
+                    return false;
+                }
+                let Ok(expected) = super::account::hold(
+                    order.order_side(),
+                    order.leaves_qty().as_decimal(),
+                    price.as_decimal(),
+                ) else {
+                    return false;
+                };
+                holds.get(&reserved) == Some(&expected) && installed
+            }
+            VenueStatus::Canceled | VenueStatus::Executed => {
+                order.is_closed() && !holds.contains_key(&reserved) && !installed
+            }
+            VenueStatus::Unknown => false,
+        }
     }
 
     pub(super) fn requires_rebase(&self, order: &OrderAny) -> bool {
@@ -1355,8 +1564,8 @@ impl PrivateState {
                         })
                         .cloned()
                         .collect();
-                    context.order = OrderAny::from_events(events)
-                        .context("declined fill rebuild failed")?;
+                    context.order =
+                        OrderAny::from_events(events).context("declined fill rebuild failed")?;
                 }
                 if !context.order.is_closed() {
                     let price = context
@@ -2239,9 +2448,7 @@ impl PrivateState {
             .expect("settlement barrier lock")
             .sealed(instrument_id)
             && (source.fill_count_fp.0 > order.filled_qty().as_decimal()
-                || fills
-                    .iter()
-                    .any(|fill| !self.projected(id, fill.trade_id)))
+                || fills.iter().any(|fill| !self.projected(id, fill.trade_id)))
         {
             self.barrier
                 .lock()
@@ -2416,9 +2623,7 @@ impl PrivateState {
 
         ts_last < source_ts
             && source.fill_count_fp.0 <= order.filled_qty().as_decimal()
-            && fills
-                .iter()
-                .all(|fill| self.projected(id, fill.trade_id))
+            && fills.iter().all(|fill| self.projected(id, fill.trade_id))
     }
 
     // A canceled order stays open until REST shows the fills notified for it
@@ -2722,9 +2927,8 @@ impl PrivateState {
             });
             let sending = planned.send
                 && planned.event.is_some()
-                && event_id.is_some_and(|event_id| {
-                    registry.begin_send(id, report.trade_id, event_id)
-                });
+                && event_id
+                    .is_some_and(|event_id| registry.begin_send(id, report.trade_id, event_id));
             if sending {
                 // Design:42, Design:56, root 1. The registry lock is held. A proof can close the
                 // sender or observe the owner racing this reservation before try_send.
@@ -6747,8 +6951,7 @@ mod tests {
         ));
         cache.add_account(AccountAny::from(account)).unwrap();
 
-        state
-            .observe_cached(&cache, emitter.account_id());
+        state.observe_cached(&cache, emitter.account_id());
         assert!(!publish_close(&sender, close).unwrap());
 
         while let Ok(ExecutionEvent::Order(event)) = output.try_recv() {
@@ -6760,8 +6963,7 @@ mod tests {
             }
         }
 
-        state
-            .observe_cached(&cache, emitter.account_id());
+        state.observe_cached(&cache, emitter.account_id());
         assert!(publish_close(&sender, close).unwrap());
         assert!(
             matches!(closes.try_recv().unwrap(), DataEvent::Data(Data::InstrumentClose(actual)) if actual == close)
@@ -7079,8 +7281,7 @@ mod tests {
         cache
             .add_order(original.clone(), None, None, false)
             .unwrap();
-        state
-            .observe_cached(&cache, emitter.account_id());
+        state.observe_cached(&cache, emitter.account_id());
         state.advance_recovery(next);
         assert_eq!(state.start, original.ts_init());
 
@@ -7092,8 +7293,7 @@ mod tests {
             cache.update_order(&event).unwrap();
         }
 
-        state
-            .observe_cached(&cache, emitter.account_id());
+        state.observe_cached(&cache, emitter.account_id());
         state.advance_recovery(next);
         assert_eq!(
             state.start, next,
@@ -7418,8 +7618,7 @@ mod tests {
         assert_eq!(state.positions[&instrument.id], Decimal::ZERO);
         state.advance_recovery(next);
         assert_eq!(state.start, accepted.min(fill.ts_event));
-        state
-            .observe_cached(&cache, emitter.account_id());
+        state.observe_cached(&cache, emitter.account_id());
         state.advance_recovery(next);
         assert_eq!(state.start, accepted.min(fill.ts_event));
         let plan = state
@@ -7442,8 +7641,7 @@ mod tests {
             cache.update_order(&event).unwrap();
         }
 
-        state
-            .observe_cached(&cache, emitter.account_id());
+        state.observe_cached(&cache, emitter.account_id());
         state.advance_recovery(next);
         assert_eq!(state.start, next);
         assert_eq!(state.positions[&instrument.id], Decimal::new(75, 2));
@@ -7562,8 +7760,7 @@ mod tests {
                 .order
                 .is_closed()
         );
-        state
-            .observe_cached(&cache, emitter.account_id());
+        state.observe_cached(&cache, emitter.account_id());
         let (sender, mut closes) = tokio::sync::mpsc::unbounded_channel();
         let sender: EventSender<_> = sender.into();
         let _registration = Registration::new(sender.clone(), &state.barrier);
@@ -7621,8 +7818,7 @@ mod tests {
         );
 
         cache.add_account(AccountAny::from(account)).unwrap();
-        state
-            .observe_cached(&cache, emitter.account_id());
+        state.observe_cached(&cache, emitter.account_id());
         assert!(!publish_close(&sender, close).unwrap());
         assert!(closes.try_recv().is_err());
     }

@@ -16,7 +16,7 @@ use nautilus_model::{
     enums::{OrderSide, OrderType},
     events::{AccountState, OrderAccepted, OrderEventAny, OrderSubmitted},
     identifiers::{AccountId, StrategyId, TradeId},
-    orders::{builder::OrderTestBuilder, Order, OrderAny},
+    orders::{Order, OrderAny, builder::OrderTestBuilder},
     types::{AccountBalance, Money, Price, Quantity},
 };
 
@@ -3280,7 +3280,7 @@ async fn proof_partial_chunks_and_429_guard_three_readings() {
 
     {
         let mut state = peer.private.state.lock().expect("state");
-        state.resolve_guard_child(first, child_a);
+        state.resolve_guard_child(first, 0, child_a);
     }
     let still = peer.private.finish_retained(&mut peer.receiver);
     assert!(
@@ -3292,24 +3292,26 @@ async fn proof_partial_chunks_and_429_guard_three_readings() {
 
     {
         let mut state = peer.private.state.lock().expect("state");
-        state.resolve_guard_child(first, child_b);
-        state.resolve_guard_child(overlapping, child_b);
+        state.resolve_guard_child(first, 0, child_b);
+        state.resolve_guard_child(overlapping, 1, child_b);
     }
     let overlap = peer.private.finish_retained(&mut peer.receiver);
     assert!(
         !is_complete(&overlap.outcome),
         "child-c and the 429 chunk are still outstanding"
     );
-    assert!(guard_outstanding(&peer)
-        .iter()
-        .any(|guard| guard.iter().any(|id| id == "child-c")));
+    assert!(
+        guard_outstanding(&peer)
+            .iter()
+            .any(|guard| guard.iter().any(|id| id == "child-c"))
+    );
     assert_eq!(owner.read(&peer, peer.trade_id, false, &counts).manager, 1);
 
     {
         let mut state = peer.private.state.lock().expect("state");
-        state.resolve_guard_child(overlapping, child_c);
-        state.resolve_guard_child(rate_limited, child_a);
-        state.resolve_guard_child(rate_limited, child_c);
+        state.resolve_guard_child(overlapping, 1, child_c);
+        state.resolve_guard_child(rate_limited, 2, child_a);
+        state.resolve_guard_child(rate_limited, 2, child_c);
     }
     let opened = peer.private.finish_retained(&mut peer.receiver);
     let post = owner.read(&peer, peer.trade_id, is_complete(&opened.outcome), &counts);
@@ -3321,6 +3323,290 @@ async fn proof_partial_chunks_and_429_guard_three_readings() {
     assert_eq!(post.manager, 1);
     assert_eq!(post.adapter_fills, 1);
     assert!(guard_outstanding(&peer).is_empty());
+    drop(owner);
+    peer.shutdown().await;
+}
+
+fn guard_submission(peer: &ProofPeer, client_order_id: &str) -> super::super::submit::Submission {
+    use nautilus_model::{
+        enums::TimeInForce,
+        types::{Price, Quantity},
+    };
+    let definition = peer
+        .private
+        .definitions
+        .read()
+        .unwrap()
+        .get(&peer.instrument_id)
+        .unwrap()
+        .clone();
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(peer.private.emitter.trader_id())
+        .strategy_id(peer.strategy_id)
+        .instrument_id(peer.instrument_id)
+        .client_order_id(ClientOrderId::from(client_order_id))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("1.00"))
+        .price(Price::from("0.600000"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let request = super::super::submit::request(&order, None, 3, 0).unwrap();
+    let (refresh, _ignored) = tokio::sync::mpsc::unbounded_channel();
+    let mut submission = super::super::submit::Submission {
+        order,
+        position_qty: None,
+        definition,
+        request,
+        http: peer.private.http.clone(),
+        state: Arc::clone(&peer.private.state),
+        emitter: peer.private.emitter.clone(),
+        ready: Arc::clone(&peer.private.ready),
+        ws_client: peer.private.ws_client.clone(),
+        epoch: peer.private.ws_client.connection_epoch().unwrap_or((1, 1)),
+        refresh,
+        session: peer.private.state.lock().unwrap().session.clone(),
+        cancellation: tokio_util::sync::CancellationToken::new(),
+    };
+    submission
+        .state
+        .lock()
+        .unwrap()
+        .submit(
+            &mut submission.order,
+            Decimal::new(6, 1),
+            None,
+            &submission.emitter,
+        )
+        .unwrap();
+    submission
+}
+
+fn push_venue_order(
+    peer: &ProofPeer,
+    client: &str,
+    venue: &str,
+    status: &str,
+    remaining: &str,
+    filled: &str,
+) {
+    let mut books = peer.books.lock().expect("books");
+    let mut row = books.orders["orders"][0].clone();
+    row["client_order_id"] = client.into();
+    row["order_id"] = venue.into();
+    row["status"] = status.into();
+    row["fill_count_fp"] = filled.into();
+    row["remaining_count_fp"] = remaining.into();
+    row["initial_count_fp"] = "1.00".into();
+    row["yes_price_dollars"] = "0.600000".into();
+    row["no_price_dollars"] = "0.400000".into();
+    // The child was submitted at the realtime clock. Venue times must follow that
+    // event or OrderAccepted / OrderCanceled cannot apply. Design:70.
+    row["created_time"] = "2027-06-01T00:00:00Z".into();
+    row["last_update_time"] = "2027-06-01T00:00:01Z".into();
+    books.orders["orders"].as_array_mut().unwrap().push(row);
+}
+
+fn fills_for(
+    events: &[nautilus_common::messages::ExecutionEvent],
+    client: &ClientOrderId,
+) -> usize {
+    events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                nautilus_common::messages::ExecutionEvent::Order(OrderEventAny::Filled(fill))
+                    if &fill.client_order_id == client
+            )
+        })
+        .count()
+}
+
+/// Gap 3. HTTP 429 leaves both children outstanding. A later collection that shows
+/// the first child terminal and omits the second does not cover the guard.
+/// Design:70, Design:72, root 5. Split piece 4.
+///
+/// The response handler is `resolve_submissions`. The decision is ordinary `recover`.
+#[tokio::test]
+async fn proof_batch_429_omitted_sibling_stays_outstanding() {
+    let mut peer = ProofPeer::open().await;
+    let outcome = peer.recover().await;
+    assert!(
+        !is_complete(&outcome),
+        "the held fill is still outstanding: {outcome:?}"
+    );
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, true);
+    let (_others, held) = split_held(events, peer.trade_id);
+    owner.engine.borrow_mut().process(&held.expect("held fill"));
+    let armed = owner.read(&peer, peer.trade_id, false, &counts);
+    assert_eq!(armed.manager, 1);
+    assert_eq!(armed.state, Some(ApplicationState::Accepted));
+
+    let child_a = ClientOrderId::from("chunk-a");
+    let child_b = ClientOrderId::from("chunk-b");
+    let command = UUID4::new();
+    let first = guard_submission(&peer, "chunk-a");
+    let second = guard_submission(&peer, "chunk-b");
+    assert!(first.state.lock().unwrap().batches.insert(command));
+    let chunk = [first, second];
+    let admission = super::super::batch::BatchAdmissionBlock::new(&chunk, 0, command);
+    assert!(!super::super::batch::resolve_submissions(
+        &chunk,
+        Err(crate::http::error::KalshiHttpError::Status(429)),
+        &admission,
+    ));
+    drop(admission);
+    let _ = peer.drain();
+
+    push_venue_order(
+        &peer,
+        "chunk-a",
+        "venue-chunk-a",
+        "canceled",
+        "0.00",
+        "0.00",
+    );
+    let window = peer.private.state.lock().unwrap().start;
+    let outcome = peer.recover().await;
+    let pass_events = peer.drain();
+    let reading = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+
+    assert!(
+        !is_complete(&outcome),
+        "omitted sibling keeps the worker Incomplete: {outcome:?}"
+    );
+    assert!(!reading.complete);
+    assert!(
+        !peer.private.ready.load(Ordering::Acquire),
+        "public admission stays closed"
+    );
+    assert_eq!(
+        peer.private.state.lock().unwrap().start,
+        window,
+        "no window advance"
+    );
+    let state = peer.private.state.lock().unwrap();
+    let guard = state
+        .batches_blocking_admission
+        .iter()
+        .find(|guard| guard.command == command && guard.ordinal == 0)
+        .expect("429 guard remains");
+    assert_eq!(guard.children, vec![child_a, child_b]);
+    assert_eq!(guard.outstanding, vec![child_a, child_b]);
+    drop(state);
+    assert_eq!(
+        reading.manager, 1,
+        "no fill is attributed to the omitted child"
+    );
+    assert_eq!(fills_for(&pass_events, &child_b), 0);
+    drop(owner);
+    peer.shutdown().await;
+}
+
+/// Gap 3. A partial batch response supplies no proof for the omitted child.
+/// Design:70, Design:72, root 5. Split piece 4.
+///
+/// The child is released only by a later collection that actually contains it.
+#[tokio::test]
+async fn proof_partial_chunk_omitted_child_needs_a_covering_collection() {
+    let mut peer = ProofPeer::open().await;
+    let outcome = peer.recover().await;
+    assert!(
+        !is_complete(&outcome),
+        "the held fill is still outstanding: {outcome:?}"
+    );
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, true);
+    let (_others, held) = split_held(events, peer.trade_id);
+    owner.engine.borrow_mut().process(&held.expect("held fill"));
+    assert_eq!(owner.read(&peer, peer.trade_id, false, &counts).manager, 1);
+
+    let child_a = ClientOrderId::from("part-a");
+    let child_b = ClientOrderId::from("part-b");
+    let command = UUID4::new();
+    let first = guard_submission(&peer, "part-a");
+    let second = guard_submission(&peer, "part-b");
+    assert!(first.state.lock().unwrap().batches.insert(command));
+    let item = crate::http::models::BatchCreateOrder {
+        order_id: crate::http::models::Field::Missing,
+        client_order_id: crate::http::models::Field::Value(child_a.to_string()),
+        fill_count: crate::http::models::Field::Missing,
+        remaining_count: crate::http::models::Field::Missing,
+        average_fill_price: crate::http::models::Field::Missing,
+        average_fee_paid: crate::http::models::Field::Missing,
+        ts_ms: crate::http::models::Field::Missing,
+        error: crate::http::models::Field::Value(crate::http::models::VenueError {
+            code: crate::http::models::Field::Value("market_closed".into()),
+            message: crate::http::models::Field::Missing,
+            details: crate::http::models::Field::Missing,
+        }),
+    };
+    let response = crate::http::models::BatchCreateResponse { orders: vec![item] };
+    let chunk = [first, second];
+    let admission = super::super::batch::BatchAdmissionBlock::new(&chunk, 0, command);
+    assert!(!super::super::batch::resolve_submissions(
+        &chunk,
+        Ok(response),
+        &admission,
+    ));
+    drop(admission);
+    let _ = peer.drain();
+
+    let window = peer.private.state.lock().unwrap().start;
+    let outcome = peer.recover().await;
+    let pass_events = peer.drain();
+    let reading = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert!(
+        !is_complete(&outcome),
+        "a missing child is not proof: {outcome:?}"
+    );
+    assert!(!reading.complete);
+    assert!(!peer.private.ready.load(Ordering::Acquire));
+    assert_eq!(peer.private.state.lock().unwrap().start, window);
+    {
+        let state = peer.private.state.lock().unwrap();
+        let guard = state
+            .batches_blocking_admission
+            .iter()
+            .find(|guard| guard.command == command && guard.ordinal == 0)
+            .expect("partial guard remains");
+        assert_eq!(guard.children, vec![child_a, child_b]);
+        assert_eq!(guard.outstanding, vec![child_b]);
+        assert_eq!(
+            state.orders[&child_a].order.status(),
+            nautilus_model::enums::OrderStatus::Rejected
+        );
+    }
+    assert_eq!(reading.manager, 1);
+    assert_eq!(fills_for(&pass_events, &child_b), 0);
+
+    // A fresh collection that contains the omitted child can release this guard.
+    // Design:70. The earlier omission is not reused as proof.
+    push_venue_order(&peer, "part-b", "venue-part-b", "resting", "1.00", "0.00");
+    let covered = peer.recover().await;
+    let covered_events = peer.drain();
+    let covered_reading = owner.read(&peer, peer.trade_id, is_complete(&covered), &counts);
+    assert!(
+        peer.private
+            .state
+            .lock()
+            .unwrap()
+            .batches_blocking_admission
+            .iter()
+            .all(|guard| guard.command != command),
+        "the fresh collection releases only this proved guard: {covered:?}"
+    );
+    assert_eq!(fills_for(&covered_events, &child_b), 0);
+    assert_eq!(covered_reading.manager, 1);
     drop(owner);
     peer.shutdown().await;
 }

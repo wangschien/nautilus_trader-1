@@ -89,9 +89,7 @@ use nautilus_model::{
         AccountState, OrderAccepted, OrderEventAny, OrderFilled, OrderPendingCancel,
         OrderPendingUpdate, OrderRejected, OrderSubmitted,
     },
-    identifiers::{
-        AccountId, ClientOrderId, PositionId, StrategyId, TradeId, VenueOrderId,
-    },
+    identifiers::{AccountId, ClientOrderId, PositionId, StrategyId, TradeId, VenueOrderId},
     instruments::{BinaryOption, InstrumentAny},
     orders::{Order, OrderAny, builder::OrderTestBuilder},
     position::Position,
@@ -3564,12 +3562,9 @@ async fn reconcile_bootstrap(
             harness.cache().clone(),
         );
 
-        let mut restarted = KalshiExecutionClient::new(
-            core,
-            peer.config.clone(),
-            harness.cache().clone().into(),
-        )
-        .unwrap();
+        let mut restarted =
+            KalshiExecutionClient::new(core, peer.config.clone(), harness.cache().clone().into())
+                .unwrap();
         let queued = connect_consuming_accounts(&mut restarted, &mut output).await;
         assert!(
             queued
@@ -3879,12 +3874,9 @@ fn bootstrap_consumer(
         harness.cache().clone(),
     );
 
-    let client = KalshiExecutionClient::new(
-        core,
-        peer.config.clone(),
-        harness.cache().clone().into(),
-    )
-    .unwrap();
+    let client =
+        KalshiExecutionClient::new(core, peer.config.clone(), harness.cache().clone().into())
+            .unwrap();
     (harness, client, output, data)
 }
 
@@ -11123,7 +11115,7 @@ async fn native_batch_list_correlates_each_child_and_recovers(
 }
 
 #[tokio::test]
-async fn batch_submit_429_rejects_both_children_on_headers_and_releases_locked_cash() {
+async fn batch_submit_429_keeps_both_children_outstanding_and_admission_closed() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let peer = Peer::with_scope(None, 2, 0).await;
         peer.balance.lock().unwrap()["balance_dollars"] = "10.0001".into();
@@ -11165,22 +11157,58 @@ async fn batch_submit_429_rejects_both_children_on_headers_and_releases_locked_c
 
         peer.batches.ack_gate.add_permits(1);
 
-        let events = native_wait(&mut output, || {
-            orders.iter().all(|order| {
-                native_status(&harness, order.client_order_id()) == OrderStatus::Rejected
-            }) && native_balance(&harness).locked.as_decimal() == Decimal::ZERO
+        // Headers alone must not reject either child or release the reserved cash.
+        // Design:72, root 5. KNOWLEDGE sections 2 and 4: a write 429 is unknown.
+        let opened = std::time::Instant::now();
+        while opened.elapsed() < Duration::from_secs(1) {
+            while let Ok(event) = output.try_recv() {
+                assert!(
+                    !matches!(event, ExecutionEvent::Order(OrderEventAny::Rejected(_))),
+                    "HTTP 429 must not emit OrderRejected"
+                );
+                AsyncRunner::handle_exec_event(event);
+            }
+            assert!(orders.iter().all(|order| {
+                native_status(&harness, order.client_order_id()) == OrderStatus::Submitted
+            }));
+            assert_eq!(native_balance(&harness).locked.as_decimal(), dec("0.18"));
+            assert!(!connected());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        // An empty venue order array is not coverage. Admission stays closed.
+        // Design:70, root 5. The old reopening observation is now a failure.
+        peer.balance_gate.add_permits(64);
+        let reopened = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                while let Ok(event) = output.try_recv() {
+                    assert!(
+                        !matches!(event, ExecutionEvent::Order(OrderEventAny::Rejected(_))),
+                        "HTTP 429 must not emit OrderRejected"
+                    );
+                    AsyncRunner::handle_exec_event(event);
+                }
+                if connected() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         })
         .await;
-
-        // HTTP 429 leaves both children outstanding. Admission stays closed until a
-        // covering worker read, which the withheld balance cannot finish. Design:72, root 5.
-        assert!(!connected());
-        // The gate was created at MAX_PERMITS. forget_permits does not free that
-        // budget, so refill only the covering reads. Design:72, root 5.
-        peer.balance_gate.add_permits(64);
-        wait_until_async(|| async { connected() }, Duration::from_secs(5)).await;
+        assert!(
+            reopened.is_err(),
+            "empty venue orders must not reopen admission"
+        );
 
         peer.batches.body_gate.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        while let Ok(event) = output.try_recv() {
+            assert!(
+                !matches!(event, ExecutionEvent::Order(OrderEventAny::Rejected(_))),
+                "HTTP 429 must not emit OrderRejected"
+            );
+            AsyncRunner::handle_exec_event(event);
+        }
 
         let writes = peer.batches.writes.lock().unwrap().clone();
         assert_eq!(writes.len(), 1);
@@ -11191,27 +11219,14 @@ async fn batch_submit_429_rejects_both_children_on_headers_and_releases_locked_c
         );
         assert_eq!(writes[0].1["orders"].as_array().unwrap().len(), 2);
         assert_eq!(peer.orders.lock().unwrap()["orders"], json!([]));
-
-        let rejections: Vec<_> = events
-            .iter()
-            .filter_map(|event| match event {
-                OrderEventAny::Rejected(event) => Some(event),
-                _ => None,
-            })
-            .collect();
-
-        assert_eq!(rejections.len(), 2);
-
+        assert!(!connected());
+        assert_eq!(native_balance(&harness).locked.as_decimal(), dec("0.18"));
         for order in &orders {
-            let rejection = rejections
-                .iter()
-                .find(|event| event.client_order_id == order.client_order_id())
-                .unwrap_or_else(|| panic!("expected rejection for {}", order.client_order_id()));
-            assert_eq!(rejection.reason.as_str(), "rate limited (HTTP 429)");
-            assert!(!rejection.due_post_only);
+            assert_eq!(
+                native_status(&harness, order.client_order_id()),
+                OrderStatus::Submitted
+            );
         }
-
-        assert_eq!(native_balance(&harness).locked.as_decimal(), Decimal::ZERO);
         peer.balance_gate.add_permits(8);
         native_disconnect(&harness).await;
     })
@@ -13584,9 +13599,10 @@ async fn proof_livenode_startup_drains_discovered_fill(#[case] use_start: bool) 
                     || async {
                         handle.is_running()
                             && manager_fills.load(Ordering::SeqCst) == 1
-                            && cache.borrow().order(&client_order_id).is_some_and(|order| {
-                                order.filled_qty() == Quantity::from("1.00")
-                            })
+                            && cache
+                                .borrow()
+                                .order(&client_order_id)
+                                .is_some_and(|order| order.filled_qty() == Quantity::from("1.00"))
                             && engine
                                 .borrow()
                                 .get_client(&*KALSHI_CLIENT_ID)

@@ -27,7 +27,7 @@ use nautilus_network::http::Method;
 use rust_decimal::Decimal;
 
 use super::{
-    mutation::Mutation,
+    mutation::{Command, Mutation},
     stream::PrivateStreamCommand,
     submit::{self, Submission},
 };
@@ -48,6 +48,19 @@ pub(super) struct SubmissionBatch {
 
 impl SubmissionBatch {
     pub(super) async fn run(mut self) {
+        // The token is the command `submit_order_list` registered, claimed before any await.
+        // Design:70, root 5. A fresh UUID per chunk is not a guard token.
+        let command = {
+            let state = Arc::clone(&self.submissions[0].state);
+            let mut state = state.lock().expect("private state lock is not poisoned");
+            state.batches.claim_oldest()
+        };
+        let Some(command) = command else {
+            log::warn!("Kalshi batch submission has no registered command id");
+            self.deny("batch command identity missing");
+            return;
+        };
+
         let epoch = self.submissions[0].ws_client.connection_epoch();
         let cancellation = self.submissions[0].cancellation.clone();
         let prepared = tokio::select! {
@@ -79,7 +92,7 @@ impl SubmissionBatch {
                 continue;
             }
 
-            blocked = !submit_orders(chunk, epoch, ordinal as u32).await;
+            blocked = !submit_orders(chunk, epoch, ordinal as u32, command).await;
         }
     }
 
@@ -127,6 +140,10 @@ impl CancellationBatch {
         if self.mutations.is_empty() {
             return;
         }
+
+        // Remove this cancel's command ids before any await so a submit does not
+        // claim them as a chunk token. Design:70, root 5.
+        claim_cancel_commands(&self.mutations);
 
         let cancellation = self.mutations[0].cancellation.clone();
 
@@ -230,7 +247,12 @@ impl CancellationBatch {
     }
 }
 
-async fn submit_orders(chunk: &[Submission], epoch: Option<(u64, u64)>, ordinal: u32) -> bool {
+async fn submit_orders(
+    chunk: &[Submission],
+    epoch: Option<(u64, u64)>,
+    ordinal: u32,
+    command: UUID4,
+) -> bool {
     let first = &chunk[0];
 
     let current = epoch.is_some() && first.ws_client.connection_epoch() == epoch;
@@ -241,7 +263,7 @@ async fn submit_orders(chunk: &[Submission], epoch: Option<(u64, u64)>, ordinal:
 
     // Membership is every child of this HTTP chunk. Insertion revokes ready.
     // Design:70, root 5.
-    let admission = BatchAdmissionBlock::new(chunk, ordinal);
+    let admission = BatchAdmissionBlock::new(chunk, ordinal, command);
 
     let request = BatchCreateRequest {
         orders: chunk.iter().map(|child| child.request.clone()).collect(),
@@ -260,15 +282,16 @@ async fn submit_orders(chunk: &[Submission], epoch: Option<(u64, u64)>, ordinal:
     resolve_submissions(chunk, result, &admission)
 }
 
-struct BatchAdmissionBlock<'a> {
+pub(super) struct BatchAdmissionBlock<'a> {
     first: &'a Submission,
     command: UUID4,
+    ordinal: u32,
 }
 
 impl<'a> BatchAdmissionBlock<'a> {
-    fn new(chunk: &'a [Submission], ordinal: u32) -> Self {
+    /// `command` is the batch command UUID, not a freshly generated id. Design:70.
+    pub(super) fn new(chunk: &'a [Submission], ordinal: u32, command: UUID4) -> Self {
         let first = &chunk[0];
-        let command = UUID4::new();
         let children = chunk
             .iter()
             .map(|child| child.order.client_order_id())
@@ -280,7 +303,11 @@ impl<'a> BatchAdmissionBlock<'a> {
             .insert_batch_guard(command, ordinal, children);
         // Insertion revokes ready under the decision lock. Design:70, root 5.
         first.ready.store(false, Ordering::Release);
-        Self { first, command }
+        Self {
+            first,
+            command,
+            ordinal,
+        }
     }
 
     fn resolve_child(&self, child: ClientOrderId) {
@@ -288,7 +315,7 @@ impl<'a> BatchAdmissionBlock<'a> {
             .state
             .lock()
             .expect("private state lock is not poisoned")
-            .resolve_guard_child(self.command, child);
+            .resolve_guard_child(self.command, self.ordinal, child);
     }
 }
 
@@ -308,16 +335,18 @@ impl Drop for BatchAdmissionBlock<'_> {
     }
 }
 
-fn resolve_submissions(
+pub(super) fn resolve_submissions(
     chunk: &[Submission],
     result: Result<BatchCreateResponse, KalshiHttpError>,
     admission: &BatchAdmissionBlock<'_>,
 ) -> bool {
     let first = &chunk[0];
     if result.as_ref().is_err_and(submit::is_rate_limited) {
-        // The venue outcome is unknown. Keep every child outstanding. Design:72, root 5.
-        reject_submissions(chunk, submit::RATE_LIMITED_REASON);
-        return true;
+        // HTTP 429 on a write is an unknown outcome. Do not emit OrderRejected, do not
+        // release holds, and do not resolve any child. KNOWLEDGE sections 2 and 4.
+        // Design:72, root 5. Later chunks that were never sent are local NOT_SENT.
+        log::warn!("Kalshi batch submission rate limited; children stay outstanding");
+        return false;
     }
 
     let response = match result {
@@ -680,6 +709,32 @@ fn acknowledgement(result: &BatchCreateOrder) -> anyhow::Result<CreateOrderRespo
     })
 }
 
+fn claim_cancel_commands(mutations: &[Mutation]) {
+    let state = Arc::clone(&mutations[0].state);
+    let mut state = state.lock().expect("private state lock is not poisoned");
+    for child in mutations {
+        state.batches.claim_known(child.command.id());
+        match &child.command {
+            Command::Cancel(cmd) => {
+                if let Some(id) = cmd.correlation_id {
+                    state.batches.claim_known(id);
+                }
+                if let Some(id) = cmd.causation_id {
+                    state.batches.claim_known(id);
+                }
+            }
+            Command::Modify(cmd) => {
+                if let Some(id) = cmd.correlation_id {
+                    state.batches.claim_known(id);
+                }
+                if let Some(id) = cmd.causation_id {
+                    state.batches.claim_known(id);
+                }
+            }
+        }
+    }
+}
+
 fn correlate<'a, T>(
     items: &'a [T],
     identity: impl Fn(&'a T) -> Option<&'a str>,
@@ -738,7 +793,9 @@ mod tests {
         };
 
         let chunk = [submission];
-        let admission = BatchAdmissionBlock::new(&chunk, 0);
+        let command = UUID4::new();
+        chunk[0].state.lock().unwrap().batches.insert(command);
+        let admission = BatchAdmissionBlock::new(&chunk, 0, command);
 
         let complete = resolve_submissions(&chunk, response, &admission);
         drop(admission);
@@ -753,7 +810,7 @@ mod tests {
     #[case::healthy(true, true)]
     #[case::amendment_blocks_readiness(false, true)]
     #[case::invalidated(false, false)]
-    fn whole_batch_429_rejects_every_child_and_skips_refresh(
+    fn whole_batch_429_keeps_every_child_outstanding_and_skips_refresh(
         #[case] ready: bool,
         #[case] recovered: bool,
     ) {
@@ -775,12 +832,20 @@ mod tests {
 
         let chunk = [first, second];
         chunk[0].ready.store(true, Ordering::Release);
-        let admission = BatchAdmissionBlock::new(&chunk, 0);
+        let command = UUID4::new();
+        let other_command = UUID4::new();
+        {
+            let mut state = chunk[0].state.lock().unwrap();
+            assert!(state.batches.insert(command));
+            assert!(state.batches.insert(other_command));
+        }
+        let admission = BatchAdmissionBlock::new(&chunk, 0, command);
         assert!(!chunk[0].ready.load(Ordering::Acquire));
         let (mut other, _other_output, _other_refresh) = pending_with_id("overlapping-batch");
         other.state = Arc::clone(&chunk[0].state);
         other.ready = Arc::clone(&chunk[0].ready);
-        let other_admission = BatchAdmissionBlock::new(std::slice::from_ref(&other), 1);
+        let other_admission =
+            BatchAdmissionBlock::new(std::slice::from_ref(&other), 1, other_command);
 
         // A concurrent amendment can clear readiness without changing the epoch.
         // It cannot reopen admission while either guard is outstanding. Design:70, root 5.
@@ -788,7 +853,7 @@ mod tests {
         let epoch = recovered.then_some(chunk[0].epoch);
         chunk[0].state.lock().unwrap().epoch = epoch;
 
-        assert!(resolve_submissions(
+        assert!(!resolve_submissions(
             &chunk,
             Err(KalshiHttpError::Status(429)),
             &admission,
@@ -796,16 +861,20 @@ mod tests {
         drop(admission);
 
         assert!(first_refresh.try_recv().is_err());
-        // 429 does not change readiness. The outstanding guard is what blocks admission.
+        // 429 does not change readiness and does not open admission. Design:72, root 5.
         assert_eq!(chunk[0].ready.load(Ordering::Acquire), ready);
 
         {
             let state = chunk[0].state.lock().unwrap();
             assert_eq!(state.epoch, epoch);
             assert_eq!(state.batches_blocking_admission.len(), 2);
-            assert!(state.batches_blocking_admission.iter().any(|guard| {
-                guard.outstanding.len() == 2
-            }));
+            let guard = state
+                .batches_blocking_admission
+                .iter()
+                .find(|guard| guard.command == command && guard.ordinal == 0)
+                .expect("429 chunk keeps its token");
+            assert_eq!(guard.outstanding.len(), 2);
+            assert_eq!(guard.children.len(), 2);
         }
 
         drop(other_admission);
@@ -825,10 +894,10 @@ mod tests {
         ] {
             let id = submission.order.client_order_id();
             let state = submission.state.lock().unwrap();
-            assert_eq!(state.orders[&id].order.status(), OrderStatus::Rejected);
+            assert_eq!(state.orders[&id].order.status(), OrderStatus::Submitted);
             assert_eq!(
                 state.ledger.balance().unwrap().locked.as_decimal(),
-                Decimal::ZERO
+                Decimal::new(75, 2)
             );
 
             let rejected: Vec<_> = std::iter::from_fn(|| output.try_recv().ok())
@@ -838,10 +907,7 @@ mod tests {
                 })
                 .collect();
 
-            assert_eq!(rejected.len(), 1);
-            assert_eq!(rejected[0].client_order_id, id);
-            assert_eq!(rejected[0].reason.as_str(), "rate limited (HTTP 429)");
-            assert!(!rejected[0].due_post_only);
+            assert!(rejected.is_empty(), "HTTP 429 must not emit OrderRejected");
         }
     }
 }

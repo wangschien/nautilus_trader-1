@@ -43,8 +43,8 @@ use super::{
     account::ReservationId,
     collect_recovery_snapshot,
     context::{
-        OrderPlan, PassContinuation, PassFinish, PrivateState, RecoveryContextError,
-        RecoveryNotices, RecoveryOutcome, Settlement,
+        CapturedGuard, GuardEvidence, OrderPlan, PassContinuation, PassFinish, PrivateState,
+        RecoveryContextError, RecoveryNotices, RecoveryOutcome, Settlement,
     },
     load_definition, reports, timestamp,
 };
@@ -152,6 +152,8 @@ struct PreparedRecovery {
     settlements: Vec<Settlement>,
     plans: Vec<OrderPlan>,
     holds: std::collections::HashMap<ReservationId, Decimal>,
+    /// Guard token and membership captured before the first read. Design:64, Design:70.
+    captured_guards: Vec<CapturedGuard>,
 }
 
 impl PrivateStream {
@@ -280,9 +282,7 @@ impl PrivateStream {
         refresh_again: &AtomicBool,
     ) -> anyhow::Result<RecoveryOutcome> {
         // Design:144, root 3. The production pass is prepare then apply, with no gap.
-        let prepared = self
-            .prepare_pass(receiver, requests, refresh_again)
-            .await?;
+        let prepared = self.prepare_pass(receiver, requests, refresh_again).await?;
         self.apply_collected(receiver, prepared)
     }
 
@@ -297,13 +297,15 @@ impl PrivateStream {
         refresh_again: &AtomicBool,
     ) -> anyhow::Result<PreparedRecovery> {
         // Clear admitted-report state before the first await. Pin the window to retained notices.
-        // Design:33, Design:66, roots 3 and 4.
-        {
+        // Capture guard membership before scope_position_notices and the balance read.
+        // Design:33, Design:64, Design:66, Design:70, roots 3, 4 and 5.
+        let captured_guards = {
             let mut state = self
                 .state
                 .lock()
                 .expect("private state lock is not poisoned");
             state.reports_admitted = false;
+            let captured_guards = state.capture_guards();
             let earliest = state
                 .registry
                 .lock()
@@ -312,7 +314,8 @@ impl PrivateStream {
             if let Some(earliest) = earliest {
                 state.rewind_recovery(earliest);
             }
-        }
+            captured_guards
+        };
         let epoch = self
             .ws_client
             .connection_epoch()
@@ -368,6 +371,7 @@ impl PrivateStream {
             settlements,
             plans,
             holds,
+            captured_guards,
         })
     }
 
@@ -391,6 +395,7 @@ impl PrivateStream {
             settlements,
             mut plans,
             mut holds,
+            captured_guards,
         } = prepared;
         let mut external_leaves = HashMap::new();
 
@@ -442,6 +447,9 @@ impl PrivateStream {
         };
 
         holds.extend(pending_holds(&state, &snapshot)?);
+        // Same map `ledger.refresh` checks. Coverage must not read the ledger afterwards.
+        // Design:70, root 5.
+        let coverage_holds = holds.clone();
 
         let openings = retry_if_active(
             state.missing_net_base(&plans, &snapshot.positions, &settlements),
@@ -525,7 +533,6 @@ impl PrivateStream {
             .lock()
             .expect("private state lock is not poisoned");
         // Re-sample the underlying socket under the private-state lock. Design:77-94, root 4.
-        state.cover_batch_guards(&snapshot.orders);
         let session_current = state.epoch == Some(epoch) && !state.reports_admitted;
         // Both paths call finish(P). A second decision type does not open admission.
         // Design:64, roots 4 and 7.
@@ -537,8 +544,22 @@ impl PrivateStream {
                 "recovery admission remains closed"
             )));
         }
-        state.retain_pass(epoch, started_at, mapped, amendments.is_ok());
-        let decision = state.finish(self.ws_client.guarded_active_epoch(), receiver_clear);
+        state.retain_pass(
+            epoch,
+            started_at,
+            mapped,
+            amendments.is_ok(),
+            captured_guards,
+        );
+        let decision = state.finish(
+            self.ws_client.guarded_active_epoch(),
+            receiver_clear,
+            Some(GuardEvidence {
+                orders: &snapshot.orders,
+                fills: &snapshot.fills,
+                holds: &coverage_holds,
+            }),
+        );
         drop(state);
         Ok(self.publish_admission(decision).outcome)
     }
@@ -593,9 +614,9 @@ impl PrivateStream {
         // Design:100, root 7.
         match decision.continuation {
             PassContinuation::Settled | PassContinuation::Waiting => false,
-            PassContinuation::Absent
-            | PassContinuation::NeedsVenue
-            | PassContinuation::Stale => true,
+            PassContinuation::Absent | PassContinuation::NeedsVenue | PassContinuation::Stale => {
+                true
+            }
         }
     }
 
@@ -677,7 +698,8 @@ impl PrivateStream {
         }
         // Private state, then the transport. Sample the socket without re-locking it.
         let epoch = self.ws_client.guarded_active_epoch();
-        let decision = state.finish(epoch, true);
+        // No fresh snapshot. Do not cover a child by absence. Design:72, root 5.
+        let decision = state.finish(epoch, true, None);
         drop(state);
         self.publish_admission(decision)
     }
@@ -934,15 +956,9 @@ impl PrivateStream {
                 )
             };
 
-            let mut snapshot = collect_recovery_snapshot(
-                &http,
-                query,
-                start,
-                &tracked,
-                &owned,
-                Some(&registry),
-            )
-            .await?;
+            let mut snapshot =
+                collect_recovery_snapshot(&http, query, start, &tracked, &owned, Some(&registry))
+                    .await?;
 
             for id in external {
                 if snapshot
@@ -1011,7 +1027,9 @@ impl PrivateStream {
                     }
                 }
                 ParkedWake::Command(None) => return Err(CommandChannelClosed.into()),
-                ParkedWake::Event(Some(KalshiWsEvent::Error { .. } | KalshiWsEvent::Ready { .. }) | None) => {
+                ParkedWake::Event(
+                    Some(KalshiWsEvent::Error { .. } | KalshiWsEvent::Ready { .. }) | None,
+                ) => {
                     anyhow::bail!("private transport changed during recovery");
                 }
                 ParkedWake::Event(Some(KalshiWsEvent::Message { message, .. })) => {
