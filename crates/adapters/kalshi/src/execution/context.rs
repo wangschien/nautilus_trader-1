@@ -15,7 +15,7 @@
 
 use std::{
     cmp::Ordering,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
 };
 
@@ -253,6 +253,12 @@ pub(super) struct RetainedAdmission {
     mapped: bool,
     amendments_ok: bool,
     guards: Vec<CapturedGuard>,
+    /// Children whose plan in this collection is affirmatively mapped.
+    ///
+    /// A discarded or unmapped plan is absent. Guard release reads this set.
+    /// The whole-pass `mapped` flag still blocks admission and does not veto
+    /// a different guard. Finding 2.
+    mapped_children: HashSet<ClientOrderId>,
 }
 
 /// Local identity of one HTTP chunk. Design:70, root 5. Not a fresh UUID.
@@ -326,42 +332,22 @@ pub(super) struct BatchGuard {
 
 /// Command ids registered by batch submit and batch cancel.
 ///
-/// `insert` and `contains` keep the dedup contract. Unclaimed ids stay in insertion
-/// order so a chunk guard can take the real batch command UUID. Design:70, root 5.
-/// A fresh `UUID4` per chunk is not a guard token.
+/// `insert` and `contains` are the dedup contract for REST command tracking.
+/// The chunk token is the `SubmitOrderList` UUID passed by value, not an entry
+/// popped from this set. Design:70. Finding 1. Split:119.
 #[derive(Debug, Default)]
 pub(super) struct BatchCommands {
     known: HashSet<UUID4>,
-    unclaimed: VecDeque<UUID4>,
 }
 
 impl BatchCommands {
     /// Returns whether `id` was newly registered. Same contract as `HashSet::insert`.
     pub(super) fn insert(&mut self, id: UUID4) -> bool {
-        if self.known.insert(id) {
-            self.unclaimed.push_back(id);
-            true
-        } else {
-            false
-        }
+        self.known.insert(id)
     }
 
     pub(super) fn contains(&self, id: &UUID4) -> bool {
         self.known.contains(id)
-    }
-
-    /// Drop a cancel-batch command from the unclaimed queue. It stays registered.
-    pub(super) fn claim_known(&mut self, id: UUID4) -> bool {
-        let Some(index) = self.unclaimed.iter().position(|item| *item == id) else {
-            return false;
-        };
-        self.unclaimed.remove(index);
-        true
-    }
-
-    /// Take the oldest batch command that `submit_order_list` registered. Design:70.
-    pub(super) fn claim_oldest(&mut self) -> Option<UUID4> {
-        self.unclaimed.pop_front()
     }
 }
 
@@ -409,6 +395,47 @@ fn fills_belong_to_child(venue: &VenueOrder, fills: &[Fill]) -> bool {
         total = sum;
     }
     total == venue.fill_count_fp.0
+}
+
+/// `OrderFilled` last quantities on the order equal `Order::filled_qty`.
+///
+/// A stale row that omits a known fill cannot match. This does not replay a fill.
+/// Finding 4. `Order::events`, `Order::filled_qty`.
+fn applied_fills_match(order: &OrderAny) -> bool {
+    let mut total = Decimal::ZERO;
+    for event in order.events() {
+        if let OrderEventAny::Filled(fill) = event {
+            let Some(sum) = total.checked_add(fill.last_qty.as_decimal()) else {
+                return false;
+            };
+            total = sum;
+        }
+    }
+    total == order.filled_qty().as_decimal()
+}
+
+/// The row establishes `Order::time_in_force` and `Order::expire_time`.
+///
+/// Same disagreement rule as the order-report converter: GTD iff the venue
+/// expiry is present. A present expiry must equal the order's expire time.
+/// Finding 3. `reports::order`.
+fn expiration_agrees(order: &OrderAny, venue: &VenueOrder) -> bool {
+    let venue_expiry = match &venue.expiration_time {
+        Field::Value(_) => match timestamp(&venue.expiration_time) {
+            Ok(ts) => Some(ts),
+            Err(_) => return false,
+        },
+        Field::Missing | Field::Null => None,
+    };
+    let gtd = order.time_in_force() == TimeInForce::Gtd;
+    if gtd != venue_expiry.is_some() {
+        return false;
+    }
+    match (order.expire_time(), venue_expiry) {
+        (Some(order_ts), Some(venue_ts)) => order_ts == venue_ts,
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 #[allow(
@@ -459,6 +486,7 @@ impl PrivateState {
         mapped: bool,
         amendments_ok: bool,
         guards: Vec<CapturedGuard>,
+        mapped_children: HashSet<ClientOrderId>,
     ) {
         self.retained = Some(RetainedAdmission {
             epoch,
@@ -468,6 +496,7 @@ impl PrivateState {
             mapped,
             amendments_ok,
             guards,
+            mapped_children,
         });
     }
 
@@ -550,7 +579,8 @@ impl PrivateState {
         // Design:70, Design:72, Design:94, root 5. Split piece 4.
         if let Some(evidence) = evidence.as_ref() {
             let captured = pass.guards.clone();
-            self.release_proved_guards(&captured, evidence);
+            let mapped_children = pass.mapped_children.clone();
+            self.release_proved_guards(&captured, evidence, &mapped_children);
         }
         let guards = !self.batches_blocking_admission.is_empty();
         let blocked = self
@@ -669,10 +699,11 @@ impl PrivateState {
         &mut self,
         captured: &[CapturedGuard],
         evidence: &GuardEvidence<'_>,
+        mapped_children: &HashSet<ClientOrderId>,
     ) {
         let proved: Vec<BatchGuardToken> = captured
             .iter()
-            .filter(|guard| self.covered_guard(guard, evidence))
+            .filter(|guard| self.covered_guard(guard, evidence, mapped_children))
             .map(|guard| guard.token)
             .collect();
         self.batches_blocking_admission.retain(|guard| {
@@ -693,6 +724,7 @@ impl PrivateState {
         &self,
         captured: &CapturedGuard,
         evidence: &GuardEvidence<'_>,
+        mapped_children: &HashSet<ClientOrderId>,
     ) -> bool {
         let Some(live) = self.batches_blocking_admission.iter().find(|guard| {
             guard.command == captured.token.command && guard.ordinal == captured.token.ordinal
@@ -710,7 +742,13 @@ impl PrivateState {
             return false;
         }
         live.outstanding.iter().all(|child| {
-            self.child_scoped_evidence(*child, evidence.orders, evidence.fills, evidence.holds)
+            self.child_scoped_evidence(
+                *child,
+                evidence.orders,
+                evidence.fills,
+                evidence.holds,
+                mapped_children,
+            )
         })
     }
 
@@ -718,32 +756,27 @@ impl PrivateState {
     ///
     /// The venue row is the order `ExecutionEngine::reconcile_execution_report` would
     /// receive, and the fills are the rows for `reconcile_fill_report`. The private
-    /// order is the current order after this collection's `apply_plans`. `Cache.order`
+    /// order is the current order after this collection's `apply_plans`. `Cache::order`
     /// is the owner-side read of that same order; this method does not borrow it.
-    /// `OrderFilled` and `OrderRejected` are the only admission outcomes, and a
-    /// rejection is applied by the response to that child alone.
+    /// Retiring this guard is not admission. `OrderFilled` and `OrderRejected` remain
+    /// the admission outcomes, and a rejection applies to this child alone.
     fn child_scoped_evidence(
         &self,
         child: ClientOrderId,
         orders: &[VenueOrder],
         fills: &[Fill],
         holds: &HashMap<super::account::ReservationId, Decimal>,
+        mapped_children: &HashSet<ClientOrderId>,
     ) -> bool {
-        let Some(venue) = orders
-            .iter()
-            .find(|order| order.client_order_id == child.to_string())
-        else {
-            // Missing from the response or the REST scope. Not covered.
-            return false;
-        };
-        if orders
-            .iter()
-            .filter(|order| order.order_id == venue.order_id)
-            .count()
-            != 1
-        {
+        // Affirmative mapping from this collection's planner. An unmapped or
+        // discarded plan is not coverage. Another guard's unmapped child is
+        // simply not in this set. Finding 2. Design:68, Design:70.
+        if !mapped_children.contains(&child) {
             return false;
         }
+        let Some(venue) = self.venue_row_for_child(child, orders) else {
+            return false;
+        };
         let Some(context) = self.orders.get(&child) else {
             return false;
         };
@@ -751,7 +784,7 @@ impl PrivateState {
         let Some(bound) = order.venue_order_id() else {
             return false;
         };
-        if bound.as_str() != venue.order_id || venue.client_order_id != child.to_string() {
+        if bound.as_str() != venue.order_id {
             return false;
         }
         let Ok(side) = reports::direction(venue.book_side, venue.outcome_side) else {
@@ -760,16 +793,58 @@ impl PrivateState {
         if order.order_side() != side {
             return false;
         }
+        // `Order::price` after the plan, not the strategy's requested price.
+        // Nautilus structure sections 4 and 7.
         let Some(price) = order.price() else {
             return false;
         };
         if price.as_decimal() != venue.yes_price_dollars.0 {
             return false;
         }
-        if order.quantity().as_decimal() != venue.initial_count_fp.0 {
+        if !expiration_agrees(order, venue) {
             return false;
         }
-        if order.filled_qty().as_decimal() < venue.fill_count_fp.0 {
+        // A dispatched amendment must be `PendingMutation::covered` for these
+        // terms. An unacked resting amendment at the old price stays outstanding.
+        // Finding 3. `ExecutionEngine::process(OrderUpdated)` is the application.
+        if let Some(pending) = self.mutations.get(&child)
+            && pending.dispatched
+        {
+            let Ok(source_ts) = timestamp(&venue.last_update_time) else {
+                return false;
+            };
+            if !pending.covered(order, source_ts) {
+                return false;
+            }
+        }
+        // Open size is filled plus remaining. A canceled order uses its proved
+        // current quantity, not `initial_count_fp`. Finding 8. `reports::order`.
+        match venue.status {
+            VenueStatus::Resting | VenueStatus::Executed => {
+                let Some(total) = venue
+                    .fill_count_fp
+                    .0
+                    .checked_add(venue.remaining_count_fp.0)
+                else {
+                    return false;
+                };
+                if order.quantity().as_decimal() != total {
+                    return false;
+                }
+            }
+            VenueStatus::Canceled => {
+                if !order.quantity().is_positive() {
+                    return false;
+                }
+            }
+            VenueStatus::Unknown => return false,
+        }
+        if order.filled_qty().as_decimal() > order.quantity().as_decimal() {
+            return false;
+        }
+        // Exact cumulative execution. A lower venue fill count is not coverage.
+        // Finding 4.
+        if order.filled_qty().as_decimal() != venue.fill_count_fp.0 || !applied_fills_match(order) {
             return false;
         }
         if !fills_belong_to_child(venue, fills) {
@@ -779,8 +854,8 @@ impl PrivateState {
         // The collection map is the proof. `holds_client` only checks that refresh
         // installed that same map: an open child keeps its hold, a terminal child
         // has it released. Key presence alone never covers a child. Design:70.
-        // A missing row, a closed order with no row, and an order with no venue id
-        // already returned false above.
+        // Closure or absence alone is not coverage. A terminal child with this
+        // scoped evidence and a reconciled hold may retire.
         let installed = self.ledger.holds_client(child);
         match venue.status {
             VenueStatus::Resting => {
@@ -803,6 +878,50 @@ impl PrivateState {
             }
             VenueStatus::Unknown => false,
         }
+    }
+
+    /// The scoped row for `child`. An empty wire client id is valid when the
+    /// established venue binding is unique. A conflicting nonempty client id,
+    /// a second match, or a row outside this slice is not. Finding 9.
+    /// `Cache::venue_order_id` is the framework binding; this map is the
+    /// adapter copy already checked by `source_order`.
+    fn venue_row_for_child<'a>(
+        &self,
+        child: ClientOrderId,
+        orders: &'a [VenueOrder],
+    ) -> Option<&'a VenueOrder> {
+        let bound = self.orders.get(&child)?.order.venue_order_id()?;
+        let mut matched: Option<&VenueOrder> = None;
+        for row in orders {
+            let same_child = if row.client_order_id.is_empty() {
+                let Ok(venue_id) = VenueOrderId::new_checked(&row.order_id) else {
+                    return None;
+                };
+                self.bindings.get(&venue_id) == Some(&child) && row.order_id == bound.as_str()
+            } else {
+                row.client_order_id == child.to_string()
+            };
+            if !same_child {
+                continue;
+            }
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(row);
+        }
+        let row = matched?;
+        if row.order_id != bound.as_str() {
+            return None;
+        }
+        if orders
+            .iter()
+            .filter(|order| order.order_id == row.order_id)
+            .count()
+            != 1
+        {
+            return None;
+        }
+        Some(row)
     }
 
     pub(super) fn requires_rebase(&self, order: &OrderAny) -> bool {
@@ -1261,10 +1380,20 @@ impl PrivateState {
         ));
         let mut next = order.clone();
         next.apply(event.clone())?;
+        // `ExecutionEventEmitter::try_send_order_event` runs before the rejected
+        // order and the hold release are installed. A failure here leaves the
+        // child Submitted and reserved. Finding 6. Design:72.
         emitter.try_send_order_event(event)?;
         context.order = next;
         self.ledger.release(id);
-        self.publish_balance(emitter, now)
+        // A balance publication failure after that install must not re-emit
+        // `OrderRejected`. The caller may resolve this child.
+        if let Err(error) = self.publish_balance(emitter, now) {
+            log::error!(
+                "Kalshi rejection for {id} is installed; balance publication failed: {error}"
+            );
+        }
+        Ok(())
     }
 
     pub(super) fn publish_balance(
@@ -3504,6 +3633,13 @@ impl OrderPlan {
 
     pub(super) fn has_events(&self) -> bool {
         !self.before.is_empty() || !self.fresh.is_empty() || !self.after.is_empty()
+    }
+
+    /// Client id when this collection's planner marked the plan mapped.
+    ///
+    /// `None` is not coverage. Finding 2. The raw venue row is not reclassified here.
+    pub(super) fn covered_client(&self) -> Option<ClientOrderId> {
+        self.mapped.then(|| self.result.client_order_id())
     }
 }
 

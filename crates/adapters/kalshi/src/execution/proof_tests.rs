@@ -3328,6 +3328,15 @@ async fn proof_partial_chunks_and_429_guard_three_readings() {
 }
 
 fn guard_submission(peer: &ProofPeer, client_order_id: &str) -> super::super::submit::Submission {
+    guard_order(peer, client_order_id, "1.00", None)
+}
+
+fn guard_order(
+    peer: &ProofPeer,
+    client_order_id: &str,
+    quantity: &str,
+    expire_time: Option<UnixNanos>,
+) -> super::super::submit::Submission {
     use nautilus_model::{
         enums::TimeInForce,
         types::{Price, Quantity},
@@ -3340,16 +3349,24 @@ fn guard_submission(peer: &ProofPeer, client_order_id: &str) -> super::super::su
         .get(&peer.instrument_id)
         .unwrap()
         .clone();
-    let order = OrderTestBuilder::new(OrderType::Limit)
+    let mut builder = OrderTestBuilder::new(OrderType::Limit);
+    builder
         .trader_id(peer.private.emitter.trader_id())
         .strategy_id(peer.strategy_id)
         .instrument_id(peer.instrument_id)
         .client_order_id(ClientOrderId::from(client_order_id))
         .side(OrderSide::Buy)
-        .quantity(Quantity::from("1.00"))
+        .quantity(Quantity::from(quantity))
         .price(Price::from("0.600000"))
-        .time_in_force(TimeInForce::Gtc)
-        .build();
+        .time_in_force(if expire_time.is_some() {
+            TimeInForce::Gtd
+        } else {
+            TimeInForce::Gtc
+        });
+    if let Some(expire_time) = expire_time {
+        builder.expire_time(expire_time);
+    }
+    let order = builder.build();
     let request = super::super::submit::request(&order, None, 3, 0).unwrap();
     let (refresh, _ignored) = tokio::sync::mpsc::unbounded_channel();
     let mut submission = super::super::submit::Submission {
@@ -3381,6 +3398,38 @@ fn guard_submission(peer: &ProofPeer, client_order_id: &str) -> super::super::su
     submission
 }
 
+fn rfc3339(ts: UnixNanos) -> String {
+    jiff::Timestamp::from_nanosecond(i128::from(ts.as_u64()))
+        .expect("venue timestamp")
+        .to_string()
+}
+
+/// Venue times follow the child's own `Order::ts_last` when `fresh` is set.
+/// A stale row is one second earlier, so it cannot outlive a later cancel.
+/// Finding 7. No fixed future clock.
+fn child_venue_times(peer: &ProofPeer, client: &str, fresh: bool) -> (String, String) {
+    let id = ClientOrderId::from(client);
+    let anchor = peer.private.state.lock().expect("state").orders[&id]
+        .order
+        .ts_last()
+        .as_u64();
+    let (created, updated) = if fresh {
+        (
+            anchor.saturating_add(1_000_000_000),
+            anchor.saturating_add(2_000_000_000),
+        )
+    } else {
+        (
+            anchor.saturating_sub(2_000_000_000),
+            anchor.saturating_sub(1_000_000_000),
+        )
+    };
+    (
+        rfc3339(UnixNanos::from(created)),
+        rfc3339(UnixNanos::from(updated)),
+    )
+}
+
 fn push_venue_order(
     peer: &ProofPeer,
     client: &str,
@@ -3389,21 +3438,56 @@ fn push_venue_order(
     remaining: &str,
     filled: &str,
 ) {
+    push_child_row(
+        peer, client, venue, status, remaining, filled, "1.00", "limit", None, true,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_child_row(
+    peer: &ProofPeer,
+    client: &str,
+    venue: &str,
+    status: &str,
+    remaining: &str,
+    filled: &str,
+    initial: &str,
+    order_type: &str,
+    expiration: Option<&str>,
+    fresh: bool,
+) {
+    let (created, updated) = child_venue_times(peer, client, fresh);
     let mut books = peer.books.lock().expect("books");
     let mut row = books.orders["orders"][0].clone();
     row["client_order_id"] = client.into();
     row["order_id"] = venue.into();
     row["status"] = status.into();
+    row["type"] = order_type.into();
     row["fill_count_fp"] = filled.into();
     row["remaining_count_fp"] = remaining.into();
-    row["initial_count_fp"] = "1.00".into();
+    row["initial_count_fp"] = initial.into();
     row["yes_price_dollars"] = "0.600000".into();
     row["no_price_dollars"] = "0.400000".into();
-    // The child was submitted at the realtime clock. Venue times must follow that
-    // event or OrderAccepted / OrderCanceled cannot apply. Design:70.
-    row["created_time"] = "2027-06-01T00:00:00Z".into();
-    row["last_update_time"] = "2027-06-01T00:00:01Z".into();
+    // The child was submitted at the realtime clock. Venue times follow that
+    // event so OrderAccepted / OrderCanceled can apply. Finding 7.
+    row["created_time"] = created.into();
+    row["last_update_time"] = updated.into();
+    if let Some(expiration) = expiration {
+        row["expiration_time"] = expiration.into();
+    } else if let Some(object) = row.as_object_mut() {
+        object.remove("expiration_time");
+    }
     books.orders["orders"].as_array_mut().unwrap().push(row);
+}
+
+fn replace_row_client_id(peer: &ProofPeer, venue: &str, client: &str) {
+    let mut books = peer.books.lock().expect("books");
+    let orders = books.orders["orders"].as_array_mut().unwrap();
+    let row = orders
+        .iter_mut()
+        .find(|row| row["order_id"] == venue)
+        .expect("venue row");
+    row["client_order_id"] = client.into();
 }
 
 fn fills_for(
@@ -3453,6 +3537,18 @@ async fn proof_batch_429_omitted_sibling_stays_outstanding() {
     let first = guard_submission(&peer, "chunk-a");
     let second = guard_submission(&peer, "chunk-b");
     assert!(first.state.lock().unwrap().batches.insert(command));
+    // Register the real children before the pass. Cache::order(A) is the
+    // canonical witness after ExecutionEngine::process. Finding 5, Finding 7.
+    owner
+        .cache
+        .borrow_mut()
+        .add_order(first.order.clone(), None, None, false)
+        .unwrap();
+    owner
+        .cache
+        .borrow_mut()
+        .add_order(second.order.clone(), None, None, false)
+        .unwrap();
     let chunk = [first, second];
     let admission = super::super::batch::BatchAdmissionBlock::new(&chunk, 0, command);
     assert!(!super::super::batch::resolve_submissions(
@@ -3474,6 +3570,13 @@ async fn proof_batch_429_omitted_sibling_stays_outstanding() {
     let window = peer.private.state.lock().unwrap().start;
     let outcome = peer.recover().await;
     let pass_events = peer.drain();
+    for event in &pass_events {
+        if let nautilus_common::messages::ExecutionEvent::Order(event) = event
+            && event.client_order_id() == child_a
+        {
+            owner.engine.borrow_mut().process(event);
+        }
+    }
     let reading = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
 
     assert!(
@@ -3496,14 +3599,41 @@ async fn proof_batch_429_omitted_sibling_stays_outstanding() {
         .iter()
         .find(|guard| guard.command == command && guard.ordinal == 0)
         .expect("429 guard remains");
+    // The whole guard stays outstanding until both children qualify. Finding 7.
     assert_eq!(guard.children, vec![child_a, child_b]);
     assert_eq!(guard.outstanding, vec![child_a, child_b]);
+    assert_eq!(
+        state.orders[&child_a].order.status(),
+        nautilus_model::enums::OrderStatus::Canceled
+    );
+    assert!(
+        !state.ledger.holds_client(child_a),
+        "A's own hold is released"
+    );
+    assert_eq!(
+        state.orders[&child_b].order.status(),
+        nautilus_model::enums::OrderStatus::Submitted
+    );
+    assert!(state.ledger.holds_client(child_b), "B still has its hold");
+    assert!(state.orders[&child_b].order.venue_order_id().is_none());
     drop(state);
+    let cached_a = owner.cache.borrow().order(&child_a).unwrap().clone();
+    assert_eq!(
+        cached_a.status(),
+        nautilus_model::enums::OrderStatus::Canceled,
+        "Cache::order(A) is the engine-applied cancel"
+    );
+    assert_eq!(
+        owner.cache.borrow().order(&child_b).unwrap().status(),
+        nautilus_model::enums::OrderStatus::Submitted,
+        "B has no engine-applied lifecycle"
+    );
     assert_eq!(
         reading.manager, 1,
         "no fill is attributed to the omitted child"
     );
     assert_eq!(fills_for(&pass_events, &child_b), 0);
+    assert_eq!(fills_for(&pass_events, &child_a), 0);
     drop(owner);
     peer.shutdown().await;
 }
@@ -3551,6 +3681,13 @@ async fn proof_partial_chunk_omitted_child_needs_a_covering_collection() {
         }),
     };
     let response = crate::http::models::BatchCreateResponse { orders: vec![item] };
+    // The real child B is in the owner Cache before its lifecycle is delivered.
+    // Finding 5. A queued event is not Cache::order(B).
+    owner
+        .cache
+        .borrow_mut()
+        .add_order(second.order.clone(), None, None, false)
+        .unwrap();
     let chunk = [first, second];
     let admission = super::super::batch::BatchAdmissionBlock::new(&chunk, 0, command);
     assert!(!super::super::batch::resolve_submissions(
@@ -3590,10 +3727,18 @@ async fn proof_partial_chunk_omitted_child_needs_a_covering_collection() {
     assert_eq!(fills_for(&pass_events, &child_b), 0);
 
     // A fresh collection that contains the omitted child can release this guard.
-    // Design:70. The earlier omission is not reused as proof.
+    // Design:70. The earlier omission is not reused as proof. Zero-fill venue
+    // coverage is the mapped row plus the checked hold. Finding 5.
     push_venue_order(&peer, "part-b", "venue-part-b", "resting", "1.00", "0.00");
     let covered = peer.recover().await;
     let covered_events = peer.drain();
+    for event in &covered_events {
+        if let nautilus_common::messages::ExecutionEvent::Order(event) = event
+            && event.client_order_id() == child_b
+        {
+            owner.engine.borrow_mut().process(event);
+        }
+    }
     let covered_reading = owner.read(&peer, peer.trade_id, is_complete(&covered), &counts);
     assert!(
         peer.private
@@ -3605,9 +3750,435 @@ async fn proof_partial_chunk_omitted_child_needs_a_covering_collection() {
             .all(|guard| guard.command != command),
         "the fresh collection releases only this proved guard: {covered:?}"
     );
+    let cached_b = owner.cache.borrow().order(&child_b).unwrap().clone();
+    assert_eq!(
+        cached_b.status(),
+        nautilus_model::enums::OrderStatus::Accepted
+    );
+    assert_eq!(
+        cached_b.venue_order_id(),
+        Some(nautilus_model::identifiers::VenueOrderId::from(
+            "venue-part-b"
+        ))
+    );
     assert_eq!(fills_for(&covered_events, &child_b), 0);
     assert_eq!(covered_reading.manager, 1);
     drop(owner);
+    peer.shutdown().await;
+}
+
+fn guard_command(peer: &ProofPeer, client: &str) -> (ClientOrderId, UUID4) {
+    let child = guard_submission(peer, client);
+    let id = child.order.client_order_id();
+    let command = UUID4::new();
+    assert!(child.state.lock().unwrap().batches.insert(command));
+    let chunk = [child];
+    let admission = super::super::batch::BatchAdmissionBlock::new(&chunk, 0, command);
+    assert!(!super::super::batch::resolve_submissions(
+        &chunk,
+        Err(crate::http::error::KalshiHttpError::Status(429)),
+        &admission,
+    ));
+    drop(admission);
+    (id, command)
+}
+
+fn guard_still(peer: &ProofPeer, command: UUID4) -> bool {
+    peer.private
+        .state
+        .lock()
+        .unwrap()
+        .batches_blocking_admission
+        .iter()
+        .any(|guard| guard.command == command)
+}
+
+/// Finding 2. An unmapped child stays outstanding. A different covered guard
+/// can retire. The whole-pass mapped flag still closes admission.
+#[tokio::test]
+async fn unmapped_child_stays_outstanding_and_does_not_veto_another_guard() {
+    let mut peer = ProofPeer::open().await;
+    let _ = peer.recover().await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, true);
+    let (_others, held) = split_held(events, peer.trade_id);
+    owner.engine.borrow_mut().process(&held.expect("held fill"));
+
+    let (unmapped, unmapped_command) = guard_command(&peer, "unmap-b");
+    let (covered, covered_command) = guard_command(&peer, "cover-c");
+    push_child_row(
+        &peer,
+        "unmap-b",
+        "venue-unmap-b",
+        "resting",
+        "1.00",
+        "0.00",
+        "1.00",
+        "stop_limit",
+        None,
+        true,
+    );
+    push_venue_order(&peer, "cover-c", "venue-cover-c", "resting", "1.00", "0.00");
+    let outcome = peer.recover().await;
+    let reading = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert!(!is_complete(&outcome), "{outcome:?}");
+    assert!(!reading.complete);
+    assert!(!peer.private.ready.load(Ordering::Acquire));
+    assert!(guard_still(&peer, unmapped_command));
+    assert!(!guard_still(&peer, covered_command));
+    assert_eq!(reading.manager, 1);
+    let state = peer.private.state.lock().unwrap();
+    let guard = state
+        .batches_blocking_admission
+        .iter()
+        .find(|guard| guard.command == unmapped_command)
+        .unwrap();
+    assert_eq!(guard.outstanding, vec![unmapped]);
+    assert_eq!(
+        state.orders[&covered]
+            .order
+            .venue_order_id()
+            .map(|id| id.to_string()),
+        Some("venue-cover-c".into())
+    );
+    drop(state);
+    drop(owner);
+    peer.shutdown().await;
+}
+
+/// Finding 3. A dispatched amendment without an acknowledgement does not retire
+/// on the old resting price. `PendingMutation::covered` is the witness.
+#[tokio::test]
+async fn outstanding_amendment_keeps_the_guard_on_old_terms() {
+    let mut peer = ProofPeer::open().await;
+    let _ = peer.recover().await;
+    let _ = peer.drain();
+    let (child, command) = guard_command(&peer, "amend-b");
+    {
+        let mut state = peer.private.state.lock().unwrap();
+        state.mutations.insert(
+            child,
+            super::super::mutation::PendingMutation {
+                command_id: UUID4::new(),
+                started: UnixNanos::from(1),
+                dispatched: true,
+                acknowledgement: None,
+                terms: Some((Quantity::from("1.00"), Price::from("0.700000"))),
+            },
+        );
+    }
+    push_venue_order(&peer, "amend-b", "venue-amend-b", "resting", "1.00", "0.00");
+    let outcome = peer.recover().await;
+    assert!(!is_complete(&outcome), "{outcome:?}");
+    assert!(guard_still(&peer, command));
+    let state = peer.private.state.lock().unwrap();
+    assert!(state.mutations.contains_key(&child));
+    assert_eq!(
+        state.orders[&child].order.price(),
+        Some(Price::from("0.600000"))
+    );
+    drop(state);
+    peer.shutdown().await;
+}
+
+/// Finding 3. A GTD order whose resting row omits the expiry stays outstanding.
+/// The same row with the order's `expire_time` can retire the guard.
+#[tokio::test]
+async fn missing_gtd_expiry_keeps_the_guard() {
+    let mut peer = ProofPeer::open().await;
+    let _ = peer.recover().await;
+    let _ = peer.drain();
+    // `submit::expiry` accepts only a whole-second GTD expiry that is still in the future.
+    let now = get_atomic_clock_realtime().get_time_ns().as_u64();
+    let expire = UnixNanos::from(
+        now.div_ceil(1_000_000_000)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(86_400_000_000_000),
+    );
+    let child = guard_order(&peer, "gtd-b", "1.00", Some(expire));
+    let id = child.order.client_order_id();
+    let command = UUID4::new();
+    assert!(child.state.lock().unwrap().batches.insert(command));
+    let chunk = [child];
+    let admission = super::super::batch::BatchAdmissionBlock::new(&chunk, 0, command);
+    assert!(!super::super::batch::resolve_submissions(
+        &chunk,
+        Err(crate::http::error::KalshiHttpError::Status(429)),
+        &admission,
+    ));
+    drop(admission);
+    push_venue_order(&peer, "gtd-b", "venue-gtd-b", "resting", "1.00", "0.00");
+    let blocked = peer.recover().await;
+    assert!(!is_complete(&blocked), "{blocked:?}");
+    assert!(guard_still(&peer, command));
+    {
+        let mut books = peer.books.lock().unwrap();
+        let orders = books.orders["orders"].as_array_mut().unwrap();
+        let row = orders
+            .iter_mut()
+            .find(|row| row["order_id"] == "venue-gtd-b")
+            .unwrap();
+        row["expiration_time"] = rfc3339(expire).into();
+    }
+    let covered = peer.recover().await;
+    assert!(
+        !guard_still(&peer, command),
+        "matching expire_time retires the guard: {covered:?}"
+    );
+    assert_eq!(
+        peer.private.state.lock().unwrap().orders[&id]
+            .order
+            .time_in_force(),
+        nautilus_model::enums::TimeInForce::Gtd
+    );
+    peer.shutdown().await;
+}
+
+/// Finding 4. A stale canceled row that omits the known fill does not discharge B.
+/// No already-applied fill is replayed.
+#[tokio::test]
+async fn stale_terminal_row_omitting_a_known_fill_stays_outstanding() {
+    let mut peer = ProofPeer::open().await;
+    let outcome = peer.recover().await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, true);
+    let (_others, held) = split_held(events, peer.trade_id);
+    owner.engine.borrow_mut().process(&held.expect("held fill"));
+    assert!(!is_complete(&outcome));
+
+    // Quantity 2 so the one-contract fill leaves the order open and `OrderCanceled` can apply.
+    // A one-lot fill would close it as Filled. The stale row then omits that fill.
+    let child = guard_order(&peer, "stale-b", "2.00", None);
+    let id = child.order.client_order_id();
+    {
+        use nautilus_model::{
+            enums::LiquiditySide,
+            events::{OrderCanceled, OrderFilled},
+            identifiers::VenueOrderId,
+            types::Currency,
+        };
+        let mut state = peer.private.state.lock().unwrap();
+        let context = state.orders.get_mut(&id).unwrap();
+        let base = context.order.ts_last().as_u64();
+        let trader = context.order.trader_id();
+        let strategy = context.order.strategy_id();
+        let instrument = context.order.instrument_id();
+        let venue_id = VenueOrderId::from("venue-stale-b");
+        context
+            .order
+            .apply(OrderEventAny::Accepted(OrderAccepted::new(
+                trader,
+                strategy,
+                instrument,
+                id,
+                venue_id,
+                peer.account_id,
+                UUID4::new(),
+                UnixNanos::from(base + 1_000_000),
+                UnixNanos::from(base + 1_000_000),
+                false,
+            )))
+            .unwrap();
+        context
+            .order
+            .apply(OrderEventAny::Filled(OrderFilled::new(
+                trader,
+                strategy,
+                instrument,
+                id,
+                venue_id,
+                peer.account_id,
+                TradeId::from("stale-b-fill"),
+                OrderSide::Buy,
+                OrderType::Limit,
+                Quantity::from("1.00"),
+                Price::from("0.600000"),
+                Currency::USD(),
+                LiquiditySide::Taker,
+                UUID4::new(),
+                UnixNanos::from(base + 2_000_000),
+                UnixNanos::from(base + 2_000_000),
+                false,
+                None,
+                Some(Money::from("0.0001 USD")),
+                None,
+            )))
+            .unwrap();
+        context
+            .order
+            .apply(OrderEventAny::Canceled(OrderCanceled::new(
+                trader,
+                strategy,
+                instrument,
+                id,
+                UUID4::new(),
+                UnixNanos::from(base + 3_000_000),
+                UnixNanos::from(base + 3_000_000),
+                false,
+                Some(venue_id),
+                Some(peer.account_id),
+                None,
+            )))
+            .unwrap();
+        assert_eq!(context.order.filled_qty(), Quantity::from("1.00"));
+    }
+    let command = UUID4::new();
+    assert!(child.state.lock().unwrap().batches.insert(command));
+    let chunk = [child];
+    let admission = super::super::batch::BatchAdmissionBlock::new(&chunk, 0, command);
+    assert!(!super::super::batch::resolve_submissions(
+        &chunk,
+        Err(crate::http::error::KalshiHttpError::Status(429)),
+        &admission,
+    ));
+    drop(admission);
+    push_child_row(
+        &peer,
+        "stale-b",
+        "venue-stale-b",
+        "canceled",
+        "0.00",
+        "0.00",
+        "2.00",
+        "limit",
+        None,
+        false,
+    );
+    let outcome = peer.recover().await;
+    let pass_events = peer.drain();
+    let reading = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
+    assert!(!is_complete(&outcome), "{outcome:?}");
+    assert!(guard_still(&peer, command));
+    assert_eq!(
+        peer.private.state.lock().unwrap().orders[&id]
+            .order
+            .filled_qty(),
+        Quantity::from("1.00")
+    );
+    assert_eq!(fills_for(&pass_events, &id), 0);
+    assert_eq!(reading.manager, 1);
+    drop(owner);
+    peer.shutdown().await;
+}
+
+/// Finding 8. A reduced-then-canceled child retires on its proved current
+/// quantity. `initial_count_fp` stays the historical size.
+#[tokio::test]
+async fn reduced_canceled_child_retires_on_current_quantity() {
+    let mut peer = ProofPeer::open().await;
+    let _ = peer.recover().await;
+    let _ = peer.drain();
+    let child = guard_order(&peer, "sized-b", "5.75", None);
+    let id = child.order.client_order_id();
+    let command = UUID4::new();
+    assert!(child.state.lock().unwrap().batches.insert(command));
+    let chunk = [child];
+    let admission = super::super::batch::BatchAdmissionBlock::new(&chunk, 0, command);
+    assert!(!super::super::batch::resolve_submissions(
+        &chunk,
+        Err(crate::http::error::KalshiHttpError::Status(429)),
+        &admission,
+    ));
+    drop(admission);
+    push_child_row(
+        &peer,
+        "sized-b",
+        "venue-sized-b",
+        "canceled",
+        "0.00",
+        "0.00",
+        "10.00",
+        "limit",
+        None,
+        true,
+    );
+    let outcome = peer.recover().await;
+    assert!(
+        !guard_still(&peer, command),
+        "current quantity 5.75 covers the canceled child: {outcome:?}"
+    );
+    let state = peer.private.state.lock().unwrap();
+    assert_eq!(state.orders[&id].order.quantity(), Quantity::from("5.75"));
+    assert_eq!(state.orders[&id].order.filled_qty(), Quantity::from("0"));
+    assert_eq!(
+        state.orders[&id].order.status(),
+        nautilus_model::enums::OrderStatus::Canceled
+    );
+    assert!(!state.ledger.holds_client(id));
+    drop(state);
+    peer.shutdown().await;
+}
+
+/// Finding 9. An empty wire client id retires B when the venue binding is the
+/// one the acknowledgement established. A conflicting client id does not.
+#[tokio::test]
+async fn empty_wire_client_id_retires_on_the_established_venue_binding() {
+    let mut peer = ProofPeer::open().await;
+    let _ = peer.recover().await;
+    let _ = peer.drain();
+    let child = guard_submission(&peer, "bind-b");
+    let id = child.order.client_order_id();
+    let command = UUID4::new();
+    assert!(child.state.lock().unwrap().batches.insert(command));
+    let ts_ms = i64::try_from(child.order.ts_last().as_u64() / 1_000_000).unwrap() + 1;
+    let item = crate::http::models::BatchCreateOrder {
+        order_id: crate::http::models::Field::Value("venue-bind-b".into()),
+        client_order_id: crate::http::models::Field::Value(id.to_string()),
+        fill_count: crate::http::models::Field::Value(crate::http::models::FixedPoint(
+            Decimal::ZERO,
+        )),
+        remaining_count: crate::http::models::Field::Value(crate::http::models::FixedPoint(
+            Decimal::ONE,
+        )),
+        average_fill_price: crate::http::models::Field::Missing,
+        average_fee_paid: crate::http::models::Field::Missing,
+        ts_ms: crate::http::models::Field::Value(ts_ms),
+        error: crate::http::models::Field::Missing,
+    };
+    let chunk = [child];
+    let admission = super::super::batch::BatchAdmissionBlock::new(&chunk, 0, command);
+    assert!(super::super::batch::resolve_submissions(
+        &chunk,
+        Ok(crate::http::models::BatchCreateResponse { orders: vec![item] }),
+        &admission,
+    ));
+    drop(admission);
+    let _ = peer.drain();
+    assert!(guard_still(&peer, command));
+    assert_eq!(
+        peer.private.state.lock().unwrap().orders[&id]
+            .order
+            .venue_order_id()
+            .map(|venue| venue.to_string()),
+        Some("venue-bind-b".into())
+    );
+    // Times come from bind-b. The wire client id is then replaced so the row
+    // conflicts with the acknowledgement, and later cleared.
+    push_venue_order(&peer, "bind-b", "venue-bind-b", "resting", "1.00", "0.00");
+    replace_row_client_id(&peer, "venue-bind-b", "not-bind-b");
+    let conflicted = peer
+        .private
+        .recover(&mut peer.receiver, &mut peer.requests, &peer.refresh_again)
+        .await;
+    assert!(
+        conflicted.is_err() || guard_still(&peer, command),
+        "a conflicting client id does not retire B"
+    );
+    assert!(guard_still(&peer, command));
+    replace_row_client_id(&peer, "venue-bind-b", "");
+    let covered = peer.recover().await;
+    assert!(
+        !guard_still(&peer, command),
+        "the established venue binding retires B: {covered:?}"
+    );
     peer.shutdown().await;
 }
 

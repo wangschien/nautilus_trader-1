@@ -1588,10 +1588,13 @@ impl ExecutionClient for KalshiExecutionClient {
             return Ok(());
         }
 
-        if let Err(e) = self
-            .command_tasks
-            .spawn(batch::SubmissionBatch { submissions }.run())
-        {
+        if let Err(e) = self.command_tasks.spawn(
+            batch::SubmissionBatch {
+                submissions,
+                command: cmd.command_id,
+            }
+            .run(),
+        ) {
             log::warn!("Kalshi order-list task was not registered: {e}");
         }
 
@@ -3586,6 +3589,227 @@ mod tests {
             assert!(client.is_connected());
             ws_client.stop().await.unwrap();
             assert!(!client.is_connected());
+            peer.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    /// Finding 1. The chunk token is the `SubmitOrderList` command UUID passed by
+    /// value. An empty `CancelAllOrders` and a denied list stay in the dedup set
+    /// and do not label the next chunk. Design:70. Nautilus structure section 5.
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test]
+    async fn submit_order_list_chunk_uses_the_originating_command() {
+        use axum::{
+            Json, Router,
+            http::StatusCode,
+            routing::{get, post},
+        };
+        use nautilus_model::{
+            enums::OrderSide,
+            identifiers::{OrderListId, StrategyId},
+            orders::OrderList,
+            types::{Price, Quantity},
+        };
+
+        tokio::time::timeout(Duration::from_secs(15), async {
+            let limits: serde_json::Value =
+                serde_json::from_str(include_str!("../test_data/rest_responses.json")).unwrap();
+            let discovered = limits["limits"].clone();
+            let routes = Router::new()
+                .route(
+                    "/account/limits",
+                    get(move || {
+                        let discovered = discovered.clone();
+                        async move { Json(discovered) }
+                    }),
+                )
+                .route(
+                    "/account/endpoint_costs",
+                    get(|| async {
+                        Json(serde_json::json!({"default_cost": 10, "endpoint_costs": []}))
+                    }),
+                )
+                .route(
+                    "/portfolio/events/orders/batched",
+                    post(|| async { (StatusCode::TOO_MANY_REQUESTS, "rate limited") }),
+                );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let http_address = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+
+            let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ws_address = ws_listener.local_addr().unwrap();
+            let peer = tokio::spawn(async move {
+                let (stream, _) = ws_listener.accept().await.unwrap();
+                let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while socket.next().await.is_some() {}
+            });
+
+            let definitions: serde_json::Value =
+                serde_json::from_str(include_str!("../test_data/instruments.json")).unwrap();
+            let mut market_json = definitions["definitions"]["live"]["market"].clone();
+            let mut event_json = definitions["definitions"]["live"]["event"].clone();
+            market_json["exchange_index"] = serde_json::json!(3);
+            event_json["exchange_index"] = serde_json::json!(3);
+            let market: crate::http::models::Market = serde_json::from_value(market_json).unwrap();
+            let event: crate::http::models::Event = serde_json::from_value(event_json).unwrap();
+            let instrument =
+                crate::http::parse::parse_instrument(&market, &event, UnixNanos::from(1)).unwrap();
+            let instrument_id = instrument.id;
+
+            let config = KalshiExecutionClientConfig {
+                api_key_id: Some("command-identity".into()),
+                private_key: Some(keys::rsa_pkcs8().into()),
+                base_url_http: Some(format!("http://{http_address}").into()),
+                base_url_ws: Some(format!("ws://{ws_address}/ws").into()),
+                exchange_index: 3,
+                ..Default::default()
+            };
+            let cache = Rc::new(RefCell::new(Cache::default()));
+            let core = ExecutionClientCore::new(
+                "TRADER-001".into(),
+                "KALSHI".into(),
+                *KALSHI_VENUE,
+                OmsType::Netting,
+                config.account_id,
+                AccountType::Cash,
+                Some(Currency::USD()),
+                Rc::clone(&cache),
+            );
+            let mut client =
+                KalshiExecutionClient::new(core, config, Rc::clone(&cache).into()).unwrap();
+            cache
+                .borrow_mut()
+                .add_instrument(instrument.clone().into())
+                .unwrap();
+            let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
+            client.emitter.set_sender(events_tx);
+            let (refresh_tx, refresh_rx) = tokio::sync::mpsc::unbounded_channel();
+            client.refresh = Some(refresh_tx);
+            let (ws_client, _ws_events) =
+                KalshiWebSocketClient::new(client.transport.clone()).unwrap();
+            ws_client.connect().await.unwrap();
+            client.ws_client = Some(ws_client);
+            client.core.set_connected();
+
+            let strategy_id = StrategyId::from("LIST-326");
+            let trader_id = client.core.trader_id;
+            let execution_client_id = client.client_id();
+            let list_for =
+                |order: &OrderAny, list_id: &str, command_id: UUID4| -> SubmitOrderList {
+                    let order_list = OrderList::new(
+                        OrderListId::new(list_id),
+                        instrument_id,
+                        strategy_id,
+                        vec![order.client_order_id()],
+                        UnixNanos::from(1),
+                    );
+                    SubmitOrderList::new(
+                        trader_id,
+                        Some(execution_client_id),
+                        strategy_id,
+                        order_list,
+                        vec![OrderInitialized::from(order)],
+                        None,
+                        None,
+                        None,
+                        command_id,
+                        UnixNanos::from(1),
+                        None,
+                    )
+                };
+            let build_order = |client_order_id: &str| {
+                OrderTestBuilder::new(OrderType::Limit)
+                    .trader_id(trader_id)
+                    .strategy_id(strategy_id)
+                    .instrument_id(instrument_id)
+                    .client_order_id(client_order_id.into())
+                    .side(OrderSide::Buy)
+                    .quantity(Quantity::from("1.00"))
+                    .price(Price::from("0.600000"))
+                    .time_in_force(TimeInForce::Gtc)
+                    .build()
+            };
+
+            let cancel_command = UUID4::new();
+            client
+                .cancel_all_orders(CancelAllOrders::new(
+                    trader_id,
+                    Some(execution_client_id),
+                    strategy_id,
+                    instrument_id,
+                    None,
+                    cancel_command,
+                    UnixNanos::from(1),
+                    None,
+                    None,
+                ))
+                .unwrap();
+            let denied_order = build_order("denied-child");
+            let denied_command = UUID4::new();
+            let denied =
+                client.submit_order_list(list_for(&denied_order, "LIST-DENIED", denied_command));
+            assert!(
+                denied.is_err(),
+                "an uncached child denies the list: {denied:?}"
+            );
+
+            let valid = build_order("listed-child");
+            let valid_id = valid.client_order_id();
+            cache
+                .borrow_mut()
+                .add_order(valid.clone(), None, Some(execution_client_id), false)
+                .unwrap();
+            let submit_command = UUID4::new();
+            client
+                .submit_order_list(list_for(&valid, "LIST-SUBMIT", submit_command))
+                .unwrap();
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let ready = client
+                    .private
+                    .lock()
+                    .unwrap()
+                    .batches_blocking_admission
+                    .iter()
+                    .any(|guard| guard.command == submit_command);
+                if ready {
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the SubmitOrderList task did not register its own command"
+                );
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+
+            let state = client.private.lock().unwrap();
+            assert!(state.batches.contains(&cancel_command));
+            assert!(state.batches.contains(&denied_command));
+            assert!(state.batches.contains(&submit_command));
+            assert!(
+                state
+                    .batches_blocking_admission
+                    .iter()
+                    .all(|guard| guard.command != cancel_command
+                        && guard.command != denied_command)
+            );
+            let guard = state
+                .batches_blocking_admission
+                .iter()
+                .find(|guard| guard.command == submit_command)
+                .unwrap();
+            assert_eq!(guard.ordinal, 0);
+            assert_eq!(guard.children, vec![valid_id]);
+            assert_eq!(guard.outstanding, vec![valid_id]);
+            drop(state);
+            drop(events_rx);
+            drop(refresh_rx);
+            server.abort();
+            client.ws_client.take().unwrap().stop().await.unwrap();
             peer.await.unwrap();
         })
         .await

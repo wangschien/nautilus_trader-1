@@ -30,7 +30,7 @@ use nautilus_common::{
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
-    identifiers::{InstrumentId, VenueOrderId},
+    identifiers::{ClientOrderId, InstrumentId, VenueOrderId},
     instruments::{BinaryOption, InstrumentAny},
     orders::Order,
     reports::PositionStatusReport,
@@ -472,6 +472,11 @@ impl PrivateStream {
         state.ledger.refresh(balance, holds)?;
         state.record_execution(&plans);
         state.positions = openings;
+        // Capture per-child mapping before `apply_plans` consumes the plans.
+        // Finding 2. An unmapped child is omitted. The whole-pass `mapped`
+        // flag remains the admission conjunct and is not a guard veto.
+        let mapped_children: HashSet<ClientOrderId> =
+            plans.iter().filter_map(OrderPlan::covered_client).collect();
         state.apply_plans(plans, &self.emitter)?;
         if mapped && let Ok(covered) = coverage {
             state.clear_notices(covered);
@@ -550,6 +555,7 @@ impl PrivateStream {
             mapped,
             amendments.is_ok(),
             captured_guards,
+            mapped_children,
         );
         let decision = state.finish(
             self.ws_client.guarded_active_epoch(),
