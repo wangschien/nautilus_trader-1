@@ -123,6 +123,7 @@ struct Peer {
     balance_gate: Arc<tokio::sync::Semaphore>,
     cutoff_gate: Arc<tokio::sync::Semaphore>,
     cutoff_read: Arc<tokio::sync::Notify>,
+    cutoff_reads: Arc<AtomicUsize>,
     history_position_reads: Arc<AtomicUsize>,
     balance_read: Arc<tokio::sync::Notify>,
     position_read: Arc<tokio::sync::Notify>,
@@ -201,6 +202,8 @@ impl Peer {
         ]);
         let cutoff_read = Arc::new(tokio::sync::Notify::new());
         let read_cutoff = Arc::clone(&cutoff_read);
+        let cutoff_reads = Arc::new(AtomicUsize::new(0));
+        let cutoff_reads_http = Arc::clone(&cutoff_reads);
         let balance_read = Arc::new(tokio::sync::Notify::new());
         let read = Arc::clone(&balance_read);
         let position_read = Arc::new(tokio::sync::Notify::new());
@@ -399,12 +402,14 @@ impl Peer {
 
                 if let Some(gate) = response_gates.get(path) {
                     let gate = Arc::clone(gate);
-                    let read_cutoff =
-                        (path == "/historical/cutoff").then(|| Arc::clone(&read_cutoff));
+                    let read_cutoff = (path == "/historical/cutoff")
+                        .then(|| (Arc::clone(&read_cutoff), Arc::clone(&cutoff_reads_http)));
 
                     tokio::spawn(async move {
-                        // Signal from the task that acquires the gate on the test runtime
-                        if let Some(read_cutoff) = read_cutoff {
+                        // Signal from the task that acquires the gate on the test runtime.
+                        // Count the arrival before notifying: notify_waiters keeps no permit.
+                        if let Some((read_cutoff, cutoff_reads)) = read_cutoff {
+                            cutoff_reads.fetch_add(1, Ordering::SeqCst);
                             read_cutoff.notify_waiters();
                         }
 
@@ -469,6 +474,7 @@ impl Peer {
             balance_gate,
             cutoff_gate,
             cutoff_read,
+            cutoff_reads,
             history_position_reads,
             balance_read,
             position_read,
@@ -6285,6 +6291,18 @@ async fn native_late_acknowledgement_requires_fill_coverage_after_rest_binding()
     .unwrap();
 }
 
+async fn wait_until_cutoff_after(peer: &Peer, seen: usize) {
+    loop {
+        // Snapshot the broadcast before the load. A cutoff that arrives after
+        // this point wakes the wait; one that arrived earlier is already counted.
+        let notified = peer.cutoff_read.notified();
+        if peer.cutoff_reads.load(Ordering::SeqCst) > seen {
+            return;
+        }
+        notified.await;
+    }
+}
+
 #[tokio::test]
 async fn native_quote_flow_stays_admitted_through_own_order_notices() {
     const ROUNDS: usize = 24;
@@ -6312,10 +6330,10 @@ async fn native_quote_flow_stays_admitted_through_own_order_notices() {
                 .is_connected()
         };
 
-        let started = peer.cutoff_read.notified();
+        let seen = peer.cutoff_reads.load(Ordering::SeqCst);
         peer.cutoff_gate
             .forget_permits(peer.cutoff_gate.available_permits());
-        started.await;
+        wait_until_cutoff_after(&peer, seen).await;
 
         let mut ids: Vec<ClientOrderId> = Vec::with_capacity(ROUNDS);
         for round in 0..ROUNDS {
@@ -6383,9 +6401,9 @@ async fn native_quote_flow_stays_admitted_through_own_order_notices() {
             }
 
             // Release the held pass and hold the next one
-            let next = peer.cutoff_read.notified();
+            let seen = peer.cutoff_reads.load(Ordering::SeqCst);
             peer.cutoff_gate.add_permits(1);
-            next.await;
+            wait_until_cutoff_after(&peer, seen).await;
 
             // The uncovered pass still publishes the fill while quoting continues
             if let Some(updated) = pending {
