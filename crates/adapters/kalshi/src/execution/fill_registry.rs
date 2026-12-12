@@ -260,6 +260,48 @@ fn rest_terms_match(
     intake.ticker.is_empty() || intake.ticker == instrument.symbol.as_str()
 }
 
+/// A missing timestamp is not a concrete floor. A known one can only lower the bound.
+fn tighten_lookback(current: UnixNanos, incoming: UnixNanos) -> UnixNanos {
+    if incoming == UnixNanos::default() {
+        return current;
+    }
+    if current == UnixNanos::default() {
+        return incoming;
+    }
+    current.min(incoming)
+}
+
+/// Venue and instrument must agree when both sides name them. Trade id alone does not.
+fn intake_conflicts_binding(
+    intake: &RestIntake,
+    venue: Option<VenueOrderId>,
+    instrument: Option<InstrumentId>,
+) -> bool {
+    if let Some(venue) = venue {
+        if !intake.venue_order_id.is_empty() && intake.venue_order_id != venue.as_str() {
+            return true;
+        }
+        if intake
+            .terms
+            .is_some_and(|terms| terms.venue_order_id != venue)
+        {
+            return true;
+        }
+    }
+    if let Some(instrument) = instrument {
+        if !intake.ticker.is_empty() && intake.ticker != instrument.symbol.as_str() {
+            return true;
+        }
+        if intake
+            .terms
+            .is_some_and(|terms| terms.instrument_id != instrument)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl FillRegistry {
     pub(super) fn new() -> Self {
         Self::default()
@@ -304,6 +346,30 @@ impl FillRegistry {
     #[cfg(test)]
     pub(super) fn attempt_id(&self, client: ClientOrderId, trade: TradeId) -> Option<UUID4> {
         self.bound.get(&(client, trade)).and_then(|row| row.attempt)
+    }
+
+    /// In-progress reservation state. Empty once the send commits or aborts.
+    #[cfg(test)]
+    pub(super) fn reserved_of(
+        &self,
+        client: ClientOrderId,
+        trade: TradeId,
+    ) -> Option<ApplicationState> {
+        self.bound
+            .get(&(client, trade))
+            .and_then(|row| row.reserved)
+    }
+
+    /// In-progress reservation attempt. A historical attempt does not fill this.
+    #[cfg(test)]
+    pub(super) fn reserved_attempt_of(
+        &self,
+        client: ClientOrderId,
+        trade: TradeId,
+    ) -> Option<UUID4> {
+        self.bound
+            .get(&(client, trade))
+            .and_then(|row| row.reserved_attempt)
     }
 
     /// Publication or exact Cache receipt. A private send is not a proof. Design:144.
@@ -415,6 +481,30 @@ impl FillRegistry {
     /// Both projections. Kept for callers that mean "the base already counted this fill".
     pub(super) fn is_included(&self, client: ClientOrderId, trade: TradeId) -> bool {
         self.is_order_included(client, trade) && self.is_net_included(client, trade)
+    }
+
+    /// Owned `Accepted` keys missing order inclusion or signed-net inclusion.
+    ///
+    /// Acceptance ends delivery. It does not prove either private effect.
+    pub(super) fn has_missing_accepted_inclusion(&self) -> bool {
+        self.bound.values().any(|row| {
+            row.owned
+                && row.state == ApplicationState::Accepted
+                && (!row.order_included || !row.net_included)
+        })
+    }
+
+    /// Same rows as [`Self::has_missing_accepted_inclusion`], with their keys.
+    pub(super) fn missing_accepted_keys(&self) -> Vec<(ClientOrderId, TradeId)> {
+        self.bound
+            .iter()
+            .filter(|(_, row)| {
+                row.owned
+                    && row.state == ApplicationState::Accepted
+                    && (!row.order_included || !row.net_included)
+            })
+            .map(|(key, _)| *key)
+            .collect()
     }
 
     pub(super) fn mark_order_included(&mut self, client: ClientOrderId, trade: TradeId) {
@@ -561,7 +651,9 @@ impl FillRegistry {
         }
         for row in self.bound.values() {
             if row.owned
-                && row.state != ApplicationState::Accepted
+                && (row.state != ApplicationState::Accepted
+                    || !row.order_included
+                    || !row.net_included)
                 && let Some(id) = row.instrument_id
             {
                 ids.insert(id);
@@ -571,8 +663,12 @@ impl FillRegistry {
     }
 
     /// A fill obligation still pins the recovery window. Design:592, Design:68.
+    ///
+    /// A missing Accepted projection is search work even after delivery debt is gone.
     pub(super) fn has_open_fill_debt(&self) -> bool {
-        self.has_uncovered_notice() || self.has_application_debt()
+        self.has_uncovered_notice()
+            || self.has_application_debt()
+            || self.has_missing_accepted_inclusion()
     }
 
     /// Unaccepted bound rows and REST intake. These refuse to move the window forward
@@ -585,7 +681,81 @@ impl FillRegistry {
                 .any(|row| row.owned && row.state != ApplicationState::Accepted)
     }
 
+    /// Lower every compatible bound floor. A conflict does not take the time.
+    ///
+    /// Terms stay where they already are. Callers that discard the intake copy
+    /// use [`Self::transfer_intake_floor`] so the expectation moves first.
+    fn lower_bound_floors(&mut self, trade: TradeId, intake: &RestIntake) -> bool {
+        let keys: Vec<(ClientOrderId, TradeId)> = self
+            .bound
+            .iter()
+            .filter(|((_, id), _)| *id == trade)
+            .map(|(key, _)| *key)
+            .collect();
+        if keys.is_empty() {
+            return false;
+        }
+        let mut blocked = false;
+        for key in &keys {
+            let Some(row) = self.bound.get(key) else {
+                continue;
+            };
+            if intake_conflicts_binding(intake, row.venue_order_id, row.instrument_id)
+                || row
+                    .economics
+                    .is_some_and(|existing| intake.terms.is_some_and(|terms| existing != terms))
+            {
+                blocked = true;
+            }
+        }
+        for key in &keys {
+            let Some(row) = self.bound.get_mut(key) else {
+                continue;
+            };
+            if intake_conflicts_binding(intake, row.venue_order_id, row.instrument_id) {
+                continue;
+            }
+            row.lookback = tighten_lookback(row.lookback, intake.ts_event);
+        }
+        !blocked
+    }
+
+    /// Move this intake's minimum, and its terms when the row has none, onto
+    /// each compatible bound row. The caller deletes the copy only on `true`.
+    fn transfer_intake_floor(&mut self, trade: TradeId, intake: &RestIntake) -> bool {
+        let safe = self.lower_bound_floors(trade, intake);
+        if !safe {
+            return false;
+        }
+        let keys: Vec<(ClientOrderId, TradeId)> = self
+            .bound
+            .iter()
+            .filter(|((_, id), _)| *id == trade)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in keys {
+            let Some(row) = self.bound.get_mut(&key) else {
+                continue;
+            };
+            if row.economics.is_none() {
+                if let Some(terms) = intake.terms {
+                    row.economics = Some(terms);
+                    if row.venue_order_id.is_none() {
+                        row.venue_order_id = Some(terms.venue_order_id);
+                    }
+                    if row.instrument_id.is_none() {
+                        row.instrument_id = Some(terms.instrument_id);
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// Drop REST intake whose bound key is already `Accepted`. Design:33, Design:57.
+    ///
+    /// The intake minimum moves onto each matching Accepted row first. A venue,
+    /// instrument, or economics disagreement keeps the intake searchable.
     pub(super) fn adopt_accepted_rest(&mut self) {
         let done: Vec<TradeId> = self
             .rest
@@ -598,7 +768,12 @@ impl FillRegistry {
             })
             .collect();
         for trade in done {
-            self.rest.remove(&trade);
+            let Some(intake) = self.rest.get(&trade).cloned() else {
+                continue;
+            };
+            if self.transfer_intake_floor(trade, &intake) {
+                self.rest.remove(&trade);
+            }
         }
     }
 
@@ -609,7 +784,12 @@ impl FillRegistry {
         let bound = self
             .bound
             .values()
-            .filter(|row| row.owned && row.state != ApplicationState::Accepted)
+            .filter(|row| {
+                row.owned
+                    && (row.state != ApplicationState::Accepted
+                        || !row.order_included
+                        || !row.net_included)
+            })
             .map(|row| row.lookback)
             .min();
         [notice, rest, bound].into_iter().flatten().min()
@@ -662,6 +842,7 @@ impl FillRegistry {
         venue_order_id: Option<VenueOrderId>,
         instrument_id: Option<InstrumentId>,
     ) {
+        let intake = self.rest.get(&trade).cloned();
         let row = self
             .bound
             .entry((client, trade))
@@ -673,6 +854,11 @@ impl FillRegistry {
         }
         if row.instrument_id.is_none() {
             row.instrument_id = instrument_id;
+        }
+        if let Some(intake) = intake.as_ref() {
+            if !intake_conflicts_binding(intake, row.venue_order_id, row.instrument_id) {
+                row.lookback = tighten_lookback(row.lookback, intake.ts_event);
+            }
         }
         if row.state == ApplicationState::Accepted {
             return;
@@ -710,7 +896,18 @@ impl FillRegistry {
             .iter()
             .any(|((_, id), row)| *id == trade && row.state == ApplicationState::Accepted)
         {
-            return;
+            // Acceptance does not consume an earlier minimum. A conflicting page
+            // stays in intake so its floor remains searchable.
+            let arrival = RestIntake {
+                ticker: ticker.to_string(),
+                venue_order_id: venue_order_id.to_string(),
+                ts_event,
+                terms,
+            };
+            let safe = self.lower_bound_floors(trade, &arrival);
+            if safe && !self.rest.contains_key(&trade) {
+                return;
+            }
         }
         let entry = self.rest.entry(trade).or_insert_with(|| RestIntake {
             ticker: ticker.to_string(),
@@ -751,7 +948,11 @@ impl FillRegistry {
             return;
         };
         let Some(terms) = intake.terms else {
-            self.rest.remove(&trade);
+            // A page time is not receipt terms. Drop it only after a matching
+            // bound row holds the same minimum. Otherwise keep the intake.
+            if self.transfer_intake_floor(trade, &intake) {
+                self.rest.remove(&trade);
+            }
             return;
         };
         if !rest_terms_match(&intake, terms, instrument, venue) {
@@ -772,10 +973,12 @@ impl FillRegistry {
             }
             match row.economics {
                 Some(existing) if existing != terms => {
-                    // The first expectation stays. A contradiction does not overwrite it.
+                    // The first expectation stays. A contradiction does not overwrite it
+                    // and cannot raise the floor.
                     if row.state != ApplicationState::Accepted {
                         row.verification_due = true;
                     }
+                    row.lookback = tighten_lookback(row.lookback, intake.ts_event);
                     false
                 }
                 None => {
@@ -786,9 +989,13 @@ impl FillRegistry {
                     if row.instrument_id.is_none() {
                         row.instrument_id = Some(terms.instrument_id);
                     }
+                    row.lookback = tighten_lookback(row.lookback, intake.ts_event);
                     true
                 }
-                Some(_) => true,
+                Some(_) => {
+                    row.lookback = tighten_lookback(row.lookback, intake.ts_event);
+                    true
+                }
             }
         };
         if transfer {
@@ -987,6 +1194,7 @@ impl FillRegistry {
         lookback: UnixNanos,
         owned_if_new: bool,
     ) -> bool {
+        let intake = self.rest.get(&trade).cloned();
         let row = self
             .bound
             .entry((client, trade))
@@ -1003,11 +1211,17 @@ impl FillRegistry {
         row.conflicted_attempt = None;
         // Accepted is application. It does not mean the private base already contains
         // the quantity. The worker marks inclusion when it projects the fill.
+        // A known floor only moves earlier. A cache time does not replace a scoped one.
         row.lookback = if row.lookback == UnixNanos::default() {
             lookback
         } else {
             row.lookback.min(lookback)
         };
+        if let Some(intake) = intake.as_ref() {
+            if !intake_conflicts_binding(intake, row.venue_order_id, row.instrument_id) {
+                row.lookback = tighten_lookback(row.lookback, intake.ts_event);
+            }
+        }
         if already || !owned {
             return false;
         }
@@ -1211,6 +1425,7 @@ impl FillRegistry {
             };
             // Retained report terms count even before bound economics exist.
             // A disagreement must not seed the expectation or grant CacheReceipt.
+            let intake = self.rest.get(&trade).cloned();
             let scoped = self.scoped_rest_terms(trade, fill.venue_order_id, fill.instrument_id);
             let rest_disagrees = scoped.is_some_and(|expected| expected != terms);
             let lookback = if rest_disagrees {
@@ -1227,7 +1442,26 @@ impl FillRegistry {
             let economics_disagree = row.economics.is_some_and(|expected| expected != terms);
             if rest_disagrees || economics_disagree {
                 // Conflicting scoped evidence stays unresolved. Design:57, root 6.
+                // The cache event's time is not a substitute for the scoped floor.
                 row.verification_due = true;
+                let expected_ts = row
+                    .economics
+                    .map(|expected| expected.ts_event)
+                    .or_else(|| scoped.map(|expected| expected.ts_event));
+                if let Some(expected_ts) = expected_ts {
+                    row.lookback = tighten_lookback(row.lookback, expected_ts);
+                }
+                if let Some(intake) = intake.as_ref() {
+                    let venue = scoped
+                        .map(|expected| expected.venue_order_id)
+                        .or(Some(fill.venue_order_id));
+                    let instrument = scoped
+                        .map(|expected| expected.instrument_id)
+                        .or(Some(fill.instrument_id));
+                    if !intake_conflicts_binding(intake, venue, instrument) {
+                        row.lookback = tighten_lookback(row.lookback, intake.ts_event);
+                    }
+                }
                 continue;
             }
             // Pending is not skipped. Reconnect hydration records the exact receipt.

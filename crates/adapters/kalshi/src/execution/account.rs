@@ -79,8 +79,13 @@ impl AccountLedger {
 
     /// An open guard child still has its reservation. Design:70, root 5.
     pub(super) fn holds_client(&self, id: ClientOrderId) -> bool {
-        self.reservations
-            .contains_key(&ReservationId::Client(id))
+        self.reservations.contains_key(&ReservationId::Client(id))
+    }
+
+    /// This client's reserved USD. Absent when the order is closed or unreserved.
+    #[cfg(test)]
+    pub(super) fn client_reservation(&self, id: ClientOrderId) -> Option<Decimal> {
+        self.reservations.get(&ReservationId::Client(id)).copied()
     }
 
     pub(super) fn has_external(&self, venue_order_id: VenueOrderId) -> bool {

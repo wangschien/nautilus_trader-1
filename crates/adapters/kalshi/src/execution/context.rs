@@ -422,6 +422,17 @@ pub(super) struct PassFinish {
     pub continuation: PassContinuation,
 }
 
+/// One Application finished while a REST read was still parked.
+///
+/// The text is the outcome's display. `RecoveryOutcome` is not cloned.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(super) struct InflightFinish {
+    pub text: String,
+    pub continuation: PassContinuation,
+    pub complete: bool,
+}
+
 /// One HTTP chunk's admission guard. Membership is the submitted children, not the first id.
 ///
 /// The token is the batch command UUID plus the chunk ordinal. Design:70, Design:72, root 5.
@@ -625,6 +636,9 @@ pub struct PrivateState {
     /// Admitted retry fills on that same dispatch. A suppressed retry is zero.
     #[cfg(test)]
     last_retry_offers: usize,
+    /// Applications finished by `on_inflight_command` while a read is parked.
+    #[cfg(test)]
+    inflight_finishes: Vec<InflightFinish>,
 }
 
 /// Fills of this venue order belong only to it. `fill_id == trade_id`. Design:55, root 5.
@@ -742,6 +756,8 @@ impl PrivateState {
             last_mapped_clients: Vec::new(),
             #[cfg(test)]
             last_retry_offers: 0,
+            #[cfg(test)]
+            inflight_finishes: Vec::new(),
         }
     }
 
@@ -813,6 +829,17 @@ impl PrivateState {
     #[cfg(test)]
     pub(super) fn last_retry_offers(&self) -> usize {
         self.last_retry_offers
+    }
+
+    /// Record an Application that finished while REST collection was still parked.
+    #[cfg(test)]
+    pub(super) fn note_inflight(&mut self, finish: InflightFinish) {
+        self.inflight_finishes.push(finish);
+    }
+
+    #[cfg(test)]
+    pub(super) fn inflight_finishes(&self) -> &[InflightFinish] {
+        &self.inflight_finishes
     }
 
     /// The generation installed with this worker. A later release matches only this value.
@@ -1203,6 +1230,9 @@ impl PrivateState {
         let uncovered = registry.has_uncovered_notice();
         let intake = registry.has_unclassified_intake();
         let identity = registry.has_identity_conflict();
+        // Acceptance is not inclusion. A missing Accepted effect is venue work,
+        // not a Cash wait: `has_unresolved_owned` would select Waiting.
+        let missing_inclusion = registry.has_missing_accepted_inclusion();
         let needs_venue = !pass.mapped
             || pass.order_evidence_rejected
             || pass.invalidated
@@ -1211,7 +1241,8 @@ impl PrivateState {
             || retry
             || uncovered
             || intake
-            || identity;
+            || identity
+            || missing_inclusion;
         let unresolved = registry.has_unresolved_owned();
         // Piece 4 reads the registry the caller already holds. Do not lock it again.
         if let Some(evidence) = evidence {
@@ -1653,11 +1684,19 @@ impl PrivateState {
         fills: &[Fill],
         registry: &FillRegistry,
     ) -> bool {
-        let owed = registry
+        let mut owed = registry
             .unverified_owned()
             .into_iter()
             .filter_map(|(owner, trade)| (owner == child).then_some(trade))
             .collect::<Vec<_>>();
+        // Accepted delivery is not a private effect. The same known-fill check
+        // owes the fill until this collection's mapped evidence includes it.
+        owed.extend(
+            registry
+                .missing_accepted_keys()
+                .into_iter()
+                .filter_map(|(owner, trade)| (owner == child).then_some(trade)),
+        );
         owed.iter().all(|trade| {
             fills.iter().any(|fill| {
                 fill.order_id == venue_order_id
@@ -4062,20 +4101,18 @@ impl PrivateState {
             .is_none_or(|context| context.order.last_event() == plan.original.last_event())
     }
 
-    /// Replace this order's reservation with the hold of the installed projection.
+    /// Hold of one order that is already installed. `None` releases a closed order.
     ///
-    /// Uses the existing hold formula. A closed result releases instead of reserving.
-    fn commit_projected_hold(&mut self, plan: &OrderPlan) -> anyhow::Result<()> {
-        let id = plan.planned_client();
-        if plan.result.is_closed() {
-            self.ledger.release(id);
-            return Ok(());
-        }
-        let (qty, price) = plan.hold_terms();
-        let amount = super::account::hold(plan.result.order_side(), qty, price)?;
+    /// A proposed plan result is not a reservation. The amount is computed before
+    /// the offer so the commit itself does not call back into pricing.
+    fn commit_reservation(&mut self, id: ClientOrderId, amount: Option<Decimal>) {
         self.ledger.release(id);
-        self.ledger.reserve(id, amount)?;
-        Ok(())
+        if let Some(amount) = amount {
+            // `release` removed the key. `reserve` only fails when it is still present.
+            self.ledger
+                .reserve(id, amount)
+                .expect("released client reservation can be replaced");
+        }
     }
 
     /// Emits planned order events and applies their fills to private position state.
@@ -4128,7 +4165,8 @@ impl PrivateState {
             let id = plan.original.client_order_id();
             let report = &planned.report;
             let owned = plan.external.is_none();
-            if let Some(event) = &planned.event {
+            // Price the scratch before the offer. The commit below only inserts this amount.
+            let projected_hold = if let Some(event) = &planned.event {
                 let mut scratch = self
                     .orders
                     .get(&id)
@@ -4138,7 +4176,10 @@ impl PrivateState {
                 scratch
                     .apply(event.clone())
                     .map_err(|error| anyhow::anyhow!(error))?;
-            }
+                Some(reservation_amount(&scratch)?)
+            } else {
+                None
+            };
 
             // Reserve, send, and commit under one registry lock. Design:42, Design:56, root 1.
             // try_send_order_event only offers the channel. It does not borrow Cache or run the engine.
@@ -4267,6 +4308,16 @@ impl PrivateState {
                         return Err(error.into());
                     }
                     registry.mark_order_included(id, report.trade_id);
+                    // Field assignment keeps the registry guard. A method on `self`
+                    // would borrow the registry lock's owner again.
+                    if let Some(amount) = projected_hold {
+                        self.ledger.release(id);
+                        if let Some(amount) = amount {
+                            self.ledger
+                                .reserve(id, amount)
+                                .expect("released client reservation can be replaced");
+                        }
+                    }
                 } else if self
                     .orders
                     .get(&id)
@@ -4294,14 +4345,8 @@ impl PrivateState {
             if sending {
                 registry.commit_send(id, report.trade_id);
             }
-            // The reservation changes only with the projection this offer installed.
-            // Private state is held by the caller across this function. Drop the
-            // registry guard before the ledger write so the two mutexes do not alias.
-            let project_hold = planned.retry.is_some();
+            // Order, net, inclusion, reservation, and Pending UUID share this guard.
             drop(registry);
-            if project_hold {
-                self.commit_projected_hold(plan)?;
-            }
         }
 
         for plan in plans {
@@ -4337,6 +4382,15 @@ impl PrivateState {
             },
         );
 
+        let mut staged = plan.original.clone();
+        let mut staged_holds = Vec::with_capacity(plan.before.len());
+        for event in &plan.before {
+            staged
+                .apply(event.clone())
+                .map_err(|error| anyhow::anyhow!(error))?;
+            staged_holds.push(reservation_amount(&staged)?);
+        }
+
         if let Some(report) = &plan.external_before {
             emitter.try_send_execution_report(ExecutionReport::OrderWithFills(
                 Box::new(report.clone()),
@@ -4344,7 +4398,7 @@ impl PrivateState {
             ))?;
         }
 
-        for event in &plan.before {
+        for (event, amount) in plan.before.iter().zip(staged_holds) {
             if plan.external.is_none() {
                 emitter.try_send_order_event(event.clone())?;
             }
@@ -4354,6 +4408,7 @@ impl PrivateState {
                 .expect("plan owns context")
                 .order
                 .apply(event.clone())?;
+            self.commit_reservation(id, amount);
         }
 
         Ok(())
@@ -4373,27 +4428,43 @@ impl PrivateState {
             self.mutations.remove(&id);
         }
 
+        let mut staged = self
+            .orders
+            .get(&id)
+            .expect("plan owns context")
+            .order
+            .clone();
+        let mut staged_holds = Vec::with_capacity(plan.after.len());
+        for event in &plan.after {
+            staged
+                .apply(event.clone())
+                .map_err(|error| anyhow::anyhow!(error))?;
+            staged_holds.push(reservation_amount(&staged)?);
+        }
+
         if let Some(report) = plan.external {
             emitter.try_send_execution_report(ExecutionReport::OrderWithFills(
                 Box::new(report),
                 Vec::new(),
             ))?;
 
-            for event in plan.after {
+            for (event, amount) in plan.after.into_iter().zip(staged_holds) {
                 self.orders
                     .get_mut(&id)
                     .expect("plan owns context")
                     .order
                     .apply(event)?;
+                self.commit_reservation(id, amount);
             }
         } else {
-            for event in plan.after {
+            for (event, amount) in plan.after.into_iter().zip(staged_holds) {
                 emitter.try_send_order_event(event.clone())?;
                 self.orders
                     .get_mut(&id)
                     .expect("plan owns context")
                     .order
                     .apply(event)?;
+                self.commit_reservation(id, amount);
             }
         }
 
@@ -4402,16 +4473,6 @@ impl PrivateState {
             if plan.mapped {
                 context.source_ts = context.source_ts.max(plan.source_ts);
             }
-        }
-
-        let retry_not_installed = plan.fresh.iter().any(|fill| {
-            fill.retry.is_some()
-                && self.orders.get(&id).is_none_or(|context| {
-                    !context.order.trade_ids().contains(&&fill.report.trade_id)
-                })
-        });
-        if plan.mapped && plan.result.is_closed() && !retry_not_installed {
-            self.ledger.release(id);
         }
 
         Ok(())
@@ -4852,15 +4913,6 @@ impl OrderPlan {
         !self.result.is_closed()
     }
 
-    /// This plan proposes a local retry. The hold stays provisional until it installs.
-    pub(super) fn has_retry(&self) -> bool {
-        self.fresh.iter().any(|fill| fill.retry.is_some())
-    }
-
-    pub(super) fn planned_client(&self) -> ClientOrderId {
-        self.original.client_order_id()
-    }
-
     pub(super) fn has_events(&self) -> bool {
         !self.before.is_empty() || !self.fresh.is_empty() || !self.after.is_empty()
     }
@@ -4898,6 +4950,21 @@ impl OrderPlan {
             }
         }
     }
+}
+
+/// Reservation of an order that is already installed. A closed order has none.
+fn reservation_amount(order: &OrderAny) -> anyhow::Result<Option<Decimal>> {
+    if order.is_closed() {
+        return Ok(None);
+    }
+    let price = order
+        .price()
+        .context("open order lacks a price for its reservation")?;
+    Ok(Some(super::account::hold(
+        order.order_side(),
+        order.leaves_qty().as_decimal(),
+        price.as_decimal(),
+    )?))
 }
 
 fn ordered_fills(plans: &[OrderPlan]) -> Vec<(usize, PlannedFill)> {

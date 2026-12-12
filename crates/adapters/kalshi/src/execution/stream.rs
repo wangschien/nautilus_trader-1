@@ -313,13 +313,17 @@ impl PrivateStream {
                 .expect("private state lock is not poisoned");
             state.reports_admitted = false;
             let captured_guards = state.capture_guards();
-            let earliest = state
-                .registry
-                .lock()
-                .expect("fill registry")
-                .earliest_notice();
+            let registry = state.registry.lock().expect("fill registry");
+            let earliest = registry.earliest_notice();
+            let floor = registry.obligation_floor();
+            drop(registry);
             if let Some(earliest) = earliest {
                 state.rewind_recovery(earliest);
+            }
+            // Missing projections and intake floors lower the query. They do not
+            // raise a notice pin that rewind already recorded.
+            if let Some(floor) = floor {
+                state.start = state.start.min(floor);
             }
             captured_guards
         };
@@ -496,10 +500,11 @@ impl PrivateStream {
             state.invalidate();
         }
 
-        // The plan's leaves are a proposal. Refresh validates that map, then leaves
-        // the live reservation in place until the retry projection actually installs.
+        // The plan's leaves are a proposal. Refresh validates that map, then the
+        // ledger keeps the reservation of each order actually installed. A later
+        // child updates only the hold its own change installs.
         let proposed = coverage_holds.clone();
-        let installed = predecessor_retry_holds(&state, &plans, &proposed)?;
+        let installed = installed_reservations(&state, &proposed)?;
         let saved_ledger = state.ledger.clone();
         state.ledger.refresh(balance, proposed)?;
         if let Err(error) = state.ledger.refresh(balance, installed) {
@@ -832,7 +837,26 @@ impl PrivateStream {
             PrivateStreamCommand::Application => {
                 // Finish the retained pass now. The parked read does not replace it.
                 // Design:100, root 7.
-                let _ = self.finish_retained(receiver);
+                let finish = self.finish_retained(receiver);
+                #[cfg(test)]
+                {
+                    let text = match &finish.outcome {
+                        RecoveryOutcome::Complete => "complete".to_string(),
+                        RecoveryOutcome::Incomplete(error) => error.to_string(),
+                    };
+                    self.state
+                        .lock()
+                        .expect("private state lock is not poisoned")
+                        .note_inflight(super::context::InflightFinish {
+                            text,
+                            continuation: finish.continuation,
+                            complete: matches!(finish.outcome, RecoveryOutcome::Complete),
+                        });
+                }
+                #[cfg(not(test))]
+                {
+                    let _ = finish;
+                }
             }
             PrivateStreamCommand::Refresh => refresh_again.store(true, Ordering::Release),
         }
@@ -1096,9 +1120,20 @@ impl PrivateStream {
                     .state
                     .lock()
                     .expect("private state lock is not poisoned");
+                let cutoff = state.begin_recovery();
+                // A fill accepted while the balance read was parked is still due.
+                // Lower only the effective start. Do not restore `notices_start`.
+                let floor = state
+                    .registry
+                    .lock()
+                    .expect("fill registry")
+                    .obligation_floor();
+                if let Some(floor) = floor {
+                    state.start = state.start.min(floor);
+                }
 
                 (
-                    state.begin_recovery(),
+                    cutoff,
                     state.start,
                     state.recovery_targets(),
                     state
@@ -1621,39 +1656,34 @@ fn retry_if_active<T>(result: anyhow::Result<T>, active: bool) -> anyhow::Result
     }
 }
 
-/// Proposed holds with each retry order put back on its live reservation.
+/// Reservations of orders already installed, plus external venue holds.
 ///
-/// The plan result is not installed yet. A refusal or a failed offer must leave
-/// that reservation unchanged, including locked cash.
-fn predecessor_retry_holds(
+/// Client keys follow the live order, not the plan result. A discarded plan
+/// therefore has no cash effect. A closed order contributes nothing.
+fn installed_reservations(
     state: &PrivateState,
-    plans: &[OrderPlan],
     proposed: &HashMap<ReservationId, Decimal>,
 ) -> anyhow::Result<HashMap<ReservationId, Decimal>> {
-    let mut installed = proposed.clone();
-    for plan in plans {
-        if !plan.has_retry() {
-            continue;
+    let mut installed = HashMap::new();
+    for (id, amount) in proposed {
+        if matches!(id, ReservationId::Venue(_)) {
+            installed.insert(*id, *amount);
         }
-        let id = plan.planned_client();
-        let Some(context) = state.orders.get(&id) else {
-            continue;
-        };
-        let reserved = ReservationId::Client(id);
+    }
+    for (id, context) in &state.orders {
         if context.order.is_closed() {
-            installed.remove(&reserved);
             continue;
         }
         let price = context
             .order
             .price()
-            .context("open order lacks a price for the predecessor hold")?;
+            .context("open order lacks a price for its reservation")?;
         let amount = super::account::hold(
             context.order.order_side(),
             context.order.leaves_qty().as_decimal(),
             price.as_decimal(),
         )?;
-        installed.insert(reserved, amount);
+        installed.insert(ReservationId::Client(*id), amount);
     }
     Ok(installed)
 }

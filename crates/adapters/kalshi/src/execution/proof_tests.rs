@@ -1823,11 +1823,36 @@ async fn proof_case_11_unrelated_decline_three_readings() {
     assert_eq!(still.state, Some(ApplicationState::Accepted));
     let finish = peer.private.finish_retained(&mut peer.receiver);
     let post = owner.read(&peer, peer.trade_id, is_complete(&finish.outcome), &counts);
+    // A's publication did not undo the effects this pass already installed.
+    // B was accepted from the engine after that pass and has neither inclusion,
+    // so the same finish cannot grant. Acceptance is not a projection.
+    assert_eq!(post.state, Some(ApplicationState::Accepted));
     assert!(
-        post.complete && post.ready,
-        "the unrelated decline leaves the grant: {finish:?}"
+        post.order_included && post.net_included,
+        "A's installed effects stay included"
     );
-    assert_eq!(post.manager, 2);
+    assert_eq!(
+        post.manager, 2,
+        "the extra B fill is not another A delivery"
+    );
+    {
+        let state = peer.private.state.lock().expect("private state");
+        let registry = state.registry.lock().expect("fill registry");
+        let u = TradeId::from("fill-u");
+        assert_eq!(
+            registry.state(client_b, u),
+            Some(ApplicationState::Accepted)
+        );
+        assert!(
+            !registry.is_order_included(client_b, u) && !registry.is_net_included(client_b, u),
+            "B has no private projection"
+        );
+    }
+    assert_eq!(finish.continuation, PassContinuation::NeedsVenue);
+    assert!(
+        !post.complete && !post.ready,
+        "a missing Accepted projection keeps the grant closed: {finish:?}"
+    );
     drop(owner);
     peer.shutdown().await;
 }
