@@ -524,7 +524,7 @@ impl PrivateStream {
             let live = sample();
             let admit = collector_current && live == Some(epoch);
             for plan in &mut plans {
-                plan.admit_retries(&session_before, admit);
+                plan.admit_retries(&session_before, admit, state.retry_frozen.as_ref());
             }
             // Same-pass reading of the children this dispatch actually admitted.
             // An empty plan set stays empty. This is not a production field.
@@ -1120,6 +1120,10 @@ impl PrivateStream {
                     .state
                     .lock()
                     .expect("private state lock is not poisoned");
+                // Roll back eligible declines before the reads that can justify a retry.
+                // `begin_recovery` then freezes those predecessors. A decline that
+                // arrives while the read is in flight is not in that set.
+                state.rollback_declined_projections()?;
                 let cutoff = state.begin_recovery();
                 // A fill accepted while the balance read was parked is still due.
                 // Lower only the effective start. Do not restore `notices_start`.

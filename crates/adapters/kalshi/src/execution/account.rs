@@ -83,7 +83,8 @@ impl AccountLedger {
     }
 
     /// This client's reserved USD. Absent when the order is closed or unreserved.
-    #[cfg(test)]
+    ///
+    /// Guard proof reads the installed amount. The ledger math is unchanged.
     pub(super) fn client_reservation(&self, id: ClientOrderId) -> Option<Decimal> {
         self.reservations.get(&ReservationId::Client(id)).copied()
     }

@@ -290,6 +290,10 @@ pub(super) struct RetainedAdmission {
     /// `finish` has already applied the staged versions. A later wake must not
     /// remove the restored position summary again.
     coverage_applied: bool,
+    /// Registry occurrence sampled before this pass read. A later objection is newer.
+    objection_cutoff: u64,
+    /// Exact mapped sources this pass recorded. Empty is not a discharge.
+    exact_sources: Vec<(ClientOrderId, TradeId)>,
 }
 
 /// Reported Cash mark the owner must observe before this session can open.
@@ -675,6 +679,11 @@ pub struct PrivateState {
     decision_wait: Arc<DecisionWait>,
     /// Bumped by every claim, including a claim with no retained pass yet.
     mutation_revision: u64,
+    /// Occurrence sampled by `begin_recovery`. `u64::MAX` lets a direct test finish
+    /// discharge an objection that was already on the registry.
+    pass_cutoff: u64,
+    /// Retry attempts already eligible before this pass read. `None` is not a streamed collect.
+    pub(super) retry_frozen: Option<HashSet<(ClientOrderId, TradeId, UUID4)>>,
     retained: Option<RetainedAdmission>,
     /// Taken after `retain_pass` or after notice validation. Absent in production.
     #[cfg(test)]
@@ -691,6 +700,25 @@ pub struct PrivateState {
     /// Applications finished by `on_inflight_command` while a read is parked.
     #[cfg(test)]
     inflight_finishes: Vec<InflightFinish>,
+}
+
+/// The venue fill matches every field the registry uses for execution equality.
+///
+/// Initialization time is not one of those fields. A one-nanosecond execution
+/// time, a different count, YES price, or fee is a different fill.
+fn venue_fill_agrees(fill: &Fill, terms: &FillTerms) -> bool {
+    let Ok(ts_event) = timestamp(&fill.created_time) else {
+        return false;
+    };
+    let Ok(side) = reports::direction(fill.book_side, fill.outcome_side) else {
+        return false;
+    };
+    side == terms.side
+        && fill.count_fp.0 == terms.quantity.as_decimal()
+        && fill.yes_price_dollars.0 == terms.price.as_decimal()
+        && fill.fee_cost.0 == terms.commission.as_decimal()
+        && fill.order_id == terms.venue_order_id.as_str()
+        && ts_event == terms.ts_event
 }
 
 /// Fills of this venue order belong only to it. `fill_id == trade_id`. Design:55, root 5.
@@ -800,6 +828,8 @@ impl PrivateState {
             decided_tick: 0,
             decision_wait: Arc::new(DecisionWait::new()),
             mutation_revision: 0,
+            pass_cutoff: u64::MAX,
+            retry_frozen: None,
             retained: None,
             #[cfg(test)]
             test_gaps: TestGaps::default(),
@@ -1091,10 +1121,11 @@ impl PrivateState {
         // `collecting_generation` is the worker's spawned generation, not the
         // shared counter. A cancellation after preparation must not stamp the
         // advanced value. Design:102.
-        self.registry
-            .lock()
-            .expect("fill registry")
-            .expire_coverage_authority();
+        let exact_sources = {
+            let mut registry = self.registry.lock().expect("fill registry");
+            registry.expire_coverage_authority();
+            registry.take_exact_sources()
+        };
         self.retained = Some(RetainedAdmission {
             epoch,
             worker_generation: collecting_generation,
@@ -1112,6 +1143,8 @@ impl PrivateState {
             staged_fills: self.staged_fills.clone(),
             position_instruments: self.staged_positions.clone(),
             coverage_applied: false,
+            objection_cutoff: self.pass_cutoff,
+            exact_sources,
         });
     }
 
@@ -1307,13 +1340,33 @@ impl PrivateState {
         // The saved check result cannot reopen admission: claims are re-read here.
         let revision_moved = self.mutation_revision != pass.mutation_revision;
         let claims_block = self.mutations_block(&pass);
-        let retry = registry.has_retry_obligation();
+        // Candidate objections discharge only with this pass's exact sources,
+        // and only when the cutoff still covers the latest objection. The flags
+        // stay set until the success arm below. A needs-venue or waiting result
+        // leaves them in place.
+        let clear: HashSet<(ClientOrderId, TradeId)> = if pass.mapped
+            && !pass.order_evidence_rejected
+            && !pass.invalidated
+            && !revision_moved
+            && !claims_block
+        {
+            pass.exact_sources
+                .iter()
+                .copied()
+                .filter(|(client, trade)| {
+                    registry.can_discharge(*client, *trade, pass.objection_cutoff)
+                })
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        let retry = registry.retry_blocks_except(&clear);
         let uncovered = registry.has_uncovered_notice();
         let intake = registry.has_unclassified_intake();
         let identity = registry.has_identity_conflict();
         // Acceptance is not inclusion. A missing Accepted effect is venue work,
-        // not a Cash wait: `has_unresolved_owned` would select Waiting.
-        let missing_inclusion = registry.has_missing_accepted_inclusion();
+        // not a Cash wait: `unresolved_except` would select Waiting.
+        let missing_inclusion = registry.missing_blocks_except(&clear);
         let needs_venue = !pass.mapped
             || pass.order_evidence_rejected
             || pass.invalidated
@@ -1324,7 +1377,7 @@ impl PrivateState {
             || intake
             || identity
             || missing_inclusion;
-        let unresolved = registry.has_unresolved_owned();
+        let unresolved = registry.unresolved_except(&clear);
         // Piece 4 reads the registry the caller already holds. Do not lock it again.
         if let Some(evidence) = evidence {
             let captured = pass.guards.clone();
@@ -1353,6 +1406,9 @@ impl PrivateState {
 
         if let Some(stale) = self.refuse_retired_installation(&pass, &mut registry, ready) {
             return stale;
+        }
+        for (client, trade) in &clear {
+            registry.discharge_candidate(*client, *trade, pass.objection_cutoff);
         }
         registry.retire_bound(&authorized);
         self.advance_recovery_held(pass.started_at, &registry, &barrier);
@@ -1737,7 +1793,9 @@ impl PrivateState {
                 ) else {
                     return false;
                 };
-                holds.get(&reserved) == Some(&expected) && installed
+                holds.get(&reserved) == Some(&expected)
+                    && installed
+                    && self.ledger.client_reservation(child) == Some(expected)
             }
             VenueStatus::Canceled | VenueStatus::Executed => {
                 order.is_closed() && !holds.contains_key(&reserved) && !installed
@@ -1779,12 +1837,21 @@ impl PrivateState {
                 .filter_map(|(owner, trade)| (owner == child).then_some(trade)),
         );
         owed.iter().all(|trade| {
-            fills.iter().any(|fill| {
+            let Some(fill) = fills.iter().find(|fill| {
                 fill.order_id == venue_order_id
                     && fill.trade_id == trade.as_str()
                     && !fill.fill_id.is_empty()
                     && fill.fill_id == fill.trade_id
-            })
+            }) else {
+                return false;
+            };
+            // An established dispute is not proved by ids. A candidate objection
+            // can still be resolved by this collection when the fill matches the
+            // first terms, including count, YES price, fee, and venue time.
+            if registry.row_disputed(child, *trade) {
+                return false;
+            }
+            registry.known_terms_agree(*trade, |terms| venue_fill_agrees(fill, terms))
         })
     }
 
@@ -2674,6 +2741,14 @@ impl PrivateState {
         // Clearing it here would drop a report admitted while the first balance read was parked.
         // Design:66, Design:74, root 4.
         self.notices_start = None;
+        let mut registry = self.registry.lock().expect("fill registry");
+        // Sample before this pass reads. A disagreement observed later is a newer
+        // occurrence and cannot be cleared by this pass.
+        self.pass_cutoff = registry.occurrence();
+        registry.clear_exact_sources();
+        // Attempts already eligible before the read. A decline discovered while
+        // the read is in flight is absent, so this pass cannot offer its retry.
+        self.retry_frozen = Some(registry.retry_predecessor_ids());
         self.notices_sequence
     }
 
@@ -2693,6 +2768,14 @@ impl PrivateState {
         }
 
         let mut scratch = self.rebuild_without(&selected)?;
+
+        // The previous pass's evidence is the projection this rollback is
+        // reconsidering. A positive that wins before the swap must not let that
+        // pass grant while this collection is still reading. The pass retained
+        // after the read is the one that can open.
+        if let Some(pass) = self.retained.as_mut() {
+            pass.invalidated = true;
+        }
 
         // The hook runs before the registry lock. The owner can record a positive
         // on the copied key. It must not lock private state: this call holds it.
@@ -2937,6 +3020,20 @@ impl PrivateState {
         // A previous pass's staged versions must not excuse this attempt, and a
         // failed cutoff retry must not keep the MAX attempt's candidates.
         self.staged_fills.clear();
+        // A fill that disagrees with retained terms can lower a floor. It cannot
+        // mark the notice covered or seed a summary.
+        let term_conflicts: HashSet<TradeId> = {
+            let registry = self.registry.lock().expect("fill registry");
+            snapshot
+                .fills
+                .iter()
+                .filter_map(|fill| {
+                    let trade = TradeId::new_checked(&fill.trade_id).ok()?;
+                    (!registry.known_terms_agree(trade, |terms| venue_fill_agrees(fill, terms)))
+                        .then_some(trade)
+                })
+                .collect()
+        };
         {
             let mut registry = self.registry.lock().expect("fill registry");
             let mut validated = Vec::new();
@@ -2992,6 +3089,9 @@ impl PrivateState {
                     notice.ts_event = rest_ts;
                 } else {
                     notice.ts_event = notice.ts_event.min(rest_ts);
+                }
+                if term_conflicts.contains(id) {
+                    continue;
                 }
                 validated.push(ProvisionalFill {
                     trade: *id,
@@ -3172,6 +3272,16 @@ impl PrivateState {
                 continue;
             }
             let client = plan.original.client_order_id();
+            // A fill the established facts reject contributes no source time,
+            // even when an earlier partial is already on the order.
+            let rejected_source = plan.fresh.iter().any(|fill| {
+                let terms = terms_of(&fill.report);
+                let evidence = registry.evaluate(client, fill.report.trade_id, Some(terms));
+                !evidence.source_eligible || evidence.disputed
+            });
+            if rejected_source {
+                continue;
+            }
             let unproved = plan.fresh.iter().any(|fill| {
                 let terms = terms_of(&fill.report);
                 let evidence = registry.evaluate(client, fill.report.trade_id, Some(terms));
@@ -3514,6 +3624,17 @@ impl PrivateState {
         );
 
         if self.order_is_stale(source, fills, &order, ts_last) {
+            // The order update is stale. Fills inside its lifetime are not.
+            // A contradictory row is recorded before this return drops the plan.
+            self.observe_stale_fills(
+                id,
+                &order,
+                fills,
+                venue_id,
+                instrument.id,
+                ts_accepted,
+                ts_last,
+            );
             return Ok(None);
         }
 
@@ -3573,6 +3694,7 @@ impl PrivateState {
 
         let before_status = order.status();
         let before_filled = order.filled_qty();
+        let mut withheld = false;
 
         for fill in fills {
             // Order inclusion and signed-net inclusion are separate. Design:106, root 2.
@@ -3604,21 +3726,24 @@ impl PrivateState {
                 );
                 let evidence = registry.observe_candidate(id, fill.trade_id, terms, mapped);
                 let accepted = registry.is_accepted(id, fill.trade_id);
+                // An exact source may repair a candidate objection without clearing it.
+                // A contrary source cannot authorize a cancel. Dispatch installs only
+                // a usable source. Clearance waits for the successful finish.
+                let usable = evidence.source_eligible && !evidence.disputed;
+                if !usable {
+                    withheld = true;
+                }
                 // Both effects are already on this base. Another plan would double count.
                 if evidence.order_present && evidence.net_present {
                     continue;
                 }
-                // Accepted projection needs a mapped source the established facts accept.
-                // Leaving it out makes the cumulative quantity check fail. A row that is
-                // not Accepted still reaches the opening check or the send fence.
-                // Dispatch drops a source the facts reject before it is installed.
-                let may_project = !accepted
-                    || (mapped
-                        && evidence.source_eligible
-                        && !evidence.disputed
-                        && !evidence.candidate_blocked
-                        && !evidence.verification_due);
+                // A row that is not Accepted still reaches the opening check or the
+                // send fence. Leaving it out makes the cumulative check fail first.
+                // An Accepted repair needs a mapped source the established facts accept.
+                // A candidate objection does not block that repair.
+                let may_project = !accepted || (usable && mapped);
                 if !may_project {
+                    withheld = true;
                     continue;
                 }
                 let retry =
@@ -3692,7 +3817,8 @@ impl PrivateState {
             "private order fill coverage is incomplete"
         );
 
-        if mapped
+        if !withheld
+            && mapped
             && source.status == VenueStatus::Canceled
             && !held
             && self.order_is_current(&order, source, ts_last)
@@ -4059,6 +4185,46 @@ impl PrivateState {
         Ok(received)
     }
 
+    /// Record in-lifetime fills on a stale order without applying the order update.
+    ///
+    /// `mapped` is false, so an exact duplicate is not a discharging source.
+    /// A contradictory row renews the objection before the caller returns no plan.
+    fn observe_stale_fills(
+        &self,
+        id: ClientOrderId,
+        order: &OrderAny,
+        fills: &[FillReport],
+        venue_id: VenueOrderId,
+        instrument_id: InstrumentId,
+        ts_accepted: UnixNanos,
+        ts_last: UnixNanos,
+    ) {
+        let mut registry = self.registry.lock().expect("fill registry");
+        let owned = !order.strategy_id().is_external();
+        for fill in fills {
+            if fill.instrument_id != instrument_id
+                || fill.venue_order_id != venue_id
+                || fill.order_side != order.order_side()
+                || fill.commission.currency != Currency::USD()
+                || fill.commission.as_decimal() < Decimal::ZERO
+                || fill.ts_event < ts_accepted
+                || fill.ts_event > ts_last
+            {
+                continue;
+            }
+            let terms = terms_of(fill);
+            registry.observe_bound(
+                id,
+                fill.trade_id,
+                fill.ts_event,
+                owned,
+                Some(venue_id),
+                Some(instrument_id),
+            );
+            registry.observe_candidate(id, fill.trade_id, terms, false);
+        }
+    }
+
     fn order_is_stale(
         &self,
         source: &VenueOrder,
@@ -4341,6 +4507,7 @@ impl PrivateState {
         transport: Option<TransportSample<'_>>,
     ) -> anyhow::Result<()> {
         let fills = ordered_fills(&plans);
+        let mut rejected: HashSet<ClientOrderId> = HashSet::new();
 
         // Prevalidate every fallible scratch change before any send. Design:42, root 1.
         let mut preview_positions = self.positions.clone();
@@ -4433,14 +4600,20 @@ impl PrivateState {
             // the established facts accept. An unmapped or contrary source installs
             // nothing. An exact mapped candidate clears only its own objection.
             let evidence = registry.observe_candidate(id, report.trade_id, terms, plan.mapped);
-            let projects = !accepted_now
-                || (plan.mapped
-                    && evidence.source_eligible
-                    && !evidence.disputed
-                    && !evidence.candidate_blocked
-                    && !evidence.verification_due);
+            // A candidate objection stays set. An exact eligible source may still
+            // install the missing effect. A contrary source installs nothing and
+            // does not authorize this plan's cancel, time, or mutation.
+            let projects =
+                evidence.source_eligible && !evidence.disputed && (!accepted_now || plan.mapped);
             if !projects {
                 drop(registry);
+                rejected.insert(id);
+                if let Some(context) = self.orders.get(&id) {
+                    self.barrier
+                        .lock()
+                        .expect("settlement barrier lock")
+                        .receipt(&context.order);
+                }
                 continue;
             }
             let order_included = evidence.order_present;
@@ -4605,6 +4778,9 @@ impl PrivateState {
         }
 
         for plan in plans {
+            if rejected.contains(&plan.original.client_order_id()) {
+                continue;
+            }
             self.finish_plan(plan, emitter)?;
         }
 
@@ -5219,13 +5395,21 @@ impl OrderPlan {
     /// `eligible` is the collecting installation and the active epoch. The planning
     /// session must still be the session from before this pass's own invalidation.
     /// An unmapped child is never admitted.
-    pub(super) fn admit_retries(&mut self, session_before: &str, eligible: bool) {
+    pub(super) fn admit_retries(
+        &mut self,
+        session_before: &str,
+        eligible: bool,
+        frozen: Option<&HashSet<(ClientOrderId, TradeId, UUID4)>>,
+    ) {
         if !eligible || !self.mapped {
             return;
         }
+        let client = self.original.client_order_id();
         for fill in &mut self.fresh {
             if let Some(retry) = &mut fill.retry
                 && retry.session == session_before
+                && frozen
+                    .is_none_or(|set| set.contains(&(client, fill.report.trade_id, retry.attempt)))
             {
                 retry.admitted = true;
             }
