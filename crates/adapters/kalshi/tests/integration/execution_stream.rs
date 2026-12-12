@@ -1006,7 +1006,24 @@ async fn external_resting_orders_reserve_both_sides_without_command_metadata(
             assert!(mass.position_reports().is_empty());
             assert!(reports.is_empty());
             assert_eq!(client.get_account().unwrap().last_event().unwrap(), before);
-            assert!(client.is_connected());
+            // A recovery tick can enqueue a replacement balance and revoke ready until
+            // this harness applies it. Poll until that observation restores the grant.
+            // The drain stays in the closure: `wait_until_async` cannot borrow `output`.
+            wait_until_async(
+                || {
+                    while let Ok(event) = output.try_recv() {
+                        let Some(state) = account_or_recovered_order(event, &cache) else {
+                            continue;
+                        };
+                        assert_eq!(state.balances, before.balances);
+                        assert_eq!(state.info, before.info);
+                    }
+                    let connected = client.is_connected();
+                    async move { connected }
+                },
+                Duration::from_secs(5),
+            )
+            .await;
             assert!(cache.borrow().orders(None, None, None, None, None).is_empty());
             client.disconnect().await.unwrap();
 
