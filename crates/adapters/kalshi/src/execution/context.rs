@@ -226,7 +226,7 @@ use serde::Deserialize;
 use super::{
     KalshiExecutionSnapshot,
     account::AccountLedger,
-    fill_registry::{FillNotice, FillRegistry, FillTerms},
+    fill_registry::{FillNotice, FillRegistry, FillTerms, RollbackCandidate},
     mutation::{Command, PendingMutation},
     reports,
     settlement::SettlementBarrier,
@@ -468,6 +468,30 @@ pub(super) struct TestGaps {
     /// After the transport epoch check and before `apply_collected` takes
     /// private state. Production builds have no field. Design:102.
     prepare: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    /// After rollback candidates are copied and before the replacement is installed.
+    /// The worker holds private state and does not hold the registry. Production
+    /// builds have no field.
+    rollback: Option<std::sync::Arc<dyn Fn(RollbackSelection) + Send + Sync>>,
+}
+
+/// Keys the worker has copied for removal and has not installed yet.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(super) struct RollbackSelection {
+    pub keys: Vec<(ClientOrderId, TradeId)>,
+}
+
+/// Private economics at rollback commit, before planning or a balance refresh.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+pub(super) struct RollbackCommit {
+    pub filled: Vec<(ClientOrderId, Decimal)>,
+    pub leaves: Vec<(ClientOrderId, Decimal)>,
+    pub nets: Vec<(InstrumentId, Decimal)>,
+    pub holds: Vec<(ClientOrderId, Decimal)>,
+    pub locked: Option<Decimal>,
+    pub inclusions: Vec<(ClientOrderId, TradeId, bool, bool)>,
+    pub installed: bool,
 }
 
 #[cfg(test)]
@@ -478,6 +502,7 @@ impl std::fmt::Debug for TestGaps {
             .field("commit", &self.commit.is_some())
             .field("notice", &self.notice.is_some())
             .field("prepare", &self.prepare.is_some())
+            .field("rollback", &self.rollback.is_some())
             .finish()
     }
 }
@@ -591,6 +616,9 @@ pub struct PrivateState {
     /// Taken after `retain_pass` or after notice validation. Absent in production.
     #[cfg(test)]
     test_gaps: TestGaps,
+    /// Commit-time projection from the last rollback. Absent in production.
+    #[cfg(test)]
+    last_rollback: Option<RollbackCommit>,
 }
 
 /// Fills of this venue order belong only to it. `fill_id == trade_id`. Design:55, root 5.
@@ -702,6 +730,8 @@ impl PrivateState {
             retained: None,
             #[cfg(test)]
             test_gaps: TestGaps::default(),
+            #[cfg(test)]
+            last_rollback: None,
         }
     }
 
@@ -738,6 +768,24 @@ impl PrivateState {
     #[cfg(test)]
     pub(super) fn take_prepare_gap(&mut self) -> Option<std::sync::Arc<dyn Fn() + Send + Sync>> {
         self.test_gaps.prepare.take()
+    }
+
+    /// Pause after the rollback copy exists and before it can replace the base.
+    ///
+    /// The hook runs on the worker while private state is held and the registry
+    /// is free. It must not lock private state.
+    #[cfg(test)]
+    pub(super) fn set_rollback_gap(
+        &mut self,
+        hook: Option<std::sync::Arc<dyn Fn(RollbackSelection) + Send + Sync>>,
+    ) {
+        self.test_gaps.rollback = hook;
+    }
+
+    /// Projection recorded at the rollback commit, before planning or refresh.
+    #[cfg(test)]
+    pub(super) fn last_rollback(&self) -> Option<RollbackCommit> {
+        self.last_rollback.clone()
     }
 
     /// The generation installed with this worker. A later release matches only this value.
@@ -2375,36 +2423,97 @@ impl PrivateState {
         self.notices_sequence
     }
 
-    /// Remove one declined fill's provisional order, net, and hold together.
+    /// Remove declined fills' provisional order, net, and hold together.
     ///
-    /// A failed rebuild leaves the previous base intact and the pass closed. Design:108, root 2.
+    /// Scratch is computed from the untouched base. The registry is held through
+    /// revalidation, installation, and the flag change. A positive that won the
+    /// key is left in the base. A failed rebuild installs nothing. Design:108, root 2.
     pub(super) fn rollback_declined_projections(&mut self) -> anyhow::Result<()> {
-        let owed = self
+        let mut selected = self
             .registry
             .lock()
             .expect("fill registry")
-            .declined_provisional();
-        if owed.is_empty() {
+            .rollback_candidates();
+        if selected.is_empty() {
             return Ok(());
         }
 
+        let mut scratch = self.rebuild_without(&selected)?;
+
+        // The hook runs before the registry lock. The owner can record a positive
+        // on the copied key. It must not lock private state: this call holds it.
+        #[cfg(test)]
+        if let Some(hook) = self.test_gaps.rollback.take() {
+            let keys = selected
+                .iter()
+                .map(|candidate| (candidate.client, candidate.trade))
+                .collect();
+            hook(RollbackSelection { keys });
+        }
+
+        #[cfg(test)]
+        let mut installed = false;
+        loop {
+            let registry = Arc::clone(&self.registry);
+            let mut registry = registry.lock().expect("fill registry");
+            let still: Vec<RollbackCandidate> = selected
+                .iter()
+                .copied()
+                .filter(|candidate| registry.candidate_still_current(candidate))
+                .collect();
+            if still.len() == selected.len() {
+                if !still.is_empty() {
+                    let (orders, positions, ledger) = scratch;
+                    self.orders = orders;
+                    self.positions = positions;
+                    self.ledger = ledger;
+                    for candidate in &still {
+                        registry.commit_rollback(candidate.client, candidate.trade);
+                    }
+                    #[cfg(test)]
+                    {
+                        installed = true;
+                    }
+                }
+                break;
+            }
+            drop(registry);
+            // The copy is stale. Rebuild only the original keys that are still
+            // declined. Do not adopt a row that declined after the selection.
+            selected = still;
+            if selected.is_empty() {
+                break;
+            }
+            scratch = self.rebuild_without(&selected)?;
+        }
+
+        #[cfg(test)]
+        {
+            self.last_rollback = Some(self.rollback_commit_snapshot(installed));
+        }
+        Ok(())
+    }
+
+    /// Project `selected` off a clone of the current base. Does not install.
+    fn rebuild_without(
+        &self,
+        selected: &[RollbackCandidate],
+    ) -> anyhow::Result<(
+        HashMap<ClientOrderId, PrivateOrder>,
+        HashMap<InstrumentId, Decimal>,
+        AccountLedger,
+    )> {
         let mut orders = self.orders.clone();
         let mut positions = self.positions.clone();
         let mut ledger = self.ledger.clone();
-        let mut done = Vec::new();
 
-        for (client, trade, order_included, net_included) in owed {
-            let terms = self
-                .registry
-                .lock()
-                .expect("fill registry")
-                .economics(client, trade);
-            if net_included && terms.is_none() {
+        for candidate in selected {
+            if candidate.net_included && candidate.terms.is_none() {
                 anyhow::bail!("declined fill lacks economics for rollback");
             }
 
-            if let Some(context) = orders.get_mut(&client) {
-                if order_included {
+            if let Some(context) = orders.get_mut(&candidate.client) {
+                if candidate.order_included {
                     // Order::events returns references. Replay needs owned events. Design:108, root 2.
                     let events = context
                         .order
@@ -2413,7 +2522,7 @@ impl PrivateState {
                         .filter(|event| {
                             !matches!(
                                 event,
-                                OrderEventAny::Filled(fill) if fill.trade_id == trade
+                                OrderEventAny::Filled(fill) if fill.trade_id == candidate.trade
                             )
                         })
                         .cloned()
@@ -2431,15 +2540,15 @@ impl PrivateState {
                         context.order.leaves_qty().as_decimal(),
                         price.as_decimal(),
                     )?;
-                    ledger.release(client);
-                    ledger.reserve(client, amount)?;
+                    ledger.release(candidate.client);
+                    ledger.reserve(candidate.client, amount)?;
                 } else {
-                    ledger.release(client);
+                    ledger.release(candidate.client);
                 }
             }
 
-            if net_included {
-                let terms = terms.expect("economics checked above");
+            if candidate.net_included {
+                let terms = candidate.terms.expect("economics checked above");
                 let net = positions
                     .get(&terms.instrument_id)
                     .copied()
@@ -2454,17 +2563,58 @@ impl PrivateState {
                     .context("declined fill net rollback overflow")?;
                 positions.insert(terms.instrument_id, next);
             }
-            done.push((client, trade));
         }
 
-        self.orders = orders;
-        self.positions = positions;
-        self.ledger = ledger;
-        let mut registry = self.registry.lock().expect("fill registry");
-        for (client, trade) in done {
-            registry.commit_rollback(client, trade);
+        Ok((orders, positions, ledger))
+    }
+
+    /// Read the private projection at rollback commit, before a later refresh.
+    #[cfg(test)]
+    fn rollback_commit_snapshot(&self, installed: bool) -> RollbackCommit {
+        let mut filled = Vec::new();
+        let mut leaves = Vec::new();
+        let mut holds = Vec::new();
+        for (id, context) in &self.orders {
+            filled.push((*id, context.order.filled_qty().as_decimal()));
+            leaves.push((*id, context.order.leaves_qty().as_decimal()));
+            if let Some(price) = context.order.price()
+                && let Ok(amount) = super::account::hold(
+                    context.order.order_side(),
+                    context.order.leaves_qty().as_decimal(),
+                    price.as_decimal(),
+                )
+            {
+                holds.push((*id, amount));
+            }
         }
-        Ok(())
+        filled.sort_by(|left, right| left.0.to_string().cmp(&right.0.to_string()));
+        leaves.sort_by(|left, right| left.0.to_string().cmp(&right.0.to_string()));
+        holds.sort_by(|left, right| left.0.to_string().cmp(&right.0.to_string()));
+        let mut nets: Vec<_> = self
+            .positions
+            .iter()
+            .map(|(id, net)| (*id, *net))
+            .collect();
+        nets.sort_by(|left, right| left.0.to_string().cmp(&right.0.to_string()));
+        let inclusions = self
+            .registry
+            .lock()
+            .expect("fill registry")
+            .inclusion_flags();
+        let locked = self
+            .ledger
+            .balance()
+            .ok()
+            .map(|balance| balance.locked.as_decimal());
+        RollbackCommit {
+            filled,
+            leaves,
+            nets,
+            holds,
+            locked,
+            inclusions,
+            installed,
+        }
     }
 
     /// Bind snapshot fills that already name an owned order. Unbound rows stay in intake.
@@ -4547,6 +4697,7 @@ fn terms_of(fill: &FillReport) -> FillTerms {
         commission: fill.commission,
         venue_order_id: fill.venue_order_id,
         instrument_id: fill.instrument_id,
+        ts_event: fill.ts_event,
     }
 }
 

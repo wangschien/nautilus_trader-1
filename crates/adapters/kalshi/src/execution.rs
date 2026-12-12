@@ -369,18 +369,23 @@ impl KalshiExecutionClient {
                     fill_registry::FillRegistry::classify_receipt(&order, fill.trade_id, terms)
                 }
             };
-            let close = declined_registry
-                .lock()
-                .expect("fill registry")
-                .record_decline(
+            // The false store stays inside this guard. `record_decline` calls
+            // `record_positive` for an exact receipt, and that wake returns before
+            // the guard drops. Releasing the guard first lets the retained worker
+            // publish Complete and then this store overwrite it. Same exclusion
+            // as the filled handler above.
+            {
+                let mut registry = declined_registry.lock().expect("fill registry");
+                let close = registry.record_decline(
                     fill.client_order_id,
                     fill.trade_id,
                     fill.event_id,
                     lookup,
                     fill.ts_event,
                 );
-            if close {
-                declined_ready.store(false, Ordering::Release);
+                if close {
+                    declined_ready.store(false, Ordering::Release);
+                }
             }
         });
 
@@ -832,81 +837,7 @@ impl KalshiExecutionClient {
     /// An id hit with different economics stays unresolved. Cache is dropped before the registry
     /// lock. Design:45-46, Design:57, root 6.
     fn confirm_cached_receipts(&self) {
-        let pending = {
-            let private = self
-                .private
-                .lock()
-                .expect("private state lock is not poisoned");
-            private
-                .registry
-                .lock()
-                .expect("fill registry")
-                .unverified_owned()
-        };
-
-        for (client_order_id, trade_id) in pending {
-            // CacheView::try_borrow. A conflict skips this key; it is not a missing order.
-            // Design:29, Design:45-46, Design:173.
-            let Ok(cache) = self.cache.try_borrow() else {
-                continue;
-            };
-            let Some(order) = cache
-                .order_ref(&client_order_id)
-                .as_ref()
-                .map(nautilus_common::cache::OrderRef::cloned)
-            else {
-                continue;
-            };
-            let ts_event = order.events().iter().find_map(|event| {
-                let OrderEventAny::Filled(fill) = event else {
-                    return None;
-                };
-                (fill.trade_id == trade_id).then_some(fill.ts_event)
-            });
-            drop(cache);
-            let Some(ts_event) = ts_event else {
-                continue;
-            };
-
-            let private = self
-                .private
-                .lock()
-                .expect("private state lock is not poisoned");
-            let terms = private
-                .registry
-                .lock()
-                .expect("fill registry")
-                .economics(client_order_id, trade_id);
-            if fill_registry::FillRegistry::classify_receipt(&order, trade_id, terms)
-                != fill_registry::CacheLookup::Exact
-            {
-                if matches!(
-                    fill_registry::FillRegistry::classify_receipt(&order, trade_id, terms),
-                    fill_registry::CacheLookup::Conflict
-                ) {
-                    private
-                        .registry
-                        .lock()
-                        .expect("fill registry")
-                        .mark_verification_due(client_order_id, trade_id);
-                }
-                continue;
-            }
-            let close = private
-                .registry
-                .lock()
-                .expect("fill registry")
-                .record_positive(
-                    client_order_id,
-                    trade_id,
-                    fill_registry::ProofSource::CacheReceipt,
-                    ts_event,
-                    true,
-                );
-            if close {
-                self.ready.store(false, Ordering::Release);
-            }
-        }
+        resolve_readable_receipts(&self.cache, &self.private, &self.ready);
     }
 
     fn start_settlement_timer(&mut self) {
@@ -1030,6 +961,18 @@ fn confirm_owned_receipts(
     private: &std::sync::Arc<std::sync::Mutex<context::PrivateState>>,
     ready: &std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
+    resolve_readable_receipts(cache_view, private, ready);
+}
+
+/// Shared owner scan for the command, restore, and settlement-timer callers.
+///
+/// Copies the order or its absence, drops the Cache borrow, then resolves under
+/// the private-state and registry guards. An unavailable borrow changes nothing.
+fn resolve_readable_receipts(
+    cache_view: &CacheView,
+    private: &std::sync::Arc<std::sync::Mutex<context::PrivateState>>,
+    ready: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
     let pending = {
         let private = private.lock().expect("private state lock is not poisoned");
         private
@@ -1039,61 +982,23 @@ fn confirm_owned_receipts(
             .unverified_owned()
     };
     for (client_order_id, trade_id) in pending {
-        // CacheView::try_borrow. A conflict skips this key; it is not a missing order.
+        // CacheView::try_borrow. Unavailable leaves the row untouched.
         // Design:29, Design:45-46, Design:173.
-        let Ok(cache) = cache_view.try_borrow() else {
-            continue;
-        };
-        let Some(order) = cache
-            .order_ref(&client_order_id)
-            .as_ref()
-            .map(nautilus_common::cache::OrderRef::cloned)
-        else {
-            continue;
-        };
-        let ts_event = order.events().iter().find_map(|event| {
-            let OrderEventAny::Filled(fill) = event else {
-                return None;
-            };
-            (fill.trade_id == trade_id).then_some(fill.ts_event)
-        });
-        drop(cache);
-        let Some(ts_event) = ts_event else {
-            continue;
+        let observed = match cache_view.try_borrow() {
+            Err(_) => continue,
+            Ok(cache) => cache
+                .order_ref(&client_order_id)
+                .as_ref()
+                .map(nautilus_common::cache::OrderRef::cloned),
         };
         let private = private.lock().expect("private state lock is not poisoned");
-        let terms = private
-            .registry
-            .lock()
-            .expect("fill registry")
-            .economics(client_order_id, trade_id);
-        if fill_registry::FillRegistry::classify_receipt(&order, trade_id, terms)
-            != fill_registry::CacheLookup::Exact
-        {
-            if fill_registry::FillRegistry::classify_receipt(&order, trade_id, terms)
-                == fill_registry::CacheLookup::Conflict
-            {
-                private
-                    .registry
-                    .lock()
-                    .expect("fill registry")
-                    .mark_verification_due(client_order_id, trade_id);
-            }
-            continue;
-        }
-        let close = private
-            .registry
-            .lock()
-            .expect("fill registry")
-            .record_positive(
-                client_order_id,
-                trade_id,
-                fill_registry::ProofSource::CacheReceipt,
-                ts_event,
-                true,
-            );
+        let close = private.registry.lock().expect("fill registry").resolve_readable(
+            client_order_id,
+            trade_id,
+            observed.as_ref(),
+        );
         if close {
-            ready.store(false, std::sync::atomic::Ordering::Release);
+            ready.store(false, Ordering::Release);
         }
     }
 }

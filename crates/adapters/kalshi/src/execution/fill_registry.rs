@@ -101,6 +101,11 @@ pub(super) struct FillTerms {
     pub commission: Money,
     pub venue_order_id: VenueOrderId,
     pub instrument_id: InstrumentId,
+    /// Venue execution instant from the validated `FillReport.ts_event`.
+    ///
+    /// Compared with the retained `OrderFilled.ts_event`. Not `ts_init`, an order
+    /// update, a notice floor, a position summary, or an account time.
+    pub ts_event: UnixNanos,
 }
 
 /// Retained WebSocket or pre-bind venue evidence. This is not an application state.
@@ -158,6 +163,10 @@ struct BoundFill {
     owned: bool,
     proof: Option<ProofSource>,
     verification_due: bool,
+    /// Matching rejection recorded while this attempt was `Pending` and the Cache
+    /// lookup was unavailable. Distinct from `verification_due`. Only the owner
+    /// spends it, and only while it still names the current attempt.
+    deferred_rejection: Option<UUID4>,
     lookback: UnixNanos,
     venue_order_id: Option<VenueOrderId>,
     instrument_id: Option<InstrumentId>,
@@ -176,12 +185,27 @@ impl BoundFill {
             owned,
             proof: None,
             verification_due: false,
+            deferred_rejection: None,
             lookback,
             venue_order_id: None,
             instrument_id: None,
             economics: None,
         }
     }
+}
+
+/// One declined row copied under the registry guard before scratch is built.
+///
+/// The worker rechecks this exact attempt, terms, and inclusion pair before
+/// installing. A later positive makes the copy stale.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RollbackCandidate {
+    pub client: ClientOrderId,
+    pub trade: TradeId,
+    pub order_included: bool,
+    pub net_included: bool,
+    pub terms: Option<FillTerms>,
+    pub attempt: Option<UUID4>,
 }
 
 /// One registry per execution client. The same instance survives stop and reconnect.
@@ -256,6 +280,44 @@ impl FillRegistry {
     #[cfg(test)]
     pub(super) fn proof_of(&self, client: ClientOrderId, trade: TradeId) -> Option<ProofSource> {
         self.bound.get(&(client, trade)).and_then(|row| row.proof)
+    }
+
+    /// Owner verification still owed for this key. A flag alone is not a rejection.
+    #[cfg(test)]
+    pub(super) fn verification_is_due(&self, client: ClientOrderId, trade: TradeId) -> bool {
+        self.bound
+            .get(&(client, trade))
+            .is_some_and(|row| row.verification_due)
+    }
+
+    /// Rejection recorded for the current attempt while the Cache borrow was unavailable.
+    #[cfg(test)]
+    pub(super) fn deferred_rejection_of(
+        &self,
+        client: ClientOrderId,
+        trade: TradeId,
+    ) -> Option<UUID4> {
+        self.bound
+            .get(&(client, trade))
+            .and_then(|row| row.deferred_rejection)
+    }
+
+    /// Inclusion flags for every bound key. The rollback snapshot reads these
+    /// after the registry guard is released.
+    #[cfg(test)]
+    pub(super) fn inclusion_flags(&self) -> Vec<(ClientOrderId, TradeId, bool, bool)> {
+        let mut flags: Vec<_> = self
+            .bound
+            .iter()
+            .map(|((client, trade), row)| (*client, *trade, row.order_included, row.net_included))
+            .collect();
+        flags.sort_by(|left, right| {
+            left.0
+                .to_string()
+                .cmp(&right.0.to_string())
+                .then_with(|| left.1.to_string().cmp(&right.1.to_string()))
+        });
+        flags
     }
 
     /// Inclusive lookback pinned on the bound row. Design:144.
@@ -371,6 +433,39 @@ impl FillRegistry {
             })
             .map(|((client, trade), row)| (*client, *trade, row.order_included, row.net_included))
             .collect()
+    }
+
+    /// Verified declined rows with installed effects. A copy authorizes no write.
+    pub(super) fn rollback_candidates(&self) -> Vec<RollbackCandidate> {
+        self.declined_provisional()
+            .into_iter()
+            .filter_map(|(client, trade, order_included, net_included)| {
+                let row = self.bound.get(&(client, trade))?;
+                Some(RollbackCandidate {
+                    client,
+                    trade,
+                    order_included,
+                    net_included,
+                    terms: row.economics,
+                    attempt: row.attempt,
+                })
+            })
+            .collect()
+    }
+
+    /// The copied row is still the same declined attempt with the same installed effects.
+    pub(super) fn candidate_still_current(&self, candidate: &RollbackCandidate) -> bool {
+        self.bound
+            .get(&(candidate.client, candidate.trade))
+            .is_some_and(|row| {
+                row.state == ApplicationState::Declined
+                    && !row.verification_due
+                    && row.order_included == candidate.order_included
+                    && row.net_included == candidate.net_included
+                    && row.economics == candidate.terms
+                    && row.attempt == candidate.attempt
+                    && (row.order_included || row.net_included)
+            })
     }
 
     /// Clears provisional flags after the order, net, and hold were rebuilt together.
@@ -696,6 +791,7 @@ impl FillRegistry {
         }
         row.attempt = row.reserved_attempt.take();
         row.reserved = None;
+        row.deferred_rejection = None;
         row.state = ApplicationState::Pending;
         true
     }
@@ -739,6 +835,7 @@ impl FillRegistry {
         row.reserved = None;
         row.reserved_attempt = None;
         row.verification_due = false;
+        row.deferred_rejection = None;
         // Accepted is application. It does not mean the private base already contains
         // the quantity. The worker marks inclusion when it projects the fill.
         row.lookback = if row.lookback == UnixNanos::default() {
@@ -781,13 +878,24 @@ impl FillRegistry {
 
         match lookup {
             CacheLookup::Exact => false,
-            CacheLookup::Conflict | CacheLookup::Unavailable => {
+            CacheLookup::Conflict => {
+                // A conflicting receipt ends deferred absence authority. It does not
+                // decline, roll back, or retry. The key stays unresolved.
+                row.deferred_rejection = None;
                 row.verification_due = true;
-                // Contradictory evidence needs a fresh venue read, not the retained pass.
+                self.wake(false);
+                true
+            }
+            CacheLookup::Unavailable => {
+                // Only this arm creates deferred negative evidence: the attempt is
+                // Pending and the Cache lookup itself failed.
+                row.deferred_rejection = Some(event_id);
+                row.verification_due = true;
                 self.wake(false);
                 true
             }
             CacheLookup::Missing => {
+                row.deferred_rejection = None;
                 row.state = ApplicationState::Declined;
                 row.verification_due = false;
                 row.attempt = Some(event_id);
@@ -795,6 +903,80 @@ impl FillRegistry {
                 true
             }
         }
+    }
+
+    /// Owner verification after the Cache borrow was dropped.
+    ///
+    /// Rechecks the current attempt under this guard. An exact receipt wins.
+    /// A readable missing order or missing trade spends one matching deferred
+    /// rejection. A conflict ends that authority without a negative. A bare
+    /// `Pending` row with no recorded rejection stays `Pending`.
+    pub(super) fn resolve_readable(
+        &mut self,
+        client: ClientOrderId,
+        trade: TradeId,
+        order: Option<&OrderAny>,
+    ) -> bool {
+        let Some(row) = self.bound.get(&(client, trade)) else {
+            return false;
+        };
+        if row.state == ApplicationState::Accepted {
+            return false;
+        }
+        let terms = row.economics;
+        let lookup = match order {
+            Some(order) => Self::classify_receipt(order, trade, terms),
+            None => CacheLookup::Missing,
+        };
+        match lookup {
+            CacheLookup::Exact => {
+                let ts_event = order
+                    .and_then(|order| {
+                        order.events().iter().find_map(|event| {
+                            let nautilus_model::events::OrderEventAny::Filled(fill) = event else {
+                                return None;
+                            };
+                            (fill.trade_id == trade).then_some(fill.ts_event)
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        self.bound
+                            .get(&(client, trade))
+                            .map(|row| row.lookback)
+                            .unwrap_or_default()
+                    });
+                self.record_positive(client, trade, ProofSource::CacheReceipt, ts_event, true)
+            }
+            CacheLookup::Conflict => {
+                if let Some(row) = self.bound.get_mut(&(client, trade)) {
+                    row.deferred_rejection = None;
+                }
+                self.mark_verification_due(client, trade);
+                false
+            }
+            CacheLookup::Missing => self.spend_deferred_rejection(client, trade),
+            CacheLookup::Unavailable => false,
+        }
+    }
+
+    /// Spend a deferred rejection once, and only if it still names this attempt.
+    fn spend_deferred_rejection(&mut self, client: ClientOrderId, trade: TradeId) -> bool {
+        let Some(row) = self.bound.get_mut(&(client, trade)) else {
+            return false;
+        };
+        let Some(recorded) = row.deferred_rejection else {
+            return false;
+        };
+        if row.state != ApplicationState::Pending || row.attempt != Some(recorded) {
+            row.deferred_rejection = None;
+            return false;
+        }
+        row.deferred_rejection = None;
+        row.state = ApplicationState::Declined;
+        row.verification_due = false;
+        row.attempt = Some(recorded);
+        self.wake(false);
+        true
     }
 
     /// Owner hydration from fill events already on a Cache order. Seeds replay suppression.
@@ -829,6 +1011,7 @@ impl FillRegistry {
                 commission,
                 venue_order_id: fill.venue_order_id,
                 instrument_id: fill.instrument_id,
+                ts_event: fill.ts_event,
             };
             if let Some(expected) = row.economics
                 && expected != terms
@@ -885,7 +1068,8 @@ impl FillRegistry {
             && found.last_px == terms.price
             && found.commission == Some(terms.commission)
             && found.venue_order_id == terms.venue_order_id
-            && found.instrument_id == terms.instrument_id;
+            && found.instrument_id == terms.instrument_id
+            && found.ts_event == terms.ts_event;
         if exact {
             CacheLookup::Exact
         } else {
@@ -1123,6 +1307,7 @@ impl FillRegistry {
 #[cfg(test)]
 mod tests {
     use nautilus_model::identifiers::{ClientOrderId, InstrumentId, TradeId};
+    use rstest::rstest;
 
     use super::*;
 
@@ -1154,6 +1339,101 @@ mod tests {
             true,
         ));
         assert!(!registry.begin_send(client, trade, UUID4::new()));
+    }
+
+    /// A deferred rejection belongs to one attempt. Spending it once leaves
+    /// `Declined` and does not move that UUID onto the next send.
+    #[rstest]
+    fn deferred_rejection_is_spent_once_and_does_not_follow_the_retry() {
+        let mut registry = FillRegistry::new();
+        let client = ClientOrderId::from("A");
+        let trade = TradeId::from("T");
+        registry.observe_bound(client, trade, UnixNanos::from(3), true, None, None);
+        let first = UUID4::new();
+        assert!(registry.begin_send(client, trade, first));
+        registry.commit_send(client, trade);
+        assert!(registry.deferred_rejection_of(client, trade).is_none());
+        assert!(!registry.verification_is_due(client, trade));
+        assert!(!registry.resolve_readable(client, trade, None));
+        assert_eq!(
+            registry.state(client, trade),
+            Some(ApplicationState::Pending),
+            "a bare Pending key with no recorded rejection stays Pending"
+        );
+
+        assert!(registry.record_decline(
+            client,
+            trade,
+            first,
+            CacheLookup::Unavailable,
+            UnixNanos::from(3),
+        ));
+        assert_eq!(registry.deferred_rejection_of(client, trade), Some(first));
+        assert!(registry.verification_is_due(client, trade));
+        assert_eq!(
+            registry.state(client, trade),
+            Some(ApplicationState::Pending)
+        );
+        assert!(registry.resolve_readable(client, trade, None));
+        assert_eq!(
+            registry.state(client, trade),
+            Some(ApplicationState::Declined)
+        );
+        assert!(registry.deferred_rejection_of(client, trade).is_none());
+        assert!(!registry.verification_is_due(client, trade));
+        assert!(registry.has_retry_obligation());
+        assert_eq!(registry.attempt_id(client, trade), Some(first));
+        assert!(!registry.resolve_readable(client, trade, None));
+        assert_eq!(
+            registry.state(client, trade),
+            Some(ApplicationState::Declined),
+            "the recorded rejection is consumed once"
+        );
+
+        // The spent UUID is history. A later conflict on that same id is a
+        // superseded negative: it must not close admission, reopen verification,
+        // or move the row. Frozen evidence lifetime 1.
+        assert!(!registry.record_decline(
+            client,
+            trade,
+            first,
+            CacheLookup::Conflict,
+            UnixNanos::from(3),
+        ));
+        assert_eq!(
+            registry.state(client, trade),
+            Some(ApplicationState::Declined),
+            "a superseded conflict does not change an already declined row"
+        );
+        assert!(registry.deferred_rejection_of(client, trade).is_none());
+        assert!(!registry.verification_is_due(client, trade));
+        assert!(registry.has_retry_obligation());
+
+        let second = UUID4::new();
+        assert!(registry.begin_send(client, trade, second));
+        registry.commit_send(client, trade);
+        assert_eq!(
+            registry.state(client, trade),
+            Some(ApplicationState::Pending)
+        );
+        assert_eq!(registry.attempt_id(client, trade), Some(second));
+        assert!(registry.deferred_rejection_of(client, trade).is_none());
+        assert!(!registry.resolve_readable(client, trade, None));
+        assert_eq!(
+            registry.state(client, trade),
+            Some(ApplicationState::Pending),
+            "the old declined UUID does not consume the retry"
+        );
+        assert!(registry.record_positive(
+            client,
+            trade,
+            ProofSource::CacheReceipt,
+            UnixNanos::from(3),
+            true,
+        ));
+        assert!(registry.deferred_rejection_of(client, trade).is_none());
+        assert!(!registry.verification_is_due(client, trade));
+        assert!(registry.is_accepted(client, trade));
     }
 
     #[test]

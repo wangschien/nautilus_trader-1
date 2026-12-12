@@ -3121,4 +3121,7 @@ mod tests {
     // `recover` and `finish_retained` and read the registry. A public poll is not a proof.
     #[cfg(not(all(feature = "simulation", madsim)))]
     include!("proof_tests.rs");
+    // Piece 6 proofs call the same private `finish_retained`. The stream body is unchanged.
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    include!("piece6_tests.rs");
 }
