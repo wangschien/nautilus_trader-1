@@ -602,6 +602,18 @@ impl DecisionWait {
     }
 }
 
+/// One position captured from the canonical seed that actually installed.
+///
+/// Direct trades and strictly later reconciliation corrections are separate facts.
+/// A later Cache read cannot reconstruct this.
+#[derive(Clone, Debug)]
+pub(super) struct SeedPositionRecord {
+    pub account: AccountId,
+    pub instrument: InstrumentId,
+    pub trades: HashSet<TradeId>,
+    pub corrections: Vec<UnixNanos>,
+}
+
 /// Execution state the private stream uses to turn venue evidence into order events.
 #[derive(Debug)]
 pub struct PrivateState {
@@ -623,6 +635,8 @@ pub struct PrivateState {
     pub(super) external_leaves: HashMap<(InstrumentId, OrderSide), Decimal>,
     positions_ts: HashMap<InstrumentId, UnixNanos>,
     positions_initialized: bool,
+    /// Provenance of the successful canonical seed. A failed or skipped seed adds nothing.
+    seed_records: Vec<SeedPositionRecord>,
     notices_orders: HashMap<VenueOrderId, OrderNotice>,
     pub(super) notices_positions: HashMap<InstrumentId, PositionNotice>,
     notices_sequence: u64,
@@ -768,6 +782,7 @@ impl PrivateState {
             external_leaves: HashMap::new(),
             positions_ts: HashMap::new(),
             positions_initialized: false,
+            seed_records: Vec::new(),
             notices_orders: HashMap::new(),
             notices_positions: HashMap::new(),
             notices_sequence: 0,
@@ -1147,7 +1162,7 @@ impl PrivateState {
         &self,
         staged: &[StagedCoverage],
         mapped_children: &HashSet<ClientOrderId>,
-    ) -> Vec<(TradeId, u64, UnixNanos)> {
+    ) -> Vec<(ClientOrderId, TradeId, u64, UnixNanos)> {
         staged
             .iter()
             .filter_map(|row| {
@@ -1160,9 +1175,12 @@ impl PrivateState {
                 }
                 let evidence = row.post_dispatch.as_ref()?;
                 let order = self.orders.get(&client)?;
-                evidence
-                    .matches(&order.order)
-                    .then_some((row.trade, row.version, row.rest_ts))
+                evidence.matches(&order.order).then_some((
+                    client,
+                    row.trade,
+                    row.version,
+                    row.rest_ts,
+                ))
             })
             .collect()
     }
@@ -1262,7 +1280,7 @@ impl PrivateState {
             if let Some(stale) = self.refuse_retired_installation(&pass, &mut registry, ready) {
                 return stale;
             }
-            registry.cover_validated(&validated, &positions);
+            registry.cover_validated_for(&validated, &positions);
             if let Some(current) = self.retained.as_mut() {
                 current.coverage_applied = true;
             }
@@ -1279,7 +1297,11 @@ impl PrivateState {
                 .unwrap_or_default();
             self.authorized_staged(&staged, &mapped)
         };
-        registry.restrict_coverage_to(&authorized);
+        let authorized_trades: Vec<(TradeId, u64, UnixNanos)> = authorized
+            .iter()
+            .map(|(_, trade, version, rest_ts)| (*trade, *version, *rest_ts))
+            .collect();
+        registry.restrict_coverage_to(&authorized_trades);
         // A decline or an unverified receipt is venue work. A pending send is not.
         // A notice recorded after this pass was frozen is venue work too.
         // The saved check result cannot reopen admission: claims are re-read here.
@@ -1332,7 +1354,7 @@ impl PrivateState {
         if let Some(stale) = self.refuse_retired_installation(&pass, &mut registry, ready) {
             return stale;
         }
-        registry.retire_authorized(&authorized);
+        registry.retire_bound(&authorized);
         self.advance_recovery_held(pass.started_at, &registry, &barrier);
         self.retained = None;
         ready.store(true, std::sync::atomic::Ordering::Release);
@@ -1822,6 +1844,11 @@ impl PrivateState {
         self.invalidate();
     }
 
+    /// True until the first successful seed. A failed or skipped seed stays false.
+    pub(super) fn positions_need_seed(&self) -> bool {
+        !self.positions_initialized
+    }
+
     /// Records opening position evidence once.
     ///
     /// Later calls keep the first seed until an accounting rebase. Each restored order receives a
@@ -1870,6 +1897,88 @@ impl PrivateState {
         Ok(())
     }
 
+    /// Replace seed provenance only after a seed succeeds, then requalify seeded nets.
+    pub(super) fn remember_seed(&mut self, records: Vec<SeedPositionRecord>) {
+        self.seed_records = records;
+        let records = self.seed_records.clone();
+        self.registry
+            .lock()
+            .expect("fill registry")
+            .clear_seeded_unless(|_client, trade, terms| {
+                records.iter().any(|record| {
+                    record.instrument == terms.instrument_id
+                        && (record.trades.contains(&trade)
+                            || record
+                                .corrections
+                                .iter()
+                                .any(|correction| terms.ts_event < *correction))
+                })
+            });
+        let orders: Vec<OrderAny> = self
+            .orders
+            .values()
+            .map(|context| context.order.clone())
+            .collect();
+        for order in orders {
+            self.project_seeded_order(&order);
+        }
+    }
+
+    /// `Some(false)` is a direct seed trade. `Some(true)` is a later covering correction.
+    fn coverage_flag(&self, account: Option<AccountId>, fill: &OrderFilled) -> Option<bool> {
+        let account = account?;
+        for record in &self.seed_records {
+            if record.account != account || record.instrument != fill.instrument_id {
+                continue;
+            }
+            if record.trades.contains(&fill.trade_id) {
+                return Some(false);
+            }
+            if record
+                .corrections
+                .iter()
+                .any(|correction| fill.ts_event < *correction)
+            {
+                return Some(true);
+            }
+        }
+        None
+    }
+
+    /// Record the order event that is actually on this order, and seed net only when proved.
+    fn project_seeded_order(&mut self, order: &OrderAny) {
+        use super::fill_registry::{FillTerms, NetEffect};
+
+        let client = order.client_order_id();
+        let mut installs = Vec::new();
+        for event in order.events() {
+            let OrderEventAny::Filled(fill) = event else {
+                continue;
+            };
+            let Some(commission) = fill.commission else {
+                continue;
+            };
+            let terms = FillTerms {
+                side: fill.order_side,
+                quantity: fill.last_qty,
+                price: fill.last_px,
+                commission,
+                venue_order_id: fill.venue_order_id,
+                instrument_id: fill.instrument_id,
+                ts_event: fill.ts_event,
+            };
+            let covering = self.coverage_flag(order.account_id(), fill);
+            installs.push((fill.trade_id, terms, covering));
+        }
+        let mut registry = self.registry.lock().expect("fill registry");
+        for (trade, terms, covering) in installs {
+            registry.install_order_effect(client, trade, terms);
+            if let Some(covering) = covering {
+                registry.install_net_effect(client, trade, NetEffect::Seeded { terms, covering });
+            }
+        }
+    }
+
     /// Inserts or replaces one cached order when the incoming record is not older.
     ///
     /// A new cached order that already has fills rebases private cash when the ledger has a known
@@ -1898,31 +2007,24 @@ impl PrivateState {
         let source_ts = prior.map_or(order.ts_last(), |prior| {
             prior.source_ts.max(order.ts_last())
         });
+        let keep_start = prior.is_none() || !order.is_closed();
         // A restarted ledger has not projected these fills, but the cached order and the
         // seeded canonical position already contain them. Inclusion is that projection
         // fact. It is not application: hydrate records Accepted from the cached events.
         // Nautilus structure §§3 and 6: Cache order events and positions are the baseline.
         // KNOWLEDGE §4: the registry only remembers what the framework does not, which is
         // whether this baseline already counted the fill.
-        let baseline = self.ledger.total_is_unknown();
-        let client_id = order.client_order_id();
-        let trades: Vec<_> = order.trade_ids().into_iter().copied().collect();
-
         {
             let mut registry = self.registry.lock().expect("fill registry");
             registry.hydrate_order(&order);
-            if baseline {
-                for trade in trades {
-                    registry.mark_included(client_id, trade);
-                }
-            }
         }
+        self.project_seeded_order(&order);
 
         self.barrier
             .lock()
             .expect("settlement barrier lock")
             .track(order.instrument_id());
-        if prior.is_none() || !order.is_closed() {
+        if keep_start {
             self.start = self.start.min(order.ts_init());
         }
 
@@ -2660,12 +2762,12 @@ impl PrivateState {
         let mut ledger = self.ledger.clone();
 
         for candidate in selected {
-            if candidate.net_included && candidate.terms.is_none() {
+            if candidate.net_installed && candidate.terms.is_none() {
                 anyhow::bail!("declined fill lacks economics for rollback");
             }
 
             if let Some(context) = orders.get_mut(&candidate.client) {
-                if candidate.order_included {
+                if candidate.order_installed {
                     // Order::events returns references. Replay needs owned events. Design:108, root 2.
                     let events = context
                         .order
@@ -2699,7 +2801,7 @@ impl PrivateState {
                 }
             }
 
-            if candidate.net_included {
+            if candidate.net_installed {
                 let terms = candidate.terms.expect("economics checked above");
                 let net = positions
                     .get(&terms.instrument_id)
@@ -3072,9 +3174,9 @@ impl PrivateState {
             let client = plan.original.client_order_id();
             let unproved = plan.fresh.iter().any(|fill| {
                 let terms = terms_of(&fill.report);
+                let evidence = registry.evaluate(client, fill.report.trade_id, Some(terms));
                 registry.is_accepted(client, fill.report.trade_id)
-                    && (!plan.mapped
-                        || !registry.accepts_projection(client, fill.report.trade_id, terms))
+                    && (!plan.mapped || !evidence.source_eligible)
             });
             if unproved && plan.original.filled_qty().as_decimal() <= Decimal::ZERO {
                 continue;
@@ -3474,43 +3576,9 @@ impl PrivateState {
 
         for fill in fills {
             // Order inclusion and signed-net inclusion are separate. Design:106, root 2.
-            // Accepted alone is not inclusion: a zero private base still applies the quantity
-            // and does not enqueue another copy. A missing Accepted effect needs the
-            // mapped source and the full scoped terms before it is counted.
-            let terms = terms_of(fill);
-            let (order_included, net_included, proved, retry, eligible) = {
-                let mut registry = self.registry.lock().expect("fill registry");
-                if registry.is_included(id, fill.trade_id)
-                    && registry.accepts_projection(id, fill.trade_id, terms)
-                {
-                    continue;
-                }
-                let accepted = registry.is_accepted(id, fill.trade_id);
-                let eligible =
-                    !accepted || (mapped && registry.accepts_projection(id, fill.trade_id, terms));
-                if !eligible {
-                    registry.withhold_credit(id, fill.trade_id);
-                }
-                let retry =
-                    registry
-                        .declined_attempt(id, fill.trade_id)
-                        .map(|attempt| RetryPredecessor {
-                            attempt,
-                            session: self.session.clone(),
-                            admitted: false,
-                        });
-                (
-                    registry.is_order_included(id, fill.trade_id),
-                    registry.is_net_included(id, fill.trade_id),
-                    accepted,
-                    retry,
-                    eligible,
-                )
-            };
-            if !eligible {
-                continue;
-            }
-
+            // Capture the validated row before a skip, an opening failure, or the next fill.
+            // An exact included fill still passes through the evaluator so a candidate
+            // objection can clear. A rejected candidate is not applied to this plan.
             anyhow::ensure!(
                 fill.instrument_id == instrument.id
                     && fill.account_id == emitter.account_id()
@@ -3522,6 +3590,52 @@ impl PrivateState {
                     && fill.ts_event <= ts_last,
                 "private fill identity or fee mismatch"
             );
+            let terms = terms_of(fill);
+            let (order_included, net_included, proved, retry) = {
+                let mut registry = self.registry.lock().expect("fill registry");
+                let owned = !order.strategy_id().is_external();
+                registry.observe_bound(
+                    id,
+                    fill.trade_id,
+                    fill.ts_event,
+                    owned,
+                    Some(venue_id),
+                    Some(instrument.id),
+                );
+                let evidence = registry.observe_candidate(id, fill.trade_id, terms, mapped);
+                let accepted = registry.is_accepted(id, fill.trade_id);
+                // Both effects are already on this base. Another plan would double count.
+                if evidence.order_present && evidence.net_present {
+                    continue;
+                }
+                // Accepted projection needs a mapped source the established facts accept.
+                // Leaving it out makes the cumulative quantity check fail. A row that is
+                // not Accepted still reaches the opening check or the send fence.
+                // Dispatch drops a source the facts reject before it is installed.
+                let may_project = !accepted
+                    || (mapped
+                        && evidence.source_eligible
+                        && !evidence.disputed
+                        && !evidence.candidate_blocked
+                        && !evidence.verification_due);
+                if !may_project {
+                    continue;
+                }
+                let retry =
+                    registry
+                        .declined_attempt(id, fill.trade_id)
+                        .map(|attempt| RetryPredecessor {
+                            attempt,
+                            session: self.session.clone(),
+                            admitted: false,
+                        });
+                (
+                    evidence.order_present,
+                    evidence.net_present,
+                    accepted,
+                    retry,
+                )
+            };
 
             let already_on_order = order.trade_ids().contains(&&fill.trade_id);
             let net = !net_included;
@@ -4314,19 +4428,23 @@ impl PrivateState {
                 Some(report.instrument_id),
                 report.venue_order_id,
             );
-            // Recheck after planning. A positive that wins before reservation
-            // suppresses the offer and does not waive the term or mapping check.
-            let projection_ok = !accepted_now
-                || (plan.mapped && registry.accepts_projection(id, report.trade_id, terms));
-            if !projection_ok {
-                registry.withhold_credit(id, report.trade_id);
+            // Re-evaluate under this guard. A positive that wins before reservation
+            // suppresses the offer. An Accepted effect still needs a mapped source
+            // the established facts accept. An unmapped or contrary source installs
+            // nothing. An exact mapped candidate clears only its own objection.
+            let evidence = registry.observe_candidate(id, report.trade_id, terms, plan.mapped);
+            let projects = !accepted_now
+                || (plan.mapped
+                    && evidence.source_eligible
+                    && !evidence.disputed
+                    && !evidence.candidate_blocked
+                    && !evidence.verification_due);
+            if !projects {
                 drop(registry);
                 continue;
             }
-            registry.note_economics(id, report.trade_id, terms);
-
-            let order_included = registry.is_order_included(id, report.trade_id);
-            let net_included = registry.is_net_included(id, report.trade_id);
+            let order_included = evidence.order_present;
+            let net_included = evidence.net_present;
             let event_id = planned.event.as_ref().map(|event| match event {
                 OrderEventAny::Filled(filled) => filled.event_id,
                 _ => UUID4::new(),
@@ -4401,7 +4519,7 @@ impl PrivateState {
                         drop(registry);
                         return Err(error.into());
                     }
-                    registry.mark_order_included(id, report.trade_id);
+                    registry.install_order_effect(id, report.trade_id, terms);
                     // Field assignment keeps the registry guard. A method on `self`
                     // would borrow the registry lock's owner again.
                     if let Some(amount) = projected_hold {
@@ -4417,7 +4535,7 @@ impl PrivateState {
                     .get(&id)
                     .is_some_and(|context| context.order.trade_ids().contains(&&report.trade_id))
                 {
-                    registry.mark_order_included(id, report.trade_id);
+                    registry.install_order_effect(id, report.trade_id, terms);
                 }
             }
 
@@ -4429,7 +4547,11 @@ impl PrivateState {
                     drop(registry);
                     return Err(error);
                 }
-                registry.mark_net_included(id, report.trade_id);
+                registry.install_net_effect(
+                    id,
+                    report.trade_id,
+                    super::fill_registry::NetEffect::Committed(terms),
+                );
                 self.positions_ts
                     .entry(report.instrument_id)
                     .and_modify(|ts| *ts = (*ts).max(report.ts_event))
@@ -4439,7 +4561,6 @@ impl PrivateState {
             if sending {
                 registry.commit_send(id, report.trade_id);
             }
-            registry.release_proved_credit(id, report.trade_id, terms);
             if planned.event.is_some() || planned.net {
                 registry.note_execution_time(report.instrument_id, plan.source_ts);
             }

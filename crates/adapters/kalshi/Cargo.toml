@@ -66,6 +66,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dependencies]
 nautilus-common = { workspace = true, features = ["live"] }
 nautilus-core = { workspace = true }
+nautilus-execution = { workspace = true }
 nautilus-live = { workspace = true }
 nautilus-model = { workspace = true }
 nautilus-network = { workspace = true, features = ["transport-sockudo"] }
@@ -99,7 +100,6 @@ madsim = { workspace = true, optional = true }
 
 [dev-dependencies]
 nautilus-data = { workspace = true }
-nautilus-execution = { workspace = true }
 nautilus-live = { workspace = true, features = ["node", "test-support"] }
 nautilus-portfolio = { workspace = true }
 nautilus-testkit = { workspace = true, default-features = false, features = [

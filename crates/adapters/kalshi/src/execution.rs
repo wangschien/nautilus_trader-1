@@ -56,6 +56,7 @@ use nautilus_core::{
     DurationNanos, Params, UUID4, UnixNanos,
     time::{AtomicTime, get_atomic_clock_realtime},
 };
+use nautilus_execution::reconciliation::RECONCILIATION_ORDER_TAG;
 use nautilus_live::{
     ExecutionClientCore, ExecutionEventEmitter,
     task::{TaskGroup, TaskGroupGuard},
@@ -229,6 +230,15 @@ impl KalshiExecutionClient {
         }
 
         core.set_disconnected();
+        let ready = Arc::new(AtomicBool::new(false));
+        let private = Arc::new(Mutex::new(PrivateState::new()));
+        private
+            .lock()
+            .expect("private state lock is not poisoned")
+            .registry
+            .lock()
+            .expect("fill registry")
+            .attach_ready(Arc::clone(&ready));
         Ok(Self {
             core,
             cache,
@@ -239,8 +249,8 @@ impl KalshiExecutionClient {
             definitions: Arc::default(),
             transport,
             disposed: false,
-            private: Arc::new(Mutex::new(PrivateState::new())),
-            ready: Arc::new(AtomicBool::new(false)),
+            private,
+            ready,
             session_tasks: TaskGroup::new(),
             command_tasks: TaskGroup::new(),
             ws_client: None,
@@ -310,8 +320,9 @@ impl KalshiExecutionClient {
                 let mut registry = filled_registry.lock().expect("fill registry");
                 // Available event terms stay with the proof. A missing commission
                 // is not filled in. This is not REST coverage or a private grant.
-                if let Some(commission) = fill.commission {
-                    let terms = self::fill_registry::FillTerms {
+                let terms = fill
+                    .commission
+                    .map(|commission| self::fill_registry::FillTerms {
                         side: fill.order_side,
                         quantity: fill.last_qty,
                         price: fill.last_px,
@@ -319,14 +330,13 @@ impl KalshiExecutionClient {
                         venue_order_id: fill.venue_order_id,
                         instrument_id: fill.instrument_id,
                         ts_event: fill.ts_event,
-                    };
-                    registry.note_applied(
-                        fill.client_order_id,
-                        fill.trade_id,
-                        terms,
-                        !fill.strategy_id.is_external(),
-                    );
-                }
+                    });
+                registry.merge_publication(
+                    fill.client_order_id,
+                    fill.trade_id,
+                    terms,
+                    !fill.strategy_id.is_external(),
+                );
                 let close = registry.record_positive(
                     fill.client_order_id,
                     fill.trade_id,
@@ -378,23 +388,21 @@ impl KalshiExecutionClient {
                     }
                 }
             };
-            let lookup = match prepared {
-                Err(lookup) => lookup,
-                Ok(order) => {
-                    let terms = declined_registry
-                        .lock()
-                        .expect("fill registry")
-                        .economics(fill.client_order_id, fill.trade_id);
-                    fill_registry::FillRegistry::classify_receipt(&order, fill.trade_id, terms)
-                }
-            };
             // The false store stays inside this guard. `record_decline` calls
             // `record_positive` for an exact receipt, and that wake returns before
             // the guard drops. Releasing the guard first lets the retained worker
             // publish Complete and then this store overwrite it. Same exclusion
-            // as the filled handler above.
+            // as the filled handler above. The copied order is classified again
+            // under this guard. A classification from the previous borrow has no authority.
             {
                 let mut registry = declined_registry.lock().expect("fill registry");
+                let lookup = match &prepared {
+                    Err(lookup) => *lookup,
+                    Ok(order) => {
+                        let terms = registry.expectation(fill.client_order_id, fill.trade_id);
+                        fill_registry::FillRegistry::classify_receipt(order, fill.trade_id, terms)
+                    }
+                };
                 let close = registry.record_decline(
                     fill.client_order_id,
                     fill.trade_id,
@@ -945,24 +953,57 @@ impl KalshiExecutionClient {
             private.restore(order.cloned());
         }
 
-        private.seed_positions(
-            cache
-                .positions_open(
-                    Some(&KALSHI_VENUE),
-                    None,
-                    None,
-                    Some(&self.core.account_id),
-                    None,
-                )
-                .into_iter()
+        let open_positions = cache.positions_open(
+            Some(&KALSHI_VENUE),
+            None,
+            None,
+            Some(&self.core.account_id),
+            None,
+        );
+        let seeding = private.positions_need_seed();
+        let seed_records = if seeding {
+            open_positions
+                .iter()
                 .map(|position| {
-                    (
-                        position.instrument_id,
-                        position.signed_decimal_qty(),
-                        position.ts_last,
-                    )
-                }),
-        )?;
+                    let corrections = position
+                        .events
+                        .iter()
+                        .filter_map(|fill| {
+                            let tagged = cache.order(&fill.client_order_id).is_some_and(|order| {
+                                order.tags().is_some_and(|tags| {
+                                    tags.iter()
+                                        .any(|tag| tag.as_str() == RECONCILIATION_ORDER_TAG)
+                                })
+                            });
+                            tagged.then_some(fill.ts_event)
+                        })
+                        .collect();
+                    context::SeedPositionRecord {
+                        account: position.account_id,
+                        instrument: position.instrument_id,
+                        trades: position.trade_ids.iter().copied().collect(),
+                        corrections,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let seeded_nets: Vec<_> = open_positions
+            .iter()
+            .map(|position| {
+                (
+                    position.instrument_id,
+                    position.signed_decimal_qty(),
+                    position.ts_last,
+                )
+            })
+            .collect();
+        drop(open_positions);
+        private.seed_positions(seeded_nets)?;
+        if seeding {
+            private.remember_seed(seed_records);
+        }
 
         // Registry fill debt, not SettlementBarrier.reports. Design:592.
         private.observe_cached(&cache, self.core.account_id);

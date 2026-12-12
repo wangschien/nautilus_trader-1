@@ -657,7 +657,9 @@ impl Owner {
                 return;
             };
             positive_count.fetch_add(1, Ordering::SeqCst);
-            let close = positive_registry.lock().expect("registry").record_positive(
+            // Acceptance only. The production fill watch is the writer of applied terms.
+            let mut registry = positive_registry.lock().expect("registry");
+            let close = registry.record_positive(
                 fill.client_order_id,
                 fill.trade_id,
                 ProofSource::Publication,
@@ -676,21 +678,22 @@ impl Owner {
                 return;
             };
             decline_count.fetch_add(1, Ordering::SeqCst);
-            let lookup = match decline_cache.try_borrow() {
-                Err(_) => CacheLookup::Unavailable,
+            let prepared = match decline_cache.try_borrow() {
+                Err(_) => Err(CacheLookup::Unavailable),
                 Ok(cache) => match cache.order(&fill.client_order_id) {
-                    None => CacheLookup::Missing,
-                    Some(order) => {
-                        let terms = decline_registry
-                            .lock()
-                            .expect("registry")
-                            .economics(fill.client_order_id, fill.trade_id);
-                        let owned = order.clone();
-                        FillRegistry::classify_receipt(&owned, fill.trade_id, terms)
-                    }
+                    None => Err(CacheLookup::Missing),
+                    Some(order) => Ok(order.clone()),
                 },
             };
-            decline_registry.lock().expect("registry").record_decline(
+            let mut registry = decline_registry.lock().expect("registry");
+            let lookup = match &prepared {
+                Err(lookup) => *lookup,
+                Ok(order) => {
+                    let terms = registry.expectation(fill.client_order_id, fill.trade_id);
+                    FillRegistry::classify_receipt(order, fill.trade_id, terms)
+                }
+            };
+            registry.record_decline(
                 fill.client_order_id,
                 fill.trade_id,
                 fill.event_id,
