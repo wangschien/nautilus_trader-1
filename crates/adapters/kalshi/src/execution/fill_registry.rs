@@ -238,6 +238,28 @@ pub(super) struct FillRegistry {
     hydrated_orders: Vec<ClientOrderId>,
 }
 
+/// Client, trade, instrument, and venue are one binding. Trade id alone is not.
+fn rest_terms_match(
+    intake: &RestIntake,
+    terms: FillTerms,
+    instrument: Option<InstrumentId>,
+    venue: VenueOrderId,
+) -> bool {
+    if terms.venue_order_id != venue {
+        return false;
+    }
+    if !intake.venue_order_id.is_empty() && intake.venue_order_id != venue.as_str() {
+        return false;
+    }
+    let Some(instrument) = instrument else {
+        return false;
+    };
+    if terms.instrument_id != instrument {
+        return false;
+    }
+    intake.ticker.is_empty() || intake.ticker == instrument.symbol.as_str()
+}
+
 impl FillRegistry {
     pub(super) fn new() -> Self {
         Self::default()
@@ -434,9 +456,15 @@ impl FillRegistry {
     }
 
     pub(super) fn economics(&self, client: ClientOrderId, trade: TradeId) -> Option<FillTerms> {
-        self.bound
-            .get(&(client, trade))
-            .and_then(|row| row.economics)
+        let row = self.bound.get(&(client, trade))?;
+        if let Some(terms) = row.economics {
+            return Some(terms);
+        }
+        // Bound economics can be empty while the only validated copy is still intake.
+        // Trade id alone is not the match. Venue and instrument must agree.
+        let venue = row.venue_order_id?;
+        let instrument = row.instrument_id?;
+        self.scoped_rest_terms(trade, venue, instrument)
     }
 
     /// Conflicting economics stay unresolved until a later exact receipt. Design:57, root 6.
@@ -706,9 +734,66 @@ impl FillRegistry {
         &self.rest
     }
 
-    /// The worker adopted the row onto a bound key. One copy of the obligation remains.
-    pub(super) fn adopt_rest(&mut self, trade: TradeId) {
-        self.rest.remove(&trade);
+    /// Move validated intake terms onto the matching bound row, then drop that copy.
+    ///
+    /// Client, trade, instrument, and venue must all match. A page timestamp or a
+    /// search floor is not receipt terms and is removed. A mismatch keeps the intake.
+    /// The bound lookback stays the earliest inclusive floor and is not replaced by
+    /// the receipt instant. One obligation remains, in either location.
+    pub(super) fn adopt_rest(
+        &mut self,
+        client: ClientOrderId,
+        trade: TradeId,
+        instrument: Option<InstrumentId>,
+        venue: VenueOrderId,
+    ) {
+        let Some(intake) = self.rest.get(&trade).cloned() else {
+            return;
+        };
+        let Some(terms) = intake.terms else {
+            self.rest.remove(&trade);
+            return;
+        };
+        if !rest_terms_match(&intake, terms, instrument, venue) {
+            return;
+        }
+        let transfer = {
+            let Some(row) = self.bound.get_mut(&(client, trade)) else {
+                return;
+            };
+            if row.venue_order_id.is_some_and(|bound| bound != venue) {
+                return;
+            }
+            if row
+                .instrument_id
+                .is_some_and(|bound| instrument.is_some_and(|id| bound != id))
+            {
+                return;
+            }
+            match row.economics {
+                Some(existing) if existing != terms => {
+                    // The first expectation stays. A contradiction does not overwrite it.
+                    if row.state != ApplicationState::Accepted {
+                        row.verification_due = true;
+                    }
+                    false
+                }
+                None => {
+                    row.economics = Some(terms);
+                    if row.venue_order_id.is_none() {
+                        row.venue_order_id = Some(terms.venue_order_id);
+                    }
+                    if row.instrument_id.is_none() {
+                        row.instrument_id = Some(terms.instrument_id);
+                    }
+                    true
+                }
+                Some(_) => true,
+            }
+        };
+        if transfer {
+            self.rest.remove(&trade);
+        }
     }
 
     fn next_notice_version(&mut self) -> u64 {
@@ -1011,7 +1096,7 @@ impl FillRegistry {
         if row.state == ApplicationState::Accepted {
             return false;
         }
-        let terms = row.economics;
+        let terms = self.economics(client, trade);
         let lookup = match order {
             Some(order) => Self::classify_receipt(order, trade, terms),
             None => CacheLookup::Missing,
@@ -1076,20 +1161,19 @@ impl FillRegistry {
         true
     }
 
-    /// Validated REST or report terms for this trade and venue order.
+    /// Validated REST or report terms for this trade, venue order, and instrument.
     ///
-    /// A different venue order is a different binding. Empty intake venue text does
-    /// not override the terms' venue order.
-    fn scoped_rest_terms(&self, trade: TradeId, venue: VenueOrderId) -> Option<FillTerms> {
+    /// A different venue order or instrument is a different binding. Empty intake
+    /// venue text does not override the terms. Trade id alone does not match.
+    fn scoped_rest_terms(
+        &self,
+        trade: TradeId,
+        venue: VenueOrderId,
+        instrument: InstrumentId,
+    ) -> Option<FillTerms> {
         let intake = self.rest.get(&trade)?;
         let terms = intake.terms?;
-        if terms.venue_order_id != venue {
-            return None;
-        }
-        if !intake.venue_order_id.is_empty() && intake.venue_order_id != venue.as_str() {
-            return None;
-        }
-        Some(terms)
+        rest_terms_match(intake, terms, Some(instrument), venue).then_some(terms)
     }
 
     /// Owner hydration from fill events already on a Cache order. Seeds replay suppression.
@@ -1127,7 +1211,7 @@ impl FillRegistry {
             };
             // Retained report terms count even before bound economics exist.
             // A disagreement must not seed the expectation or grant CacheReceipt.
-            let scoped = self.scoped_rest_terms(trade, fill.venue_order_id);
+            let scoped = self.scoped_rest_terms(trade, fill.venue_order_id, fill.instrument_id);
             let rest_disagrees = scoped.is_some_and(|expected| expected != terms);
             let lookback = if rest_disagrees {
                 scoped

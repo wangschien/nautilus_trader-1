@@ -611,6 +611,30 @@ impl Piece6Watches {
         use nautilus_common::clients::ExecutionClient;
         ExecutionClient::stop(&mut *self.client.borrow_mut())
     }
+
+    /// Real `query_order` with no pending mutation. Restore changes the session.
+    fn query_order(&self, client_order_id: ClientOrderId) -> anyhow::Result<()> {
+        use nautilus_common::clients::ExecutionClient;
+        let order = self
+            .client
+            .borrow()
+            .core
+            .get_order(&client_order_id)
+            .expect("queried order");
+        let command = nautilus_common::messages::execution::QueryOrder::new(
+            order.trader_id(),
+            Some(self.client_id()),
+            order.strategy_id(),
+            order.instrument_id(),
+            client_order_id,
+            order.venue_order_id(),
+            UUID4::new(),
+            UnixNanos::from(10_000),
+            None,
+            None,
+        );
+        ExecutionClient::query_order(&*self.client.borrow(), command)
+    }
 }
 
 impl Drop for Piece6Watches {
@@ -680,6 +704,56 @@ fn piece6_accept_through_engine(
     assert!(cached.is_open(), "setup leaves A open in Cache");
 }
 
+/// Register a second unfilled order on the same routed client before any restore.
+fn piece6_accept_sibling(
+    desk: &Piece6Desk,
+    route: &Piece6Watches,
+    peer: &ProofPeer,
+    client: &str,
+    venue: &str,
+    qty: &str,
+) {
+    let client_id = ClientOrderId::from(client);
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(peer.private.emitter.trader_id())
+        .strategy_id(peer.strategy_id)
+        .instrument_id(peer.instrument_id)
+        .client_order_id(client_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from(qty))
+        .price(Price::from("0.600000"))
+        .build();
+    desk.cache
+        .borrow_mut()
+        .add_order(order.clone(), None, Some(route.client_id()), false)
+        .expect("register sibling");
+    let submitted = OrderEventAny::Submitted(OrderSubmitted::new(
+        order.trader_id(),
+        order.strategy_id(),
+        peer.instrument_id,
+        client_id,
+        peer.account_id,
+        UUID4::new(),
+        UnixNanos::from(1),
+        UnixNanos::from(1),
+    ));
+    desk.process(&submitted);
+    order.apply(submitted).expect("sibling submitted");
+    let accepted = OrderEventAny::Accepted(OrderAccepted::new(
+        order.trader_id(),
+        order.strategy_id(),
+        peer.instrument_id,
+        client_id,
+        venue.into(),
+        peer.account_id,
+        UUID4::new(),
+        UnixNanos::from(2),
+        UnixNanos::from(2),
+        false,
+    ));
+    desk.process(&accepted);
+}
+
 fn piece6_set_book(
     peer: &ProofPeer,
     initial: &str,
@@ -715,12 +789,14 @@ fn piece6_take(peer: &mut ProofPeer) -> Vec<nautilus_common::messages::Execution
 struct Piece6Emitted {
     updates: Vec<OrderEventAny>,
     fills: Vec<OrderEventAny>,
+    cancels: Vec<OrderEventAny>,
     account: Option<AccountState>,
 }
 
 fn piece6_split(events: Vec<nautilus_common::messages::ExecutionEvent>) -> Piece6Emitted {
     let mut updates = Vec::new();
     let mut fills = Vec::new();
+    let mut cancels = Vec::new();
     let mut account = None;
     for event in events {
         match event {
@@ -728,6 +804,7 @@ fn piece6_split(events: Vec<nautilus_common::messages::ExecutionEvent>) -> Piece
             nautilus_common::messages::ExecutionEvent::Order(order) => match order {
                 OrderEventAny::Updated(_) => updates.push(order),
                 OrderEventAny::Filled(_) => fills.push(order),
+                OrderEventAny::Canceled(_) => cancels.push(order),
                 _ => {}
             },
             _ => {}
@@ -736,6 +813,7 @@ fn piece6_split(events: Vec<nautilus_common::messages::ExecutionEvent>) -> Piece
     Piece6Emitted {
         updates,
         fills,
+        cancels,
         account,
     }
 }
@@ -825,17 +903,14 @@ fn piece6_arm(peer: &mut ProofPeer) {
     assert!(state.bootstrap_released(), "this generation is released");
 }
 
-/// Register the order, restore private ownership, and install both production watches.
-fn piece6_bind(peer: &ProofPeer, qty: &str) -> (Piece6Desk, Piece6Watches) {
+/// Register the order and install both production watches. Restore stays with the caller.
+fn piece6_route(peer: &ProofPeer, qty: &str) -> (Piece6Desk, Piece6Watches) {
     let desk = Piece6Desk::new(peer);
     let client = Piece6Watches::new(peer, Rc::clone(&desk.cache));
     client.register_on(&desk.engine);
     piece6_accept_through_engine(&desk, client.client_id(), peer, qty);
     client.install_fill_watch();
     client.install_account_watch();
-    client
-        .restore_cache()
-        .expect("restore private ownership from cache history");
     assert!(
         desk.strategy_running(),
         "the strategy manager stays running"
@@ -843,17 +918,58 @@ fn piece6_bind(peer: &ProofPeer, qty: &str) -> (Piece6Desk, Piece6Watches) {
     (desk, client)
 }
 
-/// Consume commands already queued. Refresh is not a Cash decision.
-fn piece6_drain(peer: &mut ProofPeer) -> Vec<PassFinish> {
+/// Register the order, restore private ownership, and install both production watches.
+fn piece6_bind(peer: &ProofPeer, qty: &str) -> (Piece6Desk, Piece6Watches) {
+    let (desk, client) = piece6_route(peer, qty);
+    client
+        .restore_cache()
+        .expect("restore private ownership from cache history");
+    (desk, client)
+}
+
+/// Finish queued Applications, then put Refresh back in its original order.
+///
+/// A Cash reading must not drop an independently due recovery request.
+fn piece6_drain(peer: &mut ProofPeer) -> (Vec<PassFinish>, usize) {
     let mut incidental = Vec::new();
+    let mut refreshes = Vec::new();
     loop {
         match peer.requests.try_recv() {
             Ok(PrivateStreamCommand::Application) => incidental.push(finish_socket(peer)),
-            Ok(PrivateStreamCommand::Refresh) => {}
+            Ok(PrivateStreamCommand::Refresh) => refreshes.push(PrivateStreamCommand::Refresh),
             Err(_) => break,
         }
     }
-    incidental
+    let count = refreshes.len();
+    for command in refreshes {
+        peer.command_sender.send(command).expect("requeue Refresh");
+    }
+    (incidental, count)
+}
+
+/// Count queued commands and put every one back. Nothing is discarded.
+fn piece6_note_pending(peer: &mut ProofPeer) -> (usize, usize) {
+    let mut applications = 0usize;
+    let mut refreshes = 0usize;
+    let mut held = Vec::new();
+    loop {
+        match peer.requests.try_recv() {
+            Ok(command) => {
+                match command {
+                    PrivateStreamCommand::Application => applications += 1,
+                    PrivateStreamCommand::Refresh => refreshes += 1,
+                }
+                held.push(command);
+            }
+            Err(_) => break,
+        }
+    }
+    for command in held {
+        peer.command_sender
+            .send(command)
+            .expect("preserve the queued command");
+    }
+    (applications, refreshes)
 }
 
 /// `OrderUpdated` republishes Cash while the account watch is installed.
@@ -864,12 +980,13 @@ fn piece6_service_event(
     desk: &Piece6Desk,
     event: &OrderEventAny,
 ) -> Vec<PassFinish> {
-    let _prior = piece6_drain(peer);
+    let (_prior, _refresh) = piece6_drain(peer);
+    let requeue = peer.command_sender.clone();
     let private = &peer.private;
     let requests = &mut peer.requests;
     let events = &mut peer.ws_events;
     std::thread::scope(|scope| {
-        let worker = scope.spawn(|| drive_wakes(private, requests, events, 1));
+        let worker = scope.spawn(|| drive_wakes(private, requests, events, &requeue, 1));
         desk.process(event);
         worker.join().expect("order update driver")
     })
@@ -881,7 +998,7 @@ fn piece6_open_cash(
     account: &AccountState,
     targets: usize,
 ) -> PassFinish {
-    let incidental = piece6_drain(peer);
+    let (incidental, _preserved_refresh) = piece6_drain(peer);
     for finish in &incidental {
         assert!(
             !is_complete(&finish.outcome),
@@ -895,11 +1012,12 @@ fn piece6_open_cash(
         .expect("private state")
         .session
         .clone();
+    let requeue = peer.command_sender.clone();
     let private = &peer.private;
     let requests = &mut peer.requests;
     let events = &mut peer.ws_events;
     let decision = std::thread::scope(|scope| {
-        let worker = scope.spawn(|| drive_wakes(private, requests, events, 1));
+        let worker = scope.spawn(|| drive_wakes(private, requests, events, &requeue, 1));
         portfolio.borrow_mut().update_account(account);
         worker.join().expect("account driver")
     });
@@ -951,6 +1069,114 @@ fn piece6_dispatch(peer: &ProofPeer) -> (Vec<ClientOrderId>, usize) {
     )
 }
 
+/// Actual locked cash. `snap.holds` is the leaves formula, not this reservation.
+fn piece6_locked(peer: &ProofPeer) -> Decimal {
+    peer.private
+        .state
+        .lock()
+        .expect("private state")
+        .ledger
+        .balance()
+        .expect("ledger")
+        .locked
+        .as_decimal()
+}
+
+type Piece6Tuple = (Decimal, Decimal, Decimal, Decimal, bool, bool);
+
+fn piece6_expect_tuple(got: Piece6Tuple, expect: Piece6Tuple, label: &str) {
+    assert!(
+        piece6_norm(got.0) == piece6_norm(expect.0),
+        "{label} filled {}",
+        got.0
+    );
+    assert!(
+        piece6_norm(got.1) == piece6_norm(expect.1),
+        "{label} leaves {}",
+        got.1
+    );
+    assert!(
+        piece6_norm(got.2) == piece6_norm(expect.2),
+        "{label} net {}",
+        got.2
+    );
+    assert!(
+        piece6_norm(got.3) == piece6_norm(expect.3),
+        "{label} locked {}",
+        got.3
+    );
+    assert_eq!(got.4, expect.4, "{label} order inclusion");
+    assert_eq!(got.5, expect.5, "{label} net inclusion");
+}
+
+fn piece6_removed(peer: &ProofPeer) -> Piece6Tuple {
+    let state = peer.private.state.lock().expect("private state");
+    let snap = state.last_rollback().expect("rollback commit");
+    let filled = snap
+        .filled
+        .iter()
+        .find(|(id, _)| *id == peer.client_id)
+        .expect("filled")
+        .1;
+    let leaves = snap
+        .leaves
+        .iter()
+        .find(|(id, _)| *id == peer.client_id)
+        .expect("leaves")
+        .1;
+    let net = snap
+        .nets
+        .iter()
+        .find(|(id, _)| *id == peer.instrument_id)
+        .map(|(_, net)| *net)
+        .unwrap_or(Decimal::ZERO);
+    let locked = snap.locked.expect("actual reservation at rollback");
+    let flags = snap
+        .inclusions
+        .iter()
+        .find(|(client, trade, _, _)| *client == peer.client_id && *trade == peer.trade_id);
+    let (order_included, net_included) = flags
+        .map(|flags| (flags.2, flags.3))
+        .unwrap_or((false, false));
+    (filled, leaves, net, locked, order_included, net_included)
+}
+
+fn piece6_installed(peer: &ProofPeer) -> Piece6Tuple {
+    let (filled, leaves, net) = piece6_private(peer);
+    let locked = piece6_locked(peer);
+    let row = piece6_row(&piece6_registry(peer), peer.client_id, peer.trade_id);
+    (
+        filled,
+        leaves,
+        net,
+        locked,
+        row.order_included,
+        row.net_included,
+    )
+}
+
+fn piece6_size3_removed() -> Piece6Tuple {
+    (
+        Decimal::ZERO,
+        Decimal::from(3),
+        Decimal::ZERO,
+        Decimal::new(18, 1),
+        false,
+        false,
+    )
+}
+
+fn piece6_size3_installed() -> Piece6Tuple {
+    (
+        Decimal::from(2),
+        Decimal::ONE,
+        Decimal::from(2),
+        Decimal::new(6, 1),
+        true,
+        true,
+    )
+}
+
 /// Private filled quantity, leaves, and signed net after the worker returned.
 fn piece6_private(peer: &ProofPeer) -> (Decimal, Decimal, Decimal) {
     let state = peer.private.state.lock().expect("private state");
@@ -972,6 +1198,51 @@ fn piece6_assert_generation(pass: &Piece6Pass) {
         pass.generation > 0,
         "the decision's installed generation is nonzero"
     );
+}
+
+fn piece6_filled_count(events: &[nautilus_common::messages::ExecutionEvent]) -> usize {
+    events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                nautilus_common::messages::ExecutionEvent::Order(OrderEventAny::Filled(_))
+            )
+        })
+        .count()
+}
+
+/// Finish queued Applications and drop Refresh. The next collection must not
+/// reuse a request this invocation already consumed.
+fn piece6_consume_queued(peer: &mut ProofPeer) -> (Vec<PassFinish>, usize) {
+    let mut applications = Vec::new();
+    let mut refreshes = 0usize;
+    loop {
+        match peer.requests.try_recv() {
+            Ok(PrivateStreamCommand::Application) => applications.push(finish_socket(peer)),
+            Ok(PrivateStreamCommand::Refresh) => refreshes += 1,
+            Err(_) => break,
+        }
+    }
+    (applications, refreshes)
+}
+
+/// An unarmed balance has no due mark. The wake is still the real Application.
+fn piece6_absent_wake(
+    peer: &mut ProofPeer,
+    portfolio: &Rc<RefCell<nautilus_portfolio::Portfolio>>,
+    account: &AccountState,
+) -> PassFinish {
+    let requeue = peer.command_sender.clone();
+    let private = &peer.private;
+    let requests = &mut peer.requests;
+    let events = &mut peer.ws_events;
+    let decision = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| drive_wakes(private, requests, events, &requeue, 1));
+        portfolio.borrow_mut().update_account(account);
+        worker.join().expect("unarmed account driver")
+    });
+    decision.into_iter().next().expect("one unarmed wake")
 }
 
 /// The decline's Refresh is the recovery request. Consume it, then run Q.
@@ -1066,6 +1337,8 @@ async fn piece6_positive_during_rollback_keeps_t_and_opens() {
     let closed = recover_socket(&mut peer).await;
     let emitted = piece6_split(piece6_take(&mut peer));
     let pass_p = piece6_pass(&peer, closed);
+    let balance_p = emitted.account.clone().expect("P emits an armed balance");
+    assert_eq!(balance_p.account_id, peer.account_id);
     assert!(
         !is_complete(&pass_p.outcome),
         "P is closed before delivery: {:?}",
@@ -1073,6 +1346,22 @@ async fn piece6_positive_during_rollback_keeps_t_and_opens() {
     );
     assert!(!ready.load(Ordering::Acquire));
     assert!(!piece6_connected(&client));
+    // This Q keeps the installed projection, so it does not invalidate the
+    // session. Service P while E1 is still pending. That balance is not Q's.
+    let cash_p = piece6_open_cash(&mut peer, &desk.portfolio, &balance_p, pass_p.targets);
+    assert!(
+        !is_complete(&cash_p.outcome),
+        "P's own Cash stays closed while E1 is pending: {:?}",
+        cash_p.outcome
+    );
+    assert!(!ready.load(Ordering::Acquire), "P's Cash does not grant");
+    assert!(!piece6_connected(&client));
+    piece6_same_pass(&peer, &pass_p);
+    assert_eq!(
+        piece6_row(&registry, peer.client_id, peer.trade_id).state,
+        Some(ApplicationState::Pending),
+        "P's Cash does not accept T"
+    );
     assert_eq!(emitted.fills.len(), 1, "one emitted T");
     assert_eq!(emitted.updates.len(), 1, "one emitted size update");
     let held = emitted.fills[0].clone();
@@ -1348,8 +1637,17 @@ async fn piece6_positive_during_rollback_keeps_t_and_opens() {
         "Q does not emit a retry: {}",
         queued.fills.len()
     );
+    piece6_expect_tuple(
+        piece6_installed(&peer),
+        piece6_size3_installed(),
+        "after Q dispatch",
+    );
     let account = queued.account.expect("Q's Cash mark");
     assert_eq!(account.account_id, peer.account_id);
+    assert_ne!(
+        account.event_id, balance_p.event_id,
+        "Q publishes its own Cash after P's closed decision"
+    );
     let opened = piece6_open_cash(&mut peer, &desk.portfolio, &account, pass_q.targets);
     piece6_same_pass(&peer, &pass_q);
     assert!(
@@ -1497,6 +1795,22 @@ async fn piece6_rollback_wins_then_positive_projects_once() {
 
     let _fence = Piece6FenceGuard::enter();
     super::super::context::arm_owner_first(&registry);
+    let registry_for_fill = Arc::clone(&registry);
+    desk.strategy.borrow_mut().release_on_fill = Some(Box::new(move |_event| {
+        assert!(
+            super::super::context::send_fence_entered(),
+            "the positive is acknowledged while the worker is still gated"
+        );
+        let won = piece6_row(
+            &registry_for_fill,
+            ClientOrderId::from(CLIENT),
+            TradeId::from(TRADE),
+        );
+        assert_eq!(won.state, Some(ApplicationState::Accepted));
+        assert_eq!(won.proof, Some(ProofSource::Publication));
+        assert!(won.attempt.is_none(), "no outstanding attempt");
+        super::super::context::release_send_fence();
+    }));
     let worker = piece6_spawn_recover(peer);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while !super::super::context::send_fence_entered() {
@@ -1511,7 +1825,6 @@ async fn piece6_rollback_wins_then_positive_projects_once() {
     assert_eq!(won.state, Some(ApplicationState::Accepted));
     assert_eq!(won.proof, Some(ProofSource::Publication));
     assert!(won.attempt.is_none());
-    super::super::context::release_send_fence();
     let (mut peer, outcome_q) = worker.join().expect("retry worker");
     let pass_q = piece6_pass(&peer, outcome_q);
     piece6_assert_generation(&pass_q);
@@ -1652,6 +1965,10 @@ async fn piece6_rollback_wins_then_positive_projects_once() {
         piece6_norm(net) == piece6_norm(Decimal::from(3)),
         "private net {net}"
     );
+    assert!(
+        piece6_norm(piece6_locked(&peer)) == piece6_norm(Decimal::new(6, 1)),
+        "locked after Q is USD 0.60"
+    );
     drop(client);
     drop(desk);
     peer.shutdown().await;
@@ -1790,6 +2107,17 @@ async fn piece6_queued_retry_survives_its_duplicate_decline() {
         desk.decline_count(),
         2,
         "overfill plus the duplicate decline"
+    );
+    let decline_ids = desk.decline_ids.lock().expect("declines").clone();
+    assert_eq!(
+        decline_ids.first().copied(),
+        Some(e1),
+        "the first decline is E1"
+    );
+    assert_eq!(
+        decline_ids.get(1).copied(),
+        Some(e2),
+        "the duplicate decline is E2's UUID"
     );
     let after = piece6_cache(
         &desk.cache,
@@ -1934,6 +2262,8 @@ async fn piece6_recorded_rejection_resolves_once_and_retries(#[case] purged: boo
     let closed = recover_socket(&mut peer).await;
     let emitted = piece6_split(piece6_take(&mut peer));
     let pass_p = piece6_pass(&peer, closed);
+    let balance_p = emitted.account.clone().expect("P emits an armed balance");
+    assert_eq!(balance_p.account_id, peer.account_id);
     assert!(
         !is_complete(&pass_p.outcome),
         "P is closed: {:?}",
@@ -2006,6 +2336,11 @@ async fn piece6_recorded_rejection_resolves_once_and_retries(#[case] purged: boo
         e1
     );
     drop(_borrow);
+    let busy_refresh = piece6_take_refresh(&mut peer);
+    assert!(
+        busy_refresh >= 1,
+        "the busy lookup already requested recovery"
+    );
 
     if purged {
         let timer = Piece6Timer::install();
@@ -2046,9 +2381,10 @@ async fn piece6_recorded_rejection_resolves_once_and_retries(#[case] purged: boo
     assert_eq!(desk.manager(peer.trade_id), 0);
     assert_eq!(desk.decline_count(), 1, "no second emission");
     let window = peer.private.state.lock().expect("private state").start;
+    let resolution_refresh = piece6_take_refresh(&mut peer);
     assert!(
-        piece6_take_refresh(&mut peer) >= 1,
-        "owner resolution requests recovery"
+        resolution_refresh >= 1,
+        "resolution sends its own Refresh, separate from the busy lookup's {busy_refresh}"
     );
     assert!(
         piece6_split(piece6_take(&mut peer)).fills.is_empty(),
@@ -2127,7 +2463,18 @@ async fn piece6_recorded_rejection_resolves_once_and_retries(#[case] purged: boo
         piece6_norm(hold) == piece6_norm(Decimal::new(18, 1)),
         "hold before replan {hold}"
     );
+    piece6_expect_tuple(piece6_removed(&peer), piece6_size3_removed(), "removal");
+    piece6_expect_tuple(
+        piece6_installed(&peer),
+        piece6_size3_installed(),
+        "reinstallation",
+    );
     let account = emitted.account.expect("Q Cash");
+    assert_ne!(
+        account.event_id, balance_p.event_id,
+        "Q's Cash is not P's held balance"
+    );
+    assert_ne!(pass_q.session, pass_p.session, "Q replaced P's session");
     let still = piece6_open_cash(&mut peer, &desk.portfolio, &account, pass_q.targets);
     piece6_same_pass(&peer, &pass_q);
     assert!(
@@ -2391,6 +2738,11 @@ async fn piece6_mismatched_venue_time_stays_unresolved() {
             "the conflicting event does not replace the expectation"
         );
     }
+    let (_pending_apps, pending_refresh) = piece6_note_pending(&mut peer);
+    assert!(
+        pending_refresh >= 1,
+        "the conflict's Refresh stays due through Cash"
+    );
     let account = emitted.account.expect("P Cash");
     let still = piece6_open_cash(&mut peer, &desk.portfolio, &account, pass_p.targets);
     piece6_same_pass(&peer, &pass_p);
@@ -2413,7 +2765,12 @@ async fn piece6_mismatched_venue_time_stays_unresolved() {
     );
     assert_eq!(desk.manager_total(), history, "no other raw delivery");
     assert_eq!(desk.positives(peer.trade_id), 0);
-    assert_eq!(desk.decline_count(), 1, "no additional emission");
+    assert_eq!(desk.decline_count(), 1, "the duplicate decline is E1");
+    assert!(
+        piece6_split(piece6_take(&mut peer)).fills.is_empty(),
+        "no further FIFO T"
+    );
+    assert!(!peer.private.ready.load(Ordering::Acquire), "no grant");
     let cache = piece6_cache(
         &desk.cache,
         &peer.client_id,
@@ -2428,6 +2785,16 @@ async fn piece6_mismatched_venue_time_stays_unresolved() {
     assert_eq!(cache.ts_event, Some(retained_ts));
     assert!(piece6_norm(cache.position) == piece6_norm(covered_net));
     assert!(piece6_norm(cache.filled) == piece6_norm(Decimal::from(2)));
+    assert!(
+        piece6_norm(cache.leaves) == piece6_norm(Decimal::ONE),
+        "leaves {}",
+        cache.leaves
+    );
+    assert_eq!(
+        peer.private.state.lock().expect("private state").start,
+        pass_p.window,
+        "no successful window advance"
+    );
     assert!(!piece6_connected(&client));
     let cached_account = desk
         .cache
@@ -2451,32 +2818,29 @@ fn registry_of(peer: &ProofPeer) -> Arc<Mutex<FillRegistry>> {
 }
 
 /// C. The rejection lookup is unavailable, then hydration sees the conflicting
-/// receipt. A sibling fill on A with no contrary scoped row is credited. T is not.
+/// receipt. The measured history is T only. T is not credited.
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn piece6_unavailable_conflict_does_not_credit_t() {
     let mut peer = ProofPeer::open_book("3.00", "0.00", "3.00").await;
     settle_socket(&mut peer).await;
     let retained_ts = piece6_ns("2026-10-17T03:31:30Z");
-    let sibling_ts = piece6_ns("2026-10-17T03:31:20Z");
     let rest_time = "2026-10-17T03:31:30.000000001Z";
+    let rest_ts = piece6_ns(rest_time);
+    assert_ne!(retained_ts, rest_ts);
     peer.push_fill(TRADE, "2.00", rest_time);
     piece6_set_fee(&peer, TRADE, "0.0001");
     piece6_set_book(&peer, "3.00", "2.00", "1.00", "2.00");
     let (desk, client) = piece6_bind(&peer, "3.00");
     piece6_arm(&mut peer);
-    let sibling = TradeId::from("fill-s");
     piece6_position_cover(
         &desk,
         &peer,
         UnixNanos::from(retained_ts.as_u64().saturating_add(1_000_000_000)),
     );
-    piece6_cover(&desk, &peer, sibling, "1.00", sibling_ts, "0.0002");
     piece6_cover(&desk, &peer, peer.trade_id, "2.00", retained_ts, "0.0001");
-    assert_eq!(desk.manager(sibling), 1);
     assert_eq!(desk.manager(peer.trade_id), 1);
     assert_eq!(desk.positives(peer.trade_id), 0);
-    assert_eq!(desk.positives(sibling), 0);
 
     let closed = recover_socket(&mut peer).await;
     let emitted = piece6_split(piece6_take(&mut peer));
@@ -2487,11 +2851,13 @@ async fn piece6_unavailable_conflict_does_not_credit_t() {
     let held = emitted.fills[0].clone();
     let e1 = piece6_fill_id(&held);
     let registry = piece6_registry(&peer);
-    assert!(
-        piece6_row(&registry, peer.client_id, sibling)
-            .state
-            .is_none(),
-        "S is not bound by REST"
+    let OrderEventAny::Filled(emitted_fill) = &held else {
+        panic!("fill");
+    };
+    assert_eq!(emitted_fill.ts_event, rest_ts, "REST created_time");
+    assert_ne!(
+        emitted_fill.ts_event, retained_ts,
+        "retained venue time differs"
     );
 
     desk.contend.store(true, Ordering::SeqCst);
@@ -2519,19 +2885,15 @@ async fn piece6_unavailable_conflict_does_not_credit_t() {
         "conflict is not a negative"
     );
     assert!(resolved.verification);
-    assert!(resolved.deferred.is_none());
     assert!(resolved.proof.is_none());
     assert_eq!(resolved.attempt, Some(e1));
     assert_eq!(resolved.conflicted, Some(e1));
-    let sibling_row = piece6_row(&registry, peer.client_id, sibling);
-    assert_eq!(
-        sibling_row.state,
-        Some(ApplicationState::Accepted),
-        "a sibling with no contrary row is credited"
+    assert!(
+        resolved.deferred.is_none(),
+        "readable Conflict exhausts the negative"
     );
-    assert_eq!(sibling_row.proof, Some(ProofSource::CacheReceipt));
     assert_eq!(desk.manager(peer.trade_id), 1);
-    assert_eq!(desk.manager(sibling), 1);
+    assert_eq!(desk.manager_total(), 1, "one historical raw fill");
     assert_eq!(desk.positives(peer.trade_id), 0);
     let cache = piece6_cache(
         &desk.cache,
@@ -2545,12 +2907,25 @@ async fn piece6_unavailable_conflict_does_not_credit_t() {
         Some(piece6_ns(rest_time)),
         "REST venue time differs"
     );
+    let (_pending_apps, pending_refresh) = piece6_note_pending(&mut peer);
+    assert!(
+        pending_refresh >= 1,
+        "deferred conflict Refresh stays due through Cash"
+    );
+    assert!(
+        piece6_split(piece6_take(&mut peer)).fills.is_empty(),
+        "no further FIFO T before Cash"
+    );
     let account = emitted.account.expect("P Cash");
     let still = piece6_open_cash(&mut peer, &desk.portfolio, &account, pass_p.targets);
     piece6_same_pass(&peer, &pass_p);
     assert!(
         !is_complete(&still.outcome),
         "T keeps this pass closed: {still:?}"
+    );
+    assert!(
+        piece6_split(piece6_take(&mut peer)).fills.is_empty(),
+        "Cash enqueues no T"
     );
     let end = piece6_row(&registry, peer.client_id, peer.trade_id);
     assert_eq!(end.state, Some(ApplicationState::Pending));
@@ -2560,10 +2935,28 @@ async fn piece6_unavailable_conflict_does_not_credit_t() {
     assert!(end.floor.is_some(), "debt and floor stay");
     assert_eq!(end.conflicted, Some(e1));
     assert_eq!(desk.manager(peer.trade_id), 1);
+    assert_eq!(desk.manager_total(), 1, "no new raw delivery");
+    assert!(!peer.private.ready.load(Ordering::Acquire));
+    assert!(!piece6_connected(&client));
     assert_eq!(
-        desk.manager_total(),
-        2,
-        "historical T and S, nothing further"
+        peer.private.state.lock().expect("private state").start,
+        pass_p.window,
+        "no successful window advance"
+    );
+    let final_cache = piece6_cache(
+        &desk.cache,
+        &peer.client_id,
+        peer.trade_id,
+        &peer.instrument_id,
+    );
+    assert_eq!(final_cache.ts_event, Some(retained_ts));
+    assert!(piece6_norm(final_cache.filled) == piece6_norm(Decimal::from(2)));
+    assert!(piece6_norm(final_cache.leaves) == piece6_norm(Decimal::ONE));
+    assert!(piece6_norm(final_cache.position) == piece6_norm(Decimal::from(2)));
+    assert!(
+        piece6_norm(final_cache.fee) == piece6_norm(piece6_money("0.0001").as_decimal()),
+        "fee {}",
+        final_cache.fee
     );
     {
         let registry = registry.lock().expect("fill registry");
@@ -2670,13 +3063,21 @@ async fn piece6_matching_venue_time_opens_on_exact_receipt() {
         Some(e1)
     );
     let account = emitted.account.expect("P Cash");
-    while peer.requests.try_recv().is_ok() {}
+    let (incidental, preserved_refresh) = piece6_drain(&mut peer);
+    assert!(
+        incidental
+            .iter()
+            .all(|finish| !is_complete(&finish.outcome)),
+        "an incidental wake is not this Cash decision: {incidental:?}"
+    );
+    let _preserved_refresh = preserved_refresh;
 
+    let requeue = peer.command_sender.clone();
     let private = &peer.private;
     let requests = &mut peer.requests;
     let events = &mut peer.ws_events;
     let finished = std::thread::scope(|scope| {
-        let worker = scope.spawn(|| drive_wakes(private, requests, events, 2));
+        let worker = scope.spawn(|| drive_wakes(private, requests, events, &requeue, 2));
         desk.portfolio.borrow_mut().update_account(&account);
         let mid = piece6_row(&registry, peer.client_id, peer.trade_id);
         assert_eq!(
@@ -2825,6 +3226,16 @@ fn piece6_no_retry(held: &Piece6Held, outcome: &RecoveryOutcome, fills: usize) {
         !is_complete(outcome),
         "the invalid pass stays closed: {}",
         piece6_outcome_text(outcome)
+    );
+    piece6_expect_tuple(
+        piece6_removed(&held.peer),
+        piece6_size3_removed(),
+        "removal",
+    );
+    piece6_expect_tuple(
+        piece6_installed(&held.peer),
+        piece6_size3_removed(),
+        "after refusal",
     );
 }
 
@@ -2996,7 +3407,7 @@ async fn piece6_conflict_before_reservation_offers_no_retry() {
 /// Finding 1. A validated report one nanosecond away is already in scope
 /// before hydration and before the first offer. Empty economics cannot credit it.
 #[rstest]
-#[tokio::test(flavor = "current_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn piece6_report_before_hydration_keeps_the_contrary_instant() {
     use nautilus_common::{clients::ExecutionClient, messages::execution::GenerateFillReports};
 
@@ -3005,13 +3416,28 @@ async fn piece6_report_before_hydration_keeps_the_contrary_instant() {
     piece6_clear_fills(&peer);
     let retained_ts = piece6_ns("2026-10-17T03:31:30Z");
     let rest_ts = UnixNanos::from(retained_ts.as_u64().saturating_add(1));
-    let (desk, client) = piece6_bind(&peer, "3.00");
+    let (desk, client) = piece6_route(&peer, "3.00");
     piece6_position_cover(
         &desk,
         &peer,
         UnixNanos::from(retained_ts.as_u64().saturating_add(1_000_000_000)),
     );
+    client
+        .restore_cache()
+        .expect("restore the unfilled order against the covering position");
+    assert!(
+        piece6_ledger_unknown(&peer),
+        "the first restore still has no ledger total"
+    );
     piece6_cover(&desk, &peer, peer.trade_id, "2.00", retained_ts, "0.0001");
+    let covered = piece6_cache(
+        &desk.cache,
+        &peer.client_id,
+        peer.trade_id,
+        &peer.instrument_id,
+    );
+    piece6_assert_example_cache(&covered);
+    assert_eq!(covered.ts_event, Some(retained_ts));
     assert_eq!(desk.manager(peer.trade_id), 1);
     assert_eq!(desk.positives(peer.trade_id), 0);
     let history = desk.manager(peer.trade_id);
@@ -3080,6 +3506,228 @@ async fn piece6_report_before_hydration_keeps_the_contrary_instant() {
         history,
         "no additional manager delivery"
     );
+    assert_eq!(desk.positives(peer.trade_id), 0);
+
+    assert!(
+        piece6_ledger_unknown(&peer),
+        "hydration does not discover the ledger total"
+    );
+    client
+        .restore_cache()
+        .expect("same-client restore before the first offer");
+    let handed = piece6_row(&registry, peer.client_id, peer.trade_id);
+    assert_eq!(handed.state, Some(ApplicationState::Noticed));
+    assert!(handed.attempt.is_none(), "restore does not enqueue");
+    assert!(handed.verification, "the mismatch stays due");
+    assert!(handed.proof.is_none());
+    assert!(
+        handed.order_included && handed.net_included,
+        "both contributions are already in the baseline"
+    );
+    piece6_expect_instant(&peer, rest_ts);
+    let (filled, leaves, net) = piece6_private(&peer);
+    assert!(
+        piece6_norm(filled) == piece6_norm(Decimal::from(2)),
+        "filled {filled}"
+    );
+    assert!(
+        piece6_norm(leaves) == piece6_norm(Decimal::ONE),
+        "leaves {leaves}"
+    );
+    assert!(
+        piece6_norm(net) == piece6_norm(Decimal::from(2)),
+        "net {net}"
+    );
+
+    piece6_arm(&mut peer);
+    let closed = recover_socket(&mut peer).await;
+    let emitted = piece6_split(piece6_take(&mut peer));
+    let pass = piece6_pass(&peer, closed);
+    piece6_assert_generation(&pass);
+    assert!(
+        !is_complete(&pass.outcome),
+        "skipping T does not grant: {:?}",
+        pass.outcome
+    );
+    assert!(
+        emitted.fills.is_empty(),
+        "included T is not enqueued: {}",
+        emitted.fills.len()
+    );
+    piece6_expect_instant(&peer, rest_ts);
+    let skipped = piece6_row(&registry, peer.client_id, peer.trade_id);
+    assert_eq!(skipped.state, Some(ApplicationState::Noticed));
+    assert!(skipped.attempt.is_none());
+    assert!(skipped.verification);
+    assert!(skipped.proof.is_none());
+    assert!(skipped.floor.is_some(), "the inclusive floor stays live");
+
+    let timer = Piece6Timer::install();
+    client.start_settlement_timer();
+    let message = timer
+        .rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .expect("settlement timer message");
+    assert!(message.dispatch(), "the timer runs on the owner thread");
+    client.cancel_settlement_timer();
+    let noticed = piece6_row(&registry, peer.client_id, peer.trade_id);
+    assert_eq!(noticed.state, Some(ApplicationState::Noticed));
+    assert!(noticed.attempt.is_none(), "no attempt");
+    assert!(noticed.verification, "verification stays due");
+    assert!(noticed.proof.is_none(), "no Accepted proof");
+    assert!(noticed.floor.is_some(), "debt and the inclusive floor stay");
+    piece6_expect_instant(&peer, rest_ts);
+    assert_eq!(
+        desk.manager(peer.trade_id),
+        history,
+        "one historical delivery"
+    );
+    assert_eq!(desk.positives(peer.trade_id), 0);
+    let account = emitted.account.expect("this collection's Cash");
+    let still = piece6_open_cash(&mut peer, &desk.portfolio, &account, pass.targets);
+    piece6_same_pass(&peer, &pass);
+    assert!(
+        !is_complete(&still.outcome),
+        "Cash stays closed on the mismatch: {still:?}"
+    );
+    assert!(!peer.private.ready.load(Ordering::Acquire));
+    assert!(!piece6_connected(&client));
+    assert_eq!(
+        peer.private.state.lock().expect("private state").start,
+        pass.window,
+        "no successful window advance"
+    );
+    assert_eq!(desk.manager(peer.trade_id), history);
+    piece6_expect_instant(&peer, rest_ts);
+    drop(client);
+    drop(desk);
+    peer.shutdown().await;
+}
+
+fn piece6_ledger_unknown(peer: &ProofPeer) -> bool {
+    peer.private
+        .state
+        .lock()
+        .expect("private state")
+        .ledger
+        .total_is_unknown()
+}
+
+/// The validated instant may sit on the bound row or in intake. Either location counts.
+fn piece6_expect_instant(peer: &ProofPeer, instant: UnixNanos) {
+    let registry = piece6_registry(peer);
+    let registry = registry.lock().expect("fill registry");
+    let bound = registry
+        .economics(peer.client_id, peer.trade_id)
+        .map(|terms| terms.ts_event);
+    let intake = registry
+        .rest_rows()
+        .get(&peer.trade_id)
+        .and_then(|row| row.terms)
+        .map(|terms| terms.ts_event);
+    assert!(
+        bound == Some(instant) || intake == Some(instant),
+        "validated expectation {instant:?} bound {bound:?} intake {intake:?}"
+    );
+}
+
+async fn piece6_recover_result(peer: &mut ProofPeer) -> anyhow::Result<RecoveryOutcome> {
+    drain_socket_controls(&mut peer.ws_events);
+    peer.private
+        .recover(&mut peer.ws_events, &mut peer.requests, &peer.refresh_again)
+        .await
+}
+
+/// Finding 1, separate from the coherent case. Intake runs, then the opening
+/// check fails before dispatch. That error is not the collection above.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn piece6_opening_error_keeps_the_contrary_instant() {
+    use nautilus_common::{clients::ExecutionClient, messages::execution::GenerateFillReports};
+
+    let mut peer = ProofPeer::open_book("3.00", "0.00", "3.00").await;
+    settle_socket(&mut peer).await;
+    piece6_clear_fills(&peer);
+    let retained_ts = piece6_ns("2026-10-17T03:31:30Z");
+    let rest_ts = UnixNanos::from(retained_ts.as_u64().saturating_add(1));
+    let (desk, client) = piece6_route(&peer, "3.00");
+    client
+        .restore_cache()
+        .expect("flat unfilled restore, no second restore");
+    assert!(
+        piece6_ledger_unknown(&peer),
+        "the flat restore has no ledger total"
+    );
+    // The historical fill is reconciled under a covering position. Seed stays
+    // flat because restore already ran. There is no second restore.
+    piece6_position_cover(
+        &desk,
+        &peer,
+        UnixNanos::from(retained_ts.as_u64().saturating_add(1_000_000_000)),
+    );
+    piece6_cover(&desk, &peer, peer.trade_id, "2.00", retained_ts, "0.0001");
+    assert_eq!(desk.manager(peer.trade_id), 1);
+    assert_eq!(
+        desk.positives(peer.trade_id),
+        0,
+        "the covering fill is historical"
+    );
+    let history = desk.manager(peer.trade_id);
+    peer.push_fill(TRADE, "2.00", &piece6_iso(rest_ts));
+    piece6_set_fee(&peer, TRADE, "0.0001");
+    piece6_set_book(&peer, "3.00", "2.00", "1.00", "1.00");
+    let command = GenerateFillReports::new(
+        UUID4::new(),
+        UnixNanos::from(10_000),
+        Some(peer.instrument_id),
+        Some(VENUE_ORDER.into()),
+        None,
+        None,
+        None,
+        None,
+    );
+    let reports = client
+        .client
+        .borrow()
+        .generate_fill_reports(command)
+        .await
+        .expect("validated fill reports");
+    assert_eq!(reports[0].ts_event, rest_ts);
+    {
+        let registry = piece6_registry(&peer);
+        let registry = registry.lock().expect("fill registry");
+        assert!(
+            registry.economics(peer.client_id, peer.trade_id).is_none(),
+            "the report is not bound before the owner read"
+        );
+    }
+    piece6_expect_instant(&peer, rest_ts);
+    client.observe_settlement();
+    let registry = piece6_registry(&peer);
+    let before = piece6_row(&registry, peer.client_id, peer.trade_id);
+    assert_ne!(before.state, Some(ApplicationState::Accepted));
+    assert!(before.proof.is_none());
+    piece6_expect_instant(&peer, rest_ts);
+    piece6_arm(&mut peer);
+    let error = piece6_recover_result(&mut peer)
+        .await
+        .expect_err("the opening check fails before dispatch");
+    let text = format!("{error:#}");
+    assert!(
+        text.contains("position cycle") || text.contains("opening"),
+        "the opening error is reported separately: {text}"
+    );
+    assert!(
+        piece6_split(piece6_take(&mut peer)).fills.is_empty(),
+        "the opening error offers nothing"
+    );
+    client.observe_settlement();
+    let after = piece6_row(&registry, peer.client_id, peer.trade_id);
+    assert_ne!(after.state, Some(ApplicationState::Accepted));
+    assert!(after.proof.is_none(), "the next owner read does not grant");
+    assert!(after.verification, "the mismatch stays due");
+    piece6_expect_instant(&peer, rest_ts);
+    assert_eq!(desk.manager(peer.trade_id), history);
     assert_eq!(desk.positives(peer.trade_id), 0);
     drop(client);
     drop(desk);
@@ -3193,6 +3841,459 @@ async fn piece6_conflict_replay_does_not_renew_the_rejection(#[case] missing: bo
     peer.shutdown().await;
 }
 
+async fn piece6_wait_for_fence(worker: &std::thread::JoinHandle<(ProofPeer, RecoveryOutcome)>) {
+    let started = tokio::time::Instant::now();
+    while !crate::execution::context::send_fence_entered() {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "the worker did not reach the transport fence"
+        );
+        assert!(
+            !worker.is_finished(),
+            "the worker left the fence before the final sample"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+}
+
+/// Finding 3a. Both losses are before the last active-epoch sample, so neither
+/// offer is sent. The FIFO, not the admission counter, is the enqueue proof.
+#[rstest]
+#[case::before_registry(true)]
+#[case::after_reservation(false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn piece6_transport_loss_before_the_final_sample_offers_no_retry(#[case] owner_first: bool) {
+    let _fence = Piece6FenceGuard::enter();
+    let mut held = piece6_overfill_declined().await;
+    assert!(piece6_take_refresh(&mut held.peer) >= 1);
+    let _already = piece6_take(&mut held.peer);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    held.peer.private.emitter.set_sender(tx);
+    let underlying = held
+        .peer
+        .ws
+        .capture_underlying_client()
+        .expect("the live network client");
+    assert!(
+        underlying.is_active(),
+        "the underlying transport starts active"
+    );
+    let registry = Arc::clone(&held.registry);
+    if owner_first {
+        crate::execution::context::arm_owner_first(&registry);
+    } else {
+        crate::execution::context::arm_send_contention(&registry);
+    }
+    let window_before = held.peer.private.state.lock().expect("private state").start;
+    let server = std::mem::replace(&mut held.peer.ws_task, tokio::spawn(async {}));
+    let worker = piece6_spawn_recover(held.peer);
+    piece6_wait_for_fence(&worker).await;
+    assert!(
+        !worker.is_finished(),
+        "the installed worker is still inside the fence"
+    );
+    server.abort();
+    let inactive_at = tokio::time::Instant::now();
+    while underlying.is_active() {
+        assert!(
+            inactive_at.elapsed() < std::time::Duration::from_secs(4),
+            "the underlying client stayed active"
+        );
+        assert!(
+            !worker.is_finished(),
+            "the worker finished before the final sample"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+    let mut queued = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        queued.push(event);
+    }
+    assert_eq!(
+        piece6_filled_count(&queued),
+        0,
+        "no retry fill is queued while transport is already inactive"
+    );
+    crate::execution::context::release_send_fence();
+    let (peer, outcome) = worker.join().expect("loss worker");
+    while let Ok(event) = rx.try_recv() {
+        queued.push(event);
+    }
+    let text = piece6_outcome_text(&outcome);
+    assert!(
+        text.contains("retry refused"),
+        "a running collector refuses the lost transport: {text}"
+    );
+    assert!(
+        peer.private
+            .state
+            .lock()
+            .expect("private state")
+            .worker_installed(),
+        "the worker stayed installed"
+    );
+    let window_after = peer.private.state.lock().expect("private state").start;
+    assert!(
+        window_after <= window_before,
+        "refusal does not advance the window"
+    );
+    let fills = piece6_filled_count(&queued);
+    held.peer = peer;
+    piece6_no_retry(&held, &outcome, fills);
+    let (_mapped, offers) = piece6_dispatch(&held.peer);
+    assert_eq!(
+        fills, 0,
+        "FIFO stays empty; the admission counter was {offers}"
+    );
+    drop(held.client);
+    drop(held.desk);
+    held.peer.shutdown().await;
+}
+
+/// Finding 3b. Closing the sender at the reserved-send fence is a channel
+/// error. The live Declined predecessor and its cash reservation stay.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn piece6_channel_error_keeps_the_predecessor_reservation() {
+    let _fence = Piece6FenceGuard::enter();
+    let mut held = piece6_overfill_declined().await;
+    assert!(piece6_take_refresh(&mut held.peer) >= 1);
+    let _already = piece6_take(&mut held.peer);
+    let window_before = held.peer.private.state.lock().expect("private state").start;
+    arm_closed_sender(&held.peer);
+    let error = piece6_recover_result(&mut held.peer)
+        .await
+        .expect_err("the closed sender is a real channel error");
+    assert!(
+        error
+            .downcast_ref::<crate::execution::context::RetryRefused>()
+            .is_none(),
+        "a channel error is not a refusal: {error:#}"
+    );
+    let emitted = piece6_split(piece6_take(&mut held.peer));
+    assert!(
+        emitted.fills.is_empty(),
+        "the failed offer emits no E2: {}",
+        emitted.fills.len()
+    );
+    let row = piece6_row(&held.registry, held.peer.client_id, held.peer.trade_id);
+    assert_eq!(row.state, Some(ApplicationState::Declined));
+    assert_eq!(row.attempt, Some(held.e1), "the predecessor UUID stays E1");
+    assert!(row.floor.is_some(), "debt and the floor stay");
+    assert!(!row.verification);
+    piece6_expect_tuple(
+        piece6_removed(&held.peer),
+        piece6_size3_removed(),
+        "removal",
+    );
+    piece6_expect_tuple(
+        piece6_installed(&held.peer),
+        piece6_size3_removed(),
+        "after the channel error",
+    );
+    assert!(!held.peer.private.ready.load(Ordering::Acquire));
+    assert!(!piece6_connected(&held.client));
+    let window_after = held.peer.private.state.lock().expect("private state").start;
+    assert!(
+        window_after <= window_before,
+        "the channel error does not advance the window"
+    );
+    drop(held.client);
+    drop(held.desk);
+    held.peer.shutdown().await;
+}
+
+/// Finding 3c. `query_order` during preparation changes the session and refuses
+/// this invocation. The later positive stays Accepted. Only a fresh collection
+/// installs T, and it does not resend.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn piece6_refused_retry_cannot_grant_on_the_positive() {
+    let mut peer = ProofPeer::open_book("1.00", "0.00", "1.00").await;
+    settle_socket(&mut peer).await;
+    piece6_example_book(&peer);
+    let (desk, client) = piece6_bind(&peer, "1.00");
+    piece6_arm(&mut peer);
+    let registry = piece6_registry(&peer);
+    let ready = piece6_ready(&peer);
+    let closed = recover_socket(&mut peer).await;
+    let emitted = piece6_split(piece6_take(&mut peer));
+    let pass_p = piece6_pass(&peer, closed);
+    piece6_assert_generation(&pass_p);
+    let balance_p = emitted.account.expect("P emits an armed balance");
+    assert_eq!(emitted.fills.len(), 1, "P holds one E1");
+    assert_eq!(emitted.updates.len(), 1, "P holds the size update");
+    let held = emitted.fills[0].clone();
+    let update = emitted.updates[0].clone();
+    let e1 = piece6_fill_id(&held);
+    let pending = piece6_row(&registry, peer.client_id, peer.trade_id);
+    assert_eq!(pending.state, Some(ApplicationState::Pending));
+    assert_eq!(pending.attempt, Some(e1));
+    let cash_p = piece6_open_cash(&mut peer, &desk.portfolio, &balance_p, pass_p.targets);
+    assert!(
+        !is_complete(&cash_p.outcome),
+        "P's Cash while E1 is Pending stays Closed: {cash_p:?}"
+    );
+    assert!(!ready.load(Ordering::Acquire));
+    desk.process(&held);
+    let declined = piece6_row(&registry, peer.client_id, peer.trade_id);
+    assert_eq!(declined.state, Some(ApplicationState::Declined));
+    assert_eq!(declined.attempt, Some(e1));
+    assert!(declined.order_included && declined.net_included);
+    let _sized = piece6_service_event(&mut peer, &desk, &update);
+    let sized = piece6_cache(
+        &desk.cache,
+        &peer.client_id,
+        peer.trade_id,
+        &peer.instrument_id,
+    );
+    assert!(
+        piece6_norm(sized.quantity) == piece6_norm(Decimal::from(3)),
+        "the engine confirmed size 3"
+    );
+    assert!(
+        piece6_take_refresh(&mut peer) >= 1,
+        "the decline's Refresh is followed into Q"
+    );
+    assert!(
+        !piece6_ledger_unknown(&peer),
+        "P already discovered the ledger total"
+    );
+
+    let client_id = peer.client_id;
+    let trade_id = peer.trade_id;
+    let instrument_id = peer.instrument_id;
+    let private_state = Arc::clone(&peer.private.state);
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let gate = Arc::new((Mutex::new(Some(started_tx)), Mutex::new(Some(release_rx))));
+    {
+        let gate = Arc::clone(&gate);
+        peer.private
+            .state
+            .lock()
+            .expect("private state")
+            .set_prepare_gap(Some(Arc::new(move || {
+                let tx = gate.0.lock().expect("gate").take().expect("one gap");
+                tx.send(()).expect("gap");
+                let rx = gate.1.lock().expect("gate").take().expect("one release");
+                rx.recv_timeout(std::time::Duration::from_secs(15))
+                    .expect("release");
+            })));
+    }
+    let window_q = peer.private.state.lock().expect("private state").start;
+    let worker = piece6_spawn_recover(peer);
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(15))
+        .expect("Q reached preparation");
+    {
+        let state = private_state.lock().expect("private state");
+        let snap = state
+            .last_rollback()
+            .expect("removal is committed before the query");
+        let filled = snap
+            .filled
+            .iter()
+            .find(|(id, _)| *id == client_id)
+            .expect("filled")
+            .1;
+        assert!(
+            piece6_norm(filled) == piece6_norm(Decimal::ZERO),
+            "T is already removed"
+        );
+        let locked = snap.locked.expect("the removal reservation");
+        assert!(
+            piece6_norm(locked) == piece6_norm(Decimal::new(18, 1)),
+            "locked at removal {locked}"
+        );
+        let session_before_query = state.session.clone();
+        drop(state);
+        client
+            .query_order(client_id)
+            .expect("query_order with no pending mutation");
+        let state = private_state.lock().expect("private state");
+        assert_ne!(
+            state.session, session_before_query,
+            "query_order changes the session"
+        );
+        let private_event = state
+            .orders
+            .get(&client_id)
+            .expect("private A")
+            .order
+            .last_event()
+            .clone();
+        drop(state);
+        let cached = desk
+            .cache
+            .borrow()
+            .order(&client_id)
+            .expect("cache A")
+            .last_event()
+            .clone();
+        assert_eq!(
+            private_event, cached,
+            "the order version still matches after the session change"
+        );
+    }
+    release_tx.send(()).expect("release Q");
+    let (mut peer, outcome) = worker.join().expect("refused worker");
+    let text = piece6_outcome_text(&outcome);
+    assert!(
+        text.contains("retry refused"),
+        "Q refuses the skipped projection: {text}"
+    );
+    let emitted_q = piece6_split(piece6_take(&mut peer));
+    assert!(
+        emitted_q.fills.is_empty(),
+        "refusal emits no E2: {}",
+        emitted_q.fills.len()
+    );
+    let refused = piece6_row(&registry, client_id, trade_id);
+    assert_eq!(refused.state, Some(ApplicationState::Declined));
+    assert_eq!(refused.attempt, Some(e1));
+    assert!(!refused.order_included && !refused.net_included);
+    assert!(refused.floor.is_some());
+    piece6_expect_tuple(piece6_removed(&peer), piece6_size3_removed(), "removal");
+    piece6_expect_tuple(
+        piece6_installed(&peer),
+        piece6_size3_removed(),
+        "after refusal",
+    );
+    assert!(!ready.load(Ordering::Acquire), "Q does not grant");
+    assert!(!piece6_connected(&client));
+    let window_refused = peer.private.state.lock().expect("private state").start;
+    assert!(
+        window_refused <= window_q,
+        "refusal does not advance the window"
+    );
+    let (queued_apps, refreshes) = piece6_consume_queued(&mut peer);
+    assert!(
+        refreshes >= 1,
+        "query_order's Refresh is consumed before the next collection"
+    );
+    for finish in &queued_apps {
+        assert!(
+            !is_complete(&finish.outcome),
+            "a queued wake is not a grant: {finish:?}"
+        );
+    }
+    let unarmed = emitted_q
+        .account
+        .expect("refusal publishes the unarmed balance");
+    let discarded = piece6_absent_wake(&mut peer, &desk.portfolio, &unarmed);
+    assert_eq!(discarded.continuation, PassContinuation::Absent);
+    assert!(
+        piece6_outcome_text(&discarded.outcome).contains("no retained pass"),
+        "the discarded pass does not revive: {discarded:?}"
+    );
+    assert!(!is_complete(&discarded.outcome));
+    assert!(!ready.load(Ordering::Acquire));
+    let _ = piece6_consume_queued(&mut peer);
+
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let gate = Arc::new((Mutex::new(Some(started_tx)), Mutex::new(Some(release_rx))));
+    {
+        let gate = Arc::clone(&gate);
+        peer.private
+            .state
+            .lock()
+            .expect("private state")
+            .set_prepare_gap(Some(Arc::new(move || {
+                let tx = gate.0.lock().expect("gate").take().expect("one gap");
+                tx.send(()).expect("gap");
+                let rx = gate.1.lock().expect("gate").take().expect("one release");
+                rx.recv_timeout(std::time::Duration::from_secs(15))
+                    .expect("release");
+            })));
+    }
+    let window_before_repair = peer.private.state.lock().expect("private state").start;
+    let execution = Rc::clone(&client.client);
+    let manager_log = desk.manager_log();
+    let instrument_log = desk.instrument_log();
+    let cache = Rc::clone(&desk.cache);
+    let registry_for_fill = Arc::clone(&registry);
+    let ready_for_fill = Arc::clone(&ready);
+    let state_for_fill = Arc::clone(&private_state);
+    let worker = piece6_spawn_recover(peer);
+    started_rx
+        .recv_timeout(std::time::Duration::from_secs(15))
+        .expect("the fresh collection is parked before it can repair");
+    desk.strategy.borrow_mut().release_on_fill = Some(Box::new(move |event| {
+        assert_eq!(event.client_order_id, client_id);
+        assert_eq!(event.trade_id, trade_id);
+        let won = piece6_row(&registry_for_fill, client_id, trade_id);
+        assert_eq!(won.state, Some(ApplicationState::Accepted));
+        assert_eq!(won.proof, Some(ProofSource::Publication));
+        assert!(won.attempt.is_none());
+        assert!(
+            !won.order_included && !won.net_included,
+            "T is not installed yet"
+        );
+        assert_eq!(manager_log.lock().expect("manager").len(), 1);
+        assert_eq!(instrument_log.lock().expect("positives").len(), 1);
+        let applied = piece6_cache(&cache, &client_id, trade_id, &instrument_id);
+        piece6_assert_example_cache(&applied);
+        {
+            let state = state_for_fill.lock().expect("private state");
+            let order = &state.orders.get(&client_id).expect("private A").order;
+            assert!(
+                piece6_norm(order.filled_qty().as_decimal()) == piece6_norm(Decimal::ZERO),
+                "the private order still has no T"
+            );
+            assert!(piece6_norm(order.leaves_qty().as_decimal()) == piece6_norm(Decimal::from(3)));
+            let net = state
+                .positions
+                .get(&instrument_id)
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            assert!(piece6_norm(net) == piece6_norm(Decimal::ZERO));
+            assert!(
+                state.start <= window_before_repair,
+                "the parked read has not advanced the window"
+            );
+        }
+        assert!(!ready_for_fill.load(Ordering::Acquire), "Q is not granted");
+        {
+            use nautilus_common::clients::ExecutionClient;
+            assert!(
+                !ExecutionClient::is_connected(&*execution.borrow()),
+                "public admission stays closed while the read is parked"
+            );
+        }
+        release_tx
+            .send(())
+            .expect("release the fresh collection after the gated reading");
+    }));
+    desk.process(&held);
+    let (mut peer, outcome) = worker.join().expect("fresh collection");
+    let fresh = piece6_outcome_text(&outcome);
+    assert!(
+        !fresh.contains("retry refused"),
+        "the fresh decision is separate from Q: {fresh}"
+    );
+    let emitted_fresh = piece6_split(piece6_take(&mut peer));
+    assert!(
+        emitted_fresh.fills.is_empty(),
+        "installing T does not resend it: {}",
+        emitted_fresh.fills.len()
+    );
+    piece6_expect_tuple(
+        piece6_installed(&peer),
+        piece6_size3_installed(),
+        "T installed once",
+    );
+    let accepted = piece6_row(&registry, client_id, trade_id);
+    assert_eq!(accepted.state, Some(ApplicationState::Accepted));
+    assert_eq!(accepted.proof, Some(ProofSource::Publication));
+    assert_eq!(desk.manager(trade_id), 1, "one raw delivery");
+    assert_eq!(desk.positives(trade_id), 1);
+    drop(client);
+    drop(desk);
+    peer.shutdown().await;
+}
+
 /// Finding 4. A's live 03:32 summary stays. B's zero-fill cancellation at 03:33
 /// or 06:00 supplies no source time, so 5.00 against 2.00 fails and stays Closed.
 #[rstest]
@@ -3203,33 +4304,6 @@ async fn piece6_zero_fill_cancel_cannot_open_traded_volume(#[case] updated: &str
     let mut peer = ProofPeer::open_book("3.00", "2.00", "1.00").await;
     zero_position_economics(&peer);
     settle_socket(&mut peer).await;
-    peer.notice_trade(TRADE, 1_792_207_890);
-    let first = recover_socket(&mut peer).await;
-    let events = peer.drain();
-    let counts = Counts {
-        adapter: count_trade(&events, peer.trade_id),
-        ..Counts::new()
-    };
-    let owner = Owner::new(&peer, &counts, true);
-    for event in &events {
-        if let nautilus_common::messages::ExecutionEvent::Order(order) = event {
-            owner.engine.borrow_mut().process(order);
-        }
-    }
-    let setup = finish_socket(&mut peer);
-    assert!(
-        is_complete(&setup.outcome),
-        "A's 2.00 fill opens and seeds 03:32: {setup:?} {first:?}"
-    );
-    {
-        let state = peer.private.state.lock().expect("private state");
-        let registry = state.registry.lock().expect("fill registry");
-        assert_eq!(
-            registry.coverage_time(peer.instrument_id),
-            Some(UnixNanos::from(SOURCE_0332)),
-            "A's live summary is 03:32"
-        );
-    }
     {
         let mut books = peer.books.lock().expect("books");
         let mut order_b = books.orders["orders"][0].clone();
@@ -3242,16 +4316,87 @@ async fn piece6_zero_fill_cancel_cannot_open_traded_volume(#[case] updated: &str
         order_b["last_update_time"] = updated.into();
         books.orders["orders"].as_array_mut().unwrap().push(order_b);
     }
-    let _sibling = restore_sibling(&peer, "client-b", "order-b", "1.00");
-    arm_worker(&mut peer, true);
-    install_worker_wake(&peer);
-    let cache = Rc::clone(&owner.cache);
-    let mut client = admission_client(&peer, Rc::clone(&cache));
-    client.install_account_watch();
+    let (desk, client) = piece6_route(&peer, "3.00");
+    piece6_accept_sibling(&desk, &client, &peer, "client-b", "order-b", "1.00");
+    client
+        .restore_cache()
+        .expect("restore A and B while both cache orders are unfilled");
+    piece6_arm(&mut peer);
+    peer.notice_trade(TRADE, 1_792_207_890);
+    let history = desk.manager(peer.trade_id);
+    assert_eq!(history, 0, "no fill is delivered before the collection");
+    let opened = recover_socket(&mut peer).await;
+    let emitted = piece6_split(piece6_take(&mut peer));
+    let pass = piece6_pass(&peer, opened);
+    piece6_assert_generation(&pass);
+    assert!(
+        !is_complete(&pass.outcome),
+        "the setup collection waits for its events and Cash: {:?}",
+        pass.outcome
+    );
+    assert_eq!(emitted.fills.len(), 1, "one raw A fill is emitted");
+    assert_eq!(emitted.cancels.len(), 1, "B's cancellation is emitted");
+    let OrderEventAny::Canceled(cancel) = &emitted.cancels[0] else {
+        panic!("expected OrderCanceled");
+    };
+    assert_eq!(
+        cancel.client_order_id,
+        ClientOrderId::from("client-b"),
+        "the cancellation is B's"
+    );
+    for update in &emitted.updates {
+        let wakes = piece6_service_event(&mut peer, &desk, update);
+        assert!(
+            wakes.iter().all(|finish| !is_complete(&finish.outcome)),
+            "a size update is not the setup grant: {wakes:?}"
+        );
+    }
+    desk.process(&emitted.fills[0]);
+    let cancel_wakes = piece6_service_event(&mut peer, &desk, &emitted.cancels[0]);
+    assert!(
+        cancel_wakes
+            .iter()
+            .all(|finish| !is_complete(&finish.outcome)),
+        "B's cancellation is not the setup grant: {cancel_wakes:?}"
+    );
+    assert_eq!(desk.manager(peer.trade_id), 1, "one raw A fill");
+    assert_eq!(desk.manager_total(), 1, "B has zero raw deliveries");
+    let cached_b = desk
+        .cache
+        .borrow()
+        .order(&ClientOrderId::from("client-b"))
+        .expect("B")
+        .clone();
+    assert!(cached_b.is_closed(), "B's cancellation reached Cache");
+    let account = emitted.account.expect("the setup collection's Cash");
+    let setup = piece6_open_cash(&mut peer, &desk.portfolio, &account, pass.targets);
+    piece6_same_pass(&peer, &pass);
+    assert!(
+        is_complete(&setup.outcome),
+        "matching economics open the setup collection: {setup:?}"
+    );
+    {
+        let state = peer.private.state.lock().expect("private state");
+        let registry = state.registry.lock().expect("fill registry");
+        assert_eq!(
+            registry.coverage_time(peer.instrument_id),
+            Some(UnixNanos::from(SOURCE_0332)),
+            "A's live summary is 03:32"
+        );
+    }
+    let (filled, _leaves, net) = piece6_private(&peer);
+    assert!(
+        piece6_norm(filled) == piece6_norm(Decimal::from(2)),
+        "filled {filled}"
+    );
+    assert!(
+        piece6_norm(net) == piece6_norm(Decimal::from(2)),
+        "net {net}"
+    );
     assert!(
         peer.private
             .notice(&position_frame(&peer, "5.00", "2.00"), None)
-            .unwrap()
+            .expect("position notice")
     );
     peer.books.lock().expect("books").positions["market_positions"][0]["last_updated_ts"] =
         "2026-10-17T04:00:00Z".into();
@@ -3262,47 +4407,51 @@ async fn piece6_zero_fill_cancel_cannot_open_traded_volume(#[case] updated: &str
         text.contains("traded volume"),
         "B canceled at {updated} must fail 5.00 against 2.00: {text}"
     );
-    assert!(!passive_connected(&client), "public admission stays closed");
+    let failed = piece6_split(piece6_take(&mut peer));
+    assert!(
+        failed.fills.is_empty(),
+        "the volume failure emits no fill: {}",
+        failed.fills.len()
+    );
+    assert!(!peer.private.ready.load(Ordering::Acquire));
+    assert!(!piece6_connected(&client), "public admission stays closed");
     let window_closed = peer.private.state.lock().expect("private state").start;
     assert!(
         window_closed <= window_before,
         "Closed may rewind and must not advance the window"
     );
-    let trade = peer.trade_id;
-    let (due, fills) = take_account_and_fills(&mut peer, trade);
-    assert_eq!(fills, 0, "the volume failure emits no fill");
-    let mut portfolio = portfolio_on(&cache);
-    stage_account(&cache, &due);
-    let private = &peer.private;
-    let requests = &mut peer.requests;
-    let events = &mut peer.ws_events;
-    let decision = std::thread::scope(|scope| {
-        let worker = scope.spawn(|| drive_wakes(private, requests, events, 1));
-        portfolio.update_account(&due);
-        worker.join().expect("account driver")
-    });
+    let unarmed = failed
+        .account
+        .expect("coverage failure publishes the unarmed balance");
+    let decision = piece6_absent_wake(&mut peer, &desk.portfolio, &unarmed);
+    assert_eq!(decision.continuation, PassContinuation::Absent);
     assert!(
-        !is_complete(&decision[0].outcome),
-        "Cash keeps the volume failure Closed: {:?}",
-        decision[0]
+        piece6_outcome_text(&decision.outcome).contains("no retained pass"),
+        "the unarmed callback is separate from Q: {decision:?}"
     );
-    assert!(!passive_connected(&client));
+    assert!(
+        !is_complete(&decision.outcome),
+        "the unarmed callback stays Closed: {decision:?}"
+    );
+    assert!(!peer.private.ready.load(Ordering::Acquire));
+    assert!(!piece6_connected(&client));
     assert_eq!(
         peer.private.state.lock().expect("private state").start,
         window_closed,
-        "Cash does not advance the window"
+        "the unarmed callback does not advance the window"
     );
-    {
-        let state = peer.private.state.lock().expect("private state");
-        let order = &state.orders.get(&peer.client_id).expect("A").order;
-        assert!(
-            piece6_norm(order.filled_qty().as_decimal()) == piece6_norm(Decimal::from(2)),
-            "local filled stays 2.00"
-        );
-    }
-    client.release_account_watch();
-    drop(portfolio);
+    assert_eq!(
+        desk.manager(peer.trade_id),
+        1,
+        "the raw A count is unchanged"
+    );
+    assert_eq!(desk.manager_total(), 1, "no extra fill");
+    let (_filled, _leaves, net) = piece6_private(&peer);
+    assert!(
+        piece6_norm(net) == piece6_norm(Decimal::from(2)),
+        "net stays +2, got {net}"
+    );
     drop(client);
-    drop(owner);
+    drop(desk);
     peer.shutdown().await;
 }

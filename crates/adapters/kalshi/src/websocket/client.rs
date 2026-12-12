@@ -287,6 +287,39 @@ impl KalshiWebSocketClient {
         operation(epoch)
     }
 
+    /// Resample the active epoch on the producer guard this call already holds.
+    ///
+    /// The closure must not call [`Self::connection_epoch`], [`Self::is_active`],
+    /// or [`Self::with_producer_epoch`]. Those lock this mutex again.
+    pub(crate) fn with_held_epoch<R>(
+        &self,
+        operation: impl FnOnce(&dyn Fn() -> Option<(u64, u64)>) -> R,
+    ) -> R {
+        let state = self
+            .inner
+            .state
+            .lock()
+            .expect("client state lock is not poisoned");
+        let sample = || self.active_epoch_while_held(&state);
+        operation(&sample)
+    }
+
+    /// Clone the live network client so a test can read its mode without this mutex.
+    ///
+    /// Capture it before a send fence. The worker holds the producer guard inside
+    /// the fence, and locking this mutex again would deadlock.
+    #[cfg(test)]
+    pub(crate) fn capture_underlying_client(
+        &self,
+    ) -> Option<Arc<nautilus_network::websocket::WebSocketClient>> {
+        self.inner
+            .state
+            .lock()
+            .expect("client state lock is not poisoned")
+            .ws_client
+            .clone()
+    }
+
     /// Active mode and epoch sampled on an already-held producer guard.
     ///
     /// The network epoch is read before and after the active-mode check. A change

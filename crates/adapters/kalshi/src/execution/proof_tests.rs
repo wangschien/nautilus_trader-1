@@ -4889,20 +4889,24 @@ fn portfolio_on(cache: &Rc<RefCell<Cache>>) -> nautilus_portfolio::Portfolio {
 /// Consume `count` Application wakes and call the production continuation.
 ///
 /// The owner callback blocks until `note_decision`. This thread is that worker.
+/// Refresh seen while those Applications are collected is put back afterwards.
+/// Discarding it would hide work the worker still owes.
 fn drive_wakes(
     private: &PrivateStream,
     requests: &mut tokio::sync::mpsc::UnboundedReceiver<PrivateStreamCommand>,
     events: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+    requeue: &tokio::sync::mpsc::UnboundedSender<PrivateStreamCommand>,
     count: usize,
 ) -> Vec<PassFinish> {
     let mut finished = Vec::new();
+    let mut refreshes = Vec::new();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while finished.len() < count {
         match requests.try_recv() {
             Ok(PrivateStreamCommand::Application) => {
                 finished.push(private.finish_retained(events));
             }
-            Ok(PrivateStreamCommand::Refresh) => {}
+            Ok(PrivateStreamCommand::Refresh) => refreshes.push(PrivateStreamCommand::Refresh),
             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
                 assert!(
                     std::time::Instant::now() < deadline,
@@ -4914,6 +4918,11 @@ fn drive_wakes(
                 panic!("command channel closed");
             }
         }
+    }
+    for command in refreshes {
+        requeue
+            .send(command)
+            .expect("requeue Refresh after the measured Applications");
     }
     finished
 }
@@ -5607,12 +5616,13 @@ async fn piece5_released_worker_holds_cash_across_a_tick() {
     assert_ne!(older.event_id, due.event_id);
     let mut portfolio = portfolio_on(&cache);
     stage_account(&cache, &older);
+    let requeue = peer.command_sender.clone();
     let private = &peer.private;
     let requests = &mut peer.requests;
     let events = &mut peer.ws_events;
     let http_targets = &peer.http_targets;
     let finished = std::thread::scope(|scope| {
-        let worker = scope.spawn(|| drive_wakes(private, requests, events, 2));
+        let worker = scope.spawn(|| drive_wakes(private, requests, events, &requeue, 2));
         portfolio.update_account(&older);
         assert!(
             !private.ready.load(Ordering::Acquire),
@@ -5720,8 +5730,9 @@ async fn piece5_startup_release_opens_its_own_pass() {
         let private = &peer.private;
         let requests = &mut peer.requests;
         let events = &mut peer.ws_events;
+        let requeue = command.clone();
         std::thread::scope(|scope| {
-            let worker = scope.spawn(|| drive_wakes(private, requests, events, 1));
+            let worker = scope.spawn(|| drive_wakes(private, requests, events, &requeue, 1));
             portfolio.update_account(&due);
             worker.join().expect("startup driver")
         })
@@ -5744,8 +5755,9 @@ async fn piece5_startup_release_opens_its_own_pass() {
         let private = &peer.private;
         let requests = &mut peer.requests;
         let events = &mut peer.ws_events;
+        let requeue = command.clone();
         std::thread::scope(|scope| {
-            let worker = scope.spawn(|| drive_wakes(private, requests, events, 1));
+            let worker = scope.spawn(|| drive_wakes(private, requests, events, &requeue, 1));
             {
                 let mut state = state.lock().expect("private state");
                 assert!(state.worker_installed());
@@ -6959,11 +6971,12 @@ async fn piece5_consumed_summary_stays_closed_on_insufficient_volume() {
     );
     let mut portfolio = portfolio_on(&cache);
     stage_account(&cache, &due);
+    let requeue = peer.command_sender.clone();
     let private = &peer.private;
     let requests = &mut peer.requests;
     let events = &mut peer.ws_events;
     let decision = std::thread::scope(|scope| {
-        let worker = scope.spawn(|| drive_wakes(private, requests, events, 1));
+        let worker = scope.spawn(|| drive_wakes(private, requests, events, &requeue, 1));
         portfolio.update_account(&due);
         worker.join().expect("account driver")
     });
@@ -7108,11 +7121,12 @@ async fn piece5_stale_collection_cannot_retire_another_pass() {
     assert_eq!(q_fills, 0, "Q emits no second OrderFilled");
     let mut portfolio = portfolio_on(&cache);
     stage_account(&cache, &due);
+    let requeue = peer.command_sender.clone();
     let private = &peer.private;
     let requests = &mut peer.requests;
     let events = &mut peer.ws_events;
     let decision = std::thread::scope(|scope| {
-        let worker = scope.spawn(|| drive_wakes(private, requests, events, 1));
+        let worker = scope.spawn(|| drive_wakes(private, requests, events, &requeue, 1));
         portfolio.update_account(&due);
         worker.join().expect("account driver")
     });
@@ -7417,11 +7431,12 @@ async fn piece5_replay_after_clear_body() {
     );
     let mut portfolio = portfolio_on(&cache);
     stage_account(&cache, &due);
+    let requeue = peer.command_sender.clone();
     let private = &peer.private;
     let requests = &mut peer.requests;
     let events = &mut peer.ws_events;
     let decision = std::thread::scope(|scope| {
-        let worker = scope.spawn(|| drive_wakes(private, requests, events, 1));
+        let worker = scope.spawn(|| drive_wakes(private, requests, events, &requeue, 1));
         portfolio.update_account(&due);
         worker.join().expect("account driver")
     });

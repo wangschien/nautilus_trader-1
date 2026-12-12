@@ -2714,7 +2714,7 @@ impl PrivateState {
             let ts = timestamp(&fill.created_time).unwrap_or_default();
             let mut registry = self.registry.lock().expect("fill registry");
             registry.observe_bound(client, trade, ts, owned, Some(venue), instrument);
-            registry.adopt_rest(trade);
+            registry.adopt_rest(client, trade, instrument, venue);
         }
     }
 
@@ -4062,6 +4062,22 @@ impl PrivateState {
             .is_none_or(|context| context.order.last_event() == plan.original.last_event())
     }
 
+    /// Replace this order's reservation with the hold of the installed projection.
+    ///
+    /// Uses the existing hold formula. A closed result releases instead of reserving.
+    fn commit_projected_hold(&mut self, plan: &OrderPlan) -> anyhow::Result<()> {
+        let id = plan.planned_client();
+        if plan.result.is_closed() {
+            self.ledger.release(id);
+            return Ok(());
+        }
+        let (qty, price) = plan.hold_terms();
+        let amount = super::account::hold(plan.result.order_side(), qty, price)?;
+        self.ledger.release(id);
+        self.ledger.reserve(id, amount)?;
+        Ok(())
+    }
+
     /// Emits planned order events and applies their fills to private position state.
     ///
     /// # Errors
@@ -4071,6 +4087,22 @@ impl PrivateState {
         &mut self,
         plans: Vec<OrderPlan>,
         emitter: &ExecutionEventEmitter,
+    ) -> anyhow::Result<()> {
+        self.dispatch_plans(plans, emitter, None)
+    }
+
+    /// Dispatch one pass. `transport` is the last active-epoch sample, taken on the
+    /// producer guard the caller already holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RetryRefused`] when a running collector skips a required retry.
+    /// A channel error is returned unchanged. A retired collector is not refused here.
+    pub(super) fn dispatch_plans(
+        &mut self,
+        plans: Vec<OrderPlan>,
+        emitter: &ExecutionEventEmitter,
+        transport: Option<TransportSample<'_>>,
     ) -> anyhow::Result<()> {
         let fills = ordered_fills(&plans);
 
@@ -4136,6 +4168,9 @@ impl PrivateState {
             // Authority is gone and no positive won. Do not enqueue or install.
             if planned.retry.is_some() && !accepted_now && !retry_ready {
                 drop(registry);
+                if self.retry_collector_current(self.spawned_generation) {
+                    return Err(RetryRefused.into());
+                }
                 continue;
             }
 
@@ -4147,7 +4182,12 @@ impl PrivateState {
                 Some(report.venue_order_id),
                 Some(report.instrument_id),
             );
-            registry.adopt_rest(report.trade_id);
+            registry.adopt_rest(
+                id,
+                report.trade_id,
+                Some(report.instrument_id),
+                report.venue_order_id,
+            );
             registry.note_economics(id, report.trade_id, terms);
 
             let order_included = registry.is_order_included(id, report.trade_id);
@@ -4164,6 +4204,9 @@ impl PrivateState {
                     .is_some_and(|event_id| registry.begin_send(id, report.trade_id, event_id));
             if planned.retry.is_some() && !accepted_now && !sending {
                 drop(registry);
+                if self.retry_collector_current(self.spawned_generation) {
+                    return Err(RetryRefused.into());
+                }
                 continue;
             }
             if sending {
@@ -4173,6 +4216,21 @@ impl PrivateState {
                 #[cfg(test)]
                 if send_fence_targets(&self.registry) {
                     wait_send_fence();
+                }
+                // The cutoff is this read: after the fence, immediately before the offer.
+                // A loss observed earlier still refuses. A loss after this read does not.
+                if planned.retry.is_some()
+                    && let Some(check) = transport.as_ref()
+                {
+                    let fresh = (check.sample)();
+                    if fresh != Some(check.epoch) {
+                        registry.abort_send(id, report.trade_id);
+                        drop(registry);
+                        if self.retry_collector_current(self.spawned_generation) {
+                            return Err(RetryRefused.into());
+                        }
+                        continue;
+                    }
                 }
                 let sent = if plan.external.is_some() {
                     emitter
@@ -4236,7 +4294,14 @@ impl PrivateState {
             if sending {
                 registry.commit_send(id, report.trade_id);
             }
+            // The reservation changes only with the projection this offer installed.
+            // Private state is held by the caller across this function. Drop the
+            // registry guard before the ledger write so the two mutexes do not alias.
+            let project_hold = planned.retry.is_some();
             drop(registry);
+            if project_hold {
+                self.commit_projected_hold(plan)?;
+            }
         }
 
         for plan in plans {
@@ -4332,12 +4397,20 @@ impl PrivateState {
             }
         }
 
-        let context = self.orders.get_mut(&id).expect("plan owns context");
-        if plan.mapped {
-            context.source_ts = context.source_ts.max(plan.source_ts);
+        {
+            let context = self.orders.get_mut(&id).expect("plan owns context");
+            if plan.mapped {
+                context.source_ts = context.source_ts.max(plan.source_ts);
+            }
         }
 
-        if plan.mapped && plan.result.is_closed() {
+        let retry_not_installed = plan.fresh.iter().any(|fill| {
+            fill.retry.is_some()
+                && self.orders.get(&id).is_none_or(|context| {
+                    !context.order.trade_ids().contains(&&fill.report.trade_id)
+                })
+        });
+        if plan.mapped && plan.result.is_closed() && !retry_not_installed {
             self.ledger.release(id);
         }
 
@@ -4698,6 +4771,24 @@ pub(super) struct PrivateOrder {
     source_ts: UnixNanos,
 }
 
+/// A running collector skipped a required retry projection. Not a channel error.
+#[derive(Debug)]
+pub(super) struct RetryRefused;
+
+impl std::fmt::Display for RetryRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("retry refused")
+    }
+}
+
+impl std::error::Error for RetryRefused {}
+
+/// Last active-epoch read on the producer guard the caller already holds.
+pub(super) struct TransportSample<'a> {
+    pub epoch: (u64, u64),
+    pub sample: &'a dyn Fn() -> Option<(u64, u64)>,
+}
+
 /// One planned fill. `send` enqueues the engine event. `net` applies the signed quantity.
 ///
 /// Design:106, root 2. Order inclusion and signed-net inclusion stay separate.
@@ -4759,6 +4850,15 @@ impl OrderPlan {
 
     pub(super) fn is_open(&self) -> bool {
         !self.result.is_closed()
+    }
+
+    /// This plan proposes a local retry. The hold stays provisional until it installs.
+    pub(super) fn has_retry(&self) -> bool {
+        self.fresh.iter().any(|fill| fill.retry.is_some())
+    }
+
+    pub(super) fn planned_client(&self) -> ClientOrderId {
+        self.original.client_order_id()
     }
 
     pub(super) fn has_events(&self) -> bool {

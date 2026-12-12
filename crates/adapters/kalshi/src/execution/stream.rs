@@ -44,7 +44,8 @@ use super::{
     collect_recovery_snapshot,
     context::{
         CapturedGuard, GuardEvidence, OrderPlan, PassContinuation, PassFinish, PrivateState,
-        RecoveryContextError, RecoveryNotices, RecoveryOutcome, Settlement,
+        RecoveryContextError, RecoveryNotices, RecoveryOutcome, RetryRefused, Settlement,
+        TransportSample,
     },
     load_definition, reports, timestamp,
 };
@@ -495,7 +496,16 @@ impl PrivateStream {
             state.invalidate();
         }
 
-        state.ledger.refresh(balance, holds)?;
+        // The plan's leaves are a proposal. Refresh validates that map, then leaves
+        // the live reservation in place until the retry projection actually installs.
+        let proposed = coverage_holds.clone();
+        let installed = predecessor_retry_holds(&state, &plans, &proposed)?;
+        let saved_ledger = state.ledger.clone();
+        state.ledger.refresh(balance, proposed)?;
+        if let Err(error) = state.ledger.refresh(balance, installed) {
+            state.ledger = saved_ledger;
+            return Err(error);
+        }
         state.record_execution(&plans);
         state.positions = openings;
         // Capture per-child mapping before `apply_plans` consumes the plans.
@@ -505,21 +515,41 @@ impl PrivateStream {
             plans.iter().filter_map(OrderPlan::covered_client).collect();
         // The producer guard stays held through the nonblocking offer inside
         // `apply_plans`. A retired worker is not direct recovery.
-        self.ws_client.with_producer_epoch(|live| {
+        let dispatched = self.ws_client.with_held_epoch(|sample| {
+            let live = sample();
             let admit = collector_current && live == Some(epoch);
             for plan in &mut plans {
                 plan.admit_retries(&session_before, admit);
             }
             // Same-pass reading of the children this dispatch actually admitted.
             // An empty plan set stays empty. This is not a production field.
+            // It is recorded before the final transport sample and is not the FIFO.
             #[cfg(test)]
             {
                 let clients = plans.iter().filter_map(OrderPlan::covered_client).collect();
                 let offers = plans.iter().map(OrderPlan::admitted_retries).sum();
                 state.note_dispatch(clients, offers);
             }
-            state.apply_plans(plans, &self.emitter)
-        })?;
+            state.dispatch_plans(
+                plans,
+                &self.emitter,
+                Some(TransportSample { epoch, sample }),
+            )
+        });
+        if let Err(error) = &dispatched
+            && error.downcast_ref::<RetryRefused>().is_some()
+        {
+            // The producer guard is already released. Private state is still held.
+            // Discard this invocation before staging or retention. A channel error
+            // is not this arm and keeps its real result.
+            self.ready.store(false, Ordering::Release);
+            state.clear_retained();
+            state.publish_balance(&self.emitter, ts_event, false)?;
+            return Ok(RecoveryOutcome::Incomplete(anyhow::anyhow!(
+                "retry refused"
+            )));
+        }
+        dispatched?;
         if mapped && let Ok(covered) = coverage {
             // Stage only. `commit_pass` applies coverage and retires under the
             // final registry guard, after the epoch exclusion. A failed coverage
@@ -1589,6 +1619,43 @@ fn retry_if_active<T>(result: anyhow::Result<T>, active: bool) -> anyhow::Result
         }
         result => result,
     }
+}
+
+/// Proposed holds with each retry order put back on its live reservation.
+///
+/// The plan result is not installed yet. A refusal or a failed offer must leave
+/// that reservation unchanged, including locked cash.
+fn predecessor_retry_holds(
+    state: &PrivateState,
+    plans: &[OrderPlan],
+    proposed: &HashMap<ReservationId, Decimal>,
+) -> anyhow::Result<HashMap<ReservationId, Decimal>> {
+    let mut installed = proposed.clone();
+    for plan in plans {
+        if !plan.has_retry() {
+            continue;
+        }
+        let id = plan.planned_client();
+        let Some(context) = state.orders.get(&id) else {
+            continue;
+        };
+        let reserved = ReservationId::Client(id);
+        if context.order.is_closed() {
+            installed.remove(&reserved);
+            continue;
+        }
+        let price = context
+            .order
+            .price()
+            .context("open order lacks a price for the predecessor hold")?;
+        let amount = super::account::hold(
+            context.order.order_side(),
+            context.order.leaves_qty().as_decimal(),
+            price.as_decimal(),
+        )?;
+        installed.insert(reserved, amount);
+    }
+    Ok(installed)
 }
 
 // Read under the recovery lock so orders admitted during the pass keep their holds
