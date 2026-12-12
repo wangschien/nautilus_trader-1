@@ -27,6 +27,7 @@ use nautilus_network::http::Method;
 use rust_decimal::Decimal;
 
 use super::{
+    context::VenueWrite,
     mutation::Mutation,
     stream::PrivateStreamCommand,
     submit::{self, Submission},
@@ -259,13 +260,15 @@ async fn submit_orders(
         orders: chunk.iter().map(|child| child.request.clone()).collect(),
     };
 
+    let reductions = chunk.iter().map(Submission::reduction_gate).collect();
     let http = submit::transport(
         &first.http,
         &first.state,
         &first.ws_client,
         &first.cancellation,
         epoch,
-        None,
+        VenueWrite::Create,
+        reductions,
     );
 
     let result = http.create_batch(&request, false).await;
@@ -511,7 +514,8 @@ async fn cancel_orders(chunk: &[Mutation], epoch: Option<(u64, u64)>) -> bool {
         &first.ws_client,
         &first.cancellation,
         epoch,
-        None,
+        VenueWrite::DecreaseOrCancel,
+        Vec::new(),
     );
 
     let result = http.cancel_batch(&request, false).await;

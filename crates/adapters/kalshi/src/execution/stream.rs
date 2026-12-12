@@ -2618,6 +2618,104 @@ mod tests {
         }
     }
 
+    /// Test-only acknowledgement for a venue write. GET recovery replies stay on `reply`.
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    fn write_ack(method: &str, target: &str, body: &str) -> serde_json::Value {
+        let path = target.split('?').next().unwrap_or(target);
+        let parsed: serde_json::Value =
+            serde_json::from_str(body).unwrap_or_else(|_| serde_json::json!({}));
+        let ts_ms = 1_792_800_000_000i64;
+        let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+        let order_id = segments
+            .get(3)
+            .copied()
+            .filter(|_| segments.first() == Some(&"portfolio"))
+            .unwrap_or("ack-order");
+        if method == "POST" && path.ends_with("/batched") {
+            let orders = parsed
+                .get("orders")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let orders: Vec<_> = orders
+                .iter()
+                .enumerate()
+                .map(|(index, order)| {
+                    let count = order
+                        .get("count")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!("0.00"));
+                    let client_order_id = order
+                        .get("client_order_id")
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!(""));
+                    let order_id = client_order_id
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                        .map(|id| serde_json::json!(id))
+                        .unwrap_or_else(|| serde_json::json!(format!("ack-{index}")));
+                    serde_json::json!({
+                        "order_id": order_id,
+                        "client_order_id": client_order_id,
+                        "fill_count": "0.00",
+                        "remaining_count": count,
+                        "ts_ms": ts_ms,
+                    })
+                })
+                .collect();
+            return serde_json::json!({ "orders": orders });
+        }
+        if method == "POST" && path.ends_with("/amend") {
+            let mut ack = serde_json::json!({
+                "order_id": order_id,
+                "ts_ms": ts_ms,
+                "remaining_count": parsed.get("count").cloned().unwrap_or(serde_json::json!("0.00")),
+            });
+            if let Some(id) = parsed
+                .get("client_order_id")
+                .and_then(serde_json::Value::as_str)
+                .filter(|id| !id.is_empty())
+            {
+                ack["client_order_id"] = serde_json::json!(id);
+            }
+            return ack;
+        }
+        if method == "POST" && path.ends_with("/decrease") {
+            return serde_json::json!({
+                "order_id": order_id,
+                "remaining_count": "0.00",
+                "ts_ms": ts_ms,
+            });
+        }
+        if method == "DELETE" {
+            return serde_json::json!({
+                "order_id": order_id,
+                "reduced_by": "0.10",
+                "ts_ms": ts_ms,
+            });
+        }
+        let count = parsed
+            .get("count")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!("0.00"));
+        let client_order_id = parsed
+            .get("client_order_id")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!(""));
+        let order_id = client_order_id
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(|id| serde_json::json!(id))
+            .unwrap_or_else(|| serde_json::json!("ack-create"));
+        serde_json::json!({
+            "order_id": order_id,
+            "fill_count": "0.00",
+            "remaining_count": count,
+            "ts_ms": ts_ms,
+            "client_order_id": client_order_id,
+        })
+    }
+
     #[cfg(not(all(feature = "simulation", madsim)))]
     async fn serve_recovery(
         listener: tokio::net::TcpListener,
@@ -2634,13 +2732,31 @@ mod tests {
             }
 
             let request = String::from_utf8(request).unwrap();
-            let target = request
-                .lines()
-                .next()
-                .unwrap()
-                .split_whitespace()
-                .nth(1)
-                .unwrap();
+            let head = request.lines().next().unwrap();
+            let mut parts = head.split_whitespace();
+            let method = parts.next().unwrap();
+            let target = parts.next().unwrap();
+            if method != "GET" && method != "HEAD" {
+                let mut length = 0usize;
+                for line in request.lines() {
+                    if let Some(rest) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = rest.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut payload = vec![0u8; length];
+                if length > 0 {
+                    socket.read_exact(&mut payload).await.unwrap();
+                }
+                let payload = String::from_utf8_lossy(&payload);
+                observed.lock().unwrap().push(format!("{method} {target}"));
+                let body = write_ack(method, target, &payload).to_string();
+                let response = format!(
+                    "HTTP/1.1 200 Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                continue;
+            }
             observed.lock().unwrap().push(target.to_owned());
             let (status, body) = reply(target);
             let body = body.to_string();

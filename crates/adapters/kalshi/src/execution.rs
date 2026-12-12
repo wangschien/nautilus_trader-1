@@ -320,6 +320,14 @@ impl KalshiExecutionClient {
                 let mut registry = filled_registry.lock().expect("fill registry");
                 // Available event terms stay with the proof. A missing commission
                 // is not filled in. This is not REST coverage or a private grant.
+                let bare = self::fill_registry::PartialFill::new(
+                    fill.order_side,
+                    fill.last_qty,
+                    fill.last_px,
+                    fill.venue_order_id,
+                    fill.instrument_id,
+                    fill.ts_event,
+                );
                 let terms = fill
                     .commission
                     .map(|commission| self::fill_registry::FillTerms {
@@ -335,6 +343,7 @@ impl KalshiExecutionClient {
                     fill.client_order_id,
                     fill.trade_id,
                     terms,
+                    bare,
                     !fill.strategy_id.is_external(),
                 );
                 let close = registry.record_positive(
@@ -409,6 +418,8 @@ impl KalshiExecutionClient {
                     fill.event_id,
                     lookup,
                     fill.ts_event,
+                    Some(fill.venue_order_id),
+                    Some(fill.instrument_id),
                 );
                 if close {
                     declined_ready.store(false, Ordering::Release);
@@ -919,6 +930,7 @@ impl KalshiExecutionClient {
             .private
             .lock()
             .expect("private state lock is not poisoned");
+        private.bump_accounting_base();
         private.invalidate();
 
         let orders: Vec<_> = cache
@@ -2432,7 +2444,7 @@ impl KalshiExecutionClient {
         mut order: OrderAny,
         cmd: &SubmitOrder,
     ) -> anyhow::Result<Option<submit::Submission>> {
-        let session = {
+        {
             let mut state = self
                 .private
                 .lock()
@@ -2442,7 +2454,6 @@ impl KalshiExecutionClient {
                     && state.submissions.insert(cmd.client_order_id),
                 "Kalshi submission already claimed"
             );
-            state.session.clone()
         };
 
         let request = match submit::request(
@@ -2461,7 +2472,8 @@ impl KalshiExecutionClient {
             }
         };
 
-        // Reduce-only admission's session check fences this cache snapshot across preparation
+        // The canonical snapshot is captured here. The accounting base, not the recovery
+        // session, is what a later dispatch rechecks for a queued reduction.
         let position_qty = match position_qty(
             &self.core.cache(),
             &order,
@@ -2478,10 +2490,14 @@ impl KalshiExecutionClient {
             }
         };
 
-        anyhow::ensure!(
-            !order.is_reduce_only() || self.is_connected(),
-            "Kalshi submission requires current-session readiness"
-        );
+        let accounting_base = {
+            let state = self
+                .private
+                .lock()
+                .expect("private state lock is not poisoned");
+            state.prepare_reduction(&order, position_qty)?;
+            state.accounting_base()
+        };
 
         let definition = match self
             .core
@@ -2523,7 +2539,7 @@ impl KalshiExecutionClient {
             ws_client,
             epoch,
             refresh,
-            session,
+            accounting_base,
             cancellation: self.command_tasks.cancellation_token(),
         }))
     }

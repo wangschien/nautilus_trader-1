@@ -710,10 +710,16 @@ Kalshi validates market, exchange, and shard trading status when it receives the
 - **Admission failures**: Invalid orders are denied before `OrderSubmitted`.
 - **Readiness**: Private order, fill, and market-position notices and uncertain submission outcomes
   temporarily remove readiness until recovery publishes a fresh account balance and the engine
-  consumes it. Recovery runs in the background: readiness gates only reduce-only orders. Other
-  submissions, amendments, and cancellations proceed while recovery is incomplete.
-  Reduce-only orders submitted while readiness is down are denied; retry with a new client order ID
-  after recovery.
+  consumes it. Readiness is a recovery observation. It does not gate creates, amendments, native
+  decreases, or cancellations. An unresolved or disputed fill can keep recovery open while a valid
+  order still goes out.
+- **Hard trade fault**: The first verified engine decline of an owned, successfully enqueued fill
+  latches for the whole execution client. While it is latched, creates and amendments are refused,
+  including reduce-only orders and other instruments. Same-price decreases and cancellations still
+  proceed. Repair, a later clean pass, purge, stop, and reconnect do not clear the latch. A new
+  process starts without it. Quarantine and ordinary recovery errors do not create this latch.
+- **Settlement block**: An irreversible settlement block still refuses every venue write, including
+  cancels. A pending receipt or an unprepared close is not this stop.
 - **Overlapping submissions**: Reservations, acknowledgments, and rejections can overtake a recovery
   pass. The pass keeps the hold of each open order that its REST evidence does not show yet, so an
   older balance response cannot erase a newer hold. An acknowledgment that reports fills not yet
@@ -729,7 +735,10 @@ Kalshi validates market, exchange, and shard trading status when it receives the
 - **Required reduction**: A reduce-only IOC must reduce both the account/subaccount/shard net and
   the submitting strategy's open canonical netting position.
 - **Account capacity**: Quantity must fit the unreserved account net after subtracting same-side
-  remaining quantities from external and tracked pending, ambiguous, and open orders.
+  remaining quantities from external and tracked pending, ambiguous, and open orders. The repeat
+  check at dispatch excludes the command's own order. A pending target position notice, a changed
+  accounting base after cache restore or rebase, or lost reducing capacity refuses the reduction.
+  A fill dispute alone does not.
 - **Strategy capacity**: Quantity must separately fit the strategy's canonical position; those
   quantities are not subtracted from the canonical position again. Another strategy's position and
   unclaimed external inventory do not qualify.
@@ -784,11 +793,12 @@ the account net but cannot reserve a strategy position against an external fill.
   account's write capacity and endpoint cost.
 - **Per-child outcomes**: Responses correlate by child identity even when reordered. Missing,
   duplicate, conflicting, or uncertain results retain those children for recovery. If a batch-create
-  request returns HTTP 429, the client rejects every child and releases its hold on receipt of the headers.
-  Other whole-request errors without per-child results can leave children unresolved.
+  request returns HTTP 429, the outcome is unknown: the client does not reject those children and
+  does not release their holds. Other whole-request errors without per-child results can leave
+  children unresolved.
 - **Later chunks**: If a chunk has an unresolved outcome or is not sent, later chunks are not sent.
-  A definitive HTTP 429 on batch create allows later chunks to proceed. Each chunk has at most one
-  adapter-owned attempt.
+  HTTP 429 does not allow a later chunk of that list. An independent order may still proceed.
+  Each chunk has at most one adapter-owned attempt.
 - **Unsent later chunks**: Known unsent submissions receive `OrderRejected`; cancellations receive
   `OrderCancelDenied`.
 - **Cancel-all scope**: `cancel_all_orders` snapshots owned active orders matching trader, strategy,
@@ -818,10 +828,12 @@ the account net but cannot reserve a strategy position against an external fill.
   with HTTP 409 `market_inactive` and cancels resting orders shortly after close. The adapter
   reports the rejection as `OrderRejected`, `OrderModifyRejected`, or `OrderCancelRejected`.
 - **Admission window**: A single change requires an active connection on the generation that
-  captured it and no irreversible settlement block; it does not wait for recovery. It has 15
-  seconds from capture to complete preparation. Batch cancellation admits each chunk only without an
-  irreversible settlement block and waits for missing order identities until it completes, the
-  client stops, or the client reconnects.
+  captured it and no irreversible settlement block. A hard trade fault also refuses a price change
+  or a size increase. A same-price decrease or a cancel is not refused for that fault. The change
+  does not wait for recovery. It has 15 seconds from capture to complete preparation. Batch
+  cancellation admits each chunk only without an irreversible settlement block and waits for
+  missing order identities until it completes, the client stops, or the client reconnects. A hard
+  trade fault does not make cancellation wait.
 - **Retry margin**: The default node inflight retry budget leaves at least 10 seconds for dispatch
   and recovery; custom settings must preserve that margin.
 - **Concurrent changes**: A second distinct change is denied while the first is in flight.
@@ -857,11 +869,13 @@ managing an uncertain modification or cancellation again.
 - **Ownership failures**: Commands whose ownership cannot be established fail without an order
   event.
 - **Shutdown**: Shutdown denies orders still in admission.
-- **Connection changes**: A connection change before transmission stops the queued write. A
-  session change also stops a single reduce-only submission; a reduce-only list child is checked
-  only at admission. Submissions receive `OrderRejected`, and modifications or cancellations
-  receive matching denials. Retry proven-unsent commands after the client
-  reconnects, or after readiness returns for a reduce-only session change.
+- **Connection changes**: A connection change before transmission stops the queued write.
+  A queued reduce-only order is also stopped when its accounting base changes, a target position
+  notice is still pending, or reducing capacity is lost. A recovery-session change by itself does
+  not. Submissions receive `OrderRejected` with `Order was not sent` when the post-quota check
+  fails before transmission. Modifications or cancellations receive matching denials. Retry
+  proven-unsent commands after the client reconnects. Readiness returning does not clear a hard
+  trade fault.
 - **Uncertain outcomes**: Timeouts, cancellation after transmission, malformed success responses,
   and other uncertain outcomes retain order identity, command context, and funds for recovery. They
   do not create a rejection. Reconcile venue evidence before retrying.
@@ -1049,8 +1063,9 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 - **Owned unmapped classifications**: Independently valid fills for owned limit orders can publish
   even when the order type or status is unmapped, unless a same-market settlement or unconfirmed
   quantity prevents the pass. Replay does not repeat fill effects.
-- **Readiness and reservations**: An unmapped classification keeps readiness down, which blocks
-  reduce-only admission, and keeps the order's hold for its remaining quantity.
+- **Readiness and reservations**: An unmapped classification keeps readiness down and keeps the
+  order's hold for its remaining quantity. It does not by itself block a new order. A hard trade
+  fault or an irreversible settlement block does.
 - **External unmapped orders**: An unmapped external order keeps the entire recovery pass
   incomplete.
 

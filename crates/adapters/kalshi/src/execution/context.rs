@@ -624,6 +624,72 @@ pub(super) struct SeedPositionRecord {
     pub corrections: Vec<UnixNanos>,
 }
 
+/// What a venue write is allowed to do while a hard trade fault is latched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VenueWrite {
+    Create,
+    Amend,
+    DecreaseOrCancel,
+}
+
+/// Why a command cannot proceed. Settlement is stronger than a trade fault.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum CommandBlock {
+    Settlement,
+    TradeFault,
+    Reduction(String),
+}
+
+impl CommandBlock {
+    pub(super) fn for_create(&self) -> String {
+        match self {
+            Self::Settlement => "Kalshi submission is blocked by settlement authority".to_owned(),
+            Self::TradeFault => "Kalshi submission is blocked by a hard trade fault".to_owned(),
+            Self::Reduction(reason) => reason.clone(),
+        }
+    }
+
+    pub(super) fn for_change(&self) -> String {
+        match self {
+            Self::Settlement => "Kalshi change is blocked by settlement authority".to_owned(),
+            Self::TradeFault => "Kalshi change is blocked by a hard trade fault".to_owned(),
+            Self::Reduction(reason) => reason.clone(),
+        }
+    }
+}
+
+/// Reduction inputs captured at preparation. The final check reads live state.
+#[derive(Clone, Debug)]
+pub(super) struct ReductionGate {
+    pub client_order_id: ClientOrderId,
+    pub instrument_id: InstrumentId,
+    pub strategy_id: StrategyId,
+    pub side: OrderSide,
+    pub quantity: Decimal,
+    pub reduce_only: bool,
+    pub position_qty: Option<Decimal>,
+    pub accounting_base: u64,
+}
+
+impl ReductionGate {
+    pub(super) fn from_order(
+        order: &OrderAny,
+        position_qty: Option<Decimal>,
+        accounting_base: u64,
+    ) -> Self {
+        Self {
+            client_order_id: order.client_order_id(),
+            instrument_id: order.instrument_id(),
+            strategy_id: order.strategy_id(),
+            side: order.order_side(),
+            quantity: order.quantity().as_decimal(),
+            reduce_only: order.is_reduce_only(),
+            position_qty,
+            accounting_base,
+        }
+    }
+}
+
 /// Execution state the private stream uses to turn venue evidence into order events.
 #[derive(Debug)]
 pub struct PrivateState {
@@ -632,6 +698,8 @@ pub struct PrivateState {
     pub(super) orders: HashMap<ClientOrderId, PrivateOrder>,
     pub(super) session: String,
     pub(super) epoch: Option<(u64, u64)>,
+    /// Identity of the installed accounting base. Changes only on restore or rebase.
+    accounting_base: u64,
     pub(super) start: UnixNanos,
     pub(super) startup_cash: Option<StartupCash>,
     pub(super) submissions: HashSet<ClientOrderId>,
@@ -803,6 +871,7 @@ impl PrivateState {
             orders: HashMap::new(),
             session: UUID4::new().to_string(),
             epoch: None,
+            accounting_base: 0,
             start: get_atomic_clock_realtime().get_time_ns(),
             startup_cash: None,
             submissions: HashSet::new(),
@@ -1401,6 +1470,7 @@ impl PrivateState {
         // and only when the cutoff still covers the latest objection. The flags
         // stay set until the success arm below. A needs-venue or waiting result
         // leaves them in place.
+        let mapped_for_clear = pass.mapped_children.clone();
         let clear: HashSet<(ClientOrderId, TradeId)> = if pass.mapped
             && !pass.order_evidence_rejected
             && !pass.invalidated
@@ -1411,6 +1481,10 @@ impl PrivateState {
                 .iter()
                 .copied()
                 .filter(|(client, trade)| {
+                    // A source recorded before a stale filter is not this plan.
+                    if !mapped_for_clear.contains(client) {
+                        return false;
+                    }
                     let (reported, installed) =
                         self.opening_pair(&registry, &pass, &barrier, *client, *trade);
                     registry.can_discharge(
@@ -1447,7 +1521,7 @@ impl PrivateState {
         if let Some(evidence) = evidence {
             let captured = pass.guards.clone();
             let mapped_children = pass.mapped_children.clone();
-            self.release_proved_guards(&captured, evidence, &mapped_children, &registry);
+            self.release_proved_guards(&captured, evidence, &mapped_children, &registry, &clear);
         }
         let guards = !self.batches_blocking_admission.is_empty();
         let blocked = barrier.is_blocked();
@@ -1687,10 +1761,11 @@ impl PrivateState {
         evidence: &GuardEvidence<'_>,
         mapped_children: &HashSet<ClientOrderId>,
         registry: &FillRegistry,
+        clear: &HashSet<(ClientOrderId, TradeId)>,
     ) {
         let proved: Vec<BatchGuardToken> = captured
             .iter()
-            .filter(|guard| self.covered_guard(guard, evidence, mapped_children, registry))
+            .filter(|guard| self.covered_guard(guard, evidence, mapped_children, registry, clear))
             .map(|guard| guard.token)
             .collect();
         self.batches_blocking_admission.retain(|guard| {
@@ -1713,6 +1788,7 @@ impl PrivateState {
         evidence: &GuardEvidence<'_>,
         mapped_children: &HashSet<ClientOrderId>,
         registry: &FillRegistry,
+        clear: &HashSet<(ClientOrderId, TradeId)>,
     ) -> bool {
         let Some(live) = self.batches_blocking_admission.iter().find(|guard| {
             guard.command == captured.token.command && guard.ordinal == captured.token.ordinal
@@ -1737,6 +1813,7 @@ impl PrivateState {
                 evidence.holds,
                 mapped_children,
                 registry,
+                clear,
             )
         })
     }
@@ -1757,6 +1834,7 @@ impl PrivateState {
         holds: &HashMap<super::account::ReservationId, Decimal>,
         mapped_children: &HashSet<ClientOrderId>,
         registry: &FillRegistry,
+        clear: &HashSet<(ClientOrderId, TradeId)>,
     ) -> bool {
         // Affirmative mapping from this collection's planner. An unmapped or
         // discarded plan is not coverage. Another guard's unmapped child is
@@ -1842,7 +1920,8 @@ impl PrivateState {
         }
         // Both totals above can be zero when the opening check never applied
         // the fill. The bound key is still owed. Design:68, Design:70.
-        if !self.collection_corroborates_bound_fills(child, &venue.order_id, fills, registry) {
+        if !self.collection_corroborates_bound_fills(child, &venue.order_id, fills, registry, clear)
+        {
             return false;
         }
         let reserved = super::account::ReservationId::Client(child);
@@ -1895,6 +1974,7 @@ impl PrivateState {
         venue_order_id: &str,
         fills: &[Fill],
         registry: &FillRegistry,
+        clear: &HashSet<(ClientOrderId, TradeId)>,
     ) -> bool {
         let mut owed = registry
             .unverified_owned()
@@ -1918,13 +1998,22 @@ impl PrivateState {
             }) else {
                 return false;
             };
-            // An established dispute is not proved by ids. A candidate objection
-            // can still be resolved by this collection when the fill matches the
-            // first terms, including count, YES price, fee, and venue time.
+            // An established dispute is not proved by ids. An Accepted key that
+            // does not already credit is covered only when this same pass can
+            // discharge it. A term match without that opening leaves the guard.
             if registry.row_disputed(child, *trade) {
                 return false;
             }
-            registry.known_terms_agree(*trade, |terms| venue_fill_agrees(fill, terms))
+            if !registry.known_terms_agree(*trade, |terms| venue_fill_agrees(fill, terms)) {
+                return false;
+            }
+            if registry.is_accepted(child, *trade)
+                && !registry.credits_installed(child, *trade)
+                && !clear.contains(&(child, *trade))
+            {
+                return false;
+            }
+            true
         })
     }
 
@@ -1979,9 +2068,165 @@ impl PrivateState {
     }
 
     pub(super) fn rebase(&mut self) {
+        self.bump_accounting_base();
         self.ledger.rebase();
         self.positions_initialized = false;
         self.invalidate();
+    }
+
+    /// A real cache restore or accounting rebase. Notices and ordinary errors do not call this.
+    pub(super) fn bump_accounting_base(&mut self) {
+        self.accounting_base = self.accounting_base.wrapping_add(1);
+    }
+
+    pub(super) fn accounting_base(&self) -> u64 {
+        self.accounting_base
+    }
+
+    /// Settlement, then the hard trade fault, then live reduction inputs.
+    ///
+    /// Caller holds the private-state lock. This locks the barrier and then the registry
+    /// and drops both before it returns. A decrease or cancel is not stopped by the trade fault.
+    pub(super) fn command_block(
+        &self,
+        kind: VenueWrite,
+        gates: &[ReductionGate],
+    ) -> Option<CommandBlock> {
+        if self
+            .barrier
+            .lock()
+            .expect("settlement barrier lock")
+            .is_blocked()
+        {
+            return Some(CommandBlock::Settlement);
+        }
+        let faulted = self
+            .registry
+            .lock()
+            .expect("fill registry")
+            .hard_trade_fault()
+            .is_some();
+        if faulted && matches!(kind, VenueWrite::Create | VenueWrite::Amend) {
+            return Some(CommandBlock::TradeFault);
+        }
+        if kind == VenueWrite::Create {
+            for gate in gates {
+                if let Err(err) = self.reduction_refusal(gate) {
+                    return Some(CommandBlock::Reduction(err.to_string()));
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn command_allows(&self, kind: VenueWrite, gates: &[ReductionGate]) -> bool {
+        self.command_block(kind, gates).is_none()
+    }
+
+    /// Synchronous refusal for a reduce-only create.
+    ///
+    /// A pending target position notice returns an error here, before a task is spawned.
+    /// Capacity, the canonical position, exclusive flow, and external orders are denied
+    /// later by `command_block`, so the caller still emits one `OrderDenied`. Settlement
+    /// and the trade fault are separate. `position_qty` is the snapshot the caller stores.
+    pub(super) fn prepare_reduction(
+        &self,
+        order: &OrderAny,
+        position_qty: Option<Decimal>,
+    ) -> anyhow::Result<()> {
+        if !order.is_reduce_only() {
+            return Ok(());
+        }
+        let _snapshot = position_qty;
+        if self.notices_positions.contains_key(&order.instrument_id()) {
+            anyhow::bail!("Kalshi reduce-only waits for the target position notice");
+        }
+        Ok(())
+    }
+
+    /// Live capacity for one captured reduction. The command's own order is excluded.
+    fn reduction_refusal(&self, gate: &ReductionGate) -> anyhow::Result<()> {
+        if !gate.reduce_only {
+            return Ok(());
+        }
+        if self.accounting_base != gate.accounting_base {
+            anyhow::bail!("Kalshi reduce-only accounting base changed");
+        }
+        if self.notices_positions.contains_key(&gate.instrument_id) {
+            anyhow::bail!("Kalshi reduce-only waits for the target position notice");
+        }
+
+        let id = gate.instrument_id;
+        let side = gate.side;
+        let net = self.positions.get(&id).copied().unwrap_or(Decimal::ZERO);
+        anyhow::ensure!(
+            net > Decimal::ZERO && side == OrderSide::Sell
+                || net < Decimal::ZERO && side == OrderSide::Buy,
+            "Kalshi reduce-only side does not reduce the account net"
+        );
+        let mut available = net
+            .abs()
+            .checked_sub(
+                self.external_leaves
+                    .get(&(id, side))
+                    .copied()
+                    .unwrap_or(Decimal::ZERO),
+            )
+            .context("Kalshi reducible quantity overflow")?;
+        for context in self.orders.values() {
+            let pending = &context.order;
+            if pending.client_order_id() == gate.client_order_id {
+                continue;
+            }
+            if !pending.is_closed() && pending.instrument_id() == id && pending.order_side() == side
+            {
+                available = available
+                    .checked_sub(pending.leaves_qty().as_decimal())
+                    .context("Kalshi reducible quantity overflow")?;
+            }
+        }
+        anyhow::ensure!(
+            gate.quantity <= available,
+            "Kalshi reduce-only quantity exceeds the unreserved account net"
+        );
+        anyhow::ensure!(
+            !self.orders.values().any(|context| {
+                let pending = &context.order;
+                pending.client_order_id() != gate.client_order_id
+                    && !pending.is_closed()
+                    && pending.instrument_id() == id
+                    && pending.strategy_id() == gate.strategy_id
+                    && (gate.reduce_only || pending.is_reduce_only())
+            }),
+            "Kalshi reduce-only requires exclusive strategy-instrument order flow"
+        );
+        anyhow::ensure!(
+            self.external_leaves
+                .get(&(id, side))
+                .is_none_or(Decimal::is_zero)
+                && !self.orders.values().any(|context| {
+                    let pending = &context.order;
+                    pending.client_order_id() != gate.client_order_id
+                        && !pending.is_closed()
+                        && pending.instrument_id() == id
+                        && pending.order_side() == side
+                        && pending.strategy_id().is_external()
+                }),
+            "Kalshi reduce-only requires resolved external orders on its reducing side"
+        );
+        let position_qty = gate
+            .position_qty
+            .context("Kalshi reduce-only requires a strategy-owned canonical position")?;
+        anyhow::ensure!(
+            position_qty > Decimal::ZERO && side == OrderSide::Sell
+                || position_qty < Decimal::ZERO && side == OrderSide::Buy,
+            "Kalshi reduce-only side does not reduce the canonical position"
+        );
+        anyhow::ensure!(
+            gate.quantity <= position_qty.abs(),
+            "Kalshi reduce-only quantity exceeds the canonical position"
+        );
+        Ok(())
     }
 
     /// True until the first successful seed. A failed or skipped seed stays false.
@@ -11112,6 +11357,313 @@ mod tests {
         assert_eq!(
             private.ledger.balance().unwrap().locked.as_decimal(),
             Decimal::ZERO
+        );
+    }
+
+    fn closed_limit(
+        instrument: &BinaryOption,
+        client_id: &str,
+        venue: &str,
+        quantity: &str,
+        filled: Option<(&str, UnixNanos, Money)>,
+    ) -> OrderAny {
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id)
+            .client_order_id(ClientOrderId::from(client_id))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(quantity))
+            .price(Price::from("0.600000"))
+            .time_in_force(TimeInForce::Gtc)
+            .build();
+        let account = AccountId::from("KALSHI-007");
+        let venue_id = VenueOrderId::from(venue);
+        order
+            .apply(OrderEventAny::Submitted(OrderSubmitted::new(
+                order.trader_id(),
+                order.strategy_id(),
+                instrument.id,
+                order.client_order_id(),
+                account,
+                UUID4::new(),
+                UnixNanos::from(1),
+                UnixNanos::from(2),
+            )))
+            .unwrap();
+        order
+            .apply(OrderEventAny::Accepted(OrderAccepted::new(
+                order.trader_id(),
+                order.strategy_id(),
+                instrument.id,
+                order.client_order_id(),
+                venue_id,
+                account,
+                UUID4::new(),
+                UnixNanos::from(3),
+                UnixNanos::from(4),
+                false,
+            )))
+            .unwrap();
+        if let Some((trade, ts_event, commission)) = filled {
+            order
+                .apply(OrderEventAny::Filled(OrderFilled::new(
+                    order.trader_id(),
+                    order.strategy_id(),
+                    instrument.id,
+                    order.client_order_id(),
+                    venue_id,
+                    account,
+                    TradeId::from(trade),
+                    OrderSide::Buy,
+                    OrderType::Limit,
+                    Quantity::from("2.00"),
+                    Price::from("0.600000"),
+                    Currency::USD(),
+                    LiquiditySide::Taker,
+                    UUID4::new(),
+                    ts_event,
+                    UnixNanos::from(ts_event.as_u64() + 1),
+                    false,
+                    None,
+                    Some(commission),
+                    None,
+                )))
+                .unwrap();
+        }
+        order
+            .apply(OrderEventAny::Canceled(OrderCanceled::new(
+                order.trader_id(),
+                order.strategy_id(),
+                instrument.id,
+                order.client_order_id(),
+                UUID4::new(),
+                UnixNanos::from(5_000),
+                UnixNanos::from(5_001),
+                false,
+                Some(venue_id),
+                Some(account),
+                None,
+            )))
+            .unwrap();
+        order
+    }
+
+    fn terminal_row(instrument: &BinaryOption, order: &OrderAny, filled: Decimal) -> VenueOrder {
+        let mut row = source(instrument, order.order_side());
+        row.order_id = order.venue_order_id().unwrap().to_string();
+        row.client_order_id = order.client_order_id().to_string();
+        row.status = VenueStatus::Canceled;
+        row.yes_price_dollars = FixedPoint(order.price().unwrap().as_decimal());
+        row.no_price_dollars = FixedPoint(Decimal::ONE - order.price().unwrap().as_decimal());
+        row.fill_count_fp = FixedPoint(filled);
+        row.remaining_count_fp = FixedPoint(Decimal::ZERO);
+        row.initial_count_fp = FixedPoint(order.quantity().as_decimal());
+        row.expiration_time = Field::Null;
+        row
+    }
+
+    fn collection_fill(
+        row: &VenueOrder,
+        trade: &str,
+        count: Decimal,
+        fee: Decimal,
+        ts: UnixNanos,
+    ) -> Fill {
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut fill: Fill = serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
+        fill.order_id = row.order_id.clone();
+        fill.ticker = row.ticker.clone();
+        fill.market_ticker = row.ticker.clone();
+        fill.book_side = row.book_side;
+        fill.outcome_side = row.outcome_side;
+        fill.yes_price_dollars = row.yes_price_dollars;
+        fill.no_price_dollars = row.no_price_dollars;
+        fill.count_fp = FixedPoint(count);
+        fill.fee_cost = FixedPoint(fee);
+        fill.fill_id = trade.to_string();
+        fill.trade_id = trade.to_string();
+        fill.created_time =
+            Field::Value(jiff::Timestamp::from_nanosecond(i128::from(ts.as_u64())).unwrap());
+        fill
+    }
+
+    /// An exact replay with an omitted opening is not guard evidence.
+    ///
+    /// The two-child 429 guard stays until a collection maps every outstanding
+    /// child and the fill's explicit net matches the installed net. Mapping only
+    /// the filled child, or omitting the opening, does not drop the sibling.
+    #[test]
+    fn faultgate2_omitted_opening_keeps_the_two_child_guard() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use super::super::fill_registry::{NetEffect, ProofSource};
+
+        let instrument = instrument();
+        let child_a = ClientOrderId::from("chunk-a");
+        let child_b = ClientOrderId::from("chunk-b");
+        let trade = TradeId::from("child-t");
+        let ts_event = UnixNanos::from(1_000_000_000);
+        let fee = Money::from_decimal_exact(Decimal::new(1, 4), Currency::USD()).unwrap();
+        let order_a = closed_limit(
+            &instrument,
+            "chunk-a",
+            "venue-a",
+            "3.00",
+            Some(("child-t", ts_event, fee)),
+        );
+        let order_b = closed_limit(&instrument, "chunk-b", "venue-b", "1.00", None);
+        let terms = FillTerms {
+            side: order_a.order_side(),
+            quantity: Quantity::from("2.00"),
+            price: order_a.price().unwrap(),
+            commission: fee,
+            venue_order_id: order_a.venue_order_id().unwrap(),
+            instrument_id: instrument.id,
+            ts_event,
+        };
+        let mut state = PrivateState::new();
+        state.orders.insert(
+            child_a,
+            PrivateOrder {
+                order: order_a.clone(),
+                source_ts: order_a.ts_last(),
+            },
+        );
+        state.orders.insert(
+            child_b,
+            PrivateOrder {
+                order: order_b.clone(),
+                source_ts: order_b.ts_last(),
+            },
+        );
+        state.positions.insert(instrument.id, Decimal::ZERO);
+        {
+            let mut registry = state.registry.lock().expect("fill registry");
+            let mut later = terms;
+            later.ts_event = UnixNanos::from(ts_event.as_u64() + 1);
+            registry.observe_bound(
+                child_a,
+                trade,
+                terms.ts_event,
+                true,
+                Some(terms.venue_order_id),
+                Some(terms.instrument_id),
+            );
+            registry.observe_candidate(child_a, trade, terms, true);
+            registry.record_positive(
+                child_a,
+                trade,
+                ProofSource::Publication,
+                terms.ts_event,
+                true,
+            );
+            registry.install_order_effect(child_a, trade, terms);
+            registry.install_net_effect(child_a, trade, NetEffect::Committed(terms));
+            registry.observe_candidate(child_a, trade, later, true);
+            registry.observe_candidate(child_a, trade, terms, true);
+            assert!(registry.verification_is_due(child_a, trade));
+            assert!(!registry.credits_installed(child_a, trade));
+        }
+        let command = UUID4::new();
+        state.insert_batch_guard(command, 0, vec![child_a, child_b]);
+        let row_a = terminal_row(&instrument, &order_a, Decimal::from(2));
+        let row_b = terminal_row(&instrument, &order_b, Decimal::ZERO);
+        let fills = vec![collection_fill(
+            &row_a,
+            "child-t",
+            Decimal::from(2),
+            Decimal::new(1, 4),
+            ts_event,
+        )];
+        let orders = vec![row_a, row_b];
+        let holds = HashMap::new();
+        let ready = AtomicBool::new(false);
+        let epoch = (4, 4);
+        state.epoch = Some(epoch);
+
+        let finish_with = |state: &mut PrivateState,
+                           mapped: HashSet<ClientOrderId>,
+                           openings: HashMap<InstrumentId, Decimal>|
+         -> PassFinish {
+            {
+                let mut registry = state.registry.lock().expect("fill registry");
+                registry.observe_candidate(child_a, trade, terms, true);
+            }
+            state.retain_pass(
+                epoch,
+                UnixNanos::from(1),
+                true,
+                false,
+                state.capture_guards(),
+                mapped,
+                HashSet::new(),
+                Vec::new(),
+                state.mutation_revision(),
+                state.spawned_generation,
+                openings,
+                HashMap::new(),
+                HashMap::new(),
+            );
+            let evidence = GuardEvidence {
+                orders: &orders,
+                fills: &fills,
+                holds: &holds,
+            };
+            state.finish(Some(epoch), Some(&evidence), &ready)
+        };
+
+        let mut both = HashSet::new();
+        both.insert(child_a);
+        both.insert(child_b);
+        let omitted = finish_with(&mut state, both.clone(), HashMap::new());
+        assert!(matches!(omitted.continuation, PassContinuation::NeedsVenue));
+        assert!(!ready.load(Ordering::Acquire));
+        assert_eq!(
+            state.batches_blocking_admission[0].outstanding,
+            vec![child_a, child_b],
+            "an omitted opening does not release either child"
+        );
+        assert!(
+            state
+                .registry
+                .lock()
+                .unwrap()
+                .verification_is_due(child_a, trade)
+        );
+
+        let mut only_a = HashSet::new();
+        only_a.insert(child_a);
+        let mut explicit = HashMap::new();
+        explicit.insert(instrument.id, Decimal::ZERO);
+        let partial = finish_with(&mut state, only_a, explicit.clone());
+        assert!(matches!(partial.continuation, PassContinuation::NeedsVenue));
+        assert!(!matches!(partial.continuation, PassContinuation::Settled));
+        assert_eq!(
+            state.batches_blocking_admission[0].outstanding,
+            vec![child_a, child_b],
+            "the omitted sibling stays on the guard"
+        );
+        assert!(!ready.load(Ordering::Acquire));
+
+        state.observed_account = Some(AccountMark {
+            event_id: UUID4::new(),
+            ts_event: UnixNanos::from(1),
+            session: state.session.clone(),
+        });
+        let covered = finish_with(&mut state, both, explicit);
+        assert!(
+            matches!(covered.outcome, RecoveryOutcome::Complete),
+            "both children and an explicit zero can settle: {covered:?}"
+        );
+        assert!(matches!(covered.continuation, PassContinuation::Settled));
+        assert!(state.batches_blocking_admission.is_empty());
+        assert!(ready.load(Ordering::Acquire));
+        assert!(
+            state
+                .registry
+                .lock()
+                .unwrap()
+                .credits_installed(child_a, trade)
         );
     }
 }

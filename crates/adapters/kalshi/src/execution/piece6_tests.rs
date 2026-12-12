@@ -1424,6 +1424,18 @@ async fn piece6_positive_during_rollback_keeps_t_and_opens() {
     assert_eq!(desk.positives(peer.trade_id), 0);
     assert_eq!(desk.decline_count(), 1);
     assert_eq!(desk.decline_ids.lock().expect("declines")[0], e1);
+    let fault = registry
+        .lock()
+        .expect("fill registry")
+        .hard_trade_fault()
+        .expect("the verified overfill decline latches");
+    assert_eq!(fault.client, peer.client_id);
+    assert_eq!(fault.trade, peer.trade_id);
+    assert_eq!(fault.event, e1);
+    assert_eq!(
+        fault.cause,
+        super::super::fill_registry::HARD_TRADE_FAULT_CAUSE
+    );
     let after_decline = piece6_cache(
         &desk.cache,
         &peer.client_id,
@@ -1697,6 +1709,86 @@ async fn piece6_positive_during_rollback_keeps_t_and_opens() {
         "the manager delivery is A's instrument fill"
     );
     assert_eq!(desk.decline_count(), 1);
+    assert_eq!(
+        registry
+            .lock()
+            .expect("fill registry")
+            .hard_trade_fault()
+            .expect("repair leaves the first fault")
+            .event,
+        e1
+    );
+    let repaired_writes = peer.http_targets.lock().expect("targets").len();
+    {
+        use nautilus_common::clients::ExecutionClient;
+        let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+        client.client.borrow_mut().emitter.set_sender(events_tx);
+        let trader_id = peer.private.emitter.trader_id();
+        let execution_id = ExecutionClient::client_id(&*client.client.borrow());
+        let repaired = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(trader_id)
+            .strategy_id(StrategyId::from("FAULT-READY"))
+            .instrument_id(peer.instrument_id)
+            .client_order_id(ClientOrderId::from("faultgate-after-repair"))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1.00"))
+            .price(Price::from("0.600000"))
+            .time_in_force(nautilus_model::enums::TimeInForce::Gtc)
+            .build();
+        desk.cache
+            .borrow_mut()
+            .add_order(repaired.clone(), None, Some(execution_id), false)
+            .expect("repaired-path order");
+        ExecutionClient::submit_order(
+            &*client.client.borrow(),
+            nautilus_common::messages::execution::SubmitOrder::from_order(
+                &repaired,
+                trader_id,
+                Some(execution_id),
+                None,
+                UUID4::new(),
+                UnixNanos::from(9),
+            ),
+        )
+        .expect("the repaired client accepts the command");
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut repaired_reason = None;
+        while repaired_reason.is_none() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "repaired client did not deny the create"
+            );
+            if let Ok(event) = events_rx.try_recv() {
+                if let nautilus_common::messages::ExecutionEvent::Order(order) = event {
+                    repaired_reason = faultgate_reason(&order).map(str::to_owned);
+                }
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+        let repaired_reason = repaired_reason.expect("denial");
+        assert!(
+            repaired_reason.contains("Kalshi submission is blocked by a hard trade fault"),
+            "{repaired_reason}"
+        );
+        assert!(
+            peer.private
+                .state
+                .lock()
+                .expect("private state")
+                .ledger
+                .client_reservation(ClientOrderId::from("faultgate-after-repair"))
+                .is_none(),
+            "the repaired refusal takes no hold"
+        );
+    }
+    assert_eq!(
+        peer.http_targets.lock().expect("targets").len(),
+        repaired_writes,
+        "the repaired refusal does not write"
+    );
+    assert!(peer.private.ready.load(Ordering::Acquire));
+    assert!(piece6_connected(&client));
     let final_cache = piece6_cache(
         &desk.cache,
         &peer.client_id,
@@ -7071,124 +7163,19 @@ async fn piece6_flat_omission_does_not_clear_without_an_explicit_zero() {
     peer.shutdown().await;
 }
 
-/// Finite boundary model for one contested key and one partial key.
+/// Real registry controls for an omitted opening and an explicit zero.
 ///
-/// Identifiers compare by equality. Occurrences compare with the cutoff.
-/// The real registry decides the evidence half. Guard removal needs that
-/// child's exact witness on the retained pass. The set of reachable states
-/// is closed: one more round of transitions adds nothing.
+/// The simulated grant and removal model is not an acceptance proof. Command
+/// allow and refuse cases are `faultgate_submission_reaches_the_peer_until_the_first_fault`.
 #[test]
-fn piece6_opening_model_reaches_a_fixed_point() {
-    use std::collections::HashSet;
-
+fn piece6_real_discharge_keeps_omission_closed() {
     use super::super::fill_registry::{FillTerms, NetEffect};
 
-    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    #[derive(Clone, Copy)]
     enum OpeningKind {
         Omitted,
         ExplicitZero,
         ExplicitOther,
-    }
-
-    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-    enum WitnessKind {
-        Absent,
-        IdOnly,
-        Exact,
-    }
-
-    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-    struct Boundary {
-        opening: OpeningKind,
-        cutoff_covers: bool,
-        effects: bool,
-        current_worker: bool,
-        stopped: bool,
-        errored: bool,
-        attempt_matches: bool,
-        retained_pass: bool,
-        guards: [WitnessKind; 2],
-    }
-
-    fn evidence_ok(state: &Boundary) -> bool {
-        state.effects
-            && state.cutoff_covers
-            && state.opening == OpeningKind::ExplicitZero
-            && state.attempt_matches
-    }
-
-    fn guards_proved(state: &Boundary) -> bool {
-        state
-            .guards
-            .iter()
-            .all(|guard| matches!(guard, WitnessKind::Absent | WitnessKind::Exact))
-    }
-
-    fn grants(state: &Boundary) -> bool {
-        evidence_ok(state)
-            && state.current_worker
-            && !state.stopped
-            && !state.errored
-            && state.retained_pass
-            && guards_proved(state)
-    }
-
-    fn flipped(mut state: Boundary, field: u8) -> Boundary {
-        match field {
-            0 => state.cutoff_covers = !state.cutoff_covers,
-            1 => state.effects = !state.effects,
-            2 => state.current_worker = !state.current_worker,
-            3 => state.stopped = !state.stopped,
-            4 => state.errored = !state.errored,
-            5 => state.attempt_matches = !state.attempt_matches,
-            _ => state.retained_pass = !state.retained_pass,
-        }
-        state
-    }
-
-    /// Drop one child only when this retained pass holds that child's exact witness.
-    fn removal(state: Boundary, child: usize) -> Option<Boundary> {
-        if state.retained_pass
-            && state.current_worker
-            && !state.errored
-            && !state.stopped
-            && state.guards[child] == WitnessKind::Exact
-        {
-            let mut removed = state;
-            removed.guards[child] = WitnessKind::Absent;
-            Some(removed)
-        } else {
-            None
-        }
-    }
-
-    fn transitions(state: Boundary) -> Vec<Boundary> {
-        let mut next = Vec::new();
-        for opening in [
-            OpeningKind::Omitted,
-            OpeningKind::ExplicitZero,
-            OpeningKind::ExplicitOther,
-        ] {
-            let mut changed = state;
-            changed.opening = opening;
-            next.push(changed);
-        }
-        for field in 0..7 {
-            next.push(flipped(state, field));
-        }
-        for child in 0..2 {
-            for witness in [WitnessKind::Absent, WitnessKind::IdOnly, WitnessKind::Exact] {
-                let mut changed = state;
-                changed.guards[child] = witness;
-                next.push(changed);
-            }
-            if let Some(removed) = removal(state, child) {
-                next.push(removed);
-            }
-        }
-        // A retained wake replays the same opening and brings no fresh proof.
-        next.push(state);
-        next
     }
 
     fn real_discharge(opening: OpeningKind, cutoff_covers: bool, effects: bool) -> bool {
@@ -7274,67 +7261,6 @@ fn piece6_opening_model_reaches_a_fixed_point() {
         registry.can_discharge(client, trade, cutoff, reported, installed)
     }
 
-    let seed = Boundary {
-        opening: OpeningKind::Omitted,
-        cutoff_covers: false,
-        effects: false,
-        current_worker: true,
-        stopped: false,
-        errored: false,
-        attempt_matches: true,
-        retained_pass: true,
-        guards: [WitnessKind::IdOnly, WitnessKind::IdOnly],
-    };
-    let mut seen = HashSet::new();
-    let mut pending = vec![seed];
-    while let Some(state) = pending.pop() {
-        if !seen.insert(state) {
-            continue;
-        }
-        if grants(&state) {
-            assert_eq!(state.opening, OpeningKind::ExplicitZero);
-            assert!(state.cutoff_covers);
-            assert!(state.effects);
-            assert!(state.current_worker);
-            assert!(state.retained_pass);
-            assert!(!state.stopped && !state.errored);
-            assert!(guards_proved(&state));
-        }
-        for child in 0..2 {
-            let removed = removal(state, child);
-            if state.guards[child] != WitnessKind::Exact
-                || !state.retained_pass
-                || !state.current_worker
-                || state.errored
-                || state.stopped
-            {
-                assert!(
-                    removed.is_none(),
-                    "child {child} needs its own exact retained witness"
-                );
-            }
-            pending.extend(removed);
-        }
-        pending.extend(transitions(state));
-    }
-    let closed = seen.len();
-    for state in seen.clone() {
-        for next in transitions(state) {
-            assert!(
-                seen.contains(&next),
-                "transition left the fixed point: {state:?} -> {next:?}"
-            );
-        }
-    }
-    assert_eq!(seen.len(), closed);
-    assert!(
-        seen.iter().any(|state| grants(state)),
-        "one grant is reachable"
-    );
-    assert!(
-        seen.iter().any(|state| !grants(state)),
-        "a closed state remains reachable"
-    );
     assert!(
         !real_discharge(OpeningKind::Omitted, true, true),
         "omission is not an opening"
@@ -7346,8 +7272,1321 @@ fn piece6_opening_model_reaches_a_fixed_point() {
     assert!(!real_discharge(OpeningKind::ExplicitOther, true, true));
     assert!(!real_discharge(OpeningKind::ExplicitZero, false, true));
     assert!(!real_discharge(OpeningKind::ExplicitZero, true, false));
-    let id_only = seen.iter().find(|state| {
-        state.guards == [WitnessKind::IdOnly, WitnessKind::Exact] && evidence_ok(state)
-    });
-    assert!(id_only.is_some_and(|state| !grants(state)));
+}
+
+fn faultgate_path_count(targets: &[String], method: &str, path: &str) -> usize {
+    targets
+        .iter()
+        .filter(|target| {
+            let mut parts = target.split_whitespace();
+            let got_method = parts.next();
+            let got_target = parts.next().unwrap_or("");
+            let got_path = got_target.split('?').next().unwrap_or("");
+            got_method == Some(method) && got_path == path
+        })
+        .count()
+}
+
+fn faultgate_reason(event: &OrderEventAny) -> Option<&str> {
+    match event {
+        OrderEventAny::Denied(denied) => Some(denied.reason.as_str()),
+        OrderEventAny::Rejected(rejected) => Some(rejected.reason.as_str()),
+        OrderEventAny::ModifyDenied(denied) => Some(denied.reason.as_str()),
+        OrderEventAny::CancelDenied(denied) => Some(denied.reason.as_str()),
+        _ => None,
+    }
+}
+
+struct FaultgateDesk {
+    client: super::super::KalshiExecutionClient,
+    events: tokio::sync::mpsc::UnboundedReceiver<nautilus_common::messages::ExecutionEvent>,
+    cache: Rc<RefCell<Cache>>,
+    instrument_id: InstrumentId,
+    definition: nautilus_model::instruments::BinaryOption,
+    trader_id: nautilus_model::identifiers::TraderId,
+    client_id: nautilus_model::identifiers::ClientId,
+    account_id: AccountId,
+}
+
+impl FaultgateDesk {
+    fn open(peer: &ProofPeer) -> Self {
+        Self::open_at(peer, None)
+    }
+
+    fn open_at(peer: &ProofPeer, http_base: Option<String>) -> Self {
+        use nautilus_common::clients::ExecutionClient;
+        use nautilus_model::enums::{AccountType, OmsType};
+
+        let mut config = crate::config::KalshiExecutionClientConfig {
+            account_id: peer.account_id,
+            api_key_id: peer.transport.api_key_id.clone(),
+            private_key: peer.transport.private_key.clone(),
+            base_url_http: peer.transport.base_url_http.clone(),
+            base_url_ws: peer.transport.base_url_ws.clone(),
+            exchange_index: 3,
+            ws_timeout_secs: 15,
+            ..Default::default()
+        };
+        if let Some(http_base) = http_base {
+            config.base_url_http = Some(http_base.into());
+        }
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let core = nautilus_live::ExecutionClientCore::new(
+            peer.private.emitter.trader_id(),
+            "KALSHI".into(),
+            *crate::common::consts::KALSHI_VENUE,
+            OmsType::Netting,
+            config.account_id,
+            AccountType::Cash,
+            Some(Currency::USD()),
+            Rc::clone(&cache),
+        );
+        let mut client =
+            super::super::KalshiExecutionClient::new(core, config, Rc::clone(&cache).into())
+                .expect("constructor keeps the registry and ready link");
+        let definition = peer
+            .private
+            .definitions
+            .read()
+            .expect("definitions")
+            .get(&peer.instrument_id)
+            .cloned()
+            .expect("proof instrument");
+        cache
+            .borrow_mut()
+            .add_instrument(nautilus_model::instruments::InstrumentAny::BinaryOption(
+                definition.clone(),
+            ))
+            .expect("cache instrument");
+        let (events_tx, events) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(events_tx);
+        let (refresh_tx, _refresh_rx) = tokio::sync::mpsc::unbounded_channel();
+        client.refresh = Some(refresh_tx);
+        client.ws_client = Some(peer.ws.clone());
+        client.core.set_connected();
+        client.core.set_started();
+        client
+            .private
+            .lock()
+            .expect("private state")
+            .ledger
+            .refresh(Decimal::from(100), std::collections::HashMap::new())
+            .expect("cash");
+        let trader_id = client.core.trader_id;
+        let client_id = ExecutionClient::client_id(&client);
+        let account_id = ExecutionClient::account_id(&client);
+        Self {
+            client,
+            events,
+            cache,
+            instrument_id: peer.instrument_id,
+            definition,
+            trader_id,
+            client_id,
+            account_id,
+        }
+    }
+
+    fn registry(&self) -> std::sync::Arc<Mutex<FillRegistry>> {
+        std::sync::Arc::clone(&self.client.private.lock().expect("private state").registry)
+    }
+
+    fn drain(&mut self) -> Vec<OrderEventAny> {
+        let mut orders = Vec::new();
+        while let Ok(event) = self.events.try_recv() {
+            if let nautilus_common::messages::ExecutionEvent::Order(order) = event {
+                self.cache
+                    .borrow_mut()
+                    .update_order(&order)
+                    .expect("cache applies the execution event");
+                orders.push(order);
+            }
+        }
+        orders
+    }
+
+    async fn until(
+        &mut self,
+        mut done: impl FnMut(&Self, &[OrderEventAny]) -> bool,
+    ) -> Vec<OrderEventAny> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut seen = Vec::new();
+        loop {
+            seen.extend(self.drain());
+            if done(self, &seen) {
+                return seen;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "command did not reach the expected event: {seen:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    fn order(&self, id: &str) -> OrderAny {
+        use nautilus_model::enums::TimeInForce;
+        OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(self.trader_id)
+            .strategy_id(StrategyId::from("FAULT-001"))
+            .instrument_id(self.instrument_id)
+            .client_order_id(ClientOrderId::from(id))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1.00"))
+            .price(Price::from("0.600000"))
+            .time_in_force(TimeInForce::Gtc)
+            .build()
+    }
+
+    fn cache_order(&self, order: &OrderAny) {
+        self.cache
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(self.client_id), false)
+            .expect("cache order");
+    }
+
+    fn submit(&self, order: &OrderAny) -> anyhow::Result<()> {
+        use nautilus_common::clients::ExecutionClient;
+        self.cache_order(order);
+        ExecutionClient::submit_order(
+            &self.client,
+            nautilus_common::messages::execution::SubmitOrder::from_order(
+                order,
+                self.trader_id,
+                Some(self.client_id),
+                None,
+                UUID4::new(),
+                UnixNanos::default(),
+            ),
+        )
+    }
+
+    fn hold(&self, id: &ClientOrderId) -> Option<Decimal> {
+        self.client
+            .private
+            .lock()
+            .expect("private state")
+            .ledger
+            .client_reservation(*id)
+    }
+}
+
+/// F1, F4 command half, F5 amend/cancel distinction, and F7 refusals.
+///
+/// The client is the constructor instance. Its registry is the one `attach_ready`
+/// linked. Recovery stays incomplete (`ready` false, passive getter false) while
+/// a retained fill notice is present and no hard fault exists.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn faultgate_submission_reaches_the_peer_until_the_first_fault() {
+    use std::sync::atomic::Ordering;
+
+    use nautilus_common::clients::ExecutionClient;
+    use nautilus_model::{
+        enums::{LiquiditySide, OmsType, TimeInForce},
+        events::OrderFilled,
+        identifiers::{PositionId, VenueOrderId},
+        instruments::InstrumentAny,
+        orders::OrderList,
+        position::Position,
+    };
+
+    use super::super::{
+        context::{CommandBlock, ReductionGate, VenueWrite},
+        fill_registry::{CacheLookup, FillNotice, HARD_TRADE_FAULT_CAUSE},
+    };
+
+    let peer = ProofPeer::open().await;
+    let mut desk = FaultgateDesk::open(&peer);
+    assert!(
+        !desk.client.ready.load(Ordering::Acquire),
+        "bootstrap has not granted recovery"
+    );
+    assert!(
+        !ExecutionClient::is_connected(&desk.client),
+        "the passive getter stays false during incomplete recovery"
+    );
+    {
+        let registry_handle = desk.registry();
+        let mut registry = registry_handle.lock().expect("registry");
+        registry.record_ws_notice(
+            TradeId::from("faultgate-notice"),
+            FillNotice {
+                instrument: Some(desk.instrument_id),
+                order: None,
+                ticker: desk.instrument_id.symbol.to_string(),
+                ts_event: UnixNanos::from(1_792_207_890_000_000_000),
+                sequence: 1,
+                version: 0,
+                covered_version: None,
+                rest_covered: false,
+                malformed_order: false,
+                contributed: None,
+            },
+        );
+        assert!(
+            registry.hard_trade_fault().is_none(),
+            "a leading notice is quarantine"
+        );
+        assert!(
+            registry.obligation_floor().is_some(),
+            "the notice keeps an inclusive search bound"
+        );
+    }
+
+    let trader_id = desk.trader_id;
+    let instrument_id = desk.instrument_id;
+    let reduce = move |id: &str, side: OrderSide, qty: &str| {
+        let mut builder = OrderTestBuilder::new(OrderType::Limit);
+        builder
+            .trader_id(trader_id)
+            .strategy_id(StrategyId::from("REDUCE-001"))
+            .instrument_id(instrument_id)
+            .client_order_id(ClientOrderId::from(id))
+            .side(side)
+            .quantity(Quantity::from(qty))
+            .price(Price::from("0.600000"))
+            .time_in_force(TimeInForce::Ioc)
+            .reduce_only(true);
+        builder.build()
+    };
+    desk.submit(&reduce("faultgate-no-net", OrderSide::Sell, "0.10"))
+        .expect("absent account net is one denial");
+    desk.until(|_, events| {
+        events.iter().any(|event| {
+            faultgate_reason(event)
+                .is_some_and(|reason| reason.contains("does not reduce the account net"))
+        })
+    })
+    .await;
+    desk.client
+        .private
+        .lock()
+        .expect("private state")
+        .positions
+        .insert(desk.instrument_id, Decimal::ONE);
+    desk.submit(&reduce("faultgate-no-position", OrderSide::Sell, "0.10"))
+        .expect("absent canonical capacity is one denial");
+    desk.until(|_, events| {
+        events.iter().any(|event| {
+            faultgate_reason(event).is_some_and(|reason| {
+                reason.contains("requires a strategy-owned canonical position")
+            })
+        })
+    })
+    .await;
+
+    let position_id = PositionId::new(format!("{}-REDUCE-001", desk.instrument_id));
+    let opening = OrderFilled::new(
+        desk.trader_id,
+        StrategyId::from("REDUCE-001"),
+        desk.instrument_id,
+        ClientOrderId::from("faultgate-opening"),
+        VenueOrderId::from("faultgate-opening-venue"),
+        desk.account_id,
+        TradeId::from("faultgate-opening-fill"),
+        OrderSide::Buy,
+        OrderType::Limit,
+        Quantity::from("1.00"),
+        Price::from("0.600000"),
+        Currency::USD(),
+        LiquiditySide::Taker,
+        UUID4::new(),
+        UnixNanos::from(1),
+        UnixNanos::from(2),
+        false,
+        Some(position_id),
+        Some(piece6_money("0.0001")),
+        None,
+    );
+    let position = Position::new(
+        &InstrumentAny::BinaryOption(desk.definition.clone()),
+        opening,
+    );
+    desk.cache
+        .borrow_mut()
+        .add_position_without_order(&position, OmsType::Netting)
+        .expect("canonical position");
+    {
+        let mut state = desk.client.private.lock().expect("private state");
+        state.positions.insert(desk.instrument_id, Decimal::ONE);
+        let before = state.accounting_base();
+        state.bump_accounting_base();
+        let gate = ReductionGate {
+            client_order_id: ClientOrderId::from("faultgate-stale-base"),
+            instrument_id: desk.instrument_id,
+            strategy_id: StrategyId::from("REDUCE-001"),
+            side: OrderSide::Sell,
+            quantity: Decimal::ONE,
+            reduce_only: true,
+            position_qty: Some(Decimal::ONE),
+            accounting_base: before,
+        };
+        match state.command_block(VenueWrite::Create, &[gate]) {
+            Some(CommandBlock::Reduction(reason)) => {
+                assert_eq!(reason, "Kalshi reduce-only accounting base changed");
+            }
+            other => panic!("accounting base refusal, got {other:?}"),
+        }
+    }
+    desk.submit(&reduce("faultgate-wrong-side", OrderSide::Buy, "0.10"))
+        .expect("wrong-side reduction is one denial");
+    desk.until(|_, events| {
+        events.iter().any(|event| {
+            faultgate_reason(event)
+                .is_some_and(|reason| reason.contains("does not reduce the account net"))
+        })
+    })
+    .await;
+    desk.submit(&reduce("faultgate-oversized", OrderSide::Sell, "5.00"))
+        .expect("oversized reduction is one denial");
+    desk.until(|_, events| {
+        events.iter().any(|event| {
+            faultgate_reason(event).is_some_and(|reason| {
+                reason.contains("exceeds the unreserved account net")
+                    || reason.contains("exceeds the canonical position")
+            })
+        })
+    })
+    .await;
+
+    let mut notice = serde_json::from_str::<serde_json::Value>(include_str!(
+        "../../test_data/websocket_messages.json"
+    ))
+    .expect("fixtures")["position_small"]
+        .clone();
+    notice["msg"]["market_ticker"] = serde_json::json!(desk.instrument_id.symbol.as_str());
+    let message: crate::websocket::messages::KalshiWsMessage =
+        serde_json::from_value(notice).expect("position notice");
+    desk.client
+        .private
+        .lock()
+        .expect("private state")
+        .notice(&message, false)
+        .expect("target position notice");
+    let waiting = desk
+        .submit(&reduce("faultgate-pending-notice", OrderSide::Sell, "0.10"))
+        .expect_err("pending target position");
+    assert!(
+        waiting
+            .to_string()
+            .contains("waits for the target position notice"),
+        "{waiting}"
+    );
+    desk.client
+        .private
+        .lock()
+        .expect("private state")
+        .notices_positions
+        .remove(&desk.instrument_id);
+
+    let targets_before = peer.http_targets.lock().expect("targets").clone();
+    assert_eq!(
+        faultgate_path_count(&targets_before, "POST", "/portfolio/events/orders"),
+        0,
+        "independent refusals do not write"
+    );
+
+    desk.submit(&reduce("faultgate-reduce", OrderSide::Sell, "0.10"))
+        .expect("eligible reduce-only");
+    desk.until(|desk, events| {
+        events.iter().any(|event| {
+            matches!(event, OrderEventAny::Accepted(accepted)
+                if accepted.client_order_id == ClientOrderId::from("faultgate-reduce"))
+        }) || desk
+            .client
+            .private
+            .lock()
+            .expect("private state")
+            .orders
+            .get(&ClientOrderId::from("faultgate-reduce"))
+            .is_some_and(|order| order.order.venue_order_id().is_some())
+    })
+    .await;
+    let after_reduce = peer.http_targets.lock().expect("targets").clone();
+    assert_eq!(
+        faultgate_path_count(&after_reduce, "POST", "/portfolio/events/orders"),
+        1,
+        "one reduce-only create reached the peer: {after_reduce:?}"
+    );
+    assert!(
+        desk.registry()
+            .lock()
+            .expect("registry")
+            .hard_trade_fault()
+            .is_none(),
+        "the reduce-only write did not latch"
+    );
+
+    let single = desk.order("faultgate-single");
+    desk.submit(&single)
+        .expect("single create during quarantine");
+    desk.until(|desk, _| {
+        desk.client
+            .private
+            .lock()
+            .expect("private state")
+            .orders
+            .get(&ClientOrderId::from("faultgate-single"))
+            .is_some_and(|order| order.order.venue_order_id().is_some())
+    })
+    .await;
+    let single_hold = desk
+        .hold(&ClientOrderId::from("faultgate-single"))
+        .expect("single hold");
+    assert_eq!(
+        single_hold.normalize(),
+        Decimal::new(60, 2).normalize(),
+        "buy hold is quantity times YES price"
+    );
+
+    let list_b = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(desk.trader_id)
+        .strategy_id(StrategyId::from("FAULT-001"))
+        .instrument_id(desk.instrument_id)
+        .client_order_id(ClientOrderId::from("faultgate-list-b"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("0.20"))
+        .price(Price::from("0.600000"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let list_a = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(desk.trader_id)
+        .strategy_id(StrategyId::from("FAULT-001"))
+        .instrument_id(desk.instrument_id)
+        .client_order_id(ClientOrderId::from("faultgate-list-a"))
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("0.10"))
+        .price(Price::from("0.600000"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    desk.cache_order(&list_a);
+    desk.cache_order(&list_b);
+    let list_command = UUID4::new();
+    let order_list = OrderList::new(
+        nautilus_model::identifiers::OrderListId::new("FAULT-LIST"),
+        desk.instrument_id,
+        StrategyId::from("FAULT-001"),
+        vec![list_a.client_order_id(), list_b.client_order_id()],
+        UnixNanos::from(1),
+    );
+    ExecutionClient::submit_order_list(
+        &desk.client,
+        nautilus_common::messages::execution::SubmitOrderList::new(
+            desk.trader_id,
+            Some(desk.client_id),
+            StrategyId::from("FAULT-001"),
+            order_list,
+            vec![
+                nautilus_model::events::OrderInitialized::from(&list_a),
+                nautilus_model::events::OrderInitialized::from(&list_b),
+            ],
+            None,
+            None,
+            None,
+            list_command,
+            UnixNanos::from(1),
+            None,
+        ),
+    )
+    .expect("list create during quarantine");
+    desk.until(|desk, _| {
+        let state = desk.client.private.lock().expect("private state");
+        ["faultgate-list-a", "faultgate-list-b"].iter().all(|id| {
+            state
+                .orders
+                .get(&ClientOrderId::from(*id))
+                .is_some_and(|order| order.order.venue_order_id().is_some())
+        })
+    })
+    .await;
+    let after_list = peer.http_targets.lock().expect("targets").clone();
+    assert_eq!(
+        faultgate_path_count(&after_list, "POST", "/portfolio/events/orders"),
+        2,
+        "single and reduce-only each wrote once: {after_list:?}"
+    );
+    assert_eq!(
+        faultgate_path_count(&after_list, "POST", "/portfolio/events/orders/batched"),
+        1,
+        "the list wrote once: {after_list:?}"
+    );
+
+    let amend_command = UUID4::new();
+    ExecutionClient::modify_order(
+        &desk.client,
+        nautilus_common::messages::execution::ModifyOrder::new(
+            desk.trader_id,
+            Some(desk.client_id),
+            StrategyId::from("FAULT-001"),
+            desk.instrument_id,
+            ClientOrderId::from("faultgate-single"),
+            None,
+            None,
+            Some(Price::from("0.550000")),
+            None,
+            amend_command,
+            UnixNanos::from(3),
+            None,
+            None,
+        ),
+    )
+    .expect("amend while quarantined");
+    desk.until(|_, _| {
+        peer.http_targets
+            .lock()
+            .expect("targets")
+            .iter()
+            .any(|target| {
+                target.starts_with("POST /portfolio/events/orders/") && target.contains("/amend")
+            })
+    })
+    .await;
+    let after_amend = peer.http_targets.lock().expect("targets").clone();
+    assert!(
+        after_amend.iter().any(|target| {
+            target.starts_with("POST /portfolio/events/orders/") && target.contains("/amend")
+        }),
+        "quarantine allows the amend: {after_amend:?}"
+    );
+
+    let event_id = UUID4::new();
+    let fault_client = ClientOrderId::from("faultgate-fill");
+    let fault_trade = TradeId::from("faultgate-trade");
+    {
+        let registry_handle = desk.registry();
+        let mut registry = registry_handle.lock().expect("registry");
+        registry.observe_bound(
+            fault_client,
+            fault_trade,
+            UnixNanos::from(4),
+            true,
+            Some(VenueOrderId::from("faultgate-venue")),
+            Some(desk.instrument_id),
+        );
+        assert!(registry.begin_send(fault_client, fault_trade, event_id));
+        registry.commit_send(fault_client, fault_trade);
+        assert!(registry.record_decline(
+            fault_client,
+            fault_trade,
+            event_id,
+            CacheLookup::Missing,
+            UnixNanos::from(4),
+            Some(VenueOrderId::from("faultgate-venue")),
+            Some(desk.instrument_id),
+        ));
+        let fault = registry
+            .hard_trade_fault()
+            .expect("verified decline latches");
+        assert_eq!(fault.client, fault_client);
+        assert_eq!(fault.trade, fault_trade);
+        assert_eq!(fault.event, event_id);
+        assert_eq!(fault.cause, HARD_TRADE_FAULT_CAUSE);
+        let second = UUID4::new();
+        let second_trade = TradeId::from("faultgate-trade-2");
+        registry.observe_bound(
+            fault_client,
+            second_trade,
+            UnixNanos::from(5),
+            true,
+            Some(VenueOrderId::from("faultgate-venue")),
+            Some(desk.instrument_id),
+        );
+        assert!(registry.begin_send(fault_client, second_trade, second));
+        registry.commit_send(fault_client, second_trade);
+        assert!(registry.record_decline(
+            fault_client,
+            second_trade,
+            second,
+            CacheLookup::Missing,
+            UnixNanos::from(5),
+            Some(VenueOrderId::from("faultgate-venue")),
+            Some(desk.instrument_id),
+        ));
+        assert_eq!(
+            registry.hard_trade_fault().expect("first fault").event,
+            event_id
+        );
+    }
+    {
+        let state = desk.client.private.lock().expect("private state");
+        assert!(state.command_allows(VenueWrite::DecreaseOrCancel, &[]));
+        assert!(state.command_block(VenueWrite::Amend, &[]).is_some());
+        assert!(state.command_block(VenueWrite::Create, &[]).is_some());
+    }
+    assert!(
+        desk.registry()
+            .lock()
+            .expect("registry")
+            .hard_trade_fault()
+            .is_some()
+    );
+    assert!(
+        !desk.client.ready.load(Ordering::Acquire),
+        "the fault does not grant recovery"
+    );
+
+    let writes_at_fault = peer.http_targets.lock().expect("targets").len();
+    let refused = desk.order("faultgate-refused");
+    desk.submit(&refused)
+        .expect("local refusal is asynchronous");
+    let denied = desk
+        .until(|_, events| {
+            events.iter().any(|event| {
+                faultgate_reason(event).is_some_and(|reason| {
+                    reason.contains("Kalshi submission is blocked by a hard trade fault")
+                })
+            })
+        })
+        .await;
+    let refusal = denied
+        .iter()
+        .find_map(faultgate_reason)
+        .expect("denial event");
+    assert!(
+        refusal.contains("Kalshi submission is blocked by a hard trade fault"),
+        "{refusal}"
+    );
+    assert!(
+        desk.hold(&ClientOrderId::from("faultgate-refused"))
+            .is_none()
+    );
+    let after_refusal = peer.http_targets.lock().expect("targets").clone();
+    assert_eq!(
+        after_refusal.len(),
+        writes_at_fault,
+        "the refused create does not reach the peer: {after_refusal:?}"
+    );
+
+    let refused_amend = UUID4::new();
+    ExecutionClient::modify_order(
+        &desk.client,
+        nautilus_common::messages::execution::ModifyOrder::new(
+            desk.trader_id,
+            Some(desk.client_id),
+            StrategyId::from("FAULT-001"),
+            desk.instrument_id,
+            ClientOrderId::from("faultgate-list-a"),
+            None,
+            None,
+            Some(Price::from("0.560000")),
+            None,
+            refused_amend,
+            UnixNanos::from(4),
+            None,
+            None,
+        ),
+    )
+    .expect("amend refusal is asynchronous");
+    let amend_denied = desk
+        .until(|_, events| {
+            events.iter().any(|event| {
+                matches!(event, OrderEventAny::ModifyDenied(denied)
+                    if denied.causation_id == Some(refused_amend))
+            })
+        })
+        .await;
+    let amend_reason = amend_denied
+        .iter()
+        .find_map(faultgate_reason)
+        .expect("amend denial");
+    assert!(
+        amend_reason.contains("Kalshi change is blocked by a hard trade fault"),
+        "{amend_reason}"
+    );
+    assert_eq!(
+        peer.http_targets.lock().expect("targets").len(),
+        writes_at_fault,
+        "the refused amend does not reach the peer"
+    );
+
+    let cancel_before = faultgate_path_count(
+        &peer.http_targets.lock().expect("targets"),
+        "DELETE",
+        "/portfolio/events/orders/faultgate-list-b",
+    );
+    ExecutionClient::cancel_order(
+        &desk.client,
+        nautilus_common::messages::execution::CancelOrder::new(
+            desk.trader_id,
+            Some(desk.client_id),
+            StrategyId::from("FAULT-001"),
+            desk.instrument_id,
+            ClientOrderId::from("faultgate-list-b"),
+            None,
+            UUID4::new(),
+            UnixNanos::from(5),
+            None,
+            None,
+        ),
+    )
+    .expect("cancel under a trade fault");
+    desk.until(|_, _| {
+        faultgate_path_count(
+            &peer.http_targets.lock().expect("targets"),
+            "DELETE",
+            "/portfolio/events/orders/faultgate-list-b",
+        ) > cancel_before
+    })
+    .await;
+
+    desk.client
+        .private
+        .lock()
+        .expect("private state")
+        .invalidate();
+    assert_eq!(
+        desk.registry()
+            .lock()
+            .expect("registry")
+            .hard_trade_fault()
+            .expect("reset leaves the latch")
+            .event,
+        event_id
+    );
+
+    let mut fresh = FaultgateDesk::open(&peer);
+    assert!(
+        fresh
+            .registry()
+            .lock()
+            .expect("registry")
+            .hard_trade_fault()
+            .is_none(),
+        "a fresh client has no latch"
+    );
+    let fresh_order = fresh.order("faultgate-fresh");
+    fresh.submit(&fresh_order).expect("fresh client create");
+    fresh
+        .until(|desk, _| {
+            desk.client
+                .private
+                .lock()
+                .expect("private state")
+                .orders
+                .get(&ClientOrderId::from("faultgate-fresh"))
+                .is_some_and(|order| order.order.venue_order_id().is_some())
+        })
+        .await;
+    fresh
+        .client
+        .private
+        .lock()
+        .expect("private state")
+        .barrier
+        .lock()
+        .expect("barrier")
+        .block();
+    let blocked_writes = peer.http_targets.lock().expect("targets").len();
+    fresh
+        .submit(&fresh.order("faultgate-settlement-create"))
+        .expect("settlement refusal is asynchronous");
+    fresh
+        .until(|_, events| {
+            events.iter().any(|event| {
+                faultgate_reason(event).is_some_and(|reason| {
+                    reason.contains("Kalshi submission is blocked by settlement authority")
+                })
+            })
+        })
+        .await;
+    ExecutionClient::cancel_order(
+        &fresh.client,
+        nautilus_common::messages::execution::CancelOrder::new(
+            fresh.trader_id,
+            Some(fresh.client_id),
+            StrategyId::from("FAULT-001"),
+            fresh.instrument_id,
+            ClientOrderId::from("faultgate-fresh"),
+            None,
+            UUID4::new(),
+            UnixNanos::from(6),
+            None,
+            None,
+        ),
+    )
+    .expect("settlement cancel refusal is asynchronous");
+    fresh
+        .until(|_, events| {
+            events.iter().any(|event| {
+                faultgate_reason(event).is_some_and(|reason| {
+                    reason.contains("Kalshi change is blocked by settlement authority")
+                })
+            })
+        })
+        .await;
+    assert_eq!(
+        peer.http_targets.lock().expect("targets").len(),
+        blocked_writes,
+        "settlement blocks the create and the cancel"
+    );
+    let balance = desk
+        .client
+        .private
+        .lock()
+        .expect("private state")
+        .ledger
+        .balance()
+        .expect("balance");
+    assert!(balance.free.as_decimal() >= Decimal::ZERO);
+    assert!(balance.locked.as_decimal() <= balance.total.as_decimal());
+
+    drop(fresh);
+    drop(desk);
+    peer.shutdown().await;
+}
+
+#[derive(Clone, Copy)]
+enum FaultgateHttpMode {
+    ParkLimits,
+    ParkBatch,
+    RejectBalance,
+}
+
+struct FaultgateHttp {
+    base: String,
+    targets: Arc<Mutex<Vec<String>>>,
+    parked: Arc<AtomicBool>,
+    open: Arc<AtomicBool>,
+    wake: Arc<tokio::sync::Notify>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for FaultgateHttp {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl FaultgateHttp {
+    async fn open(mode: FaultgateHttpMode) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let targets = Arc::new(Mutex::new(Vec::new()));
+        let parked = Arc::new(AtomicBool::new(false));
+        let open = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let observed = Arc::clone(&targets);
+        let parked_flag = Arc::clone(&parked);
+        let open_flag = Arc::clone(&open);
+        let wake_flag = Arc::clone(&wake);
+        let task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let mut fixtures: serde_json::Value =
+                serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+            if matches!(mode, FaultgateHttpMode::ParkBatch) {
+                fixtures["limits"]["write"]["bucket_capacity"] = 11.into();
+                fixtures["limits"]["write"]["refill_rate"] = 1_000_000.into();
+                fixtures["costs"]["default_cost"] = 11.into();
+                fixtures["costs"]["endpoint_costs"] = serde_json::json!([]);
+            }
+            let mut held_limits = false;
+            let mut held_batch = false;
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    if socket
+                        .read_u8()
+                        .await
+                        .map(|byte| request.push(byte))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                if request.is_empty() {
+                    continue;
+                }
+                let Ok(head) = String::from_utf8(request.clone()) else {
+                    continue;
+                };
+                let Some(line) = head.lines().next() else {
+                    continue;
+                };
+                let mut parts = line.split_whitespace();
+                let Some(method) = parts.next() else {
+                    continue;
+                };
+                let Some(target) = parts.next() else {
+                    continue;
+                };
+                let mut length = 0usize;
+                for header in head.lines() {
+                    if let Some(rest) = header.to_ascii_lowercase().strip_prefix("content-length:")
+                    {
+                        length = rest.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut payload = vec![0u8; length];
+                if length > 0 && socket.read_exact(&mut payload).await.is_err() {
+                    continue;
+                }
+                let payload = String::from_utf8_lossy(&payload);
+                observed
+                    .lock()
+                    .expect("targets")
+                    .push(format!("{method} {target}"));
+                let path = target.split('?').next().unwrap_or(target);
+                let park = match mode {
+                    FaultgateHttpMode::ParkLimits => {
+                        method == "GET" && path == "/account/limits" && !held_limits
+                    }
+                    FaultgateHttpMode::ParkBatch => {
+                        method == "POST"
+                            && path == "/portfolio/events/orders/batched"
+                            && !held_batch
+                    }
+                    FaultgateHttpMode::RejectBalance => false,
+                };
+                if park {
+                    if method == "GET" {
+                        held_limits = true;
+                    } else {
+                        held_batch = true;
+                    }
+                    parked_flag.store(true, Ordering::Release);
+                    while !open_flag.load(Ordering::Acquire) {
+                        wake_flag.notified().await;
+                    }
+                }
+                let (status, body) = if matches!(mode, FaultgateHttpMode::RejectBalance)
+                    && method == "POST"
+                    && path == "/portfolio/events/orders"
+                {
+                    (400, serde_json::json!({"code": "insufficient_balance"}))
+                } else if method == "GET" && path == "/account/limits" {
+                    (200, fixtures["limits"].clone())
+                } else if method == "GET" && path == "/account/endpoint_costs" {
+                    (200, fixtures["costs"].clone())
+                } else if method == "GET" || method == "HEAD" {
+                    (404, serde_json::json!({"code": "not_found"}))
+                } else {
+                    (200, write_ack(method, target, &payload))
+                };
+                let body = body.to_string();
+                let response = format!(
+                    "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        Self {
+            base: format!("http://{address}"),
+            targets,
+            parked,
+            open,
+            wake,
+            task,
+        }
+    }
+
+    fn release(&self) {
+        self.open.store(true, Ordering::Release);
+        self.wake.notify_waiters();
+    }
+}
+
+fn faultgate_seed_long(desk: &FaultgateDesk, strategy: &str) {
+    use nautilus_model::{
+        enums::{LiquiditySide, OmsType},
+        events::OrderFilled,
+        identifiers::{PositionId, VenueOrderId},
+        instruments::InstrumentAny,
+        position::Position,
+    };
+
+    let position_id = PositionId::new(format!("{}-{strategy}", desk.instrument_id));
+    let opening = OrderFilled::new(
+        desk.trader_id,
+        StrategyId::from(strategy),
+        desk.instrument_id,
+        ClientOrderId::from(format!("faultgate-open-{strategy}")),
+        VenueOrderId::from(format!("faultgate-open-venue-{strategy}")),
+        desk.account_id,
+        TradeId::from(format!("faultgate-open-fill-{strategy}")),
+        OrderSide::Buy,
+        OrderType::Limit,
+        Quantity::from("1.00"),
+        Price::from("0.600000"),
+        Currency::USD(),
+        LiquiditySide::Taker,
+        UUID4::new(),
+        UnixNanos::from(1),
+        UnixNanos::from(2),
+        false,
+        Some(position_id),
+        Some(piece6_money("0.0001")),
+        None,
+    );
+    let position = Position::new(
+        &InstrumentAny::BinaryOption(desk.definition.clone()),
+        opening,
+    );
+    desk.cache
+        .borrow_mut()
+        .add_position_without_order(&position, OmsType::Netting)
+        .expect("canonical position");
+    desk.client
+        .private
+        .lock()
+        .expect("private state")
+        .positions
+        .insert(desk.instrument_id, Decimal::ONE);
+}
+
+fn faultgate_latch(registry: &mut FillRegistry, instrument: InstrumentId) -> UUID4 {
+    use super::super::fill_registry::{CacheLookup, HARD_TRADE_FAULT_CAUSE};
+
+    let event_id = UUID4::new();
+    let client = ClientOrderId::from("faultgate-parked-fill");
+    let trade = TradeId::from("faultgate-parked-trade");
+    let venue = VenueOrderId::from("faultgate-parked-venue");
+    registry.observe_bound(
+        client,
+        trade,
+        UnixNanos::from(4),
+        true,
+        Some(venue),
+        Some(instrument),
+    );
+    assert!(registry.begin_send(client, trade, event_id));
+    assert!(registry.commit_send(client, trade));
+    assert!(registry.record_decline(
+        client,
+        trade,
+        event_id,
+        CacheLookup::Missing,
+        UnixNanos::from(4),
+        Some(venue),
+        Some(instrument),
+    ));
+    let fault = registry
+        .hard_trade_fault()
+        .expect("verified decline latches");
+    assert_eq!(fault.client, client);
+    assert_eq!(fault.trade, trade);
+    assert_eq!(fault.event, event_id);
+    assert_eq!(fault.cause, HARD_TRADE_FAULT_CAUSE);
+    event_id
+}
+
+/// F5. An admitted reduce-only create is already `OrderSubmitted` when quota
+/// discovery is still parked. The live post-quota check sees the fault.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn faultgate_post_quota_check_refuses_the_admitted_write() {
+    use nautilus_model::enums::TimeInForce;
+
+    let peer = ProofPeer::open().await;
+    let http = FaultgateHttp::open(FaultgateHttpMode::ParkLimits).await;
+    let mut desk = FaultgateDesk::open_at(&peer, Some(http.base.clone()));
+    faultgate_seed_long(&desk, "REDUCE-001");
+    let reduce = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(desk.trader_id)
+        .strategy_id(StrategyId::from("REDUCE-001"))
+        .instrument_id(desk.instrument_id)
+        .client_order_id(ClientOrderId::from("faultgate-parked-reduce"))
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from("0.10"))
+        .price(Price::from("0.600000"))
+        .time_in_force(TimeInForce::Ioc)
+        .reduce_only(true)
+        .build();
+    desk.submit(&reduce).expect("admitted reduce-only");
+    desk.until(|desk, events| {
+        http.parked.load(Ordering::Acquire)
+            && events.iter().any(|event| {
+                matches!(event, OrderEventAny::Submitted(submitted)
+                    if submitted.client_order_id == ClientOrderId::from("faultgate-parked-reduce"))
+            })
+            && desk
+                .hold(&ClientOrderId::from("faultgate-parked-reduce"))
+                .is_some()
+    })
+    .await;
+    {
+        let registry = desk.registry();
+        let mut registry = registry.lock().expect("registry");
+        faultgate_latch(&mut registry, desk.instrument_id);
+    }
+    http.release();
+    let rejected = desk
+        .until(|_, events| {
+            events.iter().any(|event| {
+                matches!(event, OrderEventAny::Rejected(rejected)
+                    if rejected.client_order_id == ClientOrderId::from("faultgate-parked-reduce")
+                        && rejected.reason.as_str() == "Order was not sent")
+            })
+        })
+        .await;
+    assert!(
+        rejected.iter().any(|event| {
+            matches!(event, OrderEventAny::Rejected(rejected)
+                if rejected.reason.as_str() == "Order was not sent")
+        }),
+        "{rejected:?}"
+    );
+    assert!(
+        desk.hold(&ClientOrderId::from("faultgate-parked-reduce"))
+            .is_none()
+    );
+    let targets = http.targets.lock().expect("targets").clone();
+    assert_eq!(
+        faultgate_path_count(&targets, "POST", "/portfolio/events/orders"),
+        0,
+        "the parked write does not reach the peer: {targets:?}"
+    );
+    drop(reduce);
+    drop(desk);
+    peer.shutdown().await;
+}
+
+/// F5. Chunk one is received and acknowledged. The fault lands before that
+/// acknowledgement, so chunk two is a local unsent rejection.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn faultgate_second_chunk_stops_after_the_fault() {
+    use nautilus_common::clients::ExecutionClient;
+    use nautilus_model::{enums::TimeInForce, orders::OrderList};
+
+    let peer = ProofPeer::open().await;
+    let http = FaultgateHttp::open(FaultgateHttpMode::ParkBatch).await;
+    let mut desk = FaultgateDesk::open_at(&peer, Some(http.base.clone()));
+    let build = |id: &str, qty: &str| {
+        OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(desk.trader_id)
+            .strategy_id(StrategyId::from("FAULT-001"))
+            .instrument_id(desk.instrument_id)
+            .client_order_id(ClientOrderId::from(id))
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from(qty))
+            .price(Price::from("0.600000"))
+            .time_in_force(TimeInForce::Gtc)
+            .build()
+    };
+    let first = build("faultgate-chunk-a", "0.10");
+    let second = build("faultgate-chunk-b", "0.20");
+    desk.cache_order(&first);
+    desk.cache_order(&second);
+    let list = OrderList::new(
+        nautilus_model::identifiers::OrderListId::new("FAULT-CHUNKS"),
+        desk.instrument_id,
+        StrategyId::from("FAULT-001"),
+        vec![first.client_order_id(), second.client_order_id()],
+        UnixNanos::from(1),
+    );
+    ExecutionClient::submit_order_list(
+        &desk.client,
+        nautilus_common::messages::execution::SubmitOrderList::new(
+            desk.trader_id,
+            Some(desk.client_id),
+            StrategyId::from("FAULT-001"),
+            list,
+            vec![
+                nautilus_model::events::OrderInitialized::from(&first),
+                nautilus_model::events::OrderInitialized::from(&second),
+            ],
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::from(1),
+            None,
+        ),
+    )
+    .expect("two-chunk list");
+    desk.until(|desk, _| {
+        http.parked.load(Ordering::Acquire)
+            && desk
+                .hold(&ClientOrderId::from("faultgate-chunk-a"))
+                .is_some()
+            && desk
+                .hold(&ClientOrderId::from("faultgate-chunk-b"))
+                .is_some()
+    })
+    .await;
+    {
+        let registry = desk.registry();
+        let mut registry = registry.lock().expect("registry");
+        faultgate_latch(&mut registry, desk.instrument_id);
+    }
+    http.release();
+    desk.until(|_, events| {
+        events.iter().any(|event| {
+            matches!(event, OrderEventAny::Rejected(rejected)
+                if rejected.client_order_id == ClientOrderId::from("faultgate-chunk-b")
+                    && rejected.reason.as_str() == "Order was not sent")
+        })
+    })
+    .await;
+    let targets = http.targets.lock().expect("targets").clone();
+    assert_eq!(
+        faultgate_path_count(&targets, "POST", "/portfolio/events/orders/batched"),
+        1,
+        "only the first chunk was sent: {targets:?}"
+    );
+    let kept = desk
+        .hold(&ClientOrderId::from("faultgate-chunk-a"))
+        .expect("sent chunk keeps its hold");
+    assert_eq!(kept.normalize(), Decimal::new(6, 2).normalize());
+    assert!(
+        desk.hold(&ClientOrderId::from("faultgate-chunk-b"))
+            .is_none()
+    );
+    drop(desk);
+    peer.shutdown().await;
+}
+
+/// F7. A classified venue balance rejection reaches the peer once and releases
+/// only that order. It does not latch a trade fault.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn faultgate_insufficient_balance_rejects_once_without_a_trade_fault() {
+    let peer = ProofPeer::open().await;
+    let http = FaultgateHttp::open(FaultgateHttpMode::RejectBalance).await;
+    let mut desk = FaultgateDesk::open_at(&peer, Some(http.base.clone()));
+    let order = desk.order("faultgate-underfunded");
+    desk.submit(&order).expect("the venue sees the order");
+    desk.until(|_, events| {
+        events.iter().any(|event| {
+            matches!(event, OrderEventAny::Rejected(rejected)
+                if rejected.client_order_id == ClientOrderId::from("faultgate-underfunded")
+                    && rejected.reason.as_str() == "Insufficient balance")
+        })
+    })
+    .await;
+    let targets = http.targets.lock().expect("targets").clone();
+    assert_eq!(
+        faultgate_path_count(&targets, "POST", "/portfolio/events/orders"),
+        1,
+        "one venue rejection: {targets:?}"
+    );
+    assert!(
+        desk.hold(&ClientOrderId::from("faultgate-underfunded"))
+            .is_none()
+    );
+    assert!(
+        desk.registry()
+            .lock()
+            .expect("registry")
+            .hard_trade_fault()
+            .is_none()
+    );
+    let balance = desk
+        .client
+        .private
+        .lock()
+        .expect("private state")
+        .ledger
+        .balance()
+        .expect("balance");
+    assert!(balance.free.as_decimal() >= Decimal::ZERO);
+    assert!(balance.locked.as_decimal() <= balance.total.as_decimal());
+    drop(desk);
+    peer.shutdown().await;
 }

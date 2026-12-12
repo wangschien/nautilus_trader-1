@@ -699,6 +699,8 @@ impl Owner {
                 fill.event_id,
                 lookup,
                 fill.ts_event,
+                Some(fill.venue_order_id),
+                Some(fill.instrument_id),
             );
         });
         let manager_count = Arc::clone(&counts.manager);
@@ -3554,7 +3556,7 @@ fn guard_order(
         ws_client: peer.private.ws_client.clone(),
         epoch: peer.private.ws_client.connection_epoch().unwrap_or((1, 1)),
         refresh,
-        session: peer.private.state.lock().unwrap().session.clone(),
+        accounting_base: peer.private.state.lock().unwrap().accounting_base(),
         cancellation: tokio_util::sync::CancellationToken::new(),
     };
     submission

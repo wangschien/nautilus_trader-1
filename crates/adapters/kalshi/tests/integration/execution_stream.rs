@@ -7788,7 +7788,7 @@ async fn native_reduce_only_requires_recovery_readiness() {
 
         assert_eq!(
             error.to_string(),
-            "Kalshi submission requires current-session readiness"
+            "Kalshi reduce-only waits for the target position notice"
         );
         assert!(peer.submissions.writes.lock().unwrap().is_empty());
         peer.cutoff_gate

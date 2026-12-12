@@ -208,12 +208,58 @@ enum Incoming {
     Scoped(FillTerms),
     /// A page time with no terms. It can only lower a floor.
     Floor(UnixNanos),
-    /// Engine publication. `None` means the commission is unknown.
-    Published(Option<FillTerms>),
+    /// Engine publication with a known commission.
+    Published(FillTerms),
+    /// Engine publication that named the fill and omitted the fee.
+    ///
+    /// The other fields stay. A zero candidate fee is not this witness.
+    PublishedUnpriced(PartialFill),
     /// Worker or page candidate. It cannot establish the expectation against a contrary publication.
     Candidate { terms: FillTerms, mapped: bool },
     /// Cache order event. It does not establish the expectation and does not clear a candidate.
     Cached(Option<FillTerms>),
+}
+
+/// Non-fee identity from a publication whose commission was absent.
+///
+/// A stored zero is not a stand-in. Equality here ignores the fee.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PartialFill {
+    side: OrderSide,
+    quantity: Quantity,
+    price: Price,
+    venue_order_id: VenueOrderId,
+    instrument_id: InstrumentId,
+    ts_event: UnixNanos,
+}
+
+impl PartialFill {
+    pub(super) fn new(
+        side: OrderSide,
+        quantity: Quantity,
+        price: Price,
+        venue_order_id: VenueOrderId,
+        instrument_id: InstrumentId,
+        ts_event: UnixNanos,
+    ) -> Self {
+        Self {
+            side,
+            quantity,
+            price,
+            venue_order_id,
+            instrument_id,
+            ts_event,
+        }
+    }
+
+    fn agrees(self, terms: FillTerms) -> bool {
+        self.side == terms.side
+            && self.quantity == terms.quantity
+            && self.price == terms.price
+            && self.venue_order_id == terms.venue_order_id
+            && self.instrument_id == terms.instrument_id
+            && self.ts_event == terms.ts_event
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -269,6 +315,10 @@ struct BoundFill {
     ///
     /// An incomplete publication leaves this empty. It does not invent terms.
     applied: Option<FillTerms>,
+    /// Publication identity recorded when the fee was absent. Not a zero fee.
+    partial_publication: Option<PartialFill>,
+    /// The publication omitted the commission. A proposed fee, including zero, does not supply it.
+    commission_unknown: bool,
 }
 
 impl BoundFill {
@@ -294,6 +344,8 @@ impl BoundFill {
             economics_at: 0,
             objection_at: 0,
             applied: None,
+            partial_publication: None,
+            commission_unknown: false,
         }
     }
 }
@@ -307,6 +359,7 @@ fn row_credits(row: &BoundFill) -> bool {
     !row.disputed
         && !row.candidate_blocked
         && !row.verification_due
+        && !row.commission_unknown
         && row
             .order_effect
             .is_some_and(|effect| effect_agrees(row, effect))
@@ -381,7 +434,24 @@ pub(super) struct FillRegistry {
     unpriced: HashSet<TradeId>,
     /// Exact mapped sources recorded since the last cutoff. Not a grant.
     exact_pass: Vec<(ClientOrderId, TradeId)>,
+    /// First verified decline of an owned enqueued fill. Later declines cannot replace it.
+    ///
+    /// Process-local. Repair, purge, stop, disconnect, and reconnect leave it in place.
+    hard_fault: Option<HardTradeFault>,
 }
+
+/// First hard trade fault for this execution client. One record, not a counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HardTradeFault {
+    pub client: ClientOrderId,
+    pub trade: TradeId,
+    pub event: UUID4,
+    pub cause: &'static str,
+}
+
+/// Stable cause stored with the first verified decline. The declined event is the negative.
+pub(super) const HARD_TRADE_FAULT_CAUSE: &str =
+    "engine declined the enqueued fill; the readable cache omitted the order or its fill";
 
 /// Client, trade, instrument, and venue are one binding. Trade id alone is not.
 fn rest_terms_match(
@@ -696,13 +766,18 @@ impl FillRegistry {
             };
         };
         let source_eligible = match candidate {
-            None => established_agree(row),
+            // An omitted fee is not a source. A later candidate cannot fill it in.
+            None => established_agree(row) && !row.commission_unknown,
             Some(terms) => {
                 established_agree(row)
+                    && !row.commission_unknown
                     && expectation.is_none_or(|expected| expected == terms)
                     && row.applied.is_none_or(|applied| applied == terms)
                     && row.order_effect.is_none_or(|effect| effect == terms)
                     && row.net_effect.is_none_or(|effect| effect.terms() == terms)
+                    && row
+                        .partial_publication
+                        .is_none_or(|known| known.agrees(terms))
             }
         };
         Evidence {
@@ -737,22 +812,28 @@ impl FillRegistry {
         self.evaluate(client, trade, Some(terms))
     }
 
-    /// Record a publication, including one whose commission is missing.
+    /// Record a publication. `terms` is `None` when the event omitted the commission.
     ///
-    /// The publication does not become the scoped expectation. A disagreement
-    /// with facts already held revokes admission before the caller unlocks.
+    /// `bare` is the non-fee identity. It is kept only for that omission. The
+    /// publication does not become the scoped expectation, and a disagreement
+    /// revokes admission before the caller unlocks. A zero fee is not invented.
     pub(super) fn merge_publication(
         &mut self,
         client: ClientOrderId,
         trade: TradeId,
         terms: Option<FillTerms>,
+        bare: PartialFill,
         owned_if_new: bool,
     ) {
-        let ts = terms.map(|terms| terms.ts_event).unwrap_or_default();
+        let ts = terms.map(|terms| terms.ts_event).unwrap_or(bare.ts_event);
         self.bound
             .entry((client, trade))
             .or_insert_with(|| BoundFill::noticed(ts, owned_if_new));
-        let revoke = self.integrate(client, trade, Incoming::Published(terms));
+        let incoming = match terms {
+            Some(terms) => Incoming::Published(terms),
+            None => Incoming::PublishedUnpriced(bare),
+        };
+        let revoke = self.integrate(client, trade, incoming);
         if revoke {
             self.revoke_ready();
         }
@@ -879,6 +960,14 @@ impl FillRegistry {
                 }
                 Incoming::Scoped(terms) => {
                     row.lookback = tighten_lookback(row.lookback, terms.ts_event);
+                    if row
+                        .partial_publication
+                        .is_some_and(|known| !known.agrees(terms))
+                    {
+                        row.disputed = true;
+                        row.verification_due = true;
+                        raised = true;
+                    }
                     let at = Self::terms_observed_at(earlier, intake_at, terms, occurrence);
                     raised |= Self::merge_terms(
                         row,
@@ -887,10 +976,51 @@ impl FillRegistry {
                         earlier.is_some_and(|held_terms| held_terms != terms),
                         at,
                     );
+                    // A scoped fee is venue evidence. It resolves an unpriced
+                    // publication only when the non-fee identity agrees and this
+                    // merge raised no objection. A candidate fee cannot do this.
+                    // An existing candidate objection stays until discharge.
+                    if row.commission_unknown
+                        && !raised
+                        && !row.disputed
+                        && row
+                            .partial_publication
+                            .is_none_or(|known| known.agrees(terms))
+                    {
+                        row.commission_unknown = false;
+                        row.partial_publication = None;
+                        if !row.candidate_blocked {
+                            row.verification_due = false;
+                        }
+                    }
                 }
                 Incoming::Candidate { terms, mapped } => {
                     row.lookback = tighten_lookback(row.lookback, terms.ts_event);
-                    if held.is_some_and(|expected| expected != terms) {
+                    if row
+                        .partial_publication
+                        .is_some_and(|known| !known.agrees(terms))
+                    {
+                        // The published identity is already established. This candidate
+                        // cannot replace it or supply the missing fee, including zero.
+                        if established_agree(row) && !row.disputed {
+                            row.candidate_blocked = true;
+                        } else {
+                            row.disputed = true;
+                        }
+                        row.verification_due = true;
+                        raised = true;
+                    } else if row.commission_unknown {
+                        // The publication named the fill and omitted the fee. A candidate
+                        // fee, including an explicit zero, is not that fee and cannot
+                        // become the first expectation.
+                        if established_agree(row) && !row.disputed {
+                            row.candidate_blocked = true;
+                        } else {
+                            row.disputed = true;
+                        }
+                        row.verification_due = true;
+                        raised = true;
+                    } else if held.is_some_and(|expected| expected != terms) {
                         // A candidate cannot replace the first expectation, and a match
                         // against one later copy cannot retire the objection.
                         if established_agree(row) && !row.disputed {
@@ -920,26 +1050,57 @@ impl FillRegistry {
                         }
                     }
                 }
-                Incoming::Published(Some(terms)) => {
+                Incoming::Published(terms) => {
                     row.lookback = tighten_lookback(row.lookback, terms.ts_event);
+                    row.partial_publication = None;
+                    row.commission_unknown = false;
                     raised |= Self::merge_applied(row, Some(terms));
                 }
-                Incoming::Published(None) => {
-                    // The event carried no commission, so there is no applied witness.
-                    // Do not invent a fee and do not treat the omission as a disagreement.
-                    // A later concrete witness can still dispute.
+                Incoming::PublishedUnpriced(known) => {
+                    row.lookback = tighten_lookback(row.lookback, known.ts_event);
+                    row.commission_unknown = true;
+                    row.verification_due = true;
+                    raised = true;
+                    match row.partial_publication {
+                        Some(existing) if existing != known => {
+                            row.disputed = true;
+                        }
+                        Some(_) => {}
+                        None => {
+                            if row.economics.is_some_and(|terms| !known.agrees(terms))
+                                || row.applied.is_some_and(|terms| !known.agrees(terms))
+                                || row.order_effect.is_some_and(|terms| !known.agrees(terms))
+                                || row
+                                    .net_effect
+                                    .is_some_and(|effect| !known.agrees(effect.terms()))
+                            {
+                                row.disputed = true;
+                            }
+                            row.partial_publication = Some(known);
+                        }
+                    }
                 }
                 Incoming::Cached(Some(terms)) => {
                     // A cache event is an established witness. It does not replace the
                     // first expectation and it does not clear a candidate objection.
+                    // A fee on that event is independent evidence for an unpriced publication.
                     if cached_scope_conflict
                         || held.is_some_and(|expected| expected != terms)
                         || row.economics.is_some_and(|expected| expected != terms)
                         || row.applied.is_some_and(|applied| applied != terms)
+                        || row
+                            .partial_publication
+                            .is_some_and(|known| !known.agrees(terms))
                     {
                         row.disputed = true;
                         row.verification_due = true;
                         raised = true;
+                    } else if row.commission_unknown {
+                        row.commission_unknown = false;
+                        row.partial_publication = None;
+                        if !row.disputed && !row.candidate_blocked {
+                            row.verification_due = false;
+                        }
                     }
                 }
                 Incoming::Cached(None) => {
@@ -982,6 +1143,9 @@ impl FillRegistry {
             && row.applied.is_none_or(|applied| applied == terms)
             && row.order_effect.is_none_or(|effect| effect == terms)
             && row.net_effect.is_none_or(|effect| effect.terms() == terms)
+            && row
+                .partial_publication
+                .is_none_or(|known| known.agrees(terms))
     }
 
     /// First scoped terms stick. A worker candidate contradicted by the publication cannot set them.
@@ -1077,6 +1241,11 @@ impl FillRegistry {
             }
             Some(_) => false,
         }
+    }
+
+    /// The installed effects already satisfy the one credit rule for this key.
+    pub(super) fn credits_installed(&self, client: ClientOrderId, trade: TradeId) -> bool {
+        self.bound.get(&(client, trade)).is_some_and(row_credits)
     }
 
     /// Owned `Accepted` keys whose effects are missing or still unresolved.
@@ -1193,6 +1362,7 @@ impl FillRegistry {
             && row
                 .net_effect
                 .is_some_and(|effect| effect_agrees(row, effect.terms()))
+            && !row.commission_unknown
             && reported_net.is_some_and(|reported| reported == installed_net)
     }
 
@@ -1956,7 +2126,7 @@ impl FillRegistry {
             row.reserved_attempt = None;
             // A dispute or a failed candidate stays unproved. An exact receipt
             // clears verification only when neither objection is present.
-            if !row.disputed && !row.candidate_blocked {
+            if !row.disputed && !row.candidate_blocked && !row.commission_unknown {
                 row.verification_due = false;
             }
             row.deferred_rejection = None;
@@ -2000,56 +2170,109 @@ impl FillRegistry {
         event_id: UUID4,
         lookup: CacheLookup,
         lookback: UnixNanos,
+        venue_order_id: Option<VenueOrderId>,
+        instrument_id: Option<InstrumentId>,
     ) -> bool {
         if lookup == CacheLookup::Exact {
             return self.record_positive(client, trade, ProofSource::CacheReceipt, lookback, true);
         }
 
-        let Some(row) = self.bound.get_mut(&(client, trade)) else {
-            return false;
-        };
-        if row.state == ApplicationState::Accepted {
-            return false;
-        }
-        if row.attempt != Some(event_id) || row.state != ApplicationState::Pending {
-            return false;
-        }
-        // This attempt's Conflict already ended its negative authority. A later
-        // absence, unavailable lookup, or replay cannot decline or re-arm it.
-        if row.conflicted_attempt == Some(event_id) {
-            row.deferred_rejection = None;
-            row.verification_due = true;
-            return true;
-        }
+        let verified_missing = {
+            let Some(row) = self.bound.get_mut(&(client, trade)) else {
+                return false;
+            };
+            if row.state == ApplicationState::Accepted {
+                return false;
+            }
+            if row.attempt != Some(event_id) || row.state != ApplicationState::Pending {
+                return false;
+            }
+            // This attempt's Conflict already ended its negative authority. A later
+            // absence, unavailable lookup, or replay cannot decline or re-arm it.
+            if row.conflicted_attempt == Some(event_id) {
+                row.deferred_rejection = None;
+                row.verification_due = true;
+                return true;
+            }
+            if !Self::binding_agrees(row, venue_order_id, instrument_id) {
+                return false;
+            }
 
-        match lookup {
-            CacheLookup::Exact => false,
-            CacheLookup::Conflict => {
-                // A conflicting receipt ends deferred absence authority. It does not
-                // decline, roll back, or retry. The key stays unresolved.
-                row.conflicted_attempt = Some(event_id);
-                row.deferred_rejection = None;
-                row.verification_due = true;
-                self.wake(false);
-                true
+            match lookup {
+                CacheLookup::Exact => false,
+                CacheLookup::Conflict => {
+                    // A conflicting receipt ends deferred absence authority. It does not
+                    // decline, roll back, or retry. The key stays unresolved.
+                    row.conflicted_attempt = Some(event_id);
+                    row.deferred_rejection = None;
+                    row.verification_due = true;
+                    self.wake(false);
+                    false
+                }
+                CacheLookup::Unavailable => {
+                    // Only this arm creates deferred negative evidence: the attempt is
+                    // Pending and the Cache lookup itself failed. No fault yet.
+                    row.deferred_rejection = Some(event_id);
+                    row.verification_due = true;
+                    self.wake(false);
+                    false
+                }
+                CacheLookup::Missing => true,
             }
-            CacheLookup::Unavailable => {
-                // Only this arm creates deferred negative evidence: the attempt is
-                // Pending and the Cache lookup itself failed.
-                row.deferred_rejection = Some(event_id);
-                row.verification_due = true;
-                self.wake(false);
-                true
-            }
-            CacheLookup::Missing => {
-                row.deferred_rejection = None;
-                row.state = ApplicationState::Declined;
-                row.verification_due = false;
-                row.attempt = Some(event_id);
-                self.wake(false);
-                true
-            }
+        };
+        if verified_missing {
+            self.decline_verified(client, trade, event_id)
+        } else {
+            lookup != CacheLookup::Exact
         }
+    }
+
+    /// Venue and instrument already stored on the row must match the declined fill.
+    ///
+    /// An unbound field is not a contradiction. A named disagreement is not this order.
+    fn binding_agrees(
+        row: &BoundFill,
+        venue_order_id: Option<VenueOrderId>,
+        instrument_id: Option<InstrumentId>,
+    ) -> bool {
+        venue_order_id.is_none_or(|venue| row.venue_order_id.is_none_or(|bound| bound == venue))
+            && instrument_id
+                .is_none_or(|instrument| row.instrument_id.is_none_or(|bound| bound == instrument))
+    }
+
+    /// Shared transition for a verified missing receipt, immediate or deferred.
+    ///
+    /// Records the first owned hard trade fault in this same operation. A later
+    /// verified decline cannot replace A, T, E, or the cause.
+    fn decline_verified(&mut self, client: ClientOrderId, trade: TradeId, event_id: UUID4) -> bool {
+        let owned = {
+            let Some(row) = self.bound.get_mut(&(client, trade)) else {
+                return false;
+            };
+            row.deferred_rejection = None;
+            row.state = ApplicationState::Declined;
+            row.verification_due = false;
+            row.attempt = Some(event_id);
+            row.owned
+        };
+        if owned && self.hard_fault.is_none() {
+            self.hard_fault = Some(HardTradeFault {
+                client,
+                trade,
+                event: event_id,
+                cause: HARD_TRADE_FAULT_CAUSE,
+            });
+            log::warn!(
+                "Kalshi hard trade fault client={client} trade={trade} event={event_id}: {HARD_TRADE_FAULT_CAUSE}"
+            );
+        }
+        self.wake(false);
+        true
+    }
+
+    /// Private read of the first hard trade fault. `None` is not a cleared fault.
+    pub(super) fn hard_trade_fault(&self) -> Option<HardTradeFault> {
+        self.hard_fault
     }
 
     /// Owner verification after the Cache borrow was dropped.
@@ -2107,34 +2330,46 @@ impl FillRegistry {
                 }
                 false
             }
-            CacheLookup::Missing => self.spend_deferred_rejection(client, trade),
+            CacheLookup::Missing => {
+                if let Some(order) = order {
+                    let agrees = self.bound.get(&(client, trade)).is_none_or(|row| {
+                        Self::binding_agrees(
+                            row,
+                            order.venue_order_id(),
+                            Some(order.instrument_id()),
+                        )
+                    });
+                    if !agrees {
+                        return false;
+                    }
+                }
+                self.spend_deferred_rejection(client, trade)
+            }
             CacheLookup::Unavailable => false,
         }
     }
 
     /// Spend a deferred rejection once, and only if it still names this attempt.
     fn spend_deferred_rejection(&mut self, client: ClientOrderId, trade: TradeId) -> bool {
-        let Some(row) = self.bound.get_mut(&(client, trade)) else {
-            return false;
+        let recorded = {
+            let Some(row) = self.bound.get_mut(&(client, trade)) else {
+                return false;
+            };
+            let Some(recorded) = row.deferred_rejection else {
+                return false;
+            };
+            if row.conflicted_attempt.is_some() {
+                row.deferred_rejection = None;
+                row.verification_due = true;
+                return false;
+            }
+            if row.state != ApplicationState::Pending || row.attempt != Some(recorded) {
+                row.deferred_rejection = None;
+                return false;
+            }
+            recorded
         };
-        let Some(recorded) = row.deferred_rejection else {
-            return false;
-        };
-        if row.conflicted_attempt.is_some() {
-            row.deferred_rejection = None;
-            row.verification_due = true;
-            return false;
-        }
-        if row.state != ApplicationState::Pending || row.attempt != Some(recorded) {
-            row.deferred_rejection = None;
-            return false;
-        }
-        row.deferred_rejection = None;
-        row.state = ApplicationState::Declined;
-        row.verification_due = false;
-        row.attempt = Some(recorded);
-        self.wake(false);
-        true
+        self.decline_verified(client, trade, recorded)
     }
 
     /// Validated REST or report terms for this trade, venue order, and instrument.
@@ -2791,6 +3026,8 @@ mod tests {
             first,
             CacheLookup::Unavailable,
             UnixNanos::from(3),
+            None,
+            None,
         ));
         assert_eq!(registry.deferred_rejection_of(client, trade), Some(first));
         assert!(registry.verification_is_due(client, trade));
@@ -2823,6 +3060,8 @@ mod tests {
             first,
             CacheLookup::Conflict,
             UnixNanos::from(3),
+            None,
+            None,
         ));
         assert_eq!(
             registry.state(client, trade),
@@ -2883,6 +3122,8 @@ mod tests {
             event_id,
             CacheLookup::Exact,
             UnixNanos::from(2),
+            None,
+            None,
         ));
         assert!(registry.is_accepted(client, trade));
         assert!(!registry.has_unresolved_owned());
@@ -2899,8 +3140,138 @@ mod tests {
             UUID4::new(),
             CacheLookup::Missing,
             UnixNanos::default(),
+            None,
+            None,
         ));
         assert!(registry.state(client, trade).is_none());
+        assert!(registry.hard_trade_fault().is_none());
+    }
+
+    #[test]
+    fn first_verified_decline_latches_and_later_declines_do_not_replace_it() {
+        let mut registry = FillRegistry::new();
+        let client = ClientOrderId::from("A");
+        let trade = TradeId::from("T");
+        let venue = VenueOrderId::from("V");
+        let instrument = InstrumentId::from("MKT.KALSHI");
+        registry.observe_bound(
+            client,
+            trade,
+            UnixNanos::from(4),
+            true,
+            Some(venue),
+            Some(instrument),
+        );
+        let first = UUID4::new();
+        assert!(registry.begin_send(client, trade, first));
+        assert!(!registry.record_decline(
+            client,
+            trade,
+            first,
+            CacheLookup::Missing,
+            UnixNanos::from(4),
+            Some(venue),
+            Some(instrument),
+        ));
+        assert!(
+            registry.hard_trade_fault().is_none(),
+            "a failed enqueue does not latch"
+        );
+        registry.commit_send(client, trade);
+
+        assert!(registry.record_decline(
+            client,
+            trade,
+            first,
+            CacheLookup::Unavailable,
+            UnixNanos::from(4),
+            Some(venue),
+            Some(instrument),
+        ));
+        assert!(
+            registry.hard_trade_fault().is_none(),
+            "a deferred lookup does not latch"
+        );
+        assert_eq!(
+            registry.state(client, trade),
+            Some(ApplicationState::Pending)
+        );
+
+        let foreign = VenueOrderId::from("OTHER");
+        assert!(!registry.record_decline(
+            client,
+            trade,
+            first,
+            CacheLookup::Missing,
+            UnixNanos::from(4),
+            Some(foreign),
+            Some(instrument),
+        ));
+        assert!(registry.hard_trade_fault().is_none());
+        assert_eq!(
+            registry.state(client, trade),
+            Some(ApplicationState::Pending)
+        );
+
+        assert!(registry.resolve_readable(client, trade, None));
+        let fault = registry.hard_trade_fault().expect("first deferred decline");
+        assert_eq!(fault.client, client);
+        assert_eq!(fault.trade, trade);
+        assert_eq!(fault.event, first);
+        assert_eq!(fault.cause, HARD_TRADE_FAULT_CAUSE);
+        assert_eq!(
+            registry.state(client, trade),
+            Some(ApplicationState::Declined)
+        );
+
+        let second_trade = TradeId::from("T2");
+        registry.observe_bound(
+            client,
+            second_trade,
+            UnixNanos::from(5),
+            true,
+            Some(venue),
+            Some(instrument),
+        );
+        let second = UUID4::new();
+        assert!(registry.begin_send(client, second_trade, second));
+        registry.commit_send(client, second_trade);
+        assert!(registry.record_decline(
+            client,
+            second_trade,
+            second,
+            CacheLookup::Missing,
+            UnixNanos::from(5),
+            Some(venue),
+            Some(instrument),
+        ));
+        let still = registry.hard_trade_fault().expect("first fault remains");
+        assert_eq!(still.event, first);
+        assert_eq!(still.trade, trade);
+
+        let external = ClientOrderId::from("EXT");
+        let external_trade = TradeId::from("TX");
+        registry.observe_bound(
+            external,
+            external_trade,
+            UnixNanos::from(6),
+            false,
+            Some(venue),
+            Some(instrument),
+        );
+        let external_event = UUID4::new();
+        assert!(registry.begin_send(external, external_trade, external_event));
+        registry.commit_send(external, external_trade);
+        assert!(registry.record_decline(
+            external,
+            external_trade,
+            external_event,
+            CacheLookup::Missing,
+            UnixNanos::from(6),
+            Some(venue),
+            Some(instrument),
+        ));
+        assert_eq!(registry.hard_trade_fault().unwrap().event, first);
     }
 
     fn noticed(registry: &mut FillRegistry, trade: &str, ts: u64) -> (TradeId, u64) {
@@ -3128,6 +3499,87 @@ mod tests {
             registry.coverage_time(instrument),
             Some(UnixNanos::from(332)),
             "retirement of the later notice does not restore 06:00"
+        );
+    }
+
+    /// A publication that omits the fee does not invent one. A candidate fee,
+    /// including zero, cannot become the expectation or clear the objection.
+    /// A later scoped page with the same non-fee identity can supply the fee.
+    #[test]
+    fn faultgate2_unpriced_publication_rejects_a_candidate_fee() {
+        let mut registry = FillRegistry::new();
+        let client = ClientOrderId::from("A");
+        let trade = TradeId::from("T");
+        let priced = sample_terms(1_792_207_890_000_000_000);
+        let bare = PartialFill::new(
+            priced.side,
+            priced.quantity,
+            priced.price,
+            priced.venue_order_id,
+            priced.instrument_id,
+            priced.ts_event,
+        );
+        registry.merge_publication(client, trade, None, bare, true);
+        assert!(registry.record_positive(
+            client,
+            trade,
+            ProofSource::Publication,
+            priced.ts_event,
+            true,
+        ));
+        assert!(registry.verification_is_due(client, trade));
+        assert!(!registry.credits_installed(client, trade));
+
+        let mut zero = priced;
+        zero.commission =
+            Money::from_decimal_exact(rust_decimal::Decimal::ZERO, Currency::USD()).expect("zero");
+        let reading = registry.observe_candidate(client, trade, zero, true);
+        assert!(reading.expectation.is_none());
+        assert!(!reading.source_eligible);
+        assert!(reading.candidate_blocked);
+        assert_eq!(registry.expectation(client, trade), None);
+        assert!(!registry.credits_installed(client, trade));
+
+        let mut other = priced;
+        other.quantity = Quantity::from("1");
+        registry.observe_candidate(client, trade, other, true);
+        assert_eq!(
+            registry.expectation(client, trade),
+            None,
+            "a disagreeing candidate does not become the first expectation"
+        );
+
+        registry.retain_rest("T", "T", "KX", "V", priced.ts_event, Some(priced));
+        registry.observe_bound(
+            client,
+            trade,
+            priced.ts_event,
+            true,
+            Some(priced.venue_order_id),
+            Some(priced.instrument_id),
+        );
+        registry.adopt_rest(
+            client,
+            trade,
+            Some(priced.instrument_id),
+            priced.venue_order_id,
+        );
+        assert_eq!(registry.expectation(client, trade), Some(priced));
+        assert!(registry.verification_is_due(client, trade));
+        registry.install_order_effect(client, trade, priced);
+        registry.install_net_effect(client, trade, NetEffect::Committed(priced));
+        let zero_net = rust_decimal::Decimal::ZERO;
+        assert!(
+            registry.can_discharge(client, trade, u64::MAX, Some(zero_net), zero_net),
+            "the scoped fee is known, and the candidate objection can discharge"
+        );
+        assert!(
+            !registry.credits_installed(client, trade),
+            "discharge, not the scoped page, is what removes the candidate objection"
+        );
+        assert!(
+            !registry.can_discharge(client, trade, u64::MAX, None, zero_net),
+            "an omitted opening still cannot discharge"
         );
     }
 }

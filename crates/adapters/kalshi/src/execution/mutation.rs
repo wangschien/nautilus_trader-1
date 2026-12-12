@@ -42,7 +42,12 @@ use nautilus_network::dst::time::Instant;
 use rust_decimal::Decimal;
 use tokio_util::sync::CancellationToken;
 
-use super::{context::PrivateState, reports, stream::PrivateStreamCommand, submit};
+use super::{
+    context::{PrivateState, VenueWrite},
+    reports,
+    stream::PrivateStreamCommand,
+    submit,
+};
 use crate::{
     http::{
         client::KalshiHttpClient,
@@ -89,13 +94,15 @@ impl Mutation {
             }
         };
 
+        let kind = prepared.write_kind();
         self.http = submit::transport(
             &self.http,
             &self.state,
             &self.ws_client,
             &self.cancellation,
             Some(self.epoch),
-            None,
+            kind,
+            Vec::new(),
         );
         let result = self.send(&prepared).await;
 
@@ -134,6 +141,10 @@ impl Mutation {
 
         anyhow::ensure!(Instant::now() < self.deadline, ADMISSION_TIMEOUT_REASON);
         self.check_admission(&state)?;
+        let kind = prepared.write_kind();
+        if let Some(block) = state.command_block(kind, &[]) {
+            anyhow::bail!(block.for_change());
+        }
         let current = &state
             .orders
             .get(&self.order.client_order_id())
@@ -242,14 +253,6 @@ impl Mutation {
             .get(&self.order.client_order_id())
             .context("Kalshi change context missing")?;
         anyhow::ensure!(!current.order.is_closed(), "Kalshi order is already closed");
-        anyhow::ensure!(
-            !state
-                .barrier
-                .lock()
-                .expect("settlement barrier lock")
-                .is_blocked(),
-            "Kalshi change is blocked by settlement authority"
-        );
         Ok(())
     }
 
@@ -568,6 +571,13 @@ enum Prepared {
 }
 
 impl Prepared {
+    fn write_kind(&self) -> VenueWrite {
+        match self {
+            Self::Amend { .. } => VenueWrite::Amend,
+            Self::Decrease { .. } | Self::Cancel => VenueWrite::DecreaseOrCancel,
+        }
+    }
+
     fn terms(&self) -> Option<(Quantity, Price)> {
         match self {
             Self::Amend { target, .. } => {
