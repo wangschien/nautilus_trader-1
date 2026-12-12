@@ -294,6 +294,12 @@ pub(super) struct RetainedAdmission {
     objection_cutoff: u64,
     /// Exact mapped sources this pass recorded. Empty is not a discharge.
     exact_sources: Vec<(ClientOrderId, TradeId)>,
+    /// Explicit current venue nets from this collection. An absent key is not zero.
+    current_openings: HashMap<InstrumentId, Decimal>,
+    /// Validated pre-settlement contract counts. `None` settlement nets are omitted.
+    settlement_openings: HashMap<InstrumentId, Decimal>,
+    /// Installed nets captured after dispatch and before this pass settles.
+    exposure_before_settlement: HashMap<InstrumentId, Decimal>,
 }
 
 /// Reported Cash mark the owner must observe before this session can open.
@@ -1115,6 +1121,9 @@ impl PrivateState {
         order_evidence: Vec<OrderEvidence>,
         mutation_revision: u64,
         collecting_generation: u64,
+        current_openings: HashMap<InstrumentId, Decimal>,
+        settlement_openings: HashMap<InstrumentId, Decimal>,
+        exposure_before_settlement: HashMap<InstrumentId, Decimal>,
     ) {
         // Replacing P expires coverage P left on notices. This pass marks only
         // the rows it authorizes in `finish`. Design:101.
@@ -1145,6 +1154,9 @@ impl PrivateState {
             coverage_applied: false,
             objection_cutoff: self.pass_cutoff,
             exact_sources,
+            current_openings,
+            settlement_openings,
+            exposure_before_settlement,
         });
     }
 
@@ -1240,6 +1252,51 @@ impl PrivateState {
             outcome: RecoveryOutcome::Incomplete(anyhow::anyhow!("retained pass is stale")),
             continuation: PassContinuation::Stale,
         })
+    }
+
+    /// Explicit venue net paired with the installed net this discharge must match.
+    ///
+    /// A current row is the witness only while settlement has not already applied.
+    /// A validated pre-settlement count is compared with the exposure captured
+    /// before settlement, and only when the live position is still that exposure
+    /// or has been flattened. An omitted row, an unknown settlement net, and a
+    /// post-settlement zero return `None`.
+    fn opening_pair(
+        &self,
+        registry: &FillRegistry,
+        pass: &RetainedAdmission,
+        barrier: &SettlementBarrier,
+        client: ClientOrderId,
+        trade: TradeId,
+    ) -> (Option<Decimal>, Decimal) {
+        let instrument = registry.bound_instrument(client, trade);
+        let settlement_applies = instrument.is_some_and(|id| barrier.sealed(id));
+        let Some(instrument) = instrument else {
+            return (None, Decimal::ZERO);
+        };
+        let live = self
+            .positions
+            .get(&instrument)
+            .copied()
+            .unwrap_or(Decimal::ZERO);
+        if settlement_applies {
+            let Some(count) = pass.settlement_openings.get(&instrument).copied() else {
+                return (None, live);
+            };
+            let exposure = pass
+                .exposure_before_settlement
+                .get(&instrument)
+                .copied()
+                .unwrap_or(Decimal::ZERO);
+            if live.is_zero() || live == exposure {
+                return (Some(count), exposure);
+            }
+            return (Some(count), live);
+        }
+        match pass.current_openings.get(&instrument).copied() {
+            Some(reported) => (Some(reported), live),
+            None => (None, live),
+        }
     }
 
     /// `finish(P)`. Ordinary recovery and a retained wake both call this.
@@ -1354,7 +1411,15 @@ impl PrivateState {
                 .iter()
                 .copied()
                 .filter(|(client, trade)| {
-                    registry.can_discharge(*client, *trade, pass.objection_cutoff)
+                    let (reported, installed) =
+                        self.opening_pair(&registry, &pass, &barrier, *client, *trade);
+                    registry.can_discharge(
+                        *client,
+                        *trade,
+                        pass.objection_cutoff,
+                        reported,
+                        installed,
+                    )
                 })
                 .collect()
         } else {
@@ -1408,7 +1473,15 @@ impl PrivateState {
             return stale;
         }
         for (client, trade) in &clear {
-            registry.discharge_candidate(*client, *trade, pass.objection_cutoff);
+            let (reported, installed) =
+                self.opening_pair(&registry, &pass, &barrier, *client, *trade);
+            registry.discharge_candidate(
+                *client,
+                *trade,
+                pass.objection_cutoff,
+                reported,
+                installed,
+            );
         }
         registry.retire_bound(&authorized);
         self.advance_recovery_held(pass.started_at, &registry, &barrier);
@@ -9032,6 +9105,9 @@ mod tests {
             Vec::new(),
             revision,
             collecting_generation,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
         );
         let ready = AtomicBool::new(false);
         state.finish(Some(epoch), None, &ready)

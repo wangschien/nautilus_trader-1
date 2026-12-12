@@ -566,6 +566,24 @@ impl PrivateStream {
             state.drop_staged_coverage();
         }
 
+        // Opening facts are frozen with this collection. A later settle flattens
+        // the live net, so the pre-settlement exposure is the installed side of
+        // a validated count. A current row that does not parse is not a witness.
+        let exposure_before_settlement = state.positions.clone();
+        let mut current_openings = HashMap::new();
+        for position in &snapshot.positions {
+            let Ok(id) = crate::common::parse::parse_instrument_id(&position.ticker) else {
+                continue;
+            };
+            current_openings.insert(id, position.position_fp.0);
+        }
+        let mut settlement_openings = HashMap::new();
+        for settlement in &settlements {
+            if let Some(net) = settlement.net {
+                settlement_openings.insert(settlement.instrument_id, net);
+            }
+        }
+
         for Settlement {
             instrument_id: id,
             value,
@@ -631,6 +649,9 @@ impl PrivateStream {
             order_evidence,
             mutation_revision,
             self.spawned_generation,
+            current_openings,
+            settlement_openings,
+            exposure_before_settlement,
         );
         drop(state);
         // The claim hook runs after P is addressable and before the decision.

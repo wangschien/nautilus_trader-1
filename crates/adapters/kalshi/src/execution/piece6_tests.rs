@@ -6710,3 +6710,644 @@ async fn piece6_resting_a_then_unseen_b(closed_report: bool) {
 async fn piece6_installed_original_keeps_its_reservation(#[case] closed_report: bool) {
     piece6_resting_a_then_unseen_b(closed_report).await;
 }
+
+/// Register the offsetting sell on the same instrument before restore.
+fn piece6_accept_sell(
+    desk: &Piece6Desk,
+    route: &Piece6Watches,
+    peer: &ProofPeer,
+    client: &str,
+    venue: &str,
+    qty: &str,
+) {
+    let client_id = ClientOrderId::from(client);
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(peer.private.emitter.trader_id())
+        .strategy_id(peer.strategy_id)
+        .instrument_id(peer.instrument_id)
+        .client_order_id(client_id)
+        .side(OrderSide::Sell)
+        .quantity(Quantity::from(qty))
+        .price(Price::from("0.600000"))
+        .build();
+    desk.cache
+        .borrow_mut()
+        .add_order(order.clone(), None, Some(route.client_id()), false)
+        .expect("register sell");
+    let submitted = OrderEventAny::Submitted(OrderSubmitted::new(
+        order.trader_id(),
+        order.strategy_id(),
+        peer.instrument_id,
+        client_id,
+        peer.account_id,
+        UUID4::new(),
+        UnixNanos::from(1),
+        UnixNanos::from(1),
+    ));
+    desk.process(&submitted);
+    order.apply(submitted).expect("sell submitted");
+    let accepted = OrderEventAny::Accepted(OrderAccepted::new(
+        order.trader_id(),
+        order.strategy_id(),
+        peer.instrument_id,
+        client_id,
+        venue.into(),
+        peer.account_id,
+        UUID4::new(),
+        UnixNanos::from(2),
+        UnixNanos::from(2),
+        false,
+    ));
+    desk.process(&accepted);
+}
+
+fn piece6_flat_quantities(peer: &ProofPeer, client: &str) -> (Decimal, Decimal) {
+    let id = ClientOrderId::from(client);
+    let state = peer.private.state.lock().expect("private state");
+    let order = &state.orders.get(&id).expect(client).order;
+    (
+        order.filled_qty().as_decimal(),
+        order.leaves_qty().as_decimal(),
+    )
+}
+
+#[derive(Debug)]
+struct Piece6FlatCash {
+    finish: PassFinish,
+    due: bool,
+    floor: Option<UnixNanos>,
+    window_before: UnixNanos,
+    window_after: UnixNanos,
+    fills: usize,
+}
+
+/// One prepared collection and the Cash decision that belongs to it.
+async fn piece6_flat_cash(
+    peer: &mut ProofPeer,
+    desk: &Piece6Desk,
+    label: &str,
+) -> Result<Piece6FlatCash, String> {
+    drain_socket_controls(&mut peer.ws_events);
+    let prepared = peer
+        .private
+        .prepare_pass(&mut peer.ws_events, &mut peer.requests, &peer.refresh_again)
+        .await
+        .unwrap_or_else(|error| panic!("{label} prepare: {error:#}"));
+    let result = peer.private.apply_collected(&mut peer.ws_events, prepared);
+    let emitted = piece6_split(piece6_take(peer));
+    let Err(error) = result else {
+        let outcome = result.expect("outcome");
+        let pass = piece6_pass(peer, outcome);
+        piece6_assert_generation(&pass);
+        for event in emitted
+            .updates
+            .iter()
+            .chain(emitted.fills.iter())
+            .chain(emitted.cancels.iter())
+        {
+            desk.process(event);
+        }
+        let account = emitted.account.unwrap_or_else(|| panic!("{label} cash"));
+        let window_before = peer.private.state.lock().expect("private state").start;
+        let finish = piece6_open_cash(peer, &desk.portfolio, &account, pass.targets);
+        piece6_same_pass(peer, &pass);
+        let row = piece6_row(&piece6_registry(peer), peer.client_id, peer.trade_id);
+        let window_after = peer.private.state.lock().expect("private state").start;
+        return Ok(Piece6FlatCash {
+            finish,
+            due: row.verification,
+            floor: row.floor,
+            window_before,
+            window_after,
+            fills: emitted.fills.len(),
+        });
+    };
+    let text = format!("{error:#}");
+    peer.private.note_pass_error(&error);
+    assert!(
+        emitted.account.is_none(),
+        "{label} must not invent a Cash decision"
+    );
+    Err(text)
+}
+
+fn piece6_assert_flat_book(peer: &ProofPeer, desk: &Piece6Desk, raw_each: usize, raw_total: usize) {
+    let (buy_filled, buy_leaves) = piece6_flat_quantities(peer, CLIENT);
+    let (sell_filled, sell_leaves) = piece6_flat_quantities(peer, "client-b");
+    assert!(
+        piece6_norm(buy_filled) == piece6_norm(Decimal::from(2)),
+        "buy filled {buy_filled}"
+    );
+    assert!(
+        piece6_norm(buy_leaves) == piece6_norm(Decimal::ONE),
+        "buy leaves {buy_leaves}"
+    );
+    assert!(
+        piece6_norm(sell_filled) == piece6_norm(Decimal::from(2)),
+        "sell filled {sell_filled}"
+    );
+    assert!(
+        piece6_norm(sell_leaves) == piece6_norm(Decimal::ONE),
+        "sell leaves {sell_leaves}"
+    );
+    let (_filled, _leaves, net) = piece6_private(peer);
+    assert!(piece6_norm(net) == piece6_norm(Decimal::ZERO), "net {net}");
+    assert!(
+        piece6_norm(piece6_locked(peer)) == piece6_norm(Decimal::ONE),
+        "locked {}",
+        piece6_locked(peer)
+    );
+    assert_eq!(
+        desk.manager(TradeId::from(TRADE)),
+        raw_each,
+        "buy raw fills"
+    );
+    assert_eq!(
+        desk.manager(TradeId::from("trade-b")),
+        raw_each,
+        "sell raw fills"
+    );
+    assert_eq!(desk.manager_total(), raw_total, "no extra raw fill");
+}
+
+/// Flat omission stays closed. An explicit zero on that collection's Cash opens.
+///
+/// Two accepted size-three orders, opposite fills of two. The disputed buy time
+/// keeps verification and the original floor. A later exact collection with no
+/// position row cannot clear it. The same collection with a reported zero can.
+/// A wrong net errors before Cash. An undisputed flat history needs no new row.
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn piece6_flat_omission_does_not_clear_without_an_explicit_zero() {
+    let mut peer = ProofPeer::open_book("3.00", "2.00", "1.00").await;
+    settle_socket(&mut peer).await;
+    zero_position_economics(&peer);
+    let desk = Piece6Desk::new(&peer);
+    let client = Piece6Watches::new(&peer, Rc::clone(&desk.cache));
+    client.register_on(&desk.engine);
+    piece6_accept_through_engine(&desk, client.client_id(), &peer, "3.00");
+    client.install_fill_watch();
+    client.install_account_watch();
+    piece6_accept_sell(&desk, &client, &peer, "client-b", "order-b", "3.00");
+    {
+        let mut books = peer.books.lock().expect("books");
+        let mut sell_order = books.orders["orders"][0].clone();
+        sell_order["client_order_id"] = "client-b".into();
+        sell_order["order_id"] = "order-b".into();
+        sell_order["outcome_side"] = "no".into();
+        sell_order["book_side"] = "ask".into();
+        books.orders["orders"]
+            .as_array_mut()
+            .expect("orders")
+            .push(sell_order);
+        let mut sell_fill = books.fills["fills"][0].clone();
+        sell_fill["order_id"] = "order-b".into();
+        sell_fill["fill_id"] = "trade-b".into();
+        sell_fill["trade_id"] = "trade-b".into();
+        sell_fill["outcome_side"] = "no".into();
+        sell_fill["book_side"] = "ask".into();
+        sell_fill["created_time"] = "2026-10-17T03:31:31Z".into();
+        books.fills["fills"]
+            .as_array_mut()
+            .expect("fills")
+            .push(sell_fill);
+        books.positions["market_positions"][0]["position_fp"] = "0.00".into();
+    }
+    client.restore_cache().expect("same client restore");
+    piece6_arm(&mut peer);
+    let floor = piece6_ns("2026-10-17T03:31:30Z");
+    assert_eq!(floor.as_u64(), 1_792_207_890_000_000_000);
+
+    let opened = piece6_flat_cash(&mut peer, &desk, "P-flat")
+        .await
+        .expect("P cash");
+    assert!(
+        is_complete(&opened.finish.outcome),
+        "explicit zero grants on P Cash: {:?}",
+        opened.finish.outcome
+    );
+    assert_eq!(opened.finish.continuation, PassContinuation::Settled);
+    assert!(!opened.due, "P clears verification");
+    assert!(opened.floor.is_none(), "P clears the floor");
+    assert_ne!(
+        opened.window_before, opened.window_after,
+        "P moves the window"
+    );
+    assert!(piece6_ready(&peer).load(Ordering::Acquire), "P ready");
+    assert!(piece6_connected(&client), "P passive admission");
+    assert_eq!(opened.fills, 2, "one raw fill for each order");
+    piece6_assert_flat_book(&peer, &desk, 1, 2);
+    let economics = piece6_installed(&peer);
+
+    client.restore_cache().expect("same client restore");
+    peer.books.lock().expect("books").fills["fills"][0]["created_time"] =
+        "2026-10-17T03:31:30.000000001Z".into();
+    let contrary = piece6_flat_cash(&mut peer, &desk, "Q-contrary")
+        .await
+        .expect("Q cash");
+    assert!(
+        !is_complete(&contrary.finish.outcome),
+        "Q stays closed: {:?}",
+        contrary.finish.outcome
+    );
+    assert_eq!(contrary.finish.continuation, PassContinuation::NeedsVenue);
+    assert!(contrary.due, "Q leaves verification due");
+    assert_eq!(contrary.floor, Some(floor), "Q keeps the original floor");
+    assert_eq!(
+        contrary.window_before, contrary.window_after,
+        "Q does not advance the window"
+    );
+    assert!(
+        !piece6_ready(&peer).load(Ordering::Acquire),
+        "Q ready stays closed"
+    );
+    assert!(!piece6_connected(&client), "Q admission stays closed");
+    assert_eq!(contrary.fills, 0, "Q adds no fill");
+    piece6_assert_flat_book(&peer, &desk, 1, 2);
+
+    peer.books.lock().expect("books").positions["market_positions"][0]["position_fp"] =
+        "1.00".into();
+    let wrong = piece6_flat_cash(&mut peer, &desk, "wrong-opening")
+        .await
+        .expect_err("wrong opening");
+    assert!(
+        wrong.contains("position cycle lacks cached opening authority"),
+        "wrong opening: {wrong}"
+    );
+    let wrong_row = piece6_row(&piece6_registry(&peer), peer.client_id, peer.trade_id);
+    assert!(
+        wrong_row.verification,
+        "wrong opening leaves verification due"
+    );
+    assert_eq!(
+        wrong_row.floor,
+        Some(floor),
+        "wrong opening keeps the floor"
+    );
+    assert!(!piece6_ready(&peer).load(Ordering::Acquire));
+    piece6_assert_flat_book(&peer, &desk, 1, 2);
+
+    let saved_position = {
+        let mut books = peer.books.lock().expect("books");
+        books.fills["fills"][0]["created_time"] = "2026-10-17T03:31:30Z".into();
+        let saved = books.positions["market_positions"][0].clone();
+        books.positions["market_positions"] = serde_json::json!([]);
+        saved
+    };
+    let omitted = piece6_flat_cash(&mut peer, &desk, "R-no-opening")
+        .await
+        .expect("R cash");
+    assert!(
+        !is_complete(&omitted.finish.outcome),
+        "omitted opening stays Incomplete: {:?}",
+        omitted.finish.outcome
+    );
+    assert_eq!(omitted.finish.continuation, PassContinuation::NeedsVenue);
+    assert!(omitted.due, "omission leaves verification due");
+    assert_eq!(omitted.floor, Some(floor), "omission keeps the floor");
+    assert_eq!(
+        omitted.window_before, omitted.window_after,
+        "omission does not advance the window"
+    );
+    assert!(!piece6_ready(&peer).load(Ordering::Acquire));
+    assert!(
+        !piece6_connected(&client),
+        "omission keeps admission closed"
+    );
+    assert_eq!(omitted.fills, 0, "omission adds no FIFO fill");
+    piece6_assert_flat_book(&peer, &desk, 1, 2);
+    assert_eq!(
+        piece6_installed(&peer),
+        economics,
+        "omission preserves the installed economics"
+    );
+
+    {
+        let mut books = peer.books.lock().expect("books");
+        let mut row = saved_position;
+        row["position_fp"] = "0.00".into();
+        books.positions["market_positions"] = serde_json::json!([row]);
+    }
+    let explicit = piece6_flat_cash(&mut peer, &desk, "S-explicit-zero")
+        .await
+        .expect("S cash");
+    assert!(
+        is_complete(&explicit.finish.outcome),
+        "explicit zero opens on its own Cash: {:?}",
+        explicit.finish.outcome
+    );
+    assert_eq!(explicit.finish.continuation, PassContinuation::Settled);
+    assert!(!explicit.due, "explicit zero clears verification");
+    assert!(explicit.floor.is_none(), "explicit zero clears the floor");
+    assert_ne!(
+        explicit.window_before, explicit.window_after,
+        "explicit zero moves the window"
+    );
+    assert!(
+        piece6_ready(&peer).load(Ordering::Acquire),
+        "explicit zero ready"
+    );
+    assert!(piece6_connected(&client), "explicit zero passive admission");
+    assert_eq!(explicit.fills, 0, "explicit zero adds no fill");
+    piece6_assert_flat_book(&peer, &desk, 1, 2);
+
+    peer.books.lock().expect("books").positions["market_positions"] = serde_json::json!([]);
+    let clean = piece6_flat_cash(&mut peer, &desk, "clean-history")
+        .await
+        .expect("clean cash");
+    assert!(
+        is_complete(&clean.finish.outcome),
+        "undisputed flat history stays eligible without a position row: {:?}",
+        clean.finish.outcome
+    );
+    assert_eq!(clean.finish.continuation, PassContinuation::Settled);
+    assert!(!clean.due);
+    assert!(piece6_ready(&peer).load(Ordering::Acquire));
+    assert!(piece6_connected(&client));
+    assert_eq!(clean.fills, 0);
+    piece6_assert_flat_book(&peer, &desk, 1, 2);
+    drop(client);
+    drop(desk);
+    peer.shutdown().await;
+}
+
+/// Finite boundary model for one contested key and one partial key.
+///
+/// Identifiers compare by equality. Occurrences compare with the cutoff.
+/// The real registry decides the evidence half. Guard removal needs that
+/// child's exact witness on the retained pass. The set of reachable states
+/// is closed: one more round of transitions adds nothing.
+#[test]
+fn piece6_opening_model_reaches_a_fixed_point() {
+    use std::collections::HashSet;
+
+    use super::super::fill_registry::{FillTerms, NetEffect};
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    enum OpeningKind {
+        Omitted,
+        ExplicitZero,
+        ExplicitOther,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    enum WitnessKind {
+        Absent,
+        IdOnly,
+        Exact,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    struct Boundary {
+        opening: OpeningKind,
+        cutoff_covers: bool,
+        effects: bool,
+        current_worker: bool,
+        stopped: bool,
+        errored: bool,
+        attempt_matches: bool,
+        retained_pass: bool,
+        guards: [WitnessKind; 2],
+    }
+
+    fn evidence_ok(state: &Boundary) -> bool {
+        state.effects
+            && state.cutoff_covers
+            && state.opening == OpeningKind::ExplicitZero
+            && state.attempt_matches
+    }
+
+    fn guards_proved(state: &Boundary) -> bool {
+        state
+            .guards
+            .iter()
+            .all(|guard| matches!(guard, WitnessKind::Absent | WitnessKind::Exact))
+    }
+
+    fn grants(state: &Boundary) -> bool {
+        evidence_ok(state)
+            && state.current_worker
+            && !state.stopped
+            && !state.errored
+            && state.retained_pass
+            && guards_proved(state)
+    }
+
+    fn flipped(mut state: Boundary, field: u8) -> Boundary {
+        match field {
+            0 => state.cutoff_covers = !state.cutoff_covers,
+            1 => state.effects = !state.effects,
+            2 => state.current_worker = !state.current_worker,
+            3 => state.stopped = !state.stopped,
+            4 => state.errored = !state.errored,
+            5 => state.attempt_matches = !state.attempt_matches,
+            _ => state.retained_pass = !state.retained_pass,
+        }
+        state
+    }
+
+    /// Drop one child only when this retained pass holds that child's exact witness.
+    fn removal(state: Boundary, child: usize) -> Option<Boundary> {
+        if state.retained_pass
+            && state.current_worker
+            && !state.errored
+            && !state.stopped
+            && state.guards[child] == WitnessKind::Exact
+        {
+            let mut removed = state;
+            removed.guards[child] = WitnessKind::Absent;
+            Some(removed)
+        } else {
+            None
+        }
+    }
+
+    fn transitions(state: Boundary) -> Vec<Boundary> {
+        let mut next = Vec::new();
+        for opening in [
+            OpeningKind::Omitted,
+            OpeningKind::ExplicitZero,
+            OpeningKind::ExplicitOther,
+        ] {
+            let mut changed = state;
+            changed.opening = opening;
+            next.push(changed);
+        }
+        for field in 0..7 {
+            next.push(flipped(state, field));
+        }
+        for child in 0..2 {
+            for witness in [WitnessKind::Absent, WitnessKind::IdOnly, WitnessKind::Exact] {
+                let mut changed = state;
+                changed.guards[child] = witness;
+                next.push(changed);
+            }
+            if let Some(removed) = removal(state, child) {
+                next.push(removed);
+            }
+        }
+        // A retained wake replays the same opening and brings no fresh proof.
+        next.push(state);
+        next
+    }
+
+    fn real_discharge(opening: OpeningKind, cutoff_covers: bool, effects: bool) -> bool {
+        let mut registry = FillRegistry::new();
+        let client = ClientOrderId::from("contested");
+        let trade = TradeId::from("contested-trade");
+        let partial_client = ClientOrderId::from("partial");
+        let partial_trade = TradeId::from("partial-trade");
+        let terms = FillTerms {
+            side: OrderSide::Buy,
+            quantity: Quantity::from("2"),
+            price: Price::from("0.600000"),
+            commission: piece6_money("0.0001"),
+            venue_order_id: VenueOrderId::from("order-a"),
+            instrument_id: nautilus_model::identifiers::InstrumentId::from("KX.KALSHI"),
+            ts_event: UnixNanos::from(1_792_207_890_000_000_000),
+        };
+        let mut later = terms;
+        later.ts_event = UnixNanos::from(terms.ts_event.as_u64() + 1);
+        registry.retain_rest(
+            "contested-trade",
+            "contested-trade",
+            "KX",
+            "order-a",
+            terms.ts_event,
+            Some(terms),
+        );
+        registry.observe_bound(
+            client,
+            trade,
+            terms.ts_event,
+            true,
+            Some(terms.venue_order_id),
+            Some(terms.instrument_id),
+        );
+        registry.observe_bound(
+            partial_client,
+            partial_trade,
+            terms.ts_event,
+            true,
+            Some(VenueOrderId::from("order-b")),
+            Some(terms.instrument_id),
+        );
+        registry.adopt_rest(
+            client,
+            trade,
+            Some(terms.instrument_id),
+            terms.venue_order_id,
+        );
+        let attempt_a = UUID4::new();
+        let attempt_b = UUID4::new();
+        assert_ne!(attempt_a, attempt_b, "the two attempts are distinct");
+        assert!(registry.begin_send(client, trade, attempt_a));
+        assert!(registry.begin_send(partial_client, partial_trade, attempt_b));
+        let cutoff = registry.occurrence();
+        registry.observe_candidate(client, trade, later, true);
+        registry.observe_candidate(client, trade, terms, true);
+        registry.record_positive(
+            client,
+            trade,
+            ProofSource::Publication,
+            terms.ts_event,
+            true,
+        );
+        if effects {
+            registry.install_order_effect(client, trade, terms);
+            registry.install_net_effect(client, trade, NetEffect::Committed(terms));
+        }
+        let cutoff = if cutoff_covers { u64::MAX } else { cutoff };
+        let (reported, installed) = match opening {
+            OpeningKind::Omitted => (None, Decimal::ZERO),
+            OpeningKind::ExplicitZero => (Some(Decimal::ZERO), Decimal::ZERO),
+            OpeningKind::ExplicitOther => (Some(Decimal::ONE), Decimal::ZERO),
+        };
+        let partial = registry.can_discharge(
+            partial_client,
+            partial_trade,
+            u64::MAX,
+            Some(Decimal::ZERO),
+            Decimal::ZERO,
+        );
+        assert!(!partial, "the partial key has no qualifying collection");
+        registry.can_discharge(client, trade, cutoff, reported, installed)
+    }
+
+    let seed = Boundary {
+        opening: OpeningKind::Omitted,
+        cutoff_covers: false,
+        effects: false,
+        current_worker: true,
+        stopped: false,
+        errored: false,
+        attempt_matches: true,
+        retained_pass: true,
+        guards: [WitnessKind::IdOnly, WitnessKind::IdOnly],
+    };
+    let mut seen = HashSet::new();
+    let mut pending = vec![seed];
+    while let Some(state) = pending.pop() {
+        if !seen.insert(state) {
+            continue;
+        }
+        if grants(&state) {
+            assert_eq!(state.opening, OpeningKind::ExplicitZero);
+            assert!(state.cutoff_covers);
+            assert!(state.effects);
+            assert!(state.current_worker);
+            assert!(state.retained_pass);
+            assert!(!state.stopped && !state.errored);
+            assert!(guards_proved(&state));
+        }
+        for child in 0..2 {
+            let removed = removal(state, child);
+            if state.guards[child] != WitnessKind::Exact
+                || !state.retained_pass
+                || !state.current_worker
+                || state.errored
+                || state.stopped
+            {
+                assert!(
+                    removed.is_none(),
+                    "child {child} needs its own exact retained witness"
+                );
+            }
+            pending.extend(removed);
+        }
+        pending.extend(transitions(state));
+    }
+    let closed = seen.len();
+    for state in seen.clone() {
+        for next in transitions(state) {
+            assert!(
+                seen.contains(&next),
+                "transition left the fixed point: {state:?} -> {next:?}"
+            );
+        }
+    }
+    assert_eq!(seen.len(), closed);
+    assert!(
+        seen.iter().any(|state| grants(state)),
+        "one grant is reachable"
+    );
+    assert!(
+        seen.iter().any(|state| !grants(state)),
+        "a closed state remains reachable"
+    );
+    assert!(
+        !real_discharge(OpeningKind::Omitted, true, true),
+        "omission is not an opening"
+    );
+    assert!(
+        real_discharge(OpeningKind::ExplicitZero, true, true),
+        "explicit zero matches the installed flat net"
+    );
+    assert!(!real_discharge(OpeningKind::ExplicitOther, true, true));
+    assert!(!real_discharge(OpeningKind::ExplicitZero, false, true));
+    assert!(!real_discharge(OpeningKind::ExplicitZero, true, false));
+    let id_only = seen.iter().find(|state| {
+        state.guards == [WitnessKind::IdOnly, WitnessKind::Exact] && evidence_ok(state)
+    });
+    assert!(id_only.is_some_and(|state| !grants(state)));
+}

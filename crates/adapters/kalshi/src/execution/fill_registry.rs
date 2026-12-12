@@ -47,6 +47,7 @@ use nautilus_model::{
     orders::{Order, OrderAny},
     types::{Money, Price, Quantity},
 };
+use rust_decimal::Decimal;
 
 /// Worker wake. `true` asks the worker to finish the retained pass without a new REST read.
 /// The closure is not part of the registry's debug output.
@@ -1148,12 +1149,32 @@ impl FillRegistry {
         std::mem::take(&mut self.exact_pass)
     }
 
+    /// Instrument stored with the bound row. Missing identity is not an opening.
+    pub(super) fn bound_instrument(
+        &self,
+        client: ClientOrderId,
+        trade: TradeId,
+    ) -> Option<InstrumentId> {
+        self.bound
+            .get(&(client, trade))
+            .and_then(|row| row.instrument_id)
+    }
+
     /// A candidate objection this collection may clear at a successful finish.
     ///
     /// The objection must be the latest one at or before `cutoff`, the established
     /// witnesses must still agree, and both installed effects must already match.
+    /// `reported_net` is the explicit venue net for this row's instrument. `None`
+    /// is an omitted row and cannot clear, even when `installed_net` is zero.
     /// An established dispute, a decline, or a missing effect cannot be cleared here.
-    pub(super) fn can_discharge(&self, client: ClientOrderId, trade: TradeId, cutoff: u64) -> bool {
+    pub(super) fn can_discharge(
+        &self,
+        client: ClientOrderId,
+        trade: TradeId,
+        cutoff: u64,
+        reported_net: Option<Decimal>,
+        installed_net: Decimal,
+    ) -> bool {
         let Some(row) = self.bound.get(&(client, trade)) else {
             return false;
         };
@@ -1172,18 +1193,22 @@ impl FillRegistry {
             && row
                 .net_effect
                 .is_some_and(|effect| effect_agrees(row, effect.terms()))
+            && reported_net.is_some_and(|reported| reported == installed_net)
     }
 
     /// Clear one candidate objection. Returns false when [`Self::can_discharge`] is false.
     ///
     /// This is the only production clearer. The caller is the successful finish arm.
+    /// The opening pair is the same one the caller used to build the clear set.
     pub(super) fn discharge_candidate(
         &mut self,
         client: ClientOrderId,
         trade: TradeId,
         cutoff: u64,
+        reported_net: Option<Decimal>,
+        installed_net: Decimal,
     ) -> bool {
-        if !self.can_discharge(client, trade, cutoff) {
+        if !self.can_discharge(client, trade, cutoff, reported_net, installed_net) {
             return false;
         }
         let Some(row) = self.bound.get_mut(&(client, trade)) else {
@@ -2661,8 +2686,10 @@ mod tests {
             registry.verification_is_due(client, trade),
             "an exact mapped row does not clear the objection"
         );
+        let zero = rust_decimal::Decimal::ZERO;
+        let one = rust_decimal::Decimal::ONE;
         assert!(
-            !registry.can_discharge(client, trade, cutoff_before),
+            !registry.can_discharge(client, trade, cutoff_before, Some(zero), zero),
             "a cutoff from before the objection cannot clear it"
         );
         registry.record_positive(
@@ -2678,16 +2705,32 @@ mod tests {
             registry.verification_is_due(client, trade),
             "installing the effects still leaves the objection"
         );
-        assert!(registry.can_discharge(client, trade, u64::MAX));
-        assert!(registry.discharge_candidate(client, trade, u64::MAX));
+        assert!(
+            !registry.can_discharge(client, trade, u64::MAX, None, zero),
+            "an omitted opening cannot clear a flat objection"
+        );
+        assert!(
+            !registry.can_discharge(client, trade, u64::MAX, Some(one), zero),
+            "a different explicit net cannot clear the objection"
+        );
+        assert!(registry.can_discharge(client, trade, u64::MAX, Some(zero), zero));
+        assert!(registry.discharge_candidate(client, trade, u64::MAX, Some(zero), zero));
         assert!(!registry.verification_is_due(client, trade));
+        assert!(
+            !registry.discharge_candidate(client, trade, u64::MAX, None, zero),
+            "omission cannot discharge after the effects exist"
+        );
         let stale_cutoff = registry.occurrence();
         registry.observe_candidate(client, trade, later, true);
         assert!(
-            !registry.can_discharge(client, trade, stale_cutoff),
+            !registry.can_discharge(client, trade, stale_cutoff, Some(zero), zero),
             "a renewed objection is newer than the pass that already read"
         );
-        assert!(registry.can_discharge(client, trade, u64::MAX));
+        assert!(
+            !registry.can_discharge(client, trade, u64::MAX, None, zero),
+            "a renewed objection still needs an explicit opening"
+        );
+        assert!(registry.can_discharge(client, trade, u64::MAX, Some(zero), zero));
     }
 
     use super::*;
