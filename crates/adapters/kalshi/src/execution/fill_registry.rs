@@ -1026,11 +1026,23 @@ impl FillRegistry {
         // Clear the position summary and the source times it owns. A surviving
         // notice keeps only the contribution recorded on itself. Retiring an
         // Accepted notice afterwards may seed the next summary from that notice.
-        for instrument in position_instruments {
+        // `stage_notices` already consumed these when it cleared the position
+        // notice. Clearing again is idempotent and still runs for a direct caller.
+        // Design:117.
+        self.consume_position_summaries(position_instruments);
+        self.retire_authorized(validated);
+    }
+
+    /// Drop coverage summaries for position notices this pass just cleared.
+    ///
+    /// A time that only the summary held is gone before this lock drops. A later
+    /// pass cannot skip the volume check with it. A surviving fill notice keeps
+    /// `contributed` on itself. Design:117.
+    pub(super) fn consume_position_summaries(&mut self, instruments: &[InstrumentId]) {
+        for instrument in instruments {
             self.coverage.remove(instrument);
             self.summary_source.remove(instrument);
         }
-        self.retire_authorized(validated);
     }
 
     /// Drop coverage that this pass did not just authorize.
@@ -1368,6 +1380,50 @@ mod tests {
             registry.coverage_time(instrument),
             Some(UnixNanos::from(332)),
             "the replay's own evidence does not restore the consumed 06:00"
+        );
+    }
+
+    /// Consuming the summary before any later notice exists drops 06:00.
+    /// The next notice records only its own order time. Design:117.
+    #[test]
+    fn consume_position_summary_drops_a_time_before_a_later_notice() {
+        let mut registry = FillRegistry::new();
+        let instrument = InstrumentId::from("POS.KALSHI");
+        let (trade, version) = noticed(&mut registry, "T1", 100);
+        let client = ClientOrderId::from("A");
+        registry.observe_bound(
+            client,
+            trade,
+            UnixNanos::from(100),
+            true,
+            None,
+            Some(instrument),
+        );
+        assert!(registry.record_positive(
+            client,
+            trade,
+            ProofSource::CacheReceipt,
+            UnixNanos::from(100),
+            true,
+        ));
+        registry.note_execution_time(instrument, UnixNanos::from(6_000));
+        registry.cover_validated(&[(trade, version, UnixNanos::from(200))], &[]);
+        assert_eq!(
+            registry.coverage_time(instrument),
+            Some(UnixNanos::from(6_000))
+        );
+        registry.consume_position_summaries(&[instrument]);
+        assert!(
+            registry.position_source_time(instrument).is_none(),
+            "the spent summary is not readable after it is consumed"
+        );
+        let (replay, replay_version) = noticed(&mut registry, "T1", 332);
+        registry.note_execution_time(instrument, UnixNanos::from(332));
+        registry.cover_validated(&[(replay, replay_version, UnixNanos::from(332))], &[]);
+        assert_eq!(
+            registry.coverage_time(instrument),
+            Some(UnixNanos::from(332)),
+            "retirement of the later notice does not restore 06:00"
         );
     }
 }

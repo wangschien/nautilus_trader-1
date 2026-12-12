@@ -7164,3 +7164,838 @@ async fn piece5_stale_collection_cannot_retire_another_pass() {
     drop(owner);
     peer.shutdown().await;
 }
+
+/// Fix4 finding 1. The 03:50 collection consumes the 06:00 summary in the same
+/// call that clears the position notice. A's duplicate then arrives on the
+/// installed execution socket before commit, and the discarded pass must not
+/// leave that time readable. The 04:00 volume check stays Closed through Cash.
+///
+/// `Cache::order(A).events()` after `ExecutionEngine::process` is the receipt.
+/// `OrderManager::handle_event` is the raw count. Cash is `Portfolio::update_account`
+/// through the installed account watch. Design:117. Nautilus structure §§2, 3, 5.
+async fn piece5_replay_after_clear_body() {
+    let mut peer = ProofPeer::open_fill_socket().await;
+    install_fill_intake(&peer);
+    settle_socket(&mut peer).await;
+    zero_position_economics(&peer);
+    let sibling = restore_sibling(&peer, "client-b", "order-b", "2.00");
+    {
+        let mut books = peer.books.lock().expect("books");
+        let mut order_b = books.orders["orders"][0].clone();
+        order_b["client_order_id"] = "client-b".into();
+        order_b["order_id"] = "order-b".into();
+        order_b["remaining_count_fp"] = "0.00".into();
+        order_b["status"] = "canceled".into();
+        order_b["last_update_time"] = "2026-10-17T06:00:00Z".into();
+        books.orders["orders"].as_array_mut().unwrap().push(order_b);
+        let mut fill_b = books.fills["fills"][0].clone();
+        fill_b["order_id"] = "order-b".into();
+        fill_b["trade_id"] = "fill-b".into();
+        fill_b["fill_id"] = "fill-b".into();
+        books.fills["fills"].as_array_mut().unwrap().push(fill_b);
+        let position = &mut books.positions["market_positions"][0];
+        position["position_fp"] = "2.00".into();
+    }
+    peer.notice_trade(TRADE, 1_792_207_890);
+    let _ = recover_socket(&mut peer).await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, true);
+    install_sibling(&owner, &peer, sibling, "order-b", "2.00");
+    for event in &events {
+        if let nautilus_common::messages::ExecutionEvent::Order(order) = event {
+            owner.engine.borrow_mut().process(order);
+        }
+    }
+    let first = finish_socket(&mut peer);
+    let setup = owner.read(&peer, peer.trade_id, is_complete(&first.outcome), &counts);
+    assert!(setup.complete && setup.ready, "{first:?}");
+    assert_eq!(setup.manager, 2, "A and B each deliver one OrderFilled");
+    assert_eq!(
+        exact_receipts(&owner.cache, &peer.client_id),
+        vec![peer.trade_id]
+    );
+    {
+        let state = peer.private.state.lock().expect("private state");
+        let registry = state.registry.lock().expect("fill registry");
+        assert_eq!(
+            registry.coverage_time(peer.instrument_id),
+            Some(UnixNanos::from(SOURCE_0600)),
+            "B's filled order legitimately contributes 06:00 while the summary is live"
+        );
+    }
+
+    {
+        let mut books = peer.books.lock().expect("books");
+        books.orders["orders"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|order| order["order_id"] == VENUE_ORDER);
+        books.fills["fills"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|fill| fill["order_id"] == VENUE_ORDER);
+        books.positions["market_positions"][0]["last_updated_ts"] = "2026-10-17T03:50:00Z".into();
+    }
+    assert!(
+        peer.private
+            .notice(&position_frame(&peer, "2.00", "2.00"), None)
+            .unwrap()
+    );
+
+    let gap_ran = Arc::new(AtomicBool::new(false));
+    let ran = Arc::clone(&gap_ran);
+    let notices = peer.notices.clone();
+    let registry = Arc::clone(&peer.private.state.lock().expect("private state").registry);
+    let socket = peer.ws.clone();
+    let instrument = peer.instrument_id;
+    let frame = fill_frame(&peer, TRADE, 1_792_207_890);
+    peer.private
+        .state
+        .lock()
+        .expect("private state")
+        .set_commit_gap(Some(Arc::new(move || {
+            // Private state is not held. Do not hold the registry across the wait:
+            // the handler locks it under the producer mutex. Design:55, Design:117.
+            ran.store(true, Ordering::SeqCst);
+            {
+                let registry = registry.lock().expect("fill registry");
+                assert!(
+                    registry.notices().is_empty(),
+                    "clearing the position notice leaves no fill notice"
+                );
+                assert!(
+                    registry.coverage_time(instrument).is_none(),
+                    "the summary is consumed with the position notice, before commit"
+                );
+                assert!(
+                    registry.position_source_time(instrument).is_none(),
+                    "06:00 is not readable after the notice is cleared"
+                );
+            }
+            notices
+                .send(frame.clone())
+                .expect("execution socket accepts the duplicate of A");
+            let trade = TradeId::from(TRADE);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let recorded = {
+                    let registry = registry.lock().expect("fill registry");
+                    registry
+                        .notices()
+                        .get(&trade)
+                        .map(|notice| (notice.version, notice.rest_covered, notice.ts_event))
+                };
+                if let Some((version, covered, ts_event)) = recorded {
+                    assert_ne!(version, 0, "a producer record is never version zero");
+                    assert!(!covered, "recording the duplicate does not cover it");
+                    assert_eq!(
+                        ts_event,
+                        UnixNanos::from(1_792_207_890 * 1_000_000_000),
+                        "the duplicate keeps its own inclusive floor"
+                    );
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the execution socket did not record the duplicate"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            socket.with_producer_epoch(|_| ());
+        })));
+
+    let discarded = recover_socket(&mut peer).await;
+    assert!(
+        gap_ran.load(Ordering::SeqCst),
+        "the duplicate must arrive after the clear and before commit"
+    );
+    assert!(
+        !is_complete(&discarded),
+        "dequeuing the replay discards the position pass: {discarded:?}"
+    );
+    let replay_floor = UnixNanos::from(1_792_207_890 * 1_000_000_000);
+    let (replay_version, _, replay_covered, replay_ts) =
+        notice_facts(&peer, TRADE).expect("the replay notice survived the discarded pass");
+    assert_ne!(replay_version, 0);
+    assert!(!replay_covered);
+    assert_eq!(replay_ts, replay_floor);
+    {
+        let state = peer.private.state.lock().expect("private state");
+        let registry = state.registry.lock().expect("fill registry");
+        assert!(registry.coverage_time(peer.instrument_id).is_none());
+        assert!(
+            registry.position_source_time(peer.instrument_id).is_none(),
+            "the discarded pass did not put 06:00 back"
+        );
+    }
+    assert_eq!(
+        count_trade(&peer.drain(), peer.trade_id),
+        0,
+        "the duplicate emits no second OrderFilled"
+    );
+    let after_gap = owner.read(&peer, peer.trade_id, false, &counts);
+    assert_eq!(after_gap.manager, 2);
+    assert_eq!(
+        exact_receipts(&owner.cache, &peer.client_id),
+        vec![peer.trade_id]
+    );
+
+    let replay = recover_socket(&mut peer).await;
+    let _replay_finish = finish_socket(&mut peer);
+    {
+        let state = peer.private.state.lock().expect("private state");
+        let registry = state.registry.lock().expect("fill registry");
+        assert!(
+            registry.notices().get(&peer.trade_id).is_none(),
+            "the A-only collection retires the replay on its own evidence: {replay:?}"
+        );
+        assert_eq!(
+            registry.coverage_time(peer.instrument_id),
+            Some(UnixNanos::from(SOURCE_0332)),
+            "the A-only collection establishes 03:32, not the consumed 06:00"
+        );
+        assert_ne!(
+            registry.position_source_time(peer.instrument_id),
+            Some(UnixNanos::from(SOURCE_0600))
+        );
+    }
+    assert_eq!(count_trade(&peer.drain(), peer.trade_id), 0);
+
+    arm_worker(&peer, true);
+    install_worker_wake(&peer);
+    let cache = Rc::clone(&owner.cache);
+    let mut client = admission_client(&peer, Rc::clone(&cache));
+    client.install_account_watch();
+    assert!(
+        peer.private
+            .notice(&position_frame(&peer, "5.00", "2.00"), None)
+            .unwrap()
+    );
+    peer.books.lock().expect("books").positions["market_positions"][0]["last_updated_ts"] =
+        "2026-10-17T04:00:00Z".into();
+    let window_before = peer.private.state.lock().expect("private state").start;
+    let next = recover_socket(&mut peer).await;
+    let text = match &next {
+        RecoveryOutcome::Incomplete(error) => error.to_string(),
+        other => panic!("the 04:00 volume check must stay Closed, got {other:?}"),
+    };
+    assert!(
+        text.contains("traded volume"),
+        "volume 5.00 against local 2.00 stays Incomplete: {text}"
+    );
+    assert!(!passive_connected(&client));
+    let window_closed = peer.private.state.lock().expect("private state").start;
+    assert!(
+        window_closed <= window_before,
+        "a Closed volume failure may rewind and must not advance the window"
+    );
+    let reading = owner.read(&peer, peer.trade_id, false, &counts);
+    assert!(!reading.ready);
+    assert_eq!(reading.manager, 2);
+    assert_eq!(
+        exact_receipts(&owner.cache, &peer.client_id),
+        vec![peer.trade_id],
+        "Cache::order(A).events() still has the one OrderFilled"
+    );
+
+    let trade_id = peer.trade_id;
+    let (due, replay_fills) = take_account_and_fills(&mut peer, trade_id);
+    assert_eq!(
+        replay_fills, 0,
+        "the volume pass emits no second OrderFilled"
+    );
+    let mut portfolio = portfolio_on(&cache);
+    stage_account(&cache, &due);
+    let private = &peer.private;
+    let requests = &mut peer.requests;
+    let events = &mut peer.ws_events;
+    let decision = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| drive_wakes(private, requests, events, 1));
+        portfolio.update_account(&due);
+        worker.join().expect("account driver")
+    });
+    let wake = &decision[0];
+    assert!(
+        !is_complete(&wake.outcome),
+        "the due Cash observation does not open the volume failure: {wake:?}"
+    );
+    assert!(!passive_connected(&client));
+    assert_eq!(
+        peer.private.state.lock().expect("private state").start,
+        window_closed,
+        "the due Cash observation does not advance the window"
+    );
+    let end = owner.read(&peer, peer.trade_id, false, &counts);
+    assert_eq!(end.state, Some(ApplicationState::Accepted));
+    assert_eq!(end.manager, 2);
+    assert_eq!(
+        exact_receipts(&owner.cache, &peer.client_id),
+        vec![peer.trade_id]
+    );
+    assert_eq!(end.cache_trades, 1);
+    client.release_account_watch();
+    drop(portfolio);
+    drop(client);
+    drop(owner);
+    peer.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn piece5_replay_after_position_clear_before_commit_stays_closed() {
+    // The proof socket's server runs on this runtime. The commit-gap hook blocks
+    // its own thread, so the body stays on a LocalSet driven beside the pool.
+    let handle = tokio::runtime::Handle::current();
+    let joined = std::thread::spawn(move || {
+        let local = tokio::task::LocalSet::new();
+        handle.block_on(local.run_until(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(60),
+                piece5_replay_after_clear_body(),
+            )
+            .await
+            .expect("replay-after-clear hung");
+        }))
+    })
+    .join();
+    joined.expect("replay-after-clear schedule");
+}
+
+/// Fix4 finding 2a. A duplicate of A's fill is on the execution hook before
+/// teardown. Reconnect installs a validated pass, then dropping that connect
+/// retires the installation. Draining the canceled generation keeps the replay
+/// and its floor. A later collection on the new installation retires it.
+///
+/// The duplicate is the same fill on A's original order. Receipts are
+/// `Cache::order(A).events()` after `ExecutionEngine::process`. The raw count is
+/// `OrderManager::handle_event` / `handle_order_filled`. Design:102.
+/// Nautilus structure §§2, 3, 5.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn piece5_canceled_installation_drain_keeps_replay_and_floor() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(90),
+                piece5_canceled_installation_body(),
+            )
+            .await
+            .expect("canceled-installation drain hung");
+        })
+        .await;
+}
+
+async fn piece5_canceled_installation_body() {
+    use std::sync::Arc;
+
+    use nautilus_common::clients::ExecutionClient;
+
+    const REPLAY_TS: u64 = 1_792_207_890;
+
+    let peer = ProofPeer::open().await;
+    peer.ws.stop().await.expect("release the proof socket");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let definition = peer
+        .private
+        .definitions
+        .read()
+        .expect("definitions")
+        .get(&peer.instrument_id)
+        .expect("definition")
+        .clone();
+    cache
+        .borrow_mut()
+        .add_instrument(definition.clone().into())
+        .expect("instrument");
+    let config = crate::config::KalshiExecutionClientConfig {
+        account_id: peer.account_id,
+        api_key_id: peer.transport.api_key_id.clone(),
+        private_key: peer.transport.private_key.clone(),
+        base_url_http: peer.transport.base_url_http.clone(),
+        base_url_ws: peer.transport.base_url_ws.clone(),
+        exchange_index: 3,
+        ws_timeout_secs: 30,
+        ..Default::default()
+    };
+    let core = nautilus_live::ExecutionClientCore::new(
+        peer.private.emitter.trader_id(),
+        "KALSHI".into(),
+        *crate::common::consts::KALSHI_VENUE,
+        nautilus_model::enums::OmsType::Netting,
+        peer.account_id,
+        AccountType::Cash,
+        Some(Currency::USD()),
+        Rc::clone(&cache),
+    );
+    let mut client =
+        super::super::KalshiExecutionClient::new(core, config, Rc::clone(&cache).into())
+            .expect("execution client");
+    client
+        .definitions
+        .write()
+        .expect("definitions")
+        .insert(peer.instrument_id, definition);
+    // One Cache for the client, Portfolio, ExecutionEngine, and OrderManager.
+    // Quantity 2.00 keeps A current after its single 1.00 fill. Nautilus structure §§2, 3, 5.
+    let owned_id = ClientOrderId::from(CLIENT);
+    let mut owned = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(client.core.trader_id)
+        .strategy_id(peer.strategy_id)
+        .instrument_id(peer.instrument_id)
+        .client_order_id(owned_id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("2.00"))
+        .price(Price::from("0.600000"))
+        .build();
+    owned
+        .apply(OrderEventAny::Submitted(OrderSubmitted::new(
+            owned.trader_id(),
+            owned.strategy_id(),
+            peer.instrument_id,
+            owned_id,
+            peer.account_id,
+            nautilus_core::UUID4::new(),
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+        )))
+        .expect("submit owned order");
+    owned
+        .apply(OrderEventAny::Accepted(OrderAccepted::new(
+            owned.trader_id(),
+            owned.strategy_id(),
+            peer.instrument_id,
+            owned_id,
+            VENUE_ORDER.into(),
+            peer.account_id,
+            nautilus_core::UUID4::new(),
+            UnixNanos::from(2),
+            UnixNanos::from(2),
+            false,
+        )))
+        .expect("accept owned order");
+    cache
+        .borrow_mut()
+        .add_order(owned, None, Some(client.core.client_id), false)
+        .expect("cache owns A");
+    let clock = Rc::new(RefCell::new(VirtualClock::new()));
+    let engine = Rc::new(RefCell::new(ExecutionEngine::new(
+        Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+        Rc::clone(&cache),
+        None,
+    )));
+    let manager = Rc::new(RefCell::new(OrderManager::new(
+        Rc::clone(&clock) as Rc<RefCell<dyn Clock>>,
+        Rc::clone(&cache),
+        false,
+    )));
+    let manager_count = Arc::new(AtomicU64::new(0));
+    let count = Arc::clone(&manager_count);
+    let manager_for_handler = Rc::clone(&manager);
+    let strategy = TypedHandler::from(move |event: &OrderEventAny| {
+        if matches!(event, OrderEventAny::Filled(_)) {
+            count.fetch_add(1, Ordering::SeqCst);
+        }
+        manager_for_handler.borrow_mut().handle_event(event);
+    });
+    let strategy_topic = format!("events.order.{}", peer.strategy_id);
+    msgbus::subscribe_order_events(strategy_topic.clone().into(), strategy.clone(), None);
+    client.private.lock().expect("private state").start =
+        UnixNanos::from(1_792_000_000_000_000_000);
+    let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
+    client.emitter.set_sender(sender);
+    let account_id = client.core.account_id;
+    let mut held_until_account: Vec<OrderEventAny> = Vec::new();
+    {
+        let connect = client.connect();
+        tokio::pin!(connect);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut connect => {
+                    result.expect("opening connect");
+                    break;
+                }
+                event = output.recv() => {
+                    let event = event.expect("execution emitter closed");
+                    match event {
+                        nautilus_common::messages::ExecutionEvent::Account(state) => {
+                            stage_account(&cache, &state);
+                            portfolio_on(&cache).update_account(&state);
+                            for order in held_until_account.drain(..) {
+                                engine.borrow_mut().process(&order);
+                            }
+                        }
+                        nautilus_common::messages::ExecutionEvent::Order(order) => {
+                            if cache.borrow().account(&account_id).is_some() {
+                                engine.borrow_mut().process(&order);
+                            } else {
+                                held_until_account.push(order);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        while let Ok(event) = output.try_recv() {
+            match event {
+                nautilus_common::messages::ExecutionEvent::Account(state) => {
+                    stage_account(&cache, &state);
+                    portfolio_on(&cache).update_account(&state);
+                }
+                nautilus_common::messages::ExecutionEvent::Order(order) => {
+                    held_until_account.push(order);
+                }
+                _ => {}
+            }
+        }
+        if cache.borrow().account(&account_id).is_some() {
+            for order in held_until_account.drain(..) {
+                engine.borrow_mut().process(&order);
+            }
+        }
+    }
+    let registry = Arc::clone(&client.private.lock().expect("private state").registry);
+    let accepted_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let accepted = registry
+            .lock()
+            .expect("fill registry")
+            .is_accepted(peer.client_id, peer.trade_id);
+        if accepted && manager_count.load(Ordering::SeqCst) == 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < accepted_deadline,
+            "A was not applied before the duplicate; manager={} receipts={:?}",
+            manager_count.load(Ordering::SeqCst),
+            exact_receipts(&cache, &peer.client_id),
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(exact_receipts(&cache, &peer.client_id), vec![peer.trade_id]);
+
+    let intake_gate = Arc::new(StopGate {
+        stop_done: std::sync::Mutex::new(false),
+        cv: std::sync::Condvar::new(),
+    });
+    let production = super::super::KalshiExecutionClient::execution_fill_intake(
+        Arc::clone(&registry),
+        Arc::clone(&client.ready),
+    );
+    let gate_hook = Arc::clone(&intake_gate);
+    client
+        .ws_client
+        .as_ref()
+        .expect("connected socket")
+        .set_fill_intake(Arc::new(move |message| {
+            let fill = matches!(message, KalshiWsMessage::Fill(_));
+            production(message);
+            if !fill {
+                return;
+            }
+            // Producer mutex is held. Release only after begin_shutdown so the
+            // old worker cannot dequeue this duplicate. Design:55, Design:102.
+            let mut stop_done = gate_hook.stop_done.lock().expect("intake gate");
+            while !*stop_done {
+                stop_done = gate_hook.cv.wait(stop_done).expect("intake gate");
+            }
+        }));
+    let sid = peer.fill_sid.load(Ordering::SeqCst);
+    let frame = serde_json::json!({
+        "type": "fill",
+        "sid": sid,
+        "msg": {
+            "trade_id": TRADE,
+            "fill_id": TRADE,
+            "order_id": VENUE_ORDER,
+            "market_ticker": peer.instrument_id.symbol.as_str(),
+            "ts": REPLAY_TS,
+            "exchange_index": 3
+        }
+    })
+    .to_string();
+    peer.notices
+        .send(frame)
+        .expect("execution socket accepts the duplicate of A");
+    let replay_floor = UnixNanos::from(REPLAY_TS * 1_000_000_000);
+    let record_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let replay_version = loop {
+        let recorded = registry
+            .lock()
+            .expect("fill registry")
+            .notices()
+            .get(&peer.trade_id)
+            .map(|notice| (notice.version, notice.rest_covered, notice.ts_event));
+        if let Some((version, covered, ts_event)) = recorded {
+            assert_ne!(version, 0);
+            assert!(!covered, "the duplicate starts uncovered");
+            assert_eq!(ts_event, replay_floor);
+            break version;
+        }
+        assert!(
+            std::time::Instant::now() < record_deadline,
+            "the shipping intake did not record the duplicate on sid {sid}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+
+    // `connect` returns immediately while the core is still connected. Mark it
+    // disconnected so this call is the pending reconnect the guard retires.
+    client.core.set_disconnected();
+    let opening_generation = client
+        .private
+        .lock()
+        .expect("private state")
+        .worker_generation();
+    let paused = Arc::new(AtomicBool::new(false));
+    let pause_gate = Arc::new(StopGate {
+        stop_done: std::sync::Mutex::new(false),
+        cv: std::sync::Condvar::new(),
+    });
+    let hook_slot: Arc<std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let slot_for_hook = Arc::clone(&hook_slot);
+    let state_hook = Arc::clone(&client.private);
+    let paused_hook = Arc::clone(&paused);
+    let pause_for_hook = Arc::clone(&pause_gate);
+    let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let generation = state_hook
+            .lock()
+            .expect("private state")
+            .worker_generation();
+        if generation == opening_generation {
+            // A tick on the old worker must not retire the replay or consume the
+            // one-shot gap the new installation needs. Design:102.
+            let mut state = state_hook.lock().expect("private state");
+            state.invalidate();
+            if let Some(again) = slot_for_hook.lock().expect("hook slot").clone() {
+                state.set_commit_gap(Some(again));
+            }
+            return;
+        }
+        paused_hook.store(true, Ordering::SeqCst);
+        let mut release = pause_for_hook.stop_done.lock().expect("pause gate");
+        while !*release {
+            release = pause_for_hook.cv.wait(release).expect("pause gate");
+        }
+    });
+    *hook_slot.lock().expect("hook slot") = Some(Arc::clone(&hook));
+    client
+        .private
+        .lock()
+        .expect("private state")
+        .set_commit_gap(Some(hook));
+
+    let cancel = client.session_tasks.cancellation_token();
+    let release_gate = Arc::clone(&intake_gate);
+    let intake_helper = std::thread::spawn(move || {
+        while !cancel.is_cancelled() {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let mut stop_done = release_gate.stop_done.lock().expect("intake gate");
+        *stop_done = true;
+        release_gate.cv.notify_one();
+    });
+
+    let private_state = Arc::clone(&client.private);
+    let ready_flag = Arc::clone(&client.ready);
+    let mut dropped_fills = 0usize;
+    let pause_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    {
+        let connect = client.connect();
+        tokio::pin!(connect);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut connect => {
+                    panic!("pending connect returned before the validated pass paused: {result:?}");
+                }
+                event = output.recv() => {
+                    let event = event.expect("execution emitter closed");
+                    if let nautilus_common::messages::ExecutionEvent::Order(OrderEventAny::Filled(fill)) = event {
+                        if fill.trade_id == peer.trade_id {
+                            dropped_fills += 1;
+                        }
+                    }
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {
+                    if paused.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if tokio::time::Instant::now() >= pause_deadline {
+                        let state = private_state.lock().expect("private state");
+                        panic!(
+                            "the new installation did not pause before commit; installed={} generation={} notice={:?} staged={:?}",
+                            state.worker_installed(),
+                            state.worker_generation(),
+                            notice_facts_from(&registry, peer.trade_id),
+                            state.retained_staged_versions(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let helper_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if intake_helper.is_finished() {
+            intake_helper.join().expect("intake helper");
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < helper_deadline,
+            "intake release did not observe cancellation"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    {
+        let state = private_state.lock().expect("private state");
+        assert!(
+            !state.worker_installed(),
+            "dropping the pending connect retires the installation"
+        );
+        let staged = state.retained_staged_versions();
+        assert!(
+            staged.contains(&(peer.trade_id, replay_version)),
+            "the paused pass staged the replay and would have retired it: {staged:?}"
+        );
+    }
+    assert!(
+        !ready_flag.load(Ordering::Acquire),
+        "the internal grant is closed"
+    );
+    assert!(
+        !client.is_connected(),
+        "public admission is closed after the connect borrow ends"
+    );
+    let (version, _, covered, ts_event) =
+        notice_facts_from(&registry, peer.trade_id).expect("the replay is present while paused");
+    assert_eq!(version, replay_version);
+    assert!(!covered);
+    assert_eq!(ts_event, replay_floor);
+    assert_eq!(
+        obligation_floor_from(&registry),
+        Some(replay_floor),
+        "the inclusive floor is pinned while the installation is paused"
+    );
+    assert_eq!(exact_receipts(&cache, &peer.client_id), vec![peer.trade_id]);
+    assert_eq!(manager_count.load(Ordering::SeqCst), 1);
+    assert_eq!(dropped_fills, 0, "the paused pass emits nothing");
+
+    {
+        let mut release = pause_gate.stop_done.lock().expect("pause gate");
+        *release = true;
+        pause_gate.cv.notify_one();
+    }
+    client
+        .finish_shutdown()
+        .await
+        .expect("drain the canceled generation");
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    let (version, _, covered, ts_event) = notice_facts_from(&registry, peer.trade_id)
+        .expect("draining the canceled installation keeps the replay");
+    assert_eq!(version, replay_version);
+    assert!(!covered, "the canceled pass did not cover the replay");
+    assert_eq!(ts_event, replay_floor);
+    assert_eq!(
+        obligation_floor_from(&registry),
+        Some(replay_floor),
+        "the canceled pass did not erase the search floor"
+    );
+    assert!(
+        !client.is_connected(),
+        "admission stays closed after the drain"
+    );
+    assert_eq!(exact_receipts(&cache, &peer.client_id), vec![peer.trade_id]);
+    assert_eq!(manager_count.load(Ordering::SeqCst), 1);
+    assert!(
+        registry
+            .lock()
+            .expect("fill registry")
+            .is_accepted(peer.client_id, peer.trade_id),
+        "A stays Accepted with its single receipt"
+    );
+
+    let mut retired_fills = 0usize;
+    let retire_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    {
+        let connect = client.connect();
+        tokio::pin!(connect);
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut connect => {
+                    result.expect("the current installation collects");
+                    break;
+                }
+                event = output.recv() => {
+                    let event = event.expect("execution emitter closed");
+                    match event {
+                        nautilus_common::messages::ExecutionEvent::Account(state) => {
+                            stage_account(&cache, &state);
+                            portfolio_on(&cache).update_account(&state);
+                        }
+                        nautilus_common::messages::ExecutionEvent::Order(OrderEventAny::Filled(fill))
+                            if fill.trade_id == peer.trade_id =>
+                        {
+                            retired_fills += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {
+                    assert!(
+                        tokio::time::Instant::now() < retire_deadline,
+                        "the current collection did not finish"
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        notice_facts_from(&registry, peer.trade_id).is_none(),
+        "the current collection retires the replay on its own evidence"
+    );
+    assert_eq!(retired_fills, 0, "retirement emits no second OrderFilled");
+    assert_eq!(exact_receipts(&cache, &peer.client_id), vec![peer.trade_id]);
+    assert_eq!(manager_count.load(Ordering::SeqCst), 1);
+    assert!(
+        registry
+            .lock()
+            .expect("fill registry")
+            .is_accepted(peer.client_id, peer.trade_id)
+    );
+    msgbus::unsubscribe_order_events(strategy_topic.as_str().into(), &strategy);
+    drop(manager);
+    drop(engine);
+    client.dispose().expect("release the account watch");
+    peer.http_task.abort();
+    peer.ws_task.abort();
+}
+
+fn notice_facts_from(
+    registry: &Arc<std::sync::Mutex<FillRegistry>>,
+    trade: TradeId,
+) -> Option<(u64, u64, bool, UnixNanos)> {
+    let registry = registry.lock().expect("fill registry");
+    registry.notices().get(&trade).map(|notice| {
+        (
+            notice.version,
+            notice.sequence,
+            notice.rest_covered,
+            notice.ts_event,
+        )
+    })
+}
+
+fn obligation_floor_from(registry: &Arc<std::sync::Mutex<FillRegistry>>) -> Option<UnixNanos> {
+    registry.lock().expect("fill registry").obligation_floor()
+}

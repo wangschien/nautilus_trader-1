@@ -248,6 +248,12 @@ use crate::{
 #[derive(Clone, Debug)]
 pub(super) struct RetainedAdmission {
     epoch: (u64, u64),
+    /// `PrivateState::worker_generation` when this pass was retained.
+    ///
+    /// Retirement requires this value to still be the installed generation. A
+    /// dropped connect advances the counter and leaves the pass. That pass must
+    /// not retire a notice or erase its search floor. Design:102.
+    worker_generation: u64,
     session: String,
     notices_sequence: u64,
     started_at: UnixNanos,
@@ -274,8 +280,11 @@ pub(super) struct RetainedAdmission {
     /// `finish` rechecks the binding under the registry guard before coverage.
     /// A provisional fill-row match is not this list. Design:101.
     staged_fills: Vec<StagedCoverage>,
-    /// Position notices cleared with this collection. Their summary is removed
-    /// when coverage is applied, then an Accepted retirement may restore it.
+    /// Position notices cleared with this collection.
+    ///
+    /// Their summary is consumed when the notice is staged. `finish` clears it
+    /// again, then an Accepted retirement may seed the next summary from that
+    /// notice. Design:117.
     position_instruments: Vec<InstrumentId>,
     /// `finish` has already applied the staged versions. A later wake must not
     /// remove the restored position summary again.
@@ -761,6 +770,30 @@ impl PrivateState {
         self.worker_generation != 0 && self.spawned_generation == self.worker_generation
     }
 
+    /// The generation stamped on a retained pass. Tests read it while a connect
+    /// borrow is held. Production compares the field directly. Design:102.
+    #[cfg(test)]
+    pub(super) fn worker_generation(&self) -> u64 {
+        self.worker_generation
+    }
+
+    /// Versions staged on the retained pass. Empty when no pass is retained.
+    ///
+    /// A paused finish uses this to show the pass had retirement authority
+    /// before a canceled installation was drained. Design:102.
+    #[cfg(test)]
+    pub(super) fn retained_staged_versions(&self) -> Vec<(TradeId, u64)> {
+        self.retained
+            .as_ref()
+            .map(|pass| {
+                pass.staged_fills
+                    .iter()
+                    .map(|row| (row.trade, row.version))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// The spawned worker's connect future was dropped before `disarm`.
     ///
     /// `stop_session` is skipped on that path, so the spawned and current
@@ -849,6 +882,7 @@ impl PrivateState {
             .expire_coverage_authority();
         self.retained = Some(RetainedAdmission {
             epoch,
+            worker_generation: self.worker_generation,
             session: self.session.clone(),
             notices_sequence: self.notices_sequence,
             started_at,
@@ -933,6 +967,30 @@ impl PrivateState {
             .collect()
     }
 
+    /// A canceled or superseded installation cannot retire or erase a search floor.
+    ///
+    /// The caller already holds the registry. Do not lock it again.
+    /// `expire_coverage_authority` clears coverage flags only. The notice and its
+    /// inclusive floor stay for a later current collection. Generation zero is
+    /// direct recovery and still matches. Design:102.
+    fn refuse_retired_installation(
+        &mut self,
+        pass: &RetainedAdmission,
+        registry: &mut FillRegistry,
+        ready: &AtomicBool,
+    ) -> Option<PassFinish> {
+        if pass.worker_generation == self.worker_generation {
+            return None;
+        }
+        self.retained = None;
+        registry.expire_coverage_authority();
+        ready.store(false, std::sync::atomic::Ordering::Release);
+        Some(PassFinish {
+            outcome: RecoveryOutcome::Incomplete(anyhow::anyhow!("retained pass is stale")),
+            continuation: PassContinuation::Stale,
+        })
+    }
+
     /// `finish(P)`. Ordinary recovery and a retained wake both call this.
     ///
     /// The caller holds private state and the producer guard, and has already observed
@@ -951,10 +1009,15 @@ impl PrivateState {
                 continuation: PassContinuation::Absent,
             };
         };
+        // A dropped or superseded connect advances `worker_generation` and leaves
+        // this pass in place. It is stale before either sweep, so it cannot retire
+        // a notice or erase a search floor. Generation zero still matches.
+        // Design:102.
         if self.reports_admitted
             || self.session != pass.session
             || self.notices_sequence != pass.notices_sequence
             || epoch_now != Some(pass.epoch)
+            || pass.worker_generation != self.worker_generation
         {
             self.clear_retained();
             ready.store(false, std::sync::atomic::Ordering::Release);
@@ -992,8 +1055,12 @@ impl PrivateState {
                 .unwrap_or_default();
             // Recheck under this registry guard, before any cover or retirement.
             // The row must name a mapped child whose post-dispatch terms still
-            // match. Design:101.
+            // match. The installing generation must still be current. Design:101.
+            // Design:102.
             let validated = self.authorized_staged(&staged, &mapped);
+            if let Some(stale) = self.refuse_retired_installation(&pass, &mut registry, ready) {
+                return stale;
+            }
             registry.cover_validated(&validated, &positions);
             if let Some(current) = self.retained.as_mut() {
                 current.coverage_applied = true;
@@ -1057,6 +1124,9 @@ impl PrivateState {
             return closed(PassContinuation::Waiting);
         }
 
+        if let Some(stale) = self.refuse_retired_installation(&pass, &mut registry, ready) {
+            return stale;
+        }
         registry.retire_authorized(&authorized);
         self.advance_recovery_held(pass.started_at, &registry, &barrier);
         self.retained = None;
@@ -2722,12 +2792,15 @@ impl PrivateState {
             .has_fill_notice(instrument_id)
     }
 
-    /// Drop order and position notices at or below `cutoff` and remember which
-    /// position summaries the final guard will clear.
+    /// Drop order and position notices at or below `cutoff` and consume the
+    /// position summaries those notices owned.
     ///
-    /// This does not cover or retire fill notices. `finish` does that while it
-    /// still holds the registry, after the epoch exclusion. A direct caller that
-    /// is not a commit uses [`Self::clear_notices`].
+    /// The summary goes in this same call, before the private-state borrow ends.
+    /// A replay that discards the pass before `cover_validated` must not find the
+    /// spent time. This does not cover or retire fill notices. `finish` does that
+    /// while it still holds the registry, after the epoch exclusion, and may seed
+    /// the next summary from an Accepted notice retired in that decision. A direct
+    /// caller that is not a commit uses [`Self::clear_notices`]. Design:117.
     pub(super) fn stage_notices(&mut self, cutoff: u64) {
         self.staged_positions = self
             .notices_positions
@@ -2739,6 +2812,12 @@ impl PrivateState {
             .retain(|_, notice| notice.sequence > cutoff);
         self.notices_positions
             .retain(|_, notice| notice.sequence > cutoff);
+        if !self.staged_positions.is_empty() {
+            self.registry
+                .lock()
+                .expect("fill registry")
+                .consume_position_summaries(&self.staged_positions);
+        }
     }
 
     /// Stage notice maps and apply coverage immediately.
