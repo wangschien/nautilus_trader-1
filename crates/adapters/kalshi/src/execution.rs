@@ -308,6 +308,25 @@ impl KalshiExecutionClient {
             // and then this store overwrite it.
             {
                 let mut registry = filled_registry.lock().expect("fill registry");
+                // Available event terms stay with the proof. A missing commission
+                // is not filled in. This is not REST coverage or a private grant.
+                if let Some(commission) = fill.commission {
+                    let terms = self::fill_registry::FillTerms {
+                        side: fill.order_side,
+                        quantity: fill.last_qty,
+                        price: fill.last_px,
+                        commission,
+                        venue_order_id: fill.venue_order_id,
+                        instrument_id: fill.instrument_id,
+                        ts_event: fill.ts_event,
+                    };
+                    registry.note_applied(
+                        fill.client_order_id,
+                        fill.trade_id,
+                        terms,
+                        !fill.strategy_id.is_external(),
+                    );
+                }
                 let close = registry.record_positive(
                     fill.client_order_id,
                     fill.trade_id,
@@ -992,11 +1011,11 @@ fn resolve_readable_receipts(
                 .map(nautilus_common::cache::OrderRef::cloned),
         };
         let private = private.lock().expect("private state lock is not poisoned");
-        let close = private.registry.lock().expect("fill registry").resolve_readable(
-            client_order_id,
-            trade_id,
-            observed.as_ref(),
-        );
+        let close = private
+            .registry
+            .lock()
+            .expect("fill registry")
+            .resolve_readable(client_order_id, trade_id, observed.as_ref());
         if close {
             ready.store(false, Ordering::Release);
         }

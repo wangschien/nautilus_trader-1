@@ -483,6 +483,13 @@ pub(super) struct TestGaps {
     /// The worker holds private state and does not hold the registry. Production
     /// builds have no field.
     rollback: Option<std::sync::Arc<dyn Fn(RollbackSelection) + Send + Sync>>,
+    /// After one fill's order, net, reservation, and Pending UUID are committed.
+    /// The hook receives a copy. It must not lock private state or the registry.
+    fill_commit: Option<std::sync::Arc<dyn Fn(FillCommit) + Send + Sync>>,
+    /// After the installed original and its reservation match, before the
+    /// preliminary report or any other fallible send. The hook must not lock
+    /// private state.
+    original_reserved: Option<std::sync::Arc<dyn Fn(OriginalReservation) + Send + Sync>>,
 }
 
 /// Keys the worker has copied for removal and has not installed yet.
@@ -490,6 +497,35 @@ pub(super) struct TestGaps {
 #[derive(Clone, Debug)]
 pub(super) struct RollbackSelection {
     pub keys: Vec<(ClientOrderId, TradeId)>,
+}
+
+/// Private economics at one fill's guarded commit, copied under the locks already held.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(super) struct FillCommit {
+    pub client: ClientOrderId,
+    pub trade: TradeId,
+    pub filled: Decimal,
+    pub leaves: Decimal,
+    pub net: Decimal,
+    pub locked: Decimal,
+    pub order_included: bool,
+    pub net_included: bool,
+    pub attempt: Option<UUID4>,
+    pub reserved: Option<Decimal>,
+}
+
+/// Installed original and its client reservation before the next fallible send.
+#[cfg(test)]
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(super) struct OriginalReservation {
+    pub client: ClientOrderId,
+    pub venue: VenueOrderId,
+    pub amount: Option<Decimal>,
+    pub status: OrderStatus,
+    pub locked: Decimal,
 }
 
 /// Private economics at rollback commit, before planning or a balance refresh.
@@ -514,6 +550,8 @@ impl std::fmt::Debug for TestGaps {
             .field("notice", &self.notice.is_some())
             .field("prepare", &self.prepare.is_some())
             .field("rollback", &self.rollback.is_some())
+            .field("fill_commit", &self.fill_commit.is_some())
+            .field("original_reserved", &self.original_reserved.is_some())
             .finish()
     }
 }
@@ -806,6 +844,27 @@ impl PrivateState {
         hook: Option<std::sync::Arc<dyn Fn(RollbackSelection) + Send + Sync>>,
     ) {
         self.test_gaps.rollback = hook;
+    }
+
+    /// Record each guarded fill commit. The hook must not lock private state.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn set_fill_commit_gap(
+        &mut self,
+        hook: Option<std::sync::Arc<dyn Fn(FillCommit) + Send + Sync>>,
+    ) {
+        self.test_gaps.fill_commit = hook;
+    }
+
+    /// Record each installed original after its reservation and before the next send.
+    /// The hook must not lock private state.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn set_original_reserved_gap(
+        &mut self,
+        hook: Option<std::sync::Arc<dyn Fn(OriginalReservation) + Send + Sync>>,
+    ) {
+        self.test_gaps.original_reserved = hook;
     }
 
     /// Projection recorded at the rollback commit, before planning or refresh.
@@ -3004,8 +3063,20 @@ impl PrivateState {
             // must not become the instrument maximum that later skips the volume
             // check. A replay whose fills are already on the order still
             // contributes through `filled_qty`. Design:117.
-            let contributes = plan_contributes(plan);
-            if !contributes {
+            // An unproved Accepted page with no already-counted quantity must
+            // not advance the source time. A fresh fill on a row that is not
+            // Accepted still notes its time.
+            if !plan_contributes(plan) {
+                continue;
+            }
+            let client = plan.original.client_order_id();
+            let unproved = plan.fresh.iter().any(|fill| {
+                let terms = terms_of(&fill.report);
+                registry.is_accepted(client, fill.report.trade_id)
+                    && (!plan.mapped
+                        || !registry.accepts_projection(client, fill.report.trade_id, terms))
+            });
+            if unproved && plan.original.filled_qty().as_decimal() <= Decimal::ZERO {
                 continue;
             }
             registry.note_execution_time(plan.result.instrument_id(), plan.source_ts);
@@ -3404,11 +3475,21 @@ impl PrivateState {
         for fill in fills {
             // Order inclusion and signed-net inclusion are separate. Design:106, root 2.
             // Accepted alone is not inclusion: a zero private base still applies the quantity
-            // and does not enqueue another copy.
-            let (order_included, net_included, proved, retry) = {
-                let registry = self.registry.lock().expect("fill registry");
-                if registry.is_included(id, fill.trade_id) {
+            // and does not enqueue another copy. A missing Accepted effect needs the
+            // mapped source and the full scoped terms before it is counted.
+            let terms = terms_of(fill);
+            let (order_included, net_included, proved, retry, eligible) = {
+                let mut registry = self.registry.lock().expect("fill registry");
+                if registry.is_included(id, fill.trade_id)
+                    && registry.accepts_projection(id, fill.trade_id, terms)
+                {
                     continue;
+                }
+                let accepted = registry.is_accepted(id, fill.trade_id);
+                let eligible =
+                    !accepted || (mapped && registry.accepts_projection(id, fill.trade_id, terms));
+                if !eligible {
+                    registry.withhold_credit(id, fill.trade_id);
                 }
                 let retry =
                     registry
@@ -3421,10 +3502,14 @@ impl PrivateState {
                 (
                     registry.is_order_included(id, fill.trade_id),
                     registry.is_net_included(id, fill.trade_id),
-                    registry.is_accepted(id, fill.trade_id),
+                    accepted,
                     retry,
+                    eligible,
                 )
             };
+            if !eligible {
+                continue;
+            }
 
             anyhow::ensure!(
                 fill.instrument_id == instrument.id
@@ -4229,6 +4314,15 @@ impl PrivateState {
                 Some(report.instrument_id),
                 report.venue_order_id,
             );
+            // Recheck after planning. A positive that wins before reservation
+            // suppresses the offer and does not waive the term or mapping check.
+            let projection_ok = !accepted_now
+                || (plan.mapped && registry.accepts_projection(id, report.trade_id, terms));
+            if !projection_ok {
+                registry.withhold_credit(id, report.trade_id);
+                drop(registry);
+                continue;
+            }
             registry.note_economics(id, report.trade_id, terms);
 
             let order_included = registry.is_order_included(id, report.trade_id);
@@ -4345,8 +4439,48 @@ impl PrivateState {
             if sending {
                 registry.commit_send(id, report.trade_id);
             }
+            registry.release_proved_credit(id, report.trade_id, terms);
+            if planned.event.is_some() || planned.net {
+                registry.note_execution_time(report.instrument_id, plan.source_ts);
+            }
             // Order, net, inclusion, reservation, and Pending UUID share this guard.
+            #[cfg(test)]
+            let fill_commit = self.test_gaps.fill_commit.clone();
+            #[cfg(test)]
+            let fill_snapshot = FillCommit {
+                client: id,
+                trade: report.trade_id,
+                filled: self
+                    .orders
+                    .get(&id)
+                    .map(|context| context.order.filled_qty().as_decimal())
+                    .unwrap_or_default(),
+                leaves: self
+                    .orders
+                    .get(&id)
+                    .map(|context| context.order.leaves_qty().as_decimal())
+                    .unwrap_or_default(),
+                net: self
+                    .positions
+                    .get(&report.instrument_id)
+                    .copied()
+                    .unwrap_or_default(),
+                locked: self
+                    .ledger
+                    .balance()
+                    .ok()
+                    .map(|balance| balance.locked.as_decimal())
+                    .unwrap_or_default(),
+                order_included: registry.is_order_included(id, report.trade_id),
+                net_included: registry.is_net_included(id, report.trade_id),
+                attempt: registry.attempt_id(id, report.trade_id),
+                reserved: self.ledger.client_reservation(id),
+            };
             drop(registry);
+            #[cfg(test)]
+            if let Some(hook) = fill_commit {
+                hook(fill_snapshot);
+            }
         }
 
         for plan in plans {
@@ -4369,6 +4503,18 @@ impl PrivateState {
                 .receipt(&plan.result);
         }
 
+        // Price the original and every preliminary event before insertion.
+        // A failed scratch changes no client binding, order, or reservation.
+        let original_hold = reservation_amount(&plan.original)?;
+        let mut staged = plan.original.clone();
+        let mut staged_holds = Vec::with_capacity(plan.before.len());
+        for event in &plan.before {
+            staged
+                .apply(event.clone())
+                .map_err(|error| anyhow::anyhow!(error))?;
+            staged_holds.push(reservation_amount(&staged)?);
+        }
+
         self.bindings.insert(plan.venue_id, id);
         let source_ts = self
             .orders
@@ -4381,14 +4527,28 @@ impl PrivateState {
                 source_ts,
             },
         );
-
-        let mut staged = plan.original.clone();
-        let mut staged_holds = Vec::with_capacity(plan.before.len());
-        for event in &plan.before {
-            staged
-                .apply(event.clone())
-                .map_err(|error| anyhow::anyhow!(error))?;
-            staged_holds.push(reservation_amount(&staged)?);
+        // The installed original and its reservation are one fact before any
+        // later send, including the preliminary execution report.
+        self.commit_reservation(id, original_hold);
+        #[cfg(test)]
+        if let Some(hook) = self.test_gaps.original_reserved.clone() {
+            let snapshot = OriginalReservation {
+                client: id,
+                venue: plan.venue_id,
+                amount: self.ledger.client_reservation(id),
+                status: self
+                    .orders
+                    .get(&id)
+                    .map(|context| context.order.status())
+                    .unwrap_or(plan.original.status()),
+                locked: self
+                    .ledger
+                    .balance()
+                    .ok()
+                    .map(|balance| balance.locked.as_decimal())
+                    .unwrap_or_default(),
+            };
+            hook(snapshot);
         }
 
         if let Some(report) = &plan.external_before {

@@ -174,7 +174,15 @@ struct BoundFill {
     lookback: UnixNanos,
     venue_order_id: Option<VenueOrderId>,
     instrument_id: Option<InstrumentId>,
+    /// First validated scoped expectation. Distinct from the applied event.
     economics: Option<FillTerms>,
+    /// Publication witness. Not REST coverage, private inclusion, or a grant.
+    ///
+    /// An incomplete publication leaves this empty. It does not invent terms.
+    applied: Option<FillTerms>,
+    /// An Accepted effect is unproved. `record_positive` must not clear it.
+    /// A later exact collection still can.
+    credit_withheld: bool,
 }
 
 impl BoundFill {
@@ -195,8 +203,17 @@ impl BoundFill {
             venue_order_id: None,
             instrument_id: None,
             economics: None,
+            applied: None,
+            credit_withheld: false,
         }
     }
+}
+
+/// Owned Accepted evidence that still cannot credit an effect.
+fn accepted_unproved(row: &BoundFill) -> bool {
+    row.owned
+        && row.state == ApplicationState::Accepted
+        && (!row.order_included || !row.net_included || row.verification_due || row.credit_withheld)
 }
 
 /// One declined row copied under the registry guard before scratch is built.
@@ -440,6 +457,26 @@ impl FillRegistry {
         self.bound.get(&(client, trade)).map(|row| row.lookback)
     }
 
+    /// Publication witness. Empty when the event had no commission to preserve.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn applied_of(&self, client: ClientOrderId, trade: TradeId) -> Option<FillTerms> {
+        self.bound.get(&(client, trade)).and_then(|row| row.applied)
+    }
+
+    /// Bound expectation only. Intake is a different fact and is not copied here.
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(super) fn bound_economics(
+        &self,
+        client: ClientOrderId,
+        trade: TradeId,
+    ) -> Option<FillTerms> {
+        self.bound
+            .get(&(client, trade))
+            .and_then(|row| row.economics)
+    }
+
     /// Accepted keys for one order. Final accounting is this set. Design:144.
     #[cfg(test)]
     pub(super) fn accepted_trades(&self, client: ClientOrderId) -> Vec<TradeId> {
@@ -486,25 +523,112 @@ impl FillRegistry {
     /// Owned `Accepted` keys missing order inclusion or signed-net inclusion.
     ///
     /// Acceptance ends delivery. It does not prove either private effect.
+    /// Withheld credit stays missing even when both flags were set.
     pub(super) fn has_missing_accepted_inclusion(&self) -> bool {
-        self.bound.values().any(|row| {
-            row.owned
-                && row.state == ApplicationState::Accepted
-                && (!row.order_included || !row.net_included)
-        })
+        self.bound.values().any(accepted_unproved)
     }
 
     /// Same rows as [`Self::has_missing_accepted_inclusion`], with their keys.
     pub(super) fn missing_accepted_keys(&self) -> Vec<(ClientOrderId, TradeId)> {
         self.bound
             .iter()
-            .filter(|(_, row)| {
-                row.owned
-                    && row.state == ApplicationState::Accepted
-                    && (!row.order_included || !row.net_included)
-            })
+            .filter(|(_, row)| accepted_unproved(row))
             .map(|(key, _)| *key)
             .collect()
+    }
+
+    /// A missing Accepted effect may use this candidate.
+    ///
+    /// Absent and non-Accepted rows stay on the existing send and retry checks.
+    /// A time-only comparison is not equality. Applied evidence and the scoped
+    /// expectation are separate facts.
+    pub(super) fn accepts_projection(
+        &self,
+        client: ClientOrderId,
+        trade: TradeId,
+        terms: FillTerms,
+    ) -> bool {
+        let Some(row) = self.bound.get(&(client, trade)) else {
+            return true;
+        };
+        if row.state != ApplicationState::Accepted {
+            return true;
+        }
+        if row.applied.is_some_and(|applied| applied != terms) {
+            return false;
+        }
+        if self
+            .economics(client, trade)
+            .is_some_and(|expected| expected != terms)
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Keep an Accepted effect closed. Does not remove a later exact collection.
+    pub(super) fn withhold_credit(&mut self, client: ClientOrderId, trade: TradeId) {
+        let Some(row) = self.bound.get_mut(&(client, trade)) else {
+            return;
+        };
+        if row.state == ApplicationState::Accepted {
+            row.verification_due = true;
+            row.credit_withheld = true;
+        }
+    }
+
+    /// Both effects are on the current base and match the known facts.
+    pub(super) fn release_proved_credit(
+        &mut self,
+        client: ClientOrderId,
+        trade: TradeId,
+        terms: FillTerms,
+    ) {
+        let Some(row) = self.bound.get_mut(&(client, trade)) else {
+            return;
+        };
+        if row.state != ApplicationState::Accepted {
+            return;
+        }
+        if !row.order_included || !row.net_included {
+            return;
+        }
+        if row.applied.is_some_and(|applied| applied != terms) {
+            return;
+        }
+        if row.economics.is_some_and(|expected| expected != terms) {
+            return;
+        }
+        row.credit_withheld = false;
+        row.verification_due = false;
+    }
+
+    /// Store the applied event. Does not write the scoped expectation or inclusion.
+    pub(super) fn note_applied(
+        &mut self,
+        client: ClientOrderId,
+        trade: TradeId,
+        terms: FillTerms,
+        owned_if_new: bool,
+    ) {
+        let row = self
+            .bound
+            .entry((client, trade))
+            .or_insert_with(|| BoundFill::noticed(terms.ts_event, owned_if_new));
+        if row.venue_order_id.is_none() {
+            row.venue_order_id = Some(terms.venue_order_id);
+        }
+        if row.instrument_id.is_none() {
+            row.instrument_id = Some(terms.instrument_id);
+        }
+        match row.applied {
+            None => row.applied = Some(terms),
+            Some(existing) if existing != terms => {
+                row.verification_due = true;
+                row.credit_withheld = true;
+            }
+            Some(_) => {}
+        }
     }
 
     pub(super) fn mark_order_included(&mut self, client: ClientOrderId, trade: TradeId) {
@@ -536,13 +660,17 @@ impl FillRegistry {
         let Some(row) = self.bound.get_mut(&(client, trade)) else {
             return;
         };
-        match row.economics {
-            Some(existing) if existing != terms => {
-                // Two observations of the same fill disagree. Recovery investigates. Design:57.
-                row.verification_due = true;
+        // A candidate cannot replace its comparator or fill an unknown term by assumption.
+        let contradicts_applied = row.applied.is_some_and(|applied| applied != terms);
+        let contradicts_economics = row.economics.is_some_and(|existing| existing != terms);
+        if contradicts_applied || contradicts_economics {
+            row.verification_due = true;
+            if row.state == ApplicationState::Accepted {
+                row.credit_withheld = true;
             }
-            _ => row.economics = Some(terms),
+            return;
         }
+        row.economics = Some(terms);
     }
 
     pub(super) fn economics(&self, client: ClientOrderId, trade: TradeId) -> Option<FillTerms> {
@@ -651,9 +779,7 @@ impl FillRegistry {
         }
         for row in self.bound.values() {
             if row.owned
-                && (row.state != ApplicationState::Accepted
-                    || !row.order_included
-                    || !row.net_included)
+                && (row.state != ApplicationState::Accepted || accepted_unproved(row))
                 && let Some(id) = row.instrument_id
             {
                 ids.insert(id);
@@ -679,6 +805,64 @@ impl FillRegistry {
                 .bound
                 .values()
                 .any(|row| row.owned && row.state != ApplicationState::Accepted)
+    }
+
+    /// Copy full terms onto each compatible bound row.
+    ///
+    /// Returns false when any row still needs the intake copy. A disagreement
+    /// keeps the first expectation and withholds Accepted credit.
+    fn preserve_validated_terms(&mut self, trade: TradeId, intake: &RestIntake) -> bool {
+        let Some(terms) = intake.terms else {
+            return false;
+        };
+        let keys: Vec<(ClientOrderId, TradeId)> = self
+            .bound
+            .iter()
+            .filter(|((_, id), _)| *id == trade)
+            .map(|(key, _)| *key)
+            .collect();
+        if keys.is_empty() {
+            return false;
+        }
+        let mut preserved = true;
+        for key in keys {
+            let Some(row) = self.bound.get_mut(&key) else {
+                continue;
+            };
+            if intake_conflicts_binding(intake, row.venue_order_id, row.instrument_id) {
+                preserved = false;
+                continue;
+            }
+            match row.economics {
+                Some(existing) if existing != terms => {
+                    row.verification_due = true;
+                    if row.state == ApplicationState::Accepted {
+                        row.credit_withheld = true;
+                    }
+                    preserved = false;
+                }
+                None => {
+                    row.economics = Some(terms);
+                    if row.venue_order_id.is_none() {
+                        row.venue_order_id = Some(terms.venue_order_id);
+                    }
+                    if row.instrument_id.is_none() {
+                        row.instrument_id = Some(terms.instrument_id);
+                    }
+                    if row.applied.is_some_and(|applied| applied != terms) {
+                        row.verification_due = true;
+                        row.credit_withheld = true;
+                    }
+                }
+                Some(_) => {
+                    if row.applied.is_some_and(|applied| applied != terms) {
+                        row.verification_due = true;
+                        row.credit_withheld = true;
+                    }
+                }
+            }
+        }
+        preserved
     }
 
     /// Lower every compatible bound floor. A conflict does not take the time.
@@ -746,6 +930,10 @@ impl FillRegistry {
                     if row.instrument_id.is_none() {
                         row.instrument_id = Some(terms.instrument_id);
                     }
+                    if row.applied.is_some_and(|applied| applied != terms) {
+                        row.verification_due = true;
+                        row.credit_withheld = true;
+                    }
                 }
             }
         }
@@ -785,10 +973,7 @@ impl FillRegistry {
             .bound
             .values()
             .filter(|row| {
-                row.owned
-                    && (row.state != ApplicationState::Accepted
-                        || !row.order_included
-                        || !row.net_included)
+                row.owned && (row.state != ApplicationState::Accepted || accepted_unproved(row))
             })
             .map(|row| row.lookback)
             .min();
@@ -896,17 +1081,26 @@ impl FillRegistry {
             .iter()
             .any(|((_, id), row)| *id == trade && row.state == ApplicationState::Accepted)
         {
-            // Acceptance does not consume an earlier minimum. A conflicting page
-            // stays in intake so its floor remains searchable.
+            // Acceptance does not consume an earlier minimum. A time-only page
+            // can lower the floor and cannot become the expectation. Full terms
+            // move onto the matching row or stay in intake.
             let arrival = RestIntake {
                 ticker: ticker.to_string(),
                 venue_order_id: venue_order_id.to_string(),
                 ts_event,
                 terms,
             };
-            let safe = self.lower_bound_floors(trade, &arrival);
-            if safe && !self.rest.contains_key(&trade) {
-                return;
+            if arrival.terms.is_none() {
+                let safe = self.lower_bound_floors(trade, &arrival);
+                if safe && !self.rest.contains_key(&trade) {
+                    return;
+                }
+            } else {
+                let _ = self.lower_bound_floors(trade, &arrival);
+                if self.preserve_validated_terms(trade, &arrival) && !self.rest.contains_key(&trade)
+                {
+                    return;
+                }
             }
         }
         let entry = self.rest.entry(trade).or_insert_with(|| RestIntake {
@@ -974,9 +1168,10 @@ impl FillRegistry {
             match row.economics {
                 Some(existing) if existing != terms => {
                     // The first expectation stays. A contradiction does not overwrite it
-                    // and cannot raise the floor.
-                    if row.state != ApplicationState::Accepted {
-                        row.verification_due = true;
+                    // and cannot raise the floor. Accepted evidence stays withheld.
+                    row.verification_due = true;
+                    if row.state == ApplicationState::Accepted {
+                        row.credit_withheld = true;
                     }
                     row.lookback = tighten_lookback(row.lookback, intake.ts_event);
                     false
@@ -989,10 +1184,18 @@ impl FillRegistry {
                     if row.instrument_id.is_none() {
                         row.instrument_id = Some(terms.instrument_id);
                     }
+                    if row.applied.is_some_and(|applied| applied != terms) {
+                        row.verification_due = true;
+                        row.credit_withheld = true;
+                    }
                     row.lookback = tighten_lookback(row.lookback, intake.ts_event);
                     true
                 }
                 Some(_) => {
+                    if row.applied.is_some_and(|applied| applied != terms) {
+                        row.verification_due = true;
+                        row.credit_withheld = true;
+                    }
                     row.lookback = tighten_lookback(row.lookback, intake.ts_event);
                     true
                 }
@@ -1206,7 +1409,11 @@ impl FillRegistry {
         row.attempt = None;
         row.reserved = None;
         row.reserved_attempt = None;
-        row.verification_due = false;
+        // A conflicting applied event or expectation stays unproved. An exact
+        // receipt clears that only when the caller has already released it.
+        if !row.credit_withheld {
+            row.verification_due = false;
+        }
         row.deferred_rejection = None;
         row.conflicted_attempt = None;
         // Accepted is application. It does not mean the private base already contains
@@ -1440,10 +1647,15 @@ impl FillRegistry {
                 .entry((order.client_order_id(), trade))
                 .or_insert_with(|| BoundFill::noticed(lookback, owned));
             let economics_disagree = row.economics.is_some_and(|expected| expected != terms);
-            if rest_disagrees || economics_disagree {
+            let applied_disagrees = row.applied.is_some_and(|applied| applied != terms);
+            if rest_disagrees || economics_disagree || applied_disagrees {
                 // Conflicting scoped evidence stays unresolved. Design:57, root 6.
                 // The cache event's time is not a substitute for the scoped floor.
+                // It also cannot certify a private projection.
                 row.verification_due = true;
+                if row.state == ApplicationState::Accepted {
+                    row.credit_withheld = true;
+                }
                 let expected_ts = row
                     .economics
                     .map(|expected| expected.ts_event)
@@ -1467,6 +1679,14 @@ impl FillRegistry {
             // Pending is not skipped. Reconnect hydration records the exact receipt.
             // Design:45-46, root 6. A timer must not enqueue another copy.
             let client = order.client_order_id();
+            if let Some(row) = self.bound.get_mut(&(client, trade))
+                && row.applied.map_or(true, |applied| applied == terms)
+                && row.economics.map_or(true, |expected| expected == terms)
+            {
+                // This receipt matches the known facts. It does not prove a
+                // projection that was withheld for a different page.
+                row.credit_withheld = false;
+            }
             self.record_positive(
                 client,
                 trade,
