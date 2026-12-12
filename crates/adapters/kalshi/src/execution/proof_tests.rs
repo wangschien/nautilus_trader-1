@@ -5440,18 +5440,25 @@ fn session_info(session: &str) -> nautilus_core::Params {
     )
 }
 
-fn arm_worker(peer: &ProofPeer, release: bool) {
-    let mut state = peer.private.state.lock().expect("private state");
-    state.install_worker_generation();
-    state.note_worker_spawned();
-    if release {
-        state.release_worker_generation();
-    }
-    state.start = UnixNanos::from(9_000_000_000);
-    assert!(
-        state.worker_installed(),
-        "this pass's generation has a spawned worker"
-    );
+fn arm_worker(peer: &mut ProofPeer, release: bool) {
+    let generation = {
+        let mut state = peer.private.state.lock().expect("private state");
+        let generation = state.install_worker_generation();
+        state.note_worker_spawned();
+        if release {
+            state.release_worker_generation();
+        }
+        state.start = UnixNanos::from(9_000_000_000);
+        assert!(
+            state.worker_installed(),
+            "this pass's generation has a spawned worker"
+        );
+        generation
+    };
+    // The proof driver is this worker. Capture the generation at arm time so a
+    // later cancellation cannot restamp the pass from the shared counter.
+    // Design:102.
+    peer.private.spawned_generation = generation;
 }
 
 fn older_balance(account_id: AccountId, session: &str) -> AccountState {
@@ -5493,7 +5500,7 @@ async fn piece5_accepted_pass(release: bool) -> (ProofPeer, Owner, Counts, Accou
     assert_eq!(accepted.manager, 1);
     assert_eq!(accepted.cache_trades, 1);
 
-    arm_worker(&peer, release);
+    arm_worker(&mut peer, release);
     install_worker_wake(&peer);
     let session = peer
         .private
@@ -6903,7 +6910,7 @@ async fn piece5_consumed_summary_stays_closed_on_insufficient_volume() {
         );
     }
 
-    arm_worker(&peer, true);
+    arm_worker(&mut peer, true);
     install_worker_wake(&peer);
     let cache = Rc::clone(&owner.cache);
     let mut client = admission_client(&peer, Rc::clone(&cache));
@@ -7057,7 +7064,7 @@ async fn piece5_stale_collection_cannot_retire_another_pass() {
         "discarding P expires its coverage before Q collects"
     );
 
-    arm_worker(&peer, true);
+    arm_worker(&mut peer, true);
     install_worker_wake(&peer);
     let cache = Rc::clone(&owner.cache);
     let mut client = admission_client(&peer, Rc::clone(&cache));
@@ -7365,7 +7372,7 @@ async fn piece5_replay_after_clear_body() {
     }
     assert_eq!(count_trade(&peer.drain(), peer.trade_id), 0);
 
-    arm_worker(&peer, true);
+    arm_worker(&mut peer, true);
     install_worker_wake(&peer);
     let cache = Rc::clone(&owner.cache);
     let mut client = admission_client(&peer, Rc::clone(&cache));
@@ -7480,7 +7487,7 @@ async fn piece5_canceled_installation_drain_keeps_replay_and_floor() {
         .run_until(async {
             tokio::time::timeout(
                 std::time::Duration::from_secs(90),
-                piece5_canceled_installation_body(),
+                piece5_canceled_installation_body(false),
             )
             .await
             .expect("canceled-installation drain hung");
@@ -7488,7 +7495,32 @@ async fn piece5_canceled_installation_drain_keeps_replay_and_floor() {
         .await;
 }
 
-async fn piece5_canceled_installation_body() {
+/// Fix5 finding 2a. The reconnecting worker pauses after REST preparation and
+/// the transport epoch check, before `apply_collected` takes private state.
+/// Dropping that connect advances the shared generation. Draining the canceled
+/// worker keeps the replay and its inclusive floor. A later collection on a
+/// newly installed worker retires that version on its own evidence.
+///
+/// The duplicate is the same fill on A's original order. Receipts are
+/// `Cache::order(A).events()` after `ExecutionEngine::process`. The raw count is
+/// `OrderManager::handle_event` / `handle_order_filled`. The public getter is
+/// `ExecutionClient::is_connected`. Design:102. Nautilus structure §§2, 3, 5.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn piece5_cancel_before_retention_keeps_replay_and_floor() {
+    let local = tokio::task::LocalSet::new();
+    local
+        .run_until(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(90),
+                piece5_canceled_installation_body(true),
+            )
+            .await
+            .expect("cancel-before-retention drain hung");
+        })
+        .await;
+}
+
+async fn piece5_canceled_installation_body(pause_before_retain: bool) {
     use std::sync::Arc;
 
     use nautilus_common::clients::ExecutionClient;
@@ -7764,33 +7796,89 @@ async fn piece5_canceled_installation_body() {
     let state_hook = Arc::clone(&client.private);
     let paused_hook = Arc::clone(&paused);
     let pause_for_hook = Arc::clone(&pause_gate);
-    let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-        let generation = state_hook
+    // While this is set, an old worker that already retained cannot retire.
+    // Cleared before the paused worker is released, so the worker under test
+    // decides on its own stamp. Design:102.
+    let old_commit_shield = Arc::new(AtomicBool::new(pause_before_retain));
+    if pause_before_retain {
+        let prepare_slot: Arc<std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let prepare_slot_for_hook = Arc::clone(&prepare_slot);
+        let commit_slot: Arc<std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let commit_slot_for_hook = Arc::clone(&commit_slot);
+        let state_prepare = Arc::clone(&client.private);
+        let state_commit = Arc::clone(&client.private);
+        let paused_prepare = Arc::clone(&paused);
+        let pause_prepare = Arc::clone(&pause_gate);
+        let shield = Arc::clone(&old_commit_shield);
+        let prepare: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let (generation, installed) = {
+                let state = state_prepare.lock().expect("private state");
+                (state.worker_generation(), state.worker_installed())
+            };
+            if installed && generation != opening_generation {
+                paused_prepare.store(true, Ordering::SeqCst);
+                let mut release = pause_prepare.stop_done.lock().expect("pause gate");
+                while !*release {
+                    release = pause_prepare.cv.wait(release).expect("pause gate");
+                }
+                return;
+            }
+            let mut state = state_prepare.lock().expect("private state");
+            if let Some(again) = prepare_slot_for_hook.lock().expect("prepare slot").clone() {
+                state.set_prepare_gap(Some(again));
+            }
+        });
+        *prepare_slot.lock().expect("prepare slot") = Some(Arc::clone(&prepare));
+        let commit: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if !shield.load(Ordering::SeqCst) {
+                return;
+            }
+            let mut state = state_commit.lock().expect("private state");
+            if state.worker_installed() && state.worker_generation() != opening_generation {
+                return;
+            }
+            state.invalidate();
+            if shield.load(Ordering::SeqCst) && state.worker_generation() == opening_generation {
+                if let Some(again) = commit_slot_for_hook.lock().expect("commit slot").clone() {
+                    state.set_commit_gap(Some(again));
+                }
+            }
+        });
+        *commit_slot.lock().expect("commit slot") = Some(Arc::clone(&commit));
+        let mut state = client.private.lock().expect("private state");
+        state.set_prepare_gap(Some(prepare));
+        state.set_commit_gap(Some(commit));
+    } else {
+        let hook: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let generation = state_hook
+                .lock()
+                .expect("private state")
+                .worker_generation();
+            if generation == opening_generation {
+                // A tick on the old worker must not retire the replay or consume the
+                // one-shot gap the new installation needs. Design:102.
+                let mut state = state_hook.lock().expect("private state");
+                state.invalidate();
+                if let Some(again) = slot_for_hook.lock().expect("hook slot").clone() {
+                    state.set_commit_gap(Some(again));
+                }
+                return;
+            }
+            paused_hook.store(true, Ordering::SeqCst);
+            let mut release = pause_for_hook.stop_done.lock().expect("pause gate");
+            while !*release {
+                release = pause_for_hook.cv.wait(release).expect("pause gate");
+            }
+        });
+        *hook_slot.lock().expect("hook slot") = Some(Arc::clone(&hook));
+        client
+            .private
             .lock()
             .expect("private state")
-            .worker_generation();
-        if generation == opening_generation {
-            // A tick on the old worker must not retire the replay or consume the
-            // one-shot gap the new installation needs. Design:102.
-            let mut state = state_hook.lock().expect("private state");
-            state.invalidate();
-            if let Some(again) = slot_for_hook.lock().expect("hook slot").clone() {
-                state.set_commit_gap(Some(again));
-            }
-            return;
-        }
-        paused_hook.store(true, Ordering::SeqCst);
-        let mut release = pause_for_hook.stop_done.lock().expect("pause gate");
-        while !*release {
-            release = pause_for_hook.cv.wait(release).expect("pause gate");
-        }
-    });
-    *hook_slot.lock().expect("hook slot") = Some(Arc::clone(&hook));
-    client
-        .private
-        .lock()
-        .expect("private state")
-        .set_commit_gap(Some(hook));
+            .set_commit_gap(Some(hook));
+    }
 
     let cancel = client.session_tasks.cancellation_token();
     let release_gate = Arc::clone(&intake_gate);
@@ -7826,16 +7914,41 @@ async fn piece5_canceled_installation_body() {
                 }
                 _ = tokio::time::sleep(std::time::Duration::from_millis(20)) => {
                     if paused.load(Ordering::SeqCst) {
+                        if pause_before_retain {
+                            let state = private_state.lock().expect("private state");
+                            assert!(
+                                state.worker_installed(),
+                                "the reconnecting worker is installed after preparation"
+                            );
+                            assert!(
+                                !state.has_retained_pass(),
+                                "the pause is before the pass is retained"
+                            );
+                            assert_ne!(state.worker_generation(), opening_generation);
+                            drop(state);
+                            let (version, _, covered, ts_event) =
+                                notice_facts_from(&registry, peer.trade_id)
+                                    .expect("the replay is present after preparation");
+                            assert_eq!(version, replay_version);
+                            assert!(!covered);
+                            assert_eq!(ts_event, replay_floor);
+                            assert_eq!(
+                                exact_receipts(&cache, &peer.client_id),
+                                vec![peer.trade_id]
+                            );
+                            assert_eq!(manager_count.load(Ordering::SeqCst), 1);
+                        }
                         break;
                     }
                     if tokio::time::Instant::now() >= pause_deadline {
                         let state = private_state.lock().expect("private state");
                         panic!(
-                            "the new installation did not pause before commit; installed={} generation={} notice={:?} staged={:?}",
+                            "the new installation did not pause; before_retain={pause_before_retain} installed={} generation={} notice={:?} staged={:?} retained={}",
                             state.worker_installed(),
                             state.worker_generation(),
                             notice_facts_from(&registry, peer.trade_id),
                             state.retained_staged_versions(),
+                            state.has_retained_pass(),
                         );
                     }
                 }
@@ -7861,11 +7974,23 @@ async fn piece5_canceled_installation_body() {
             !state.worker_installed(),
             "dropping the pending connect retires the installation"
         );
-        let staged = state.retained_staged_versions();
-        assert!(
-            staged.contains(&(peer.trade_id, replay_version)),
-            "the paused pass staged the replay and would have retired it: {staged:?}"
-        );
+        if pause_before_retain {
+            assert_ne!(
+                state.worker_generation(),
+                opening_generation,
+                "dropping the pending connect advances the shared generation"
+            );
+            assert!(
+                !state.has_retained_pass(),
+                "the canceled worker is still before retention"
+            );
+        } else {
+            let staged = state.retained_staged_versions();
+            assert!(
+                staged.contains(&(peer.trade_id, replay_version)),
+                "the paused pass staged the replay and would have retired it: {staged:?}"
+            );
+        }
     }
     assert!(
         !ready_flag.load(Ordering::Acquire),
@@ -7889,6 +8014,13 @@ async fn piece5_canceled_installation_body() {
     assert_eq!(manager_count.load(Ordering::SeqCst), 1);
     assert_eq!(dropped_fills, 0, "the paused pass emits nothing");
 
+    if pause_before_retain {
+        old_commit_shield.store(false, Ordering::SeqCst);
+        private_state
+            .lock()
+            .expect("private state")
+            .set_commit_gap(None);
+    }
     {
         let mut release = pause_gate.stop_done.lock().expect("pause gate");
         *release = true;

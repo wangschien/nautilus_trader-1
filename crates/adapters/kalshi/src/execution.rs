@@ -1416,7 +1416,7 @@ impl ExecutionClient for KalshiExecutionClient {
                 .retire_installed_worker();
         });
 
-        let stream = PrivateStream {
+        let mut stream = PrivateStream {
             config: self.config.clone(),
             http: self.http.clone(),
             emitter: self.emitter.clone(),
@@ -1432,6 +1432,7 @@ impl ExecutionClient for KalshiExecutionClient {
                 .collect(),
             ready: Arc::clone(&self.ready),
             ws_client: ws_client.clone(),
+            spawned_generation: 0,
         };
 
         let cash = StartupCash::new(started_at);
@@ -1442,8 +1443,10 @@ impl ExecutionClient for KalshiExecutionClient {
                 .expect("private state lock is not poisoned");
             state.startup_cash = Some(cash);
             // `stop_session` already retired the previous installation. This bump
-            // is the generation the connect loop releases.
-            state.install_worker_generation();
+            // is the generation the connect loop releases. The worker carries it
+            // from here, so a later cancellation cannot restamp the pass.
+            // Design:102.
+            stream.spawned_generation = state.install_worker_generation();
         }
 
         self.install_fill_watch();
@@ -4470,6 +4473,7 @@ mod tests {
                 instruments: HashSet::from([instrument_id]),
                 ready: Arc::clone(&client.ready),
                 ws_client: ws_client.clone(),
+                spawned_generation: 0,
             };
             // 10s identifies this one recovery decision. The parent used the same bound.
             // Design:64, root 4. The returned outcome is the decision. No return counter.
@@ -5280,6 +5284,7 @@ mod tests {
                 instruments: HashSet::from([instrument_id]),
                 ready: Arc::clone(&client.ready),
                 ws_client: ws_client.clone(),
+                spawned_generation: 0,
             };
             // 10s identifies this one recovery decision. The parent used the same bound.
             // Design:64, root 4. The returned outcome is the decision. No return counter.

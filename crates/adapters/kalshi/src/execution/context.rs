@@ -248,11 +248,12 @@ use crate::{
 #[derive(Clone, Debug)]
 pub(super) struct RetainedAdmission {
     epoch: (u64, u64),
-    /// `PrivateState::worker_generation` when this pass was retained.
+    /// Generation of the worker that collected this pass, captured when that
+    /// worker was spawned.
     ///
-    /// Retirement requires this value to still be the installed generation. A
-    /// dropped connect advances the counter and leaves the pass. That pass must
-    /// not retire a notice or erase its search floor. Design:102.
+    /// Retirement compares it with the installed counter. A dropped connect
+    /// advances that counter and must not rewrite this stamp, including when
+    /// the drop lands after preparation and before retention. Design:102.
     worker_generation: u64,
     session: String,
     notices_sequence: u64,
@@ -464,6 +465,9 @@ impl BatchCommands {
 pub(super) struct TestGaps {
     commit: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
     notice: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+    /// After the transport epoch check and before `apply_collected` takes
+    /// private state. Production builds have no field. Design:102.
+    prepare: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
 }
 
 #[cfg(test)]
@@ -473,6 +477,7 @@ impl std::fmt::Debug for TestGaps {
             .debug_struct("TestGaps")
             .field("commit", &self.commit.is_some())
             .field("notice", &self.notice.is_some())
+            .field("prepare", &self.prepare.is_some())
             .finish()
     }
 }
@@ -722,9 +727,26 @@ impl PrivateState {
         self.test_gaps.notice.take()
     }
 
+    /// Pause after REST preparation and the transport epoch check, before this
+    /// pass is retained. A cancellation in that window must not stamp the pass
+    /// with the advanced counter. Design:102.
+    #[cfg(test)]
+    pub(super) fn set_prepare_gap(&mut self, hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+        self.test_gaps.prepare = hook;
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_prepare_gap(&mut self) -> Option<std::sync::Arc<dyn Fn() + Send + Sync>> {
+        self.test_gaps.prepare.take()
+    }
+
     /// The generation installed with this worker. A later release matches only this value.
-    pub(super) fn install_worker_generation(&mut self) {
+    ///
+    /// Returns the generation this installation's worker carries from spawn.
+    /// Connect copies it onto the worker before the task starts. Design:102.
+    pub(super) fn install_worker_generation(&mut self) -> u64 {
         self.worker_generation = self.worker_generation.wrapping_add(1);
+        self.worker_generation
     }
 
     /// `stream.run` was spawned for the current installation.
@@ -873,16 +895,20 @@ impl PrivateState {
         seen_commands: HashSet<UUID4>,
         order_evidence: Vec<OrderEvidence>,
         mutation_revision: u64,
+        collecting_generation: u64,
     ) {
         // Replacing P expires coverage P left on notices. This pass marks only
         // the rows it authorizes in `finish`. Design:101.
+        // `collecting_generation` is the worker's spawned generation, not the
+        // shared counter. A cancellation after preparation must not stamp the
+        // advanced value. Design:102.
         self.registry
             .lock()
             .expect("fill registry")
             .expire_coverage_authority();
         self.retained = Some(RetainedAdmission {
             epoch,
-            worker_generation: self.worker_generation,
+            worker_generation: collecting_generation,
             session: self.session.clone(),
             notices_sequence: self.notices_sequence,
             started_at,
@@ -1009,9 +1035,10 @@ impl PrivateState {
                 continuation: PassContinuation::Absent,
             };
         };
-        // A dropped or superseded connect advances `worker_generation` and leaves
-        // this pass in place. It is stale before either sweep, so it cannot retire
-        // a notice or erase a search floor. Generation zero still matches.
+        // The pass carries the collecting worker's spawned generation. A dropped
+        // or superseded connect advances the installed counter and leaves this
+        // pass in place. It is stale before either sweep, so it cannot retire a
+        // notice or erase a search floor. Generation zero still matches.
         // Design:102.
         if self.reports_admitted
             || self.session != pass.session
@@ -8076,6 +8103,7 @@ mod tests {
         let epoch = (4, 4);
         state.epoch = Some(epoch);
         let revision = state.mutation_revision();
+        let collecting_generation = state.spawned_generation;
         state.retain_pass(
             epoch,
             UnixNanos::from(1),
@@ -8086,6 +8114,7 @@ mod tests {
             std::collections::HashSet::new(),
             Vec::new(),
             revision,
+            collecting_generation,
         );
         let ready = AtomicBool::new(false);
         state.finish(Some(epoch), None, &ready)

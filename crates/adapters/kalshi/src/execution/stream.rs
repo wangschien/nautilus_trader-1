@@ -137,6 +137,12 @@ pub(super) struct PrivateStream {
     pub(super) instruments: HashSet<InstrumentId>,
     pub(super) ready: Arc<AtomicBool>,
     pub(super) ws_client: KalshiWebSocketClient,
+    /// Generation of this worker, copied from the installation that spawned it.
+    ///
+    /// Retention stamps the pass with this value. A later cancellation advances
+    /// the shared counter and must not change it. Direct recovery leaves zero,
+    /// which still matches an uninstalled counter. Design:102.
+    pub(super) spawned_generation: u64,
 }
 
 /// One pass after preparation and before the stale-plan filter. Design:144, root 3.
@@ -416,6 +422,10 @@ impl PrivateStream {
             self.ws_client.connection_epoch() == Some(epoch),
             "private connection changed during recovery"
         );
+        // The production build does not yield. A test may cancel the connect
+        // here, after preparation and before the pass is retained. Design:102.
+        #[cfg(test)]
+        self.fire_prepare_gap();
         let mut state = self
             .state
             .lock()
@@ -563,6 +573,7 @@ impl PrivateStream {
             seen_commands,
             order_evidence,
             mutation_revision,
+            self.spawned_generation,
         );
         drop(state);
         // The claim hook runs after P is addressable and before the decision.
@@ -578,6 +589,19 @@ impl PrivateStream {
             }),
         )?;
         Ok(decision.outcome)
+    }
+
+    /// A test pause runs after the epoch check and before private state is taken.
+    #[cfg(test)]
+    fn fire_prepare_gap(&self) {
+        let hook = self
+            .state
+            .lock()
+            .expect("private state lock is not poisoned")
+            .take_prepare_gap();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 
     /// A test claim runs after the private guard is dropped, then locks it again.
@@ -1839,6 +1863,7 @@ mod tests {
             instruments: HashSet::new(),
             ready: Arc::clone(&ready),
             ws_client,
+            spawned_generation: 0,
         }
     }
 
