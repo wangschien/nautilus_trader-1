@@ -619,6 +619,12 @@ pub struct PrivateState {
     /// Commit-time projection from the last rollback. Absent in production.
     #[cfg(test)]
     last_rollback: Option<RollbackCommit>,
+    /// Mapped children the last dispatch admitted. An empty plan set is empty here.
+    #[cfg(test)]
+    last_mapped_clients: Vec<ClientOrderId>,
+    /// Admitted retry fills on that same dispatch. A suppressed retry is zero.
+    #[cfg(test)]
+    last_retry_offers: usize,
 }
 
 /// Fills of this venue order belong only to it. `fill_id == trade_id`. Design:55, root 5.
@@ -732,6 +738,10 @@ impl PrivateState {
             test_gaps: TestGaps::default(),
             #[cfg(test)]
             last_rollback: None,
+            #[cfg(test)]
+            last_mapped_clients: Vec::new(),
+            #[cfg(test)]
+            last_retry_offers: 0,
         }
     }
 
@@ -788,6 +798,23 @@ impl PrivateState {
         self.last_rollback.clone()
     }
 
+    /// Mapped children and admitted retries observed at the last dispatch.
+    #[cfg(test)]
+    pub(super) fn note_dispatch(&mut self, clients: Vec<ClientOrderId>, offers: usize) {
+        self.last_mapped_clients = clients;
+        self.last_retry_offers = offers;
+    }
+
+    #[cfg(test)]
+    pub(super) fn last_mapped_clients(&self) -> &[ClientOrderId] {
+        &self.last_mapped_clients
+    }
+
+    #[cfg(test)]
+    pub(super) fn last_retry_offers(&self) -> usize {
+        self.last_retry_offers
+    }
+
     /// The generation installed with this worker. A later release matches only this value.
     ///
     /// Returns the generation this installation's worker carries from spawn.
@@ -838,6 +865,19 @@ impl PrivateState {
     /// Design:102. Frozen clause 2.
     pub(super) fn worker_installed(&self) -> bool {
         self.worker_generation != 0 && self.spawned_generation == self.worker_generation
+    }
+
+    /// Whether `spawned` may still retry on this installation.
+    ///
+    /// Generation zero is direct recovery only while the shared counter is still
+    /// zero. A retired worker keeps its nonzero spawned generation and is not
+    /// that direct-recovery case.
+    pub(super) fn retry_collector_current(&self, spawned: u64) -> bool {
+        if spawned == 0 && self.worker_generation == 0 {
+            true
+        } else {
+            self.worker_installed() && self.worker_generation == spawned
+        }
     }
 
     /// The generation stamped on a retained pass. Tests read it while a connect
@@ -1257,6 +1297,20 @@ impl PrivateState {
                 .as_ref()
                 .is_some_and(|mark| mark.session == self.session)
             && self.bootstrap_released()
+    }
+
+    /// Account, venue time, and session of the mark this owner just cleared.
+    ///
+    /// `None` while a replacement is still due. A cached account UUID alone is
+    /// not this reading. The event id and `ts_event` are the published Cash mark.
+    #[cfg(test)]
+    pub(super) fn cleared_cash_mark(&self) -> Option<(UUID4, UnixNanos, String)> {
+        if self.due_account.is_some() {
+            return None;
+        }
+        self.observed_account
+            .as_ref()
+            .map(|mark| (mark.event_id, mark.ts_event, mark.session.clone()))
     }
 
     /// Latch the owner delivery of the due Cash mark.
@@ -2590,11 +2644,7 @@ impl PrivateState {
         filled.sort_by(|left, right| left.0.to_string().cmp(&right.0.to_string()));
         leaves.sort_by(|left, right| left.0.to_string().cmp(&right.0.to_string()));
         holds.sort_by(|left, right| left.0.to_string().cmp(&right.0.to_string()));
-        let mut nets: Vec<_> = self
-            .positions
-            .iter()
-            .map(|(id, net)| (*id, *net))
-            .collect();
+        let mut nets: Vec<_> = self.positions.iter().map(|(id, net)| (*id, *net)).collect();
         nets.sort_by(|left, right| left.0.to_string().cmp(&right.0.to_string()));
         let inclusions = self
             .registry
@@ -2869,7 +2919,9 @@ impl PrivateState {
                     .chain(
                         plans
                             .iter()
-                            .filter(|plan| plan.result.instrument_id() == *id)
+                            .filter(|plan| {
+                                plan.result.instrument_id() == *id && plan_contributes(plan)
+                            })
                             .map(|plan| plan.source_ts),
                     )
                     .max();
@@ -2913,8 +2965,7 @@ impl PrivateState {
             // must not become the instrument maximum that later skips the volume
             // check. A replay whose fills are already on the order still
             // contributes through `filled_qty`. Design:117.
-            let contributes =
-                plan.result.filled_qty().as_decimal() > Decimal::ZERO || !plan.fresh.is_empty();
+            let contributes = plan_contributes(plan);
             if !contributes {
                 continue;
             }
@@ -3315,15 +3366,24 @@ impl PrivateState {
             // Order inclusion and signed-net inclusion are separate. Design:106, root 2.
             // Accepted alone is not inclusion: a zero private base still applies the quantity
             // and does not enqueue another copy.
-            let (order_included, net_included, proved) = {
+            let (order_included, net_included, proved, retry) = {
                 let registry = self.registry.lock().expect("fill registry");
                 if registry.is_included(id, fill.trade_id) {
                     continue;
                 }
+                let retry =
+                    registry
+                        .declined_attempt(id, fill.trade_id)
+                        .map(|attempt| RetryPredecessor {
+                            attempt,
+                            session: self.session.clone(),
+                            admitted: false,
+                        });
                 (
                     registry.is_order_included(id, fill.trade_id),
                     registry.is_net_included(id, fill.trade_id),
                     registry.is_accepted(id, fill.trade_id),
+                    retry,
                 )
             };
 
@@ -3368,11 +3428,15 @@ impl PrivateState {
                 let event = OrderEventAny::Filled(filled);
                 order.apply(event.clone())?;
                 // A proof already on the key suppresses the copy. Design:42, root 1.
+                let send = !proved;
                 fresh.push(PlannedFill {
                     event: Some(event),
                     report: fill.clone(),
-                    send: !proved,
+                    send,
                     net,
+                    // Only a Declined resend carries retry authority. An initial
+                    // Noticed send and a pure projection do not.
+                    retry: send.then_some(retry).flatten(),
                 });
             } else {
                 fresh.push(PlannedFill {
@@ -3380,6 +3444,7 @@ impl PrivateState {
                     report: fill.clone(),
                     send: false,
                     net,
+                    retry: None,
                 });
             }
         }
@@ -4062,6 +4127,18 @@ impl PrivateState {
                 REGISTRY_WAIT.store(false, std::sync::atomic::Ordering::SeqCst);
                 OWNER_FIRST.store(false, std::sync::atomic::Ordering::SeqCst);
             }
+            let terms = terms_of(report);
+            let accepted_now = registry.is_accepted(id, report.trade_id);
+            let retry_ready = planned.retry.as_ref().is_some_and(|retry| {
+                retry.admitted
+                    && registry.declined_retry_ready(id, report.trade_id, retry.attempt, terms)
+            });
+            // Authority is gone and no positive won. Do not enqueue or install.
+            if planned.retry.is_some() && !accepted_now && !retry_ready {
+                drop(registry);
+                continue;
+            }
+
             registry.observe_bound(
                 id,
                 report.trade_id,
@@ -4071,7 +4148,7 @@ impl PrivateState {
                 Some(report.instrument_id),
             );
             registry.adopt_rest(report.trade_id);
-            registry.note_economics(id, report.trade_id, terms_of(report));
+            registry.note_economics(id, report.trade_id, terms);
 
             let order_included = registry.is_order_included(id, report.trade_id);
             let net_included = registry.is_net_included(id, report.trade_id);
@@ -4079,10 +4156,16 @@ impl PrivateState {
                 OrderEventAny::Filled(filled) => filled.event_id,
                 _ => UUID4::new(),
             });
-            let sending = planned.send
+            // A winning positive suppresses only the send. Missing projection stays.
+            let sending = !accepted_now
+                && planned.send
                 && planned.event.is_some()
                 && event_id
                     .is_some_and(|event_id| registry.begin_send(id, report.trade_id, event_id));
+            if planned.retry.is_some() && !accepted_now && !sending {
+                drop(registry);
+                continue;
+            }
             if sending {
                 // Design:42, Design:56, root 1. The registry lock is held. A proof can close the
                 // sender or observe the owner racing this reservation before try_send.
@@ -4618,12 +4701,34 @@ pub(super) struct PrivateOrder {
 /// One planned fill. `send` enqueues the engine event. `net` applies the signed quantity.
 ///
 /// Design:106, root 2. Order inclusion and signed-net inclusion stay separate.
+///
+/// Declined predecessor captured while the fill was planned.
+///
+/// `admitted` is stamped at dispatch from the collecting worker, the planning
+/// session, the active epoch, and this plan's mapped source. It is not authority
+/// by itself: reservation re-reads the live row.
+#[derive(Clone, Debug)]
+pub(super) struct RetryPredecessor {
+    pub attempt: UUID4,
+    pub session: String,
+    pub admitted: bool,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct PlannedFill {
     pub event: Option<OrderEventAny>,
     pub report: FillReport,
     pub send: bool,
     pub net: bool,
+    pub retry: Option<RetryPredecessor>,
+}
+
+/// A plan contributes a position source time only with traded quantity or a fresh fill.
+///
+/// A zero-fill cancellation supplies neither. The same predicate feeds the current
+/// maximum and `record_execution`.
+fn plan_contributes(plan: &OrderPlan) -> bool {
+    plan.result.filled_qty().as_decimal() > Decimal::ZERO || !plan.fresh.is_empty()
 }
 
 /// Planned order events for one venue order, before they are emitted.
@@ -4660,11 +4765,38 @@ impl OrderPlan {
         !self.before.is_empty() || !self.fresh.is_empty() || !self.after.is_empty()
     }
 
+    /// Admitted retry fills on this plan after `admit_retries`.
+    #[cfg(test)]
+    pub(super) fn admitted_retries(&self) -> usize {
+        self.fresh
+            .iter()
+            .filter(|fill| fill.retry.as_ref().is_some_and(|retry| retry.admitted))
+            .count()
+    }
+
     /// Client id when this collection's planner marked the plan mapped.
     ///
     /// `None` is not coverage. Finding 2. The raw venue row is not reclassified here.
     pub(super) fn covered_client(&self) -> Option<ClientOrderId> {
         self.mapped.then(|| self.result.client_order_id())
+    }
+
+    /// Stamp retry admission for this mapped child when the pass is still current.
+    ///
+    /// `eligible` is the collecting installation and the active epoch. The planning
+    /// session must still be the session from before this pass's own invalidation.
+    /// An unmapped child is never admitted.
+    pub(super) fn admit_retries(&mut self, session_before: &str, eligible: bool) {
+        if !eligible || !self.mapped {
+            return;
+        }
+        for fill in &mut self.fresh {
+            if let Some(retry) = &mut fill.retry
+                && retry.session == session_before
+            {
+                retry.admitted = true;
+            }
+        }
     }
 }
 
@@ -8106,6 +8238,7 @@ mod tests {
                 report: fill_report,
                 send: false,
                 net: false,
+                retry: None,
             }],
         )]);
         assert!(
@@ -8146,6 +8279,7 @@ mod tests {
                 report: fill_report,
                 send: false,
                 net: false,
+                retry: None,
             }],
         )]);
         assert_eq!(

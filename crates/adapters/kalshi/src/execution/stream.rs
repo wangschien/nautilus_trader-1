@@ -484,6 +484,12 @@ impl PrivateStream {
         let exposure_changed =
             projected != state.positions || external_leaves != state.external_leaves;
 
+        // The pass's own invalidation below replaces the session. Compare the
+        // planning session to this snapshot, not to the session that invalidation
+        // is about to establish. An earlier stop already changed both.
+        let session_before = state.session.clone();
+        let collector_current = state.retry_collector_current(self.spawned_generation);
+
         if exposure_changed || plans.iter().any(OrderPlan::has_events) || coverage.is_err() {
             self.ready.store(false, Ordering::Release);
             state.invalidate();
@@ -497,7 +503,23 @@ impl PrivateStream {
         // flag remains the admission conjunct and is not a guard veto.
         let mapped_children: HashSet<ClientOrderId> =
             plans.iter().filter_map(OrderPlan::covered_client).collect();
-        state.apply_plans(plans, &self.emitter)?;
+        // The producer guard stays held through the nonblocking offer inside
+        // `apply_plans`. A retired worker is not direct recovery.
+        self.ws_client.with_producer_epoch(|live| {
+            let admit = collector_current && live == Some(epoch);
+            for plan in &mut plans {
+                plan.admit_retries(&session_before, admit);
+            }
+            // Same-pass reading of the children this dispatch actually admitted.
+            // An empty plan set stays empty. This is not a production field.
+            #[cfg(test)]
+            {
+                let clients = plans.iter().filter_map(OrderPlan::covered_client).collect();
+                let offers = plans.iter().map(OrderPlan::admitted_retries).sum();
+                state.note_dispatch(clients, offers);
+            }
+            state.apply_plans(plans, &self.emitter)
+        })?;
         if mapped && let Ok(covered) = coverage {
             // Stage only. `commit_pass` applies coverage and retires under the
             // final registry guard, after the epoch exclusion. A failed coverage

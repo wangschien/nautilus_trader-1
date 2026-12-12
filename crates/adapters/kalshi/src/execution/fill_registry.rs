@@ -167,6 +167,10 @@ struct BoundFill {
     /// lookup was unavailable. Distinct from `verification_due`. Only the owner
     /// spends it, and only while it still names the current attempt.
     deferred_rejection: Option<UUID4>,
+    /// Attempt whose readable Conflict ended negative authority. A later absence,
+    /// purge, unavailable lookup, or replay of this UUID cannot decline, roll
+    /// back, or retry it. A new successfully enqueued attempt is not this UUID.
+    conflicted_attempt: Option<UUID4>,
     lookback: UnixNanos,
     venue_order_id: Option<VenueOrderId>,
     instrument_id: Option<InstrumentId>,
@@ -186,6 +190,7 @@ impl BoundFill {
             proof: None,
             verification_due: false,
             deferred_rejection: None,
+            conflicted_attempt: None,
             lookback,
             venue_order_id: None,
             instrument_id: None,
@@ -228,6 +233,9 @@ pub(super) struct FillRegistry {
     /// Next notice version. Zero is never assigned.
     notice_version: u64,
     wake: Option<Wake>,
+    /// Orders `hydrate_order` examined. A visit is not a receipt.
+    #[cfg(test)]
+    hydrated_orders: Vec<ClientOrderId>,
 }
 
 impl FillRegistry {
@@ -300,6 +308,24 @@ impl FillRegistry {
         self.bound
             .get(&(client, trade))
             .and_then(|row| row.deferred_rejection)
+    }
+
+    /// Attempt whose Conflict ended negative authority. Absent when the attempt was not conflicted.
+    #[cfg(test)]
+    pub(super) fn conflicted_attempt_of(
+        &self,
+        client: ClientOrderId,
+        trade: TradeId,
+    ) -> Option<UUID4> {
+        self.bound
+            .get(&(client, trade))
+            .and_then(|row| row.conflicted_attempt)
+    }
+
+    /// Client orders the hydration loop visited, in visit order.
+    #[cfg(test)]
+    pub(super) fn hydrated_clients(&self) -> &[ClientOrderId] {
+        &self.hydrated_orders
     }
 
     /// Inclusion flags for every bound key. The rollback snapshot reads these
@@ -747,6 +773,45 @@ impl FillRegistry {
         self.notices.insert(trade, notice);
     }
 
+    /// Declined attempt still eligible for one local retry. Not an initial send.
+    ///
+    /// The caller rechecks the collecting worker, session, epoch, and mapped source
+    /// before this query. Economics must still be the rejected attempt's terms.
+    pub(super) fn declined_attempt(&self, client: ClientOrderId, trade: TradeId) -> Option<UUID4> {
+        let row = self.bound.get(&(client, trade))?;
+        if row.state == ApplicationState::Declined {
+            row.attempt
+        } else {
+            None
+        }
+    }
+
+    /// `Declined` predecessor whose effects are gone and whose negative is still unspent.
+    ///
+    /// Verification, Conflict, proof, a reservation, or installed effects refuse the retry.
+    /// An `Accepted` row is not ready: the positive suppresses the send elsewhere.
+    pub(super) fn declined_retry_ready(
+        &self,
+        client: ClientOrderId,
+        trade: TradeId,
+        attempt: UUID4,
+        terms: FillTerms,
+    ) -> bool {
+        let Some(row) = self.bound.get(&(client, trade)) else {
+            return false;
+        };
+        row.state == ApplicationState::Declined
+            && row.attempt == Some(attempt)
+            && !row.verification_due
+            && row.conflicted_attempt.is_none()
+            && row.proof.is_none()
+            && row.deferred_rejection.is_none()
+            && row.reserved.is_none()
+            && !row.order_included
+            && !row.net_included
+            && row.economics == Some(terms)
+    }
+
     /// Worker: reserve `Pending` without publishing it. Returns false when a positive or an
     /// outstanding send already owns the key, so the caller must not enqueue another copy.
     pub(super) fn begin_send(
@@ -759,6 +824,18 @@ impl FillRegistry {
             return false;
         };
         if row.state == ApplicationState::Accepted || (row.verification_due && row.proof.is_some())
+        {
+            return false;
+        }
+        // A Declined retry needs a clear predecessor. Verification without proof,
+        // Conflict, or effects still installed are not a reservation.
+        if row.state == ApplicationState::Declined
+            && (row.verification_due
+                || row.conflicted_attempt.is_some()
+                || row.proof.is_some()
+                || row.deferred_rejection.is_some()
+                || row.order_included
+                || row.net_included)
         {
             return false;
         }
@@ -791,7 +868,9 @@ impl FillRegistry {
         }
         row.attempt = row.reserved_attempt.take();
         row.reserved = None;
+        // Successful supersession resets this attempt's rejection evidence only.
         row.deferred_rejection = None;
+        row.conflicted_attempt = None;
         row.state = ApplicationState::Pending;
         true
     }
@@ -836,6 +915,7 @@ impl FillRegistry {
         row.reserved_attempt = None;
         row.verification_due = false;
         row.deferred_rejection = None;
+        row.conflicted_attempt = None;
         // Accepted is application. It does not mean the private base already contains
         // the quantity. The worker marks inclusion when it projects the fill.
         row.lookback = if row.lookback == UnixNanos::default() {
@@ -875,12 +955,20 @@ impl FillRegistry {
         if row.attempt != Some(event_id) || row.state != ApplicationState::Pending {
             return false;
         }
+        // This attempt's Conflict already ended its negative authority. A later
+        // absence, unavailable lookup, or replay cannot decline or re-arm it.
+        if row.conflicted_attempt == Some(event_id) {
+            row.deferred_rejection = None;
+            row.verification_due = true;
+            return true;
+        }
 
         match lookup {
             CacheLookup::Exact => false,
             CacheLookup::Conflict => {
                 // A conflicting receipt ends deferred absence authority. It does not
                 // decline, roll back, or retry. The key stays unresolved.
+                row.conflicted_attempt = Some(event_id);
                 row.deferred_rejection = None;
                 row.verification_due = true;
                 self.wake(false);
@@ -948,7 +1036,11 @@ impl FillRegistry {
                 self.record_positive(client, trade, ProofSource::CacheReceipt, ts_event, true)
             }
             CacheLookup::Conflict => {
-                if let Some(row) = self.bound.get_mut(&(client, trade)) {
+                if let Some(row) = self.bound.get_mut(&(client, trade))
+                    && row.state == ApplicationState::Pending
+                {
+                    // The readable Conflict belongs to the attempt still Pending.
+                    row.conflicted_attempt = row.attempt;
                     row.deferred_rejection = None;
                 }
                 self.mark_verification_due(client, trade);
@@ -967,6 +1059,11 @@ impl FillRegistry {
         let Some(recorded) = row.deferred_rejection else {
             return false;
         };
+        if row.conflicted_attempt.is_some() {
+            row.deferred_rejection = None;
+            row.verification_due = true;
+            return false;
+        }
         if row.state != ApplicationState::Pending || row.attempt != Some(recorded) {
             row.deferred_rejection = None;
             return false;
@@ -979,9 +1076,28 @@ impl FillRegistry {
         true
     }
 
+    /// Validated REST or report terms for this trade and venue order.
+    ///
+    /// A different venue order is a different binding. Empty intake venue text does
+    /// not override the terms' venue order.
+    fn scoped_rest_terms(&self, trade: TradeId, venue: VenueOrderId) -> Option<FillTerms> {
+        let intake = self.rest.get(&trade)?;
+        let terms = intake.terms?;
+        if terms.venue_order_id != venue {
+            return None;
+        }
+        if !intake.venue_order_id.is_empty() && intake.venue_order_id != venue.as_str() {
+            return None;
+        }
+        Some(terms)
+    }
+
     /// Owner hydration from fill events already on a Cache order. Seeds replay suppression.
     pub(super) fn hydrate_order(&mut self, order: &OrderAny) {
         use nautilus_model::events::OrderEventAny;
+
+        #[cfg(test)]
+        self.hydrated_orders.push(order.client_order_id());
 
         let owned = !order.strategy_id().is_external();
         for event in order.events() {
@@ -1000,10 +1116,6 @@ impl FillRegistry {
                 }
                 continue;
             };
-            let row = self
-                .bound
-                .entry((order.client_order_id(), trade))
-                .or_insert_with(|| BoundFill::noticed(fill.ts_event, owned));
             let terms = FillTerms {
                 side: fill.order_side,
                 quantity: fill.last_qty,
@@ -1013,10 +1125,24 @@ impl FillRegistry {
                 instrument_id: fill.instrument_id,
                 ts_event: fill.ts_event,
             };
-            if let Some(expected) = row.economics
-                && expected != terms
-            {
-                // Conflicting economics stay unresolved. Design:57, root 6.
+            // Retained report terms count even before bound economics exist.
+            // A disagreement must not seed the expectation or grant CacheReceipt.
+            let scoped = self.scoped_rest_terms(trade, fill.venue_order_id);
+            let rest_disagrees = scoped.is_some_and(|expected| expected != terms);
+            let lookback = if rest_disagrees {
+                scoped
+                    .map(|expected| expected.ts_event)
+                    .unwrap_or(fill.ts_event)
+            } else {
+                fill.ts_event
+            };
+            let row = self
+                .bound
+                .entry((order.client_order_id(), trade))
+                .or_insert_with(|| BoundFill::noticed(lookback, owned));
+            let economics_disagree = row.economics.is_some_and(|expected| expected != terms);
+            if rest_disagrees || economics_disagree {
+                // Conflicting scoped evidence stays unresolved. Design:57, root 6.
                 row.verification_due = true;
                 continue;
             }
