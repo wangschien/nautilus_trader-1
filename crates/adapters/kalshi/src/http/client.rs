@@ -59,7 +59,8 @@ static QUOTAS: LazyLock<Mutex<QuotaOwners>> = LazyLock::new(|| Mutex::new(HashMa
 ///
 /// Public construction does not resolve credentials. Authenticated construction validates them
 /// before traffic. Safe reads retry transient failures twice at the adapter, acquiring quota before
-/// each fresh timestamp and signature. Redirects are never followed.
+/// each fresh timestamp and signature. Typed account balance reads send at most once. Redirects
+/// are never followed.
 /// Typed mutations use one adapter-owned attempt. Lower-level transport retries can replay the
 /// original signed request without entering adapter quota or signing. Callers reconcile uncertain
 /// or mismatched acknowledgements.
@@ -463,7 +464,7 @@ impl KalshiHttpClient {
         self.get(&["historical", "cutoff"], &(), false).await
     }
 
-    /// Fetches typed collateral for an explicit subaccount and exchange shard.
+    /// Fetches typed collateral for an explicit subaccount and exchange shard without replay.
     ///
     /// # Errors
     ///
@@ -473,7 +474,16 @@ impl KalshiHttpClient {
         query: &AccountQuery,
     ) -> Result<Balance, KalshiHttpError> {
         validate_subaccount(query.subaccount)?;
-        self.get(&["portfolio", "balance"], query, true).await
+        let response = Box::pin(self.send_raw(
+            Method::GET,
+            &["portfolio", "balance"],
+            query,
+            Option::<&()>::None,
+            true,
+            Operation::BalanceReadOnce,
+        ))
+        .await?;
+        decode_response(response)
     }
 
     /// Fetches one live market/event position page.
@@ -1423,8 +1433,10 @@ impl KalshiHttpClient {
         }
 
         if self.cancellation.is_cancelled()
-            || request.operation != Operation::Read
-                && self.dispatch_check.as_ref().is_some_and(|check| !check())
+            || !matches!(
+                request.operation,
+                Operation::Read | Operation::BalanceReadOnce
+            ) && self.dispatch_check.as_ref().is_some_and(|check| !check())
         {
             return Err(KalshiHttpError::Canceled {
                 dispatched: dispatched.load(Ordering::Acquire),
@@ -1432,6 +1444,14 @@ impl KalshiHttpClient {
         }
 
         dispatched.store(true, Ordering::Release);
+
+        if request.operation == Operation::BalanceReadOnce {
+            return self
+                .client
+                .get_without_replay(request.url.as_str(), Some(headers))
+                .await
+                .map_err(KalshiHttpError::Transport);
+        }
 
         if matches!(
             request.operation,
@@ -1555,6 +1575,7 @@ type QuotaOwners = HashMap<(String, Vec<u8>), Arc<KalshiQuota>>;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Operation {
     Read,
+    BalanceReadOnce,
     Write,
     SubmitOrder,
     /// A batch order submission dispatched by the execution client. It keeps
@@ -1605,6 +1626,7 @@ fn request_charge(
         });
 
     let bucket = match operation {
+        Operation::BalanceReadOnce => Bucket::Balance,
         Operation::Read if path == ["portfolio", "balance"] => Bucket::Balance,
         Operation::Read => Bucket::Read,
         Operation::Write | Operation::SubmitBatch if batch => Bucket::Write(0),

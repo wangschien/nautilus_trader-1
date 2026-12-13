@@ -29,6 +29,7 @@ use nautilus_kalshi::{
 };
 use nautilus_network::{
     dst::{net::TcpListener, task, time},
+    http::HttpClientError,
     retry::RetryError,
 };
 use rstest::rstest;
@@ -1344,6 +1345,158 @@ pub(super) async fn quota_discovery(listener: &TcpListener) {
             "unexpected bootstrap target: {target}"
         );
     }
+}
+
+#[derive(Clone, Copy)]
+enum BalanceReply {
+    Status(u16),
+    Timeout,
+    Disconnect,
+    Cancel,
+}
+
+#[rstest]
+#[case::primary(BalanceReply::Status(200), 0, 3)]
+#[case::numbered(BalanceReply::Status(200), 7, 2)]
+#[case::redirect(BalanceReply::Status(302), 7, 2)]
+#[case::rate_limited(BalanceReply::Status(429), 7, 2)]
+#[case::internal_error(BalanceReply::Status(500), 7, 2)]
+#[case::bad_gateway(BalanceReply::Status(502), 7, 2)]
+#[case::unavailable(BalanceReply::Status(503), 7, 2)]
+#[case::gateway_timeout(BalanceReply::Status(504), 7, 2)]
+#[case::timeout_after_receipt(BalanceReply::Timeout, 7, 2)]
+#[case::disconnect_after_receipt(BalanceReply::Disconnect, 7, 2)]
+#[case::cancel_after_receipt(BalanceReply::Cancel, 7, 2)]
+#[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+#[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+async fn typed_balance_sends_once(
+    #[case] reply: BalanceReply,
+    #[case] subaccount: u32,
+    #[case] exchange_index: u32,
+) {
+    Box::pin(time::timeout(Duration::from_secs(8), async {
+        const PRIVATE_BODY_VALUE: &str = "balance-response-secret";
+        let (listener, address) = peer::bind_peer(18227).await;
+        let client = test_client(address);
+        let cancel_client = client.clone();
+        let (completed, mut completion) = tokio::sync::oneshot::channel();
+        let error_body = serde_json::json!({
+            "error": {"code": "too_many_requests", "message": PRIVATE_BODY_VALUE},
+        });
+        let server_error_body = error_body.clone();
+
+        let server = task::spawn(async move {
+            quota_discovery(&listener).await;
+            let mut attempts = 0;
+            loop {
+                let (mut stream, _) = tokio::select! {
+                    biased;
+                    connection = listener.accept() => connection.unwrap(),
+                    result = &mut completion => {
+                        result.unwrap();
+                        return attempts;
+                    }
+                };
+                let request = peer::read_headers(&mut stream).await;
+                attempts += 1;
+                assert_eq!(request.lines().next().unwrap(), format!(
+                    "GET /custom/v3/portfolio/balance?subaccount={subaccount}&exchange_index={exchange_index} HTTP/1.1"
+                ));
+                assert_signature(&request, "GET", "/custom/v3/portfolio/balance");
+
+                match reply {
+                    BalanceReply::Status(status) => {
+                        let body = if status == 200 {
+                            fixture("balance").to_string()
+                        } else {
+                            server_error_body.to_string()
+                        };
+                        let response = format!(
+                            "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\n\
+                             Connection: close\r\nRetry-After: 1\r\nX-Request-ID: balance-receipt\r\n\
+                             Location: http://{address}/unexpected\r\n\r\n{body}", body.len()
+                        );
+                        stream.write_all(response.as_bytes()).await.unwrap();
+                        stream.flush().await.unwrap();
+                    }
+                    BalanceReply::Disconnect => {}
+                    BalanceReply::Timeout | BalanceReply::Cancel => {
+                        if matches!(reply, BalanceReply::Cancel) {
+                            cancel_client.cancel();
+                        }
+                        let mut byte = [0];
+                        assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
+                    }
+                }
+            }
+        });
+
+        let result = client.get_account_balance(&AccountQuery { subaccount, exchange_index }).await;
+        completed.send(()).unwrap();
+        assert_eq!(server.await.unwrap(), 1);
+
+        match reply {
+            BalanceReply::Status(200) => {
+                assert_eq!(serde_json::to_value(result.unwrap()).unwrap(), fixture("balance"));
+            }
+            BalanceReply::Status(status) => {
+                let error = result.unwrap_err();
+                assert_eq!(error.is_retryable(), status != 302);
+                assert!(!error.is_definitely_not_sent());
+                assert!(!format!("{error:?} {error}").contains(PRIVATE_BODY_VALUE));
+                let KalshiHttpError::Venue { status: actual, evidence } = error else {
+                    panic!("unexpected balance error: {error:?}");
+                };
+                assert_eq!(actual, status);
+                assert_eq!(evidence.retry_after.as_deref(), Some("1"));
+                assert_eq!(evidence.request_id.as_deref(), Some("balance-receipt"));
+                assert_eq!(serde_json::from_str::<Value>(evidence.body.expose_secret()).unwrap(), error_body);
+            }
+            BalanceReply::Cancel => {
+                assert!(matches!(result, Err(KalshiHttpError::Canceled { dispatched: true })));
+            }
+            BalanceReply::Timeout | BalanceReply::Disconnect => {
+                let error = result.unwrap_err();
+                assert!(error.is_retryable());
+                assert!(!error.is_definitely_not_sent());
+                assert!(matches!(
+                    (reply, error),
+                    (BalanceReply::Timeout, KalshiHttpError::Transport(HttpClientError::TimeoutError(_)))
+                        | (BalanceReply::Disconnect, KalshiHttpError::Transport(HttpClientError::TransportError(_)))
+                ));
+            }
+        }
+    }))
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[case::invalid_scope(false, 64)]
+#[case::canceled_before_dispatch(true, 7)]
+#[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+#[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+async fn typed_balance_rejection_sends_nothing(#[case] canceled: bool, #[case] subaccount: u32) {
+    let (listener, address) = peer::bind_peer(18228).await;
+    let client = test_client(address);
+    if canceled {
+        client.cancel();
+    }
+
+    let error = client
+        .get_account_balance(&AccountQuery {
+            subaccount,
+            exchange_index: 2,
+        })
+        .await
+        .unwrap_err();
+    assert!(error.is_definitely_not_sent());
+    assert!(matches!(
+        (canceled, error),
+        (false, KalshiHttpError::Validation(_))
+            | (true, KalshiHttpError::Canceled { dispatched: false })
+    ));
+    peer::assert_no_connection(&listener, address, std::future::ready(())).await;
 }
 
 #[rstest]
