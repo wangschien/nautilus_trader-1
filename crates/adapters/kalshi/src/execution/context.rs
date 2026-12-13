@@ -401,6 +401,7 @@ pub(super) struct GuardEvidence<'a> {
     pub orders: &'a [VenueOrder],
     pub fills: &'a [Fill],
     pub holds: &'a HashMap<super::account::ReservationId, Decimal>,
+    pub objection_cutoff: u64,
 }
 
 /// The only recovery decision. Ordinary recovery and a retained wake both return this.
@@ -755,9 +756,6 @@ pub struct PrivateState {
     decision_wait: Arc<DecisionWait>,
     /// Bumped by every claim, including a claim with no retained pass yet.
     mutation_revision: u64,
-    /// Occurrence sampled by `begin_recovery`. `u64::MAX` lets a direct test finish
-    /// discharge an objection that was already on the registry.
-    pass_cutoff: u64,
     /// Retry attempts already eligible before this pass read. `None` is not a streamed collect.
     pub(super) retry_frozen: Option<HashSet<(ClientOrderId, TradeId, UUID4)>>,
     retained: Option<RetainedAdmission>,
@@ -908,7 +906,6 @@ impl PrivateState {
             decided_tick: 0,
             decision_wait: Arc::new(DecisionWait::new()),
             mutation_revision: 0,
-            pass_cutoff: u64::MAX,
             retry_frozen: None,
             retained: None,
             #[cfg(test)]
@@ -1196,6 +1193,7 @@ impl PrivateState {
         order_evidence: Vec<OrderEvidence>,
         mutation_revision: u64,
         collecting_generation: u64,
+        objection_cutoff: u64,
         current_openings: HashMap<InstrumentId, Decimal>,
         settlement_openings: HashMap<InstrumentId, Decimal>,
         exposure_before_settlement: HashMap<InstrumentId, Decimal>,
@@ -1226,7 +1224,7 @@ impl PrivateState {
             staged_fills: self.staged_fills.clone(),
             position_instruments: self.staged_positions.clone(),
             coverage_applied: false,
-            objection_cutoff: self.pass_cutoff,
+            objection_cutoff,
             fill_sources,
             current_openings,
             settlement_openings,
@@ -1490,24 +1488,13 @@ impl PrivateState {
             .map(|(_, trade, version, rest_ts)| (*trade, *version, *rest_ts))
             .collect();
         registry.restrict_coverage_to(&authorized_trades);
-        let retry = registry.retry_blocks_except(&clear);
-        let uncovered = registry.has_uncovered_notice();
-        let intake = registry.has_unclassified_intake();
-        let identity = registry.has_identity_conflict();
-        // Acceptance is not inclusion. A missing Accepted effect is venue work,
-        // not a Cash wait: `unresolved_except` would select Waiting.
-        let missing_inclusion = registry.missing_blocks_except(&clear);
+        let (fill_needs_venue, unresolved) = registry.finish_debt(&clear);
         let needs_venue = !pass.mapped
             || pass.order_evidence_rejected
             || pass.invalidated
             || revision_moved
             || claims_block
-            || retry
-            || uncovered
-            || intake
-            || identity
-            || missing_inclusion;
-        let unresolved = registry.unresolved_except(&clear);
+            || fill_needs_venue;
         // Piece 4 reads the registry the caller already holds. Do not lock it again.
         if let Some(evidence) = evidence {
             let captured = pass.guards.clone();
@@ -1688,13 +1675,18 @@ impl PrivateState {
             }
         }
         for client in clients {
-            if let Some(order) = cache.order(&client) {
+            if let Some(order) = cache.order_ref(&client)
+                && order.account_id().is_none_or(|id| id == account)
+                && cache.client_id(&client).is_none_or(|route| {
+                    cache.unique_client_id_for_account(account, Some(order.instrument_id().venue))
+                        == Some(*route)
+                })
+            {
                 // OrderRef derefs to the canonical order. Receipt hydration stays
                 // on this owner path, before the paired debt read.
                 registry.hydrate_order(&order);
             }
         }
-        registry.adopt_accepted_rest();
         let open = registry.open_fill_instruments();
         barrier.observe(cache, account, &open);
     }
@@ -1795,15 +1787,7 @@ impl PrivateState {
             return false;
         }
         live.outstanding.iter().all(|child| {
-            self.child_scoped_evidence(
-                *child,
-                evidence.orders,
-                evidence.fills,
-                evidence.holds,
-                mapped_children,
-                registry,
-                clear,
-            )
+            self.child_scoped_evidence(*child, evidence, mapped_children, registry, clear)
         })
     }
 
@@ -1818,9 +1802,7 @@ impl PrivateState {
     fn child_scoped_evidence(
         &self,
         child: ClientOrderId,
-        orders: &[VenueOrder],
-        fills: &[Fill],
-        holds: &HashMap<super::account::ReservationId, Decimal>,
+        evidence: &GuardEvidence<'_>,
         mapped_children: &HashSet<ClientOrderId>,
         registry: &FillRegistry,
         clear: &HashSet<(ClientOrderId, TradeId)>,
@@ -1831,6 +1813,12 @@ impl PrivateState {
         if !mapped_children.contains(&child) {
             return false;
         }
+        let GuardEvidence {
+            orders,
+            fills,
+            holds,
+            objection_cutoff,
+        } = *evidence;
         let Some(venue) = self.venue_row_for_child(child, orders) else {
             return false;
         };
@@ -1909,8 +1897,14 @@ impl PrivateState {
         }
         // Both totals above can be zero when the opening check never applied
         // the fill. The bound key is still owed. Design:68, Design:70.
-        if !self.collection_corroborates_bound_fills(child, &venue.order_id, fills, registry, clear)
-        {
+        if !self.collection_corroborates_bound_fills(
+            order,
+            bound,
+            fills,
+            registry,
+            clear,
+            objection_cutoff,
+        ) {
             return false;
         }
         let reserved = super::account::ReservationId::Client(child);
@@ -1959,33 +1953,37 @@ impl PrivateState {
     /// observation exists.
     fn collection_corroborates_bound_fills(
         &self,
-        child: ClientOrderId,
-        venue_order_id: &str,
+        order: &OrderAny,
+        venue_order_id: VenueOrderId,
         fills: &[Fill],
         registry: &FillRegistry,
         clear: &HashSet<(ClientOrderId, TradeId)>,
+        objection_cutoff: u64,
     ) -> bool {
+        let child = order.client_order_id();
         let mut present = HashSet::new();
-        for fill in fills.iter().filter(|fill| fill.order_id == venue_order_id) {
+        for fill in fills
+            .iter()
+            .filter(|fill| fill.order_id == venue_order_id.as_str())
+        {
             let (Ok(trade), Some(terms)) = (
                 TradeId::new_checked(&fill.trade_id),
                 snapshot_fill_terms(fill),
             ) else {
                 return false;
             };
+            let reading = registry.evaluate(child, trade, Some(terms));
             if !present.insert(trade)
-                || !registry
-                    .evaluate(child, trade, Some(terms))
-                    .source_eligible()
+                || !reading.corroborates(objection_cutoff)
                 || (registry.is_accepted(child, trade)
-                    && !registry.credits_installed(child, trade)
+                    && !reading.credits()
                     && !clear.contains(&(child, trade)))
             {
                 return false;
             }
         }
         registry
-            .open_child_fills(child)
+            .open_child_fills(child, venue_order_id, order.instrument_id())
             .all(|trade| present.contains(&trade))
     }
 
@@ -2344,6 +2342,10 @@ impl PrivateState {
                     .into_iter()
                     .any(|id| !cached_trades.contains(id))
         }) {
+            self.registry
+                .lock()
+                .expect("fill registry")
+                .attribute_order(&order);
             return;
         }
 
@@ -3018,9 +3020,6 @@ impl PrivateState {
         // Design:66, Design:74, root 4.
         self.notices_start = None;
         let registry = self.registry.lock().expect("fill registry");
-        // Sample before this pass reads. A disagreement observed later is a newer
-        // occurrence and cannot be cleared by this pass.
-        self.pass_cutoff = registry.occurrence();
         // Attempts already eligible before the read. A decline discovered while
         // the read is in flight is absent, so this pass cannot offer its retry.
         self.retry_frozen = Some(registry.retry_predecessor_ids());
@@ -3264,15 +3263,16 @@ impl PrivateState {
             let Some(client) = client else {
                 continue;
             };
-            let owned = self
-                .orders
-                .get(&client)
-                .is_none_or(|context| !context.order.strategy_id().is_external());
             let instrument = crate::common::parse::parse_instrument_id(&fill.ticker).ok();
+            let owned = !fill.fill_id.is_empty()
+                && self.orders.get(&client).is_some_and(|context| {
+                    !context.order.strategy_id().is_external()
+                        && Some(context.order.instrument_id()) == instrument
+                        && context.order.venue_order_id().is_none_or(|id| id == venue)
+                });
             let ts = timestamp(&fill.created_time).unwrap_or_default();
             let mut registry = self.registry.lock().expect("fill registry");
             registry.observe_bound(client, trade, ts, owned, Some(venue), instrument);
-            registry.bind_intake(trade);
         }
     }
 
@@ -3823,7 +3823,13 @@ impl PrivateState {
         let order = self
             .recovery_order(source, instrument, emitter, ts_init)?
             .context("external Kalshi order lacks recoverable quantity")?;
-        // Registry inclusion, not an empty application entry. Design:588, root 2.
+        for fill in fills {
+            anyhow::ensure!(
+                fill.account_id == emitter.account_id(),
+                "private fill account mismatch"
+            );
+            self.observe_recovery_fill(source, &order, fill)?;
+        }
         self.plan_from_registry(source, fills, instrument, emitter, ts_init, order)
     }
 
@@ -3889,13 +3895,6 @@ impl PrivateState {
             "invalid executed order counts"
         );
 
-        for fill in fills {
-            anyhow::ensure!(
-                fill.account_id == emitter.account_id(),
-                "private fill account mismatch"
-            );
-            self.observe_recovery_fill(source, &order, fill)?;
-        }
         if self.order_is_stale(source, fills, &order, ts_last) {
             return Ok(None);
         }
@@ -4276,7 +4275,9 @@ impl PrivateState {
             .expect("settlement barrier lock")
             .sealed(instrument_id)
             && (source.fill_count_fp.0 > order.filled_qty().as_decimal()
-                || fills.iter().any(|fill| !self.projected(id, fill.trade_id)))
+                || fills
+                    .iter()
+                    .any(|fill| !self.order_effect_matches(id, fill)))
         {
             self.barrier
                 .lock()
@@ -4288,16 +4289,10 @@ impl PrivateState {
         Ok(())
     }
 
-    pub(super) fn report_covered(
-        &self,
-        id: ClientOrderId,
-        trade: Option<TradeId>,
-        filled: Decimal,
-    ) -> bool {
-        self.orders.get(&id).is_some_and(|context| {
-            context.order.filled_qty().as_decimal() >= filled
-                && trade.is_none_or(|trade| self.projected(id, trade))
-        })
+    fn report_order_covered(&self, id: ClientOrderId, filled: Decimal) -> bool {
+        self.orders
+            .get(&id)
+            .is_some_and(|context| context.order.filled_qty().as_decimal() >= filled)
     }
 
     pub(super) fn admit_reports(
@@ -4305,6 +4300,7 @@ impl PrivateState {
         cache: &Cache,
         orders: &[OrderStatusReport],
         fills: &[FillReport],
+        observed_fills: &HashSet<(VenueOrderId, TradeId)>,
         omissions: Option<ReportOmissions<'_>>,
     ) -> anyhow::Result<()> {
         let mut barrier = self.barrier.lock().expect("settlement barrier lock");
@@ -4339,7 +4335,7 @@ impl PrivateState {
             let received = Self::order_report_received(cache, report);
             let covered = report
                 .client_order_id
-                .is_some_and(|id| self.report_covered(id, None, report.filled_qty.as_decimal()));
+                .is_some_and(|id| self.report_order_covered(id, report.filled_qty.as_decimal()));
 
             if !received
                 && (cache.instrument_close(&report.instrument_id).is_some()
@@ -4361,17 +4357,18 @@ impl PrivateState {
                 continue;
             }
 
-            // Record the validated report before it is returned for reconciliation.
-            // The owner does not create Noticed. Design:33, root 3.
-            self.registry.lock().expect("fill registry").retain_rest(
-                report.trade_id.as_str(),
-                report.trade_id.as_str(),
-                report.instrument_id.symbol.as_str(),
-                report.venue_order_id.as_str(),
-                report.ts_event,
-                Some(terms_of(report)),
-            );
-
+            // Conversion already handed off complete owned observations. For an
+            // unclassified report keep the searchable bound until it can be bound.
+            if !observed_fills.contains(&(report.venue_order_id, report.trade_id)) {
+                self.registry.lock().expect("fill registry").retain_rest(
+                    report.trade_id.as_str(),
+                    report.trade_id.as_str(),
+                    report.instrument_id.symbol.as_str(),
+                    report.venue_order_id.as_str(),
+                    report.ts_event,
+                    None,
+                );
+            }
             if !self.check_fill_report(cache, &mut barrier, report)? {
                 barrier.admit_fill(report);
                 self.start = self.start.min(report.ts_event);
@@ -4437,8 +4434,7 @@ impl PrivateState {
         let received = id
             .and_then(|id| cache.order_ref(&id))
             .is_some_and(|order| order.trade_ids().contains(&&report.trade_id));
-        let covered =
-            id.is_some_and(|id| self.report_covered(id, Some(report.trade_id), Decimal::ZERO));
+        let covered = id.is_some_and(|id| self.order_effect_matches(id, report));
 
         if !received
             && (cache.instrument_close(&report.instrument_id).is_some()
@@ -4504,9 +4500,14 @@ impl PrivateState {
 
         let source_ts = context.source_ts.max(order.ts_last());
 
-        ts_last < source_ts
-            && source.fill_count_fp.0 <= order.filled_qty().as_decimal()
-            && fills.iter().all(|fill| self.projected(id, fill.trade_id))
+        ts_last < source_ts && source.fill_count_fp.0 <= order.filled_qty().as_decimal() && {
+            let registry = self.registry.lock().expect("fill registry");
+            fills.iter().all(|fill| {
+                registry
+                    .evaluate(id, fill.trade_id, Some(terms_of(fill)))
+                    .order_present()
+            })
+        }
     }
 
     // A canceled order stays open until REST shows the fills notified for it
@@ -4541,14 +4542,11 @@ impl PrivateState {
         !order.is_closed() && (ts_last >= source_ts || terminal_progress(order, source))
     }
 
-    /// Registry projection query. Final accounting is the Accepted set, not this flag.
-    ///
-    /// Design:586. The old `projected` name is not a completion authority.
-    fn projected(&self, id: ClientOrderId, trade_id: TradeId) -> bool {
-        self.registry
-            .lock()
-            .expect("fill registry")
-            .is_projected(id, trade_id)
+    /// Checks a source against the event on the installed private order.
+    fn order_effect_matches(&self, id: ClientOrderId, fill: &FillReport) -> bool {
+        let registry = self.registry.lock().expect("fill registry");
+        let evidence = registry.evaluate(id, fill.trade_id, Some(terms_of(fill)));
+        evidence.source_eligible() && evidence.order_present()
     }
 
     /// Opening nets from contributions still missing on this base. Design:106, root 2.
@@ -4750,7 +4748,8 @@ impl PrivateState {
         plans: Vec<OrderPlan>,
         emitter: &ExecutionEventEmitter,
     ) -> anyhow::Result<()> {
-        self.dispatch_plans(plans, emitter, None).map(|_| ())
+        self.dispatch_plans(plans, emitter, None, u64::MAX)
+            .map(|_| ())
     }
 
     /// Dispatch one pass. `transport` is the last active-epoch sample, taken on the
@@ -4765,6 +4764,7 @@ impl PrivateState {
         plans: Vec<OrderPlan>,
         emitter: &ExecutionEventEmitter,
         transport: Option<TransportSample<'_>>,
+        objection_cutoff: u64,
     ) -> anyhow::Result<DispatchedPlans> {
         let fills = ordered_fills(&plans);
         let mut rejected: HashSet<ClientOrderId> = HashSet::new();
@@ -4790,7 +4790,7 @@ impl PrivateState {
             let plan = &plans[index];
             let id = plan.original.client_order_id();
             let report = &planned.report;
-            let owned = plan.external.is_none();
+            let owned = !plan.original.strategy_id().is_external();
             // Price the scratch before the offer. The commit below only inserts this amount.
             let projected_hold = if let Some(event) = &planned.event {
                 let mut scratch = self
@@ -4849,16 +4849,16 @@ impl PrivateState {
                 Some(report.venue_order_id),
                 Some(report.instrument_id),
             );
-            registry.bind_intake(report.trade_id);
             // Re-evaluate under this guard. A positive that wins before reservation
             // suppresses the offer. An Accepted effect still needs a mapped source
             // the established facts accept. An unmapped or contrary source installs
             // nothing. An exact mapped candidate clears only its own objection.
-            let evidence = registry.observe_candidate(id, report.trade_id, terms);
+            let evidence = registry.evaluate(id, report.trade_id, Some(terms));
             // A candidate objection stays set. An exact eligible source may still
             // install the missing effect. A contrary source installs nothing and
             // does not authorize this plan's cancel, time, or mutation.
-            let projects = evidence.source_eligible() && (!accepted_now || plan.mapped);
+            let projects = retry_ready
+                || evidence.supports_repair(objection_cutoff) && (!accepted_now || plan.mapped);
             if !projects {
                 drop(registry);
                 rejected.insert(id);
@@ -5037,17 +5037,21 @@ impl PrivateState {
 
         let registry_handle = Arc::clone(&self.registry);
         let barrier_handle = Arc::clone(&self.barrier);
-        let mut dispatched = DispatchedPlans::default();
+        let mut dispatched = DispatchedPlans {
+            objection_cutoff,
+            ..DispatchedPlans::default()
+        };
         for plan in plans {
             let id = plan.original.client_order_id();
             let instrument = plan.original.instrument_id();
             let mut barrier = barrier_handle.lock().expect("settlement barrier lock");
             let mut registry = registry_handle.lock().expect("fill registry");
             if rejected.contains(&id)
-                || plan
-                    .sources
-                    .iter()
-                    .any(|&(trade, terms)| !registry.evaluate(id, trade, Some(terms)).installed())
+                || plan.sources.iter().any(|&(trade, terms)| {
+                    !registry
+                        .evaluate(id, trade, Some(terms))
+                        .corroborates(objection_cutoff)
+                })
             {
                 dispatched.rejected_markets.insert(instrument);
                 continue;
@@ -5632,6 +5636,7 @@ pub(super) struct DispatchedPlans {
     pub mapped_children: HashSet<ClientOrderId>,
     pub fill_sources: HashMap<(ClientOrderId, TradeId), FillTerms>,
     pub rejected_markets: HashSet<InstrumentId>,
+    objection_cutoff: u64,
 }
 
 impl DispatchedPlans {
@@ -5646,7 +5651,9 @@ impl DispatchedPlans {
         !rejected
             && self.fill_sources.iter().all(|(&(client, trade), &terms)| {
                 instrument.is_some_and(|id| id != terms.instrument_id)
-                    || registry.evaluate(client, trade, Some(terms)).installed()
+                    || registry
+                        .evaluate(client, trade, Some(terms))
+                        .corroborates(self.objection_cutoff)
             })
     }
 }
@@ -6588,7 +6595,8 @@ mod tests {
                 .registry
                 .lock()
                 .expect("fill registry")
-                .is_projected(valid.client_order_id.unwrap(), valid.trade_id)
+                .evaluate(valid.client_order_id.unwrap(), valid.trade_id, None)
+                .order_present()
         );
         drop(output);
         let plan = state
@@ -6611,7 +6619,8 @@ mod tests {
                 .registry
                 .lock()
                 .expect("fill registry")
-                .is_projected(valid.client_order_id.unwrap(), valid.trade_id)
+                .evaluate(valid.client_order_id.unwrap(), valid.trade_id, None)
+                .order_present()
         );
         let (emitter, mut output) = self::emitter();
         let plan = state
@@ -6632,7 +6641,8 @@ mod tests {
                 .registry
                 .lock()
                 .expect("fill registry")
-                .is_projected(valid.client_order_id.unwrap(), valid.trade_id)
+                .evaluate(valid.client_order_id.unwrap(), valid.trade_id, None)
+                .order_present()
         );
     }
 
@@ -9337,6 +9347,7 @@ mod tests {
             Vec::new(),
             revision,
             collecting_generation,
+            u64::MAX,
             HashMap::new(),
             HashMap::new(),
             HashMap::new(),
@@ -9829,10 +9840,26 @@ mod tests {
                 .to_string(),
             "unapplied execution evidence after settlement"
         );
-        assert!(!state.projected(ClientOrderId::from("client-a"), fill.trade_id));
-        assert!(state.projected(ClientOrderId::from("client-a"), prior_trade));
+        assert!(
+            !state
+                .registry
+                .lock()
+                .unwrap()
+                .is_order_included(ClientOrderId::from("client-a"), fill.trade_id)
+        );
+        assert!(
+            state
+                .registry
+                .lock()
+                .unwrap()
+                .is_order_included(ClientOrderId::from("client-a"), prior_trade)
+        );
         assert_eq!(state.positions[&instrument.id], Decimal::ZERO);
-        assert!(state.admit_reports(&cache, &[], &[fill], None).is_err());
+        assert!(
+            state
+                .admit_reports(&cache, &[], &[fill], &HashSet::new(), None)
+                .is_err()
+        );
         assert!(state.barrier.lock().unwrap().is_blocked());
     }
 
@@ -9926,12 +9953,24 @@ mod tests {
         state.epoch = Some((1, 2));
         let session = state.session.clone();
         state
-            .admit_reports(&cache, &[], std::slice::from_ref(&fill), None)
+            .admit_reports(
+                &cache,
+                &[],
+                std::slice::from_ref(&fill),
+                &HashSet::new(),
+                None,
+            )
             .unwrap();
         assert_ne!(state.session, session);
         assert_eq!(state.epoch, None);
         assert!(state.reports_admitted);
-        assert!(!state.projected(ClientOrderId::from("client-a"), fill.trade_id));
+        assert!(
+            !state
+                .registry
+                .lock()
+                .unwrap()
+                .is_order_included(ClientOrderId::from("client-a"), fill.trade_id)
+        );
 
         if cached_close {
             cache
@@ -9964,6 +10003,7 @@ mod tests {
                     &cache,
                     &[],
                     std::slice::from_ref(&fill),
+                    &HashSet::new(),
                     omitted.then_some(ReportOmissions {
                         orders: &omissions,
                         through: Ok(Some(fill.ts_event)),
@@ -9974,7 +10014,13 @@ mod tests {
                 .to_string(),
             "unapplied fill report after settlement"
         );
-        assert!(!state.projected(ClientOrderId::from("client-a"), fill.trade_id));
+        assert!(
+            !state
+                .registry
+                .lock()
+                .unwrap()
+                .is_order_included(ClientOrderId::from("client-a"), fill.trade_id)
+        );
         assert!(state.barrier.lock().unwrap().is_blocked());
     }
 
@@ -10394,12 +10440,19 @@ mod tests {
                 } else {
                     &[]
                 },
+                &HashSet::new(),
                 None,
             )
             .unwrap();
 
         assert_eq!(state.start, accepted.min(fill.ts_event));
-        assert!(!state.projected(original.client_order_id(), fill.trade_id));
+        assert!(
+            !state
+                .registry
+                .lock()
+                .unwrap()
+                .is_order_included(original.client_order_id(), fill.trade_id)
+        );
         assert_eq!(state.positions[&instrument.id], Decimal::ZERO);
         state.advance_recovery(next);
         assert_eq!(state.start, accepted.min(fill.ts_event));
@@ -10430,7 +10483,13 @@ mod tests {
         state.advance_recovery(next);
         assert_eq!(state.start, next);
         assert_eq!(state.positions[&instrument.id], Decimal::new(75, 2));
-        assert!(state.projected(original.client_order_id(), fill.trade_id));
+        assert!(
+            state
+                .registry
+                .lock()
+                .unwrap()
+                .is_order_included(original.client_order_id(), fill.trade_id)
+        );
     }
 
     #[rstest]
@@ -11634,6 +11693,7 @@ mod tests {
                 state.order_evidence_snapshot(),
                 state.mutation_revision(),
                 state.spawned_generation,
+                u64::MAX,
                 openings,
                 HashMap::new(),
                 HashMap::new(),
@@ -11642,6 +11702,7 @@ mod tests {
                 orders: &orders,
                 fills: &fills,
                 holds: &holds,
+                objection_cutoff: u64::MAX,
             };
             state.finish(Some(epoch), Some(&evidence), &ready)
         };

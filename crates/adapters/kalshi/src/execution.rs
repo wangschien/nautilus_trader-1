@@ -125,6 +125,8 @@ struct ReportIntake {
     deferred: HashMap<VenueOrderId, (VenueOrder, Vec<(Fill, UnixNanos)>)>,
     identity_error: Option<anyhow::Error>,
     refresh_due: bool,
+    // Eligible conversions and whether they already reached the registry as owned evidence.
+    checked_fills: HashMap<(VenueOrderId, TradeId), bool>,
 }
 
 enum ReportFill {
@@ -830,33 +832,97 @@ impl KalshiExecutionClient {
         value: &Fill,
         source: &VenueOrder,
         ts_init: UnixNanos,
+        intake: &mut ReportIntake,
     ) -> anyhow::Result<FillReport> {
         let definition = self.definition(&value.ticker, ts_init).await?;
         let mut report = reports::fill(value, &definition, self.core.account_id, source, ts_init)?;
-        if let Some(cached) = self.cached_order(source)? {
-            self.bind_cached_fill_report(&mut report, &cached)?;
-            if !cached.strategy_id().is_external()
-                && timestamp(&source.created_time).is_ok_and(|ts| report.ts_event >= ts)
-                && timestamp(&source.last_update_time).is_ok_and(|ts| report.ts_event <= ts)
-            {
-                self.private
-                    .lock()
-                    .expect("private state lock is not poisoned")
-                    .registry
-                    .lock()
-                    .expect("fill registry")
-                    .retain_rest(
-                        report.trade_id.as_str(),
-                        report.trade_id.as_str(),
-                        report.instrument_id.symbol.as_str(),
-                        report.venue_order_id.as_str(),
-                        report.ts_event,
-                        Some(context::terms_of(&report)),
-                    );
-            }
+        let known = match self.cached_order(source)? {
+            Some(order) => Some(order),
+            None => self
+                .private
+                .lock()
+                .expect("private state lock")
+                .source_order(source)?,
+        };
+        if let Some(order) = &known {
+            self.bind_cached_fill_report(&mut report, order)?;
+        }
+        self.observe_converted_fill(source, &report, intake);
+        Ok(report)
+    }
+
+    fn observe_converted_fill(
+        &self,
+        source: &VenueOrder,
+        report: &FillReport,
+        intake: &mut ReportIntake,
+    ) {
+        let key = (report.venue_order_id, report.trade_id);
+        if intake.checked_fills.get(&key) == Some(&true)
+            || !timestamp(&source.created_time).is_ok_and(|ts| report.ts_event >= ts)
+            || !timestamp(&source.last_update_time).is_ok_and(|ts| report.ts_event <= ts)
+        {
+            return;
         }
 
-        Ok(report)
+        let private = self.private.lock().expect("private state lock");
+        let cache = self.core.cache();
+        let mut registry = private.registry.lock().expect("fill registry");
+        let recorded = self.observe_scoped_report(&private, &cache, &mut registry, report);
+        intake.checked_fills.insert(key, recorded);
+    }
+
+    fn observe_scoped_report(
+        &self,
+        private: &PrivateState,
+        cache: &Cache,
+        registry: &mut FillRegistry,
+        report: &FillReport,
+    ) -> bool {
+        let terms = context::terms_of(report);
+        let mapped = cache.client_order_id(&report.venue_order_id).copied();
+        if report.account_id != self.core.account_id
+            || report
+                .client_order_id
+                .zip(mapped)
+                .is_some_and(|(id, mapped)| id != mapped)
+        {
+            return false;
+        }
+        let named = report.client_order_id.or(mapped);
+        let retained = registry.owned_report_client(named, report.trade_id, terms);
+        let Some(client) = named.or(retained) else {
+            return false;
+        };
+        if cache
+            .client_id(&client)
+            .is_some_and(|route| *route != self.core.client_id)
+            || cache
+                .venue_order_id(&client)
+                .is_some_and(|venue| *venue != report.venue_order_id)
+        {
+            return false;
+        }
+
+        let cached = cache.order_ref(&client);
+        let local = private.orders.get(&client).map(|context| &context.order);
+        let mut owned = retained.is_some();
+        for order in cached.as_deref().into_iter().chain(local) {
+            if order.instrument_id() != report.instrument_id
+                || order.order_side() != report.order_side
+                || order.account_id().is_some_and(|id| id != report.account_id)
+                || order
+                    .venue_order_id()
+                    .is_some_and(|venue| venue != report.venue_order_id)
+            {
+                return false;
+            }
+            owned |= !order.strategy_id().is_external();
+        }
+        if owned {
+            registry.observe_report(client, report.trade_id, terms);
+        }
+        owned
     }
 
     fn bind_cached_fill_report(
@@ -880,6 +946,7 @@ impl KalshiExecutionClient {
         &self,
         orders: &[OrderStatusReport],
         fills: &[FillReport],
+        converted: Option<&ReportIntake>,
         historical: Option<(
             &KalshiExecutionSnapshot,
             &mut ReportIntake,
@@ -891,6 +958,23 @@ impl KalshiExecutionClient {
             .lock()
             .expect("private state lock is not poisoned");
         let cache = self.core.cache();
+        let converted = historical
+            .as_ref()
+            .map(|(_, intake, _)| &**intake)
+            .or(converted);
+        let observed = {
+            let mut registry = private.registry.lock().expect("fill registry");
+            fills
+                .iter()
+                .filter_map(|report| {
+                    let key = (report.venue_order_id, report.trade_id);
+                    let recorded = *converted?.checked_fills.get(&key)?;
+                    (recorded
+                        || self.observe_scoped_report(&private, &cache, &mut registry, report))
+                    .then_some(key)
+                })
+                .collect()
+        };
         let mut refresh_due = false;
         let result = if let Some((snapshot, intake, omitted)) = historical {
             let through = if omitted.is_empty() {
@@ -915,6 +999,7 @@ impl KalshiExecutionClient {
                 &cache,
                 orders,
                 fills,
+                &observed,
                 Some(ReportOmissions {
                     orders: omitted,
                     through,
@@ -922,7 +1007,7 @@ impl KalshiExecutionClient {
                 }),
             )
         } else {
-            private.admit_reports(&cache, orders, fills, None)
+            private.admit_reports(&cache, orders, fills, &observed, None)
         };
         if result.is_err()
             && private
@@ -2004,7 +2089,7 @@ impl ExecutionClient for KalshiExecutionClient {
             .order_report(value, ts_init)
             .await?
             .context("order command metadata or canceled total is not authoritative")?;
-        self.admit_reports(std::slice::from_ref(&report), &[], None)?;
+        self.admit_reports(std::slice::from_ref(&report), &[], None, None)?;
         Ok(Some(report))
     }
 
@@ -2059,7 +2144,7 @@ impl ExecutionClient for KalshiExecutionClient {
         }
 
         reports.sort_by_key(|report| report.venue_order_id);
-        self.admit_reports(&reports, &[], None)?;
+        self.admit_reports(&reports, &[], None, None)?;
         Ok(reports)
     }
 
@@ -2107,7 +2192,7 @@ impl ExecutionClient for KalshiExecutionClient {
             let order = orders
                 .get(value.order_id.as_str())
                 .context("fill lacks order evidence")?;
-            reports.push(self.fill_report(value, order, ts_init).await?);
+            reports.push(self.fill_report(value, order, ts_init, &mut intake).await?);
         }
 
         let selected_orders = orders.values().filter(|order| {
@@ -2119,7 +2204,7 @@ impl ExecutionClient for KalshiExecutionClient {
         });
 
         validate_fill_coverage(selected_orders, &reports, cmd.start, cmd.end)?;
-        self.admit_reports(&[], &reports, None)?;
+        self.admit_reports(&[], &reports, Some(&intake), None)?;
         Ok(reports)
     }
 
@@ -2197,6 +2282,26 @@ impl ExecutionClient for KalshiExecutionClient {
             if let Some(e) = intake.identity_error.take() {
                 return Err(e);
             }
+            let source_orders: HashMap<_, _> = snapshot
+                .orders
+                .iter()
+                .map(|order| (order.order_id.as_str(), order))
+                .collect();
+            let mut fills = Vec::new();
+
+            for value in &snapshot.fills {
+                let source = source_orders
+                    .get(value.order_id.as_str())
+                    .context("fill lacks order evidence")?;
+                let report = self
+                    .fill_report(value, source, snapshot.ts_init, &mut intake)
+                    .await?;
+                if report.client_order_id.is_some() {
+                    self.refresh_report_intake(&mut intake, Some(report.venue_order_id));
+                }
+                fills.push(report);
+            }
+
             let mut orders = Vec::new();
             let mut omitted = 0;
             let mut omitted_history = HashSet::new();
@@ -2225,24 +2330,6 @@ impl ExecutionClient for KalshiExecutionClient {
                     }
                     None => omitted += 1,
                 }
-            }
-
-            let source_orders: HashMap<_, _> = snapshot
-                .orders
-                .iter()
-                .map(|order| (order.order_id.as_str(), order))
-                .collect();
-            let mut fills = Vec::new();
-
-            for value in &snapshot.fills {
-                let source = source_orders
-                    .get(value.order_id.as_str())
-                    .context("fill lacks order evidence")?;
-                let report = self.fill_report(value, source, snapshot.ts_init).await?;
-                if report.client_order_id.is_some() {
-                    self.refresh_report_intake(&mut intake, Some(report.venue_order_id));
-                }
-                fills.push(report);
             }
 
             validate_fill_coverage(
@@ -2294,6 +2381,7 @@ impl ExecutionClient for KalshiExecutionClient {
         self.admit_reports(
             &orders,
             &fills,
+            None,
             Some((&snapshot, &mut intake, &omitted_history)),
         )
         .inspect_err(|e| {
@@ -2459,15 +2547,18 @@ impl KalshiExecutionClient {
             let definition = definitions
                 .get(&instrument)
                 .context(RecoveryContextError::Order)?;
-            if let Some(report) = reports::order(
+            let restored = reports::order(
                 source,
                 definition,
                 self.core.account_id,
                 Some(&cached),
                 snapshot.ts_init,
-            )? {
+            )?;
+            drop(definitions);
+            if let Some(report) = restored {
                 for fill in fills.iter_mut().filter(|fill| fill.venue_order_id == venue) {
                     self.bind_cached_fill_report(fill, &cached)?;
+                    self.observe_converted_fill(source, fill, intake);
                 }
                 orders.push(report);
                 omitted.remove(&venue);

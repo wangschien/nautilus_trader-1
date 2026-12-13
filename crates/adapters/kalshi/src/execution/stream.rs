@@ -161,6 +161,7 @@ struct PreparedRecovery {
     holds: std::collections::HashMap<ReservationId, Decimal>,
     /// Guard token and membership captured before the first read. Design:64, Design:70.
     captured_guards: Vec<CapturedGuard>,
+    objection_cutoff: u64,
 }
 
 impl PrivateStream {
@@ -306,7 +307,7 @@ impl PrivateStream {
         // Clear admitted-report state before the first await. Pin the window to retained notices.
         // Capture guard membership before scope_position_notices and the balance read.
         // Design:33, Design:64, Design:66, Design:70, roots 3, 4 and 5.
-        let captured_guards = {
+        let (captured_guards, objection_cutoff) = {
             let mut state = self
                 .state
                 .lock()
@@ -316,6 +317,7 @@ impl PrivateStream {
             let registry = state.registry.lock().expect("fill registry");
             let earliest = registry.earliest_notice();
             let floor = registry.obligation_floor();
+            let objection_cutoff = registry.occurrence();
             drop(registry);
             if let Some(earliest) = earliest {
                 state.rewind_recovery(earliest);
@@ -325,7 +327,7 @@ impl PrivateStream {
             if let Some(floor) = floor {
                 state.start = state.start.min(floor);
             }
-            captured_guards
+            (captured_guards, objection_cutoff)
         };
         let epoch = self
             .ws_client
@@ -383,6 +385,7 @@ impl PrivateStream {
             plans,
             holds,
             captured_guards,
+            objection_cutoff,
         })
     }
 
@@ -407,6 +410,7 @@ impl PrivateStream {
             mut plans,
             mut holds,
             captured_guards,
+            objection_cutoff,
         } = prepared;
         let mut external_leaves = HashMap::new();
 
@@ -532,6 +536,7 @@ impl PrivateStream {
                 plans,
                 &self.emitter,
                 Some(TransportSample { epoch, sample }),
+                objection_cutoff,
             )
         });
         if let Err(error) = &dispatched
@@ -650,6 +655,7 @@ impl PrivateStream {
             order_evidence,
             mutation_revision,
             self.spawned_generation,
+            objection_cutoff,
             current_openings,
             settlement_openings,
             exposure_before_settlement,
@@ -665,6 +671,7 @@ impl PrivateStream {
                 orders: &snapshot.orders,
                 fills: &snapshot.fills,
                 holds: &coverage_holds,
+                objection_cutoff,
             }),
         )?;
         Ok(decision.outcome)
