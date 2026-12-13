@@ -51,7 +51,7 @@ use super::{
 };
 use crate::{
     common::enums::MarketStatus,
-    config::KalshiExecutionClientConfig,
+    config::{KalshiExecutionClientConfig, position_excluded},
     http::{
         client::KalshiHttpClient,
         models::{Field, OrderStatus as VenueStatus},
@@ -135,6 +135,7 @@ pub(super) struct PrivateStream {
     pub(super) data_sender: Option<EventSender<DataEvent>>,
     pub(super) state: Arc<Mutex<PrivateState>>,
     pub(super) definitions: Arc<InstrumentDefinitions>,
+    pub(super) instrument_ids: Arc<[InstrumentId]>,
     pub(super) instruments: HashSet<InstrumentId>,
     pub(super) ready: Arc<AtomicBool>,
     pub(super) ws_client: KalshiWebSocketClient,
@@ -756,12 +757,9 @@ impl PrivateStream {
                         })
                     }
                     Ok(KalshiWsEvent::Message { message, .. }) => {
-                        // A queued foreign fill is drained without revoking the pass.
-                        // `scope` is copied so this closure does not reborrow `self`.
-                        if matches!(
-                            message,
-                            crate::websocket::messages::KalshiWsMessage::Fill(_)
-                        ) && !relevant(&message, &scope)
+                        if self.excludes_position(&message)
+                            || (matches!(message, KalshiWsMessage::Fill(_))
+                                && !relevant(&message, &scope))
                         {
                             Step::Again
                         } else {
@@ -1063,12 +1061,21 @@ impl PrivateStream {
         Ok(())
     }
 
+    fn excludes_position(&self, message: &KalshiWsMessage) -> bool {
+        let KalshiWsMessage::MarketPosition(data) = message else {
+            return false;
+        };
+        data.msg["market_ticker"]
+            .as_str()
+            .is_some_and(|ticker| position_excluded(&self.instrument_ids, ticker))
+    }
+
     fn notice(
         &self,
         message: &KalshiWsMessage,
         recovery: Option<&mut RecoveryNotices>,
     ) -> anyhow::Result<bool> {
-        if !relevant(message, &self.config.account_query()) {
+        if !relevant(message, &self.config.account_query()) || self.excludes_position(message) {
             return Ok(false);
         }
 
@@ -1192,9 +1199,16 @@ impl PrivateStream {
                 )
             };
 
-            let mut snapshot =
-                collect_recovery_snapshot(&http, query, start, &tracked, &owned, Some(&registry))
-                    .await?;
+            let mut snapshot = collect_recovery_snapshot(
+                &http,
+                query,
+                start,
+                &tracked,
+                &owned,
+                Some(&registry),
+                &self.instrument_ids,
+            )
+            .await?;
 
             for id in external {
                 if snapshot
@@ -2027,6 +2041,7 @@ mod tests {
             data_sender: None,
             state: Arc::clone(&state),
             definitions: Arc::new(InstrumentDefinitions::default()),
+            instrument_ids: Arc::default(),
             instruments: HashSet::new(),
             ready: Arc::clone(&ready),
             ws_client,
@@ -2505,6 +2520,7 @@ mod tests {
                 &tracked,
                 &owned,
                 None,
+                &[],
             )
             .await
             .unwrap();
@@ -3365,6 +3381,7 @@ mod tests {
                 &[],
                 &[],
                 None,
+                &[],
             )
             .await
             .unwrap();

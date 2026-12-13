@@ -31,7 +31,7 @@ use crate::{
         consts::MAX_SUBACCOUNT,
         credential::validate_credentials,
         enums::{ApiUsageTier, KalshiEnvironment},
-        parse::parse_ticker,
+        parse::{parse_instrument_id, parse_ticker},
         urls::{kalshi_http_base_url, kalshi_ws_url},
     },
     http::query::AccountQuery,
@@ -240,6 +240,13 @@ pub struct KalshiExecutionClientConfig {
     pub quota_tier_override: Option<ApiUsageTier>,
 }
 
+/// Execution configuration with an explicit position scope.
+#[derive(Clone, Debug)]
+pub struct ScopedKalshiExecutionClientConfig {
+    pub(crate) config: KalshiExecutionClientConfig,
+    pub(crate) instrument_ids: Vec<InstrumentId>,
+}
+
 #[cfg(feature = "python")]
 nautilus_core::impl_pyo3_config_getters!(KalshiExecutionClientConfig {
     account_id: AccountId,
@@ -262,6 +269,18 @@ impl KalshiExecutionClientConfig {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Scopes position recovery and startup position reports to these instruments.
+    ///
+    /// An empty selection preserves account-and-shard coverage. The execution factory validates
+    /// the instrument IDs before constructing the client.
+    #[must_use]
+    pub fn with_instrument_ids(self, ids: Vec<InstrumentId>) -> ScopedKalshiExecutionClientConfig {
+        ScopedKalshiExecutionClientConfig {
+            config: self,
+            instrument_ids: ids,
+        }
     }
 
     /// Returns whether both explicit credential fields contain non-empty values.
@@ -463,7 +482,7 @@ fn validate_endpoint(
     Ok(())
 }
 
-fn validate_instrument_ids(ids: &[InstrumentId]) -> ConfigResult<()> {
+pub(crate) fn validate_instrument_ids(ids: &[InstrumentId]) -> ConfigResult<()> {
     check_unique_values("instrument_ids", ids)?;
 
     for id in ids {
@@ -473,6 +492,12 @@ fn validate_instrument_ids(ids: &[InstrumentId]) -> ConfigResult<()> {
     }
 
     Ok(())
+}
+
+/// Excludes only an identified market outside an explicit position scope.
+pub(crate) fn position_excluded(instrument_ids: &[InstrumentId], ticker: &str) -> bool {
+    !instrument_ids.is_empty()
+        && parse_instrument_id(ticker).is_ok_and(|id| !instrument_ids.contains(&id))
 }
 
 fn validate_positive(field: &str, value: u64) -> ConfigResult<()> {

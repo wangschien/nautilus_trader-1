@@ -18,6 +18,7 @@ use nautilus_model::{
     enums::{OrderSide, OrderType},
     events::{AccountState, OrderAccepted, OrderEventAny, OrderSubmitted},
     identifiers::{AccountId, StrategyId, TradeId},
+    instruments::Instrument,
     orders::{Order, OrderAny, builder::OrderTestBuilder},
     types::{AccountBalance, Money, Price, Quantity},
 };
@@ -9726,4 +9727,946 @@ fn session_account(id: AccountId, session: &str) -> AccountState {
         .into(),
     ));
     account
+}
+
+const SCOPED_PREVIOUS: &str = "KXBTC15M-26OCT162330-30";
+const SCOPED_PREVIOUS_EVENT: &str = "KXBTC15M-26OCT162330";
+const SCOPED_ORDER: &str = "338eb276-86c9-4a52-b524-90d9270563ac";
+const SCOPED_TRADE: &str = "scoped-maker-partial";
+
+struct ScopedProofVenue {
+    config: KalshiExecutionClientConfig,
+    instrument: BinaryOption,
+    books: Arc<Mutex<serde_json::Value>>,
+    targets: Arc<Mutex<Vec<String>>>,
+    frames: tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
+    http: tokio::task::JoinHandle<()>,
+    ws: tokio::task::JoinHandle<()>,
+}
+
+impl ScopedProofVenue {
+    async fn open() -> Self {
+        use futures_util::{SinkExt, StreamExt};
+        use serde_json::{Value, json};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = KalshiExecutionClientConfig {
+            api_key_id: Some("scoped-proof".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            base_url_http: Some(format!("http://{}", listener.local_addr().unwrap()).into()),
+            base_url_ws: Some(format!("ws://{}/ws", socket.local_addr().unwrap()).into()),
+            exchange_index: 3,
+            ..Default::default()
+        };
+
+        let defs: Value =
+            serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+        let mut market = defs["definitions"]["live"]["market"].clone();
+        let mut event = defs["definitions"]["live"]["event"].clone();
+        market["exchange_index"] = 3.into();
+        market["open_time"] = "2020-01-01T00:00:00Z".into();
+        market["close_time"] = "2100-01-01T00:00:00Z".into();
+        event["exchange_index"] = 3.into();
+        let instrument = crate::http::parse::parse_instrument(
+            &serde_json::from_value(market.clone()).unwrap(),
+            &serde_json::from_value(event.clone()).unwrap(),
+            UnixNanos::from(1),
+        )
+        .unwrap();
+
+        let f: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut balance = f["balance"].clone();
+        balance["balance_dollars"] = "100.0000".into();
+        balance["updated_ts"] = jiff::Timestamp::now().as_second().into();
+        let mut previous_market = market.clone();
+        previous_market["ticker"] = SCOPED_PREVIOUS.into();
+        previous_market["event_ticker"] = SCOPED_PREVIOUS_EVENT.into();
+        previous_market["open_time"] = "2026-10-17T03:15:00Z".into();
+        previous_market["close_time"] = "2026-10-17T03:30:00Z".into();
+        previous_market["result"] = "yes".into();
+        previous_market["status"] = "finalized".into();
+        previous_market["settlement_value_dollars"] = "1.00".into();
+        previous_market["settlement_ts"] = "2026-10-17T03:45:00Z".into();
+        let mut previous_event = event.clone();
+        previous_event["event_ticker"] = SCOPED_PREVIOUS_EVENT.into();
+        previous_event["strike_date"] = previous_market["close_time"].clone();
+        let mut settled = f["positions"]["market_positions"][0].clone();
+        settled["ticker"] = SCOPED_PREVIOUS.into();
+        settled["exchange_index"] = 3.into();
+        settled["position_fp"] = "0.00".into();
+        settled["last_updated_ts"] = "2026-10-17T03:44:00Z".into();
+        settled["total_traded_dollars"] = "0.60".into();
+        settled["market_exposure_dollars"] = "0.00".into();
+        settled["realized_pnl_dollars"] = "0.40".into();
+        settled["fees_paid_dollars"] = "0.00".into();
+        let settled_page =
+            json!({"market_positions": [settled], "event_positions": [], "cursor": ""});
+        let mut settlement = f["settlements"]["settlements"][0].clone();
+        settlement["ticker"] = SCOPED_PREVIOUS.into();
+        settlement["event_ticker"] = SCOPED_PREVIOUS_EVENT.into();
+        settlement["market_result"] = previous_market["result"].clone();
+        settlement["yes_count_fp"] = "1.00".into();
+        settlement["no_count_fp"] = "0.00".into();
+        settlement["yes_total_cost_dollars"] = "0.60".into();
+        settlement["no_total_cost_dollars"] = "0.00".into();
+        settlement["fee_cost"] = "0.00".into();
+        settlement["revenue"] = 100.into();
+        settlement["settled_time"] = previous_market["settlement_ts"].clone();
+        let books = Arc::new(Mutex::new(json!({
+            "orders": f["empty_orders"], "fills": f["empty_fills"],
+            "positions": f["empty_positions"], "previous_tier": null,
+        })));
+        let http_books = Arc::clone(&books);
+        let targets = Arc::new(Mutex::new(Vec::new()));
+        let http = tokio::spawn(serve_recovery(
+            listener,
+            Arc::clone(&targets),
+            move |target| {
+                let path = target.split('?').next().unwrap();
+                let mut book = http_books.lock().unwrap();
+                let body = match path {
+                    "/account/limits" => f["limits"].clone(),
+                    "/account/endpoint_costs" => f["costs"].clone(),
+                    "/historical/cutoff" => f["cutoff"].clone(),
+                    "/portfolio/balance" => balance.clone(),
+                    "/portfolio/orders" => book["orders"].clone(),
+                    _ if path.starts_with("/portfolio/orders/") => {
+                        let Some(order) = book["orders"]["orders"].get(0) else {
+                            return (404, json!({"error": "order not yet listed"}));
+                        };
+                        json!({"order": order})
+                    }
+                    "/historical/orders" => f["empty_orders"].clone(),
+                    "/portfolio/fills" => book["fills"].clone(),
+                    "/historical/fills" => f["empty_fills"].clone(),
+                    "/historical/positions" | "/portfolio/positions"
+                        if path == "/historical/positions"
+                            || target.contains("settlement_status=settled") =>
+                    {
+                        if book["previous_tier"] == path && target.contains(SCOPED_PREVIOUS) {
+                            settled_page.clone()
+                        } else {
+                            f["empty_positions"].clone()
+                        }
+                    }
+                    "/portfolio/positions" => {
+                        if book["previous_tier"] == "handoff" {
+                            book["previous_tier"] = "/historical/positions".into();
+                        }
+                        book["positions"].clone()
+                    }
+                    "/portfolio/settlements" => json!({"settlements": [settlement], "cursor": ""}),
+                    _ if path.ends_with(SCOPED_PREVIOUS) && path.starts_with("/markets/") => {
+                        json!({"market": previous_market})
+                    }
+                    _ if path.starts_with("/markets/") => {
+                        let mut selected = market.clone();
+                        if let Some(settled_at) = book["selected_finalized_at"].as_str() {
+                            selected["status"] = "finalized".into();
+                            selected["settlement_value_dollars"] = "1.00".into();
+                            selected["settlement_ts"] = settled_at.into();
+                        }
+                        json!({"market": selected})
+                    }
+                    _ if path.strip_prefix("/events/") == Some(SCOPED_PREVIOUS_EVENT) => {
+                        json!({"event": previous_event, "markets": []})
+                    }
+                    _ if path.starts_with("/events/") => json!({"event": event, "markets": []}),
+                    _ if path.starts_with("/series/") => defs["series"].clone(),
+                    _ => panic!("unexpected execution request {target}"),
+                };
+                (200, body)
+            },
+        ));
+
+        let (frames, mut frames_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let ws = tokio::spawn(async move {
+            loop {
+                let (connection, _) = socket.accept().await.unwrap();
+                let mut connection = tokio_tungstenite::accept_async(connection).await.unwrap();
+                let mut sids = HashMap::new();
+                loop {
+                    tokio::select! {
+                        frame = connection.next() => {
+                            let Some(Ok(Message::Text(text))) = frame else { break; };
+                            let request: Value = serde_json::from_str(text.as_str()).unwrap();
+                            let channel = request["params"]["channels"][0].as_str().unwrap();
+                            let sid = sids.len() + 1;
+                            sids.insert(channel.to_string(), sid);
+                            let ack = json!({
+                                "type": "subscribed", "id": request["id"],
+                                "msg": {"channel": channel, "sid": sid},
+                            });
+                            connection.send(Message::text(ack.to_string())).await.unwrap();
+                        }
+                        frame = frames_rx.recv() => {
+                            let Some(mut frame) = frame else { return; };
+                            let channel = if frame["type"] == "fill" { "fill" } else { "market_positions" };
+                            frame["sid"] = sids[channel].into();
+                            connection.send(Message::text(frame.to_string())).await.unwrap();
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            config,
+            instrument,
+            books,
+            targets,
+            frames,
+            http,
+            ws,
+        }
+    }
+
+    fn client(&self, cache: &Rc<RefCell<Cache>>) -> super::super::KalshiExecutionClient {
+        let core = nautilus_live::ExecutionClientCore::new(
+            "TRADER-001".into(),
+            "KALSHI".into(),
+            *crate::common::consts::KALSHI_VENUE,
+            nautilus_model::enums::OmsType::Netting,
+            self.config.account_id,
+            AccountType::Cash,
+            Some(Currency::USD()),
+            Rc::clone(cache),
+        );
+        super::super::KalshiExecutionClient::new_with_instrument_ids(
+            core,
+            self.config.clone(),
+            Rc::clone(cache).into(),
+            &[self.instrument.id],
+        )
+        .unwrap()
+    }
+
+    async fn notify(
+        &self,
+        ticker: &str,
+        net: &str,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+    ) -> KalshiWsEvent {
+        self.frames
+            .send(serde_json::json!({
+                "type": "market_position",
+                "msg": {
+                    "market_ticker": ticker, "exchange_index": 3, "subaccount": 0,
+                    "user_id": "scoped-test-user", "position_fp": net, "volume_fp": "1.00",
+                    "position_cost_dollars": if net == "0.00" { "0.00" } else { "0.60" },
+                    "realized_pnl_dollars": if net == "0.00" { "0.40" } else { "0.00" },
+                    "fees_paid_dollars": "0.00", "position_fee_cost_dollars": "0.00",
+                },
+            }))
+            .unwrap();
+        loop {
+            let event = receiver.recv().await.unwrap();
+            if matches!(&event, KalshiWsEvent::Message { message: KalshiWsMessage::MarketPosition(data), .. }
+                if data.msg["market_ticker"] == ticker)
+            {
+                return event;
+            }
+            assert!(!matches!(event, KalshiWsEvent::Message { .. }), "{event:?}");
+        }
+    }
+
+    fn assert_no_previous_requests(&self) {
+        let targets = self.targets.lock().unwrap();
+        assert!(
+            !targets
+                .iter()
+                .any(|target| target.contains(SCOPED_PREVIOUS_EVENT)
+                    || target.starts_with("/portfolio/settlements")),
+            "{targets:?}"
+        );
+    }
+
+    fn maker_partial(&self, order: &OrderAny) {
+        use serde_json::{Value, json};
+
+        let f: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let ticker = self.instrument.id.symbol.as_str();
+        let now = jiff::Timestamp::now();
+        let mut venue_order = f["order"]["order"].clone();
+        venue_order["order_id"] = SCOPED_ORDER.into();
+        venue_order["client_order_id"] = SCOPED_ORDER.into();
+        venue_order["ticker"] = ticker.into();
+        venue_order["outcome_side"] = "yes".into();
+        venue_order["book_side"] = "bid".into();
+        venue_order["status"] = "resting".into();
+        venue_order["time_in_force"] = "good_till_canceled".into();
+        venue_order["exchange_index"] = 3.into();
+        venue_order["subaccount_number"] = 0.into();
+        venue_order["initial_count_fp"] = "2.00".into();
+        venue_order["fill_count_fp"] = "1.00".into();
+        venue_order["remaining_count_fp"] = "1.00".into();
+        venue_order["yes_price_dollars"] = "0.600000".into();
+        venue_order["no_price_dollars"] = "0.400000".into();
+        venue_order["created_time"] =
+            jiff::Timestamp::from_nanosecond(i128::from(order.ts_init().as_u64()))
+                .unwrap()
+                .to_string()
+                .into();
+        venue_order["last_update_time"] = now.to_string().into();
+        venue_order["taker_fees_dollars"] = "0.00".into();
+        venue_order["maker_fees_dollars"] = "0.00".into();
+        venue_order["taker_fill_cost_dollars"] = "0.00".into();
+        venue_order["maker_fill_cost_dollars"] = "0.60".into();
+
+        let mut fill = f["fills"]["fills"][0].clone();
+        fill["fill_id"] = SCOPED_TRADE.into();
+        fill["trade_id"] = SCOPED_TRADE.into();
+        fill["order_id"] = SCOPED_ORDER.into();
+        fill["ticker"] = ticker.into();
+        fill["market_ticker"] = ticker.into();
+        fill["outcome_side"] = "yes".into();
+        fill["book_side"] = "bid".into();
+        fill["count_fp"] = "1.00".into();
+        fill["yes_price_dollars"] = "0.600000".into();
+        fill["no_price_dollars"] = "0.400000".into();
+        fill["is_taker"] = false.into();
+        fill["exchange_index"] = 3.into();
+        fill["subaccount_number"] = 0.into();
+        fill["fee_cost"] = "0.00".into();
+        fill["created_time"] = now.to_string().into();
+        fill["ts"] = now.as_second().into();
+
+        let mut position = f["positions"]["market_positions"][0].clone();
+        position["ticker"] = ticker.into();
+        position["exchange_index"] = 3.into();
+        position["position_fp"] = "1.00".into();
+        position["last_updated_ts"] = now.to_string().into();
+        position["total_traded_dollars"] = "0.60".into();
+        position["market_exposure_dollars"] = "0.60".into();
+        position["realized_pnl_dollars"] = "0.00".into();
+        position["fees_paid_dollars"] = "0.00".into();
+        let mut books = self.books.lock().unwrap();
+        books["orders"] = json!({"orders": [venue_order], "cursor": ""});
+        books["fills"] = json!({"fills": [fill], "cursor": ""});
+        books["positions"] =
+            json!({"market_positions": [position], "event_positions": [], "cursor": ""});
+    }
+}
+
+impl Drop for ScopedProofVenue {
+    fn drop(&mut self) {
+        self.http.abort();
+        self.ws.abort();
+    }
+}
+
+async fn scoped_foreground_stream(
+    client: &mut super::super::KalshiExecutionClient,
+) -> (
+    PrivateStream,
+    tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+) {
+    use crate::websocket::messages::{KalshiChannel, KalshiSubscription};
+
+    client.restore_cache().unwrap();
+    client.install_fill_watch();
+    client.install_account_watch();
+    let (ws, mut receiver) = KalshiWebSocketClient::new(client.transport.clone()).unwrap();
+    ws.subscribe(KalshiSubscription {
+        channel: KalshiChannel::MarketPositions,
+        market_tickers: client
+            .instrument_ids
+            .iter()
+            .map(|id| id.symbol.to_string())
+            .collect(),
+    })
+    .unwrap();
+    ws.subscribe(KalshiSubscription {
+        channel: KalshiChannel::Fill,
+        market_tickers: Vec::new(),
+    })
+    .unwrap();
+    let registry = Arc::clone(&client.private.lock().unwrap().registry);
+    ws.set_fill_intake(super::super::KalshiExecutionClient::execution_fill_intake(
+        registry,
+        Arc::clone(&client.ready),
+        client.config.account_query(),
+    ));
+    ws.connect().await.unwrap();
+    while !matches!(receiver.recv().await.unwrap(), KalshiWsEvent::Ready { .. }) {}
+    (
+        PrivateStream {
+            config: client.config.clone(),
+            http: client.http.clone(),
+            emitter: client.emitter.clone(),
+            data_sender: None,
+            state: Arc::clone(&client.private),
+            definitions: Arc::clone(&client.definitions),
+            instrument_ids: Arc::clone(&client.instrument_ids),
+            instruments: client
+                .core
+                .cache()
+                .instruments(&crate::common::consts::KALSHI_VENUE, None)
+                .iter()
+                .map(|instrument| instrument.id())
+                .collect(),
+            ready: Arc::clone(&client.ready),
+            ws_client: ws,
+            spawned_generation: 0,
+        },
+        receiver,
+    )
+}
+
+fn assert_excluded_notice(worker: &PrivateStream, event: KalshiWsEvent) {
+    let KalshiWsEvent::Message { message, .. } = event else {
+        panic!("expected venue position notification");
+    };
+    assert!(!worker.notice(&message, None).unwrap());
+}
+
+#[rstest]
+#[case::before_live("/portfolio/positions", "before")]
+#[case::before_archived("/historical/positions", "before")]
+#[case::handoff_to_archive("handoff", "before")]
+#[case::during_collection("/portfolio/positions", "collection")]
+#[case::preparation_drain("/portfolio/positions", "preparation")]
+#[tokio::test]
+async fn scoped_previous_settlement_cannot_obstruct_recovery(
+    #[case] tier: &str,
+    #[case] when: &str,
+) {
+    use nautilus_common::{
+        clients::ExecutionClient, live::runner::replace_exec_event_sender, messages::ExecutionEvent,
+    };
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let venue = ScopedProofVenue::open().await;
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache
+            .borrow_mut()
+            .add_instrument(venue.instrument.clone().into())
+            .unwrap();
+        let mut portfolio = nautilus_portfolio::portfolio::Portfolio::new(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            Rc::clone(&cache),
+            None,
+        );
+        let (send, mut output) = tokio::sync::mpsc::unbounded_channel();
+        replace_exec_event_sender(send);
+        let mut client = venue.client(&cache);
+        client.start().unwrap();
+        let (worker, mut receiver) = scoped_foreground_stream(&mut client).await;
+        let (send, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+        let (_commands, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let refresh = AtomicBool::new(false);
+        venue.books.lock().unwrap()["previous_tier"] = tier.into();
+
+        if when == "before" {
+            let event = venue.notify(SCOPED_PREVIOUS, "0.00", &mut receiver).await;
+            assert_excluded_notice(&worker, event);
+        }
+        let mut prepared = {
+            let prepared = worker.prepare_pass(&mut incoming, &mut requests, &refresh);
+            tokio::pin!(prepared);
+            if when == "collection" {
+                std::future::poll_fn(|cx| {
+                    assert!(std::future::Future::poll(prepared.as_mut(), cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                let event = venue.notify(SCOPED_PREVIOUS, "0.00", &mut receiver).await;
+                send.send(event).unwrap();
+            }
+            prepared.await.unwrap()
+        };
+        if when == "preparation" {
+            send.send(venue.notify(SCOPED_PREVIOUS, "0.00", &mut receiver).await)
+                .unwrap();
+            worker
+                .check_preparation(&mut incoming, &mut prepared.notices)
+                .unwrap();
+            assert!(incoming.is_empty());
+        }
+        assert!(!prepared.notices.received());
+        assert!(prepared.settlements.is_empty());
+        assert!(prepared.snapshot.positions_settled.is_empty());
+        let outcome = worker.apply_collected(&mut incoming, prepared).unwrap();
+        assert!(matches!(outcome, RecoveryOutcome::Incomplete(_)));
+        let ExecutionEvent::Account(account) = output.recv().await.unwrap() else {
+            panic!("expected opening cash");
+        };
+        portfolio.update_account(&account);
+        let finish = worker.finish_retained(&mut incoming);
+        assert_eq!(finish.continuation, PassContinuation::Settled);
+        assert!(is_complete(&finish.outcome));
+        assert!(worker.ready.load(Ordering::Acquire));
+
+        let (session, start) = {
+            let state = worker.state.lock().unwrap();
+            (state.session.clone(), state.start)
+        };
+        let requests = venue.targets.lock().unwrap().len();
+        let event = venue.notify(SCOPED_PREVIOUS, "0.00", &mut receiver).await;
+        assert_excluded_notice(&worker, event);
+        assert!(worker.ready.load(Ordering::Acquire));
+        let state = worker.state.lock().unwrap();
+        assert_eq!(state.session, session);
+        assert_eq!(state.start, start);
+        assert!(state.recovery_targets().is_empty());
+        assert_eq!(venue.targets.lock().unwrap().len(), requests);
+        assert!(output.try_recv().is_err());
+        venue.assert_no_previous_requests();
+    })
+    .await
+    .unwrap();
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ScopedProofSchedule {
+    InFlight,
+    Queued,
+    QueuedBeforeSelected,
+    CloseHold,
+}
+
+#[rstest]
+#[case::in_flight(ScopedProofSchedule::InFlight)]
+#[case::queued(ScopedProofSchedule::Queued)]
+#[case::queued_before_selected(ScopedProofSchedule::QueuedBeforeSelected)]
+#[case::close_hold(ScopedProofSchedule::CloseHold)]
+#[tokio::test]
+async fn scoped_maker_fill_uses_one_populated_recovery_pass(#[case] schedule: ScopedProofSchedule) {
+    use nautilus_common::{
+        clients::ExecutionClient,
+        live::runner::{replace_data_event_sender, replace_exec_event_sender},
+        messages::{
+            ExecutionEvent,
+            execution::{ExecutionReport, SubmitOrder},
+        },
+    };
+    use nautilus_model::enums::{LiquiditySide, OrderStatus, TimeInForce};
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let venue = ScopedProofVenue::open().await;
+        let instrument = venue.instrument.id;
+        let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
+        replace_exec_event_sender(sender);
+        let (data_tx, mut data) = tokio::sync::mpsc::unbounded_channel();
+        replace_data_event_sender(data_tx.clone());
+
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache
+            .borrow_mut()
+            .add_instrument(venue.instrument.clone().into())
+            .unwrap();
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let mut engine = ExecutionEngine::new(Rc::clone(&clock), Rc::clone(&cache), None);
+        let mut portfolio = nautilus_portfolio::portfolio::Portfolio::new(
+            Rc::clone(&clock),
+            Rc::clone(&cache),
+            None,
+        );
+        let manager = Rc::new(RefCell::new(OrderManager::new(
+            clock,
+            Rc::clone(&cache),
+            false,
+        )));
+        let strategy_id = StrategyId::from("SCOPED-PROOF-001");
+        let topic = format!("events.order.{strategy_id}");
+        let raw_fills = Rc::new(std::cell::Cell::new(0));
+        let count = Rc::clone(&raw_fills);
+        let handler = TypedHandler::from(move |event: &OrderEventAny| {
+            if matches!(event, OrderEventAny::Filled(_)) {
+                count.set(count.get() + 1);
+            }
+            manager.borrow_mut().handle_event(event);
+        });
+        msgbus::subscribe_order_events(topic.as_str().into(), handler.clone(), None);
+
+        let mut client = venue.client(&cache);
+        client.start().unwrap();
+        {
+            let connect = client.connect();
+            tokio::pin!(connect);
+            loop {
+                tokio::select! {
+                    result = &mut connect => { result.unwrap(); break; }
+                    event = output.recv() => match event.unwrap() {
+                        ExecutionEvent::Account(account) => portfolio.update_account(&account),
+                        other => panic!("unexpected fresh-start event {other:?}"),
+                    }
+                }
+            }
+        }
+        assert!(client.is_connected());
+        let id = ClientOrderId::from(SCOPED_ORDER);
+        let trade = TradeId::from(SCOPED_TRADE);
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id("TRADER-001".into())
+            .strategy_id(strategy_id)
+            .instrument_id(instrument)
+            .client_order_id(id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("2.00"))
+            .price(Price::from("0.600000"))
+            .time_in_force(TimeInForce::Gtc)
+            .post_only(true)
+            .ts_init(get_atomic_clock_realtime().get_time_ns())
+            .build();
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(client.client_id()), false)
+            .unwrap();
+        client
+            .submit_order(SubmitOrder::from_order(
+                &order,
+                order.trader_id(),
+                Some(client.client_id()),
+                None,
+                nautilus_core::UUID4::new(),
+                order.ts_init(),
+            ))
+            .unwrap();
+
+        while cache.borrow().order(&id).unwrap().status() != OrderStatus::Accepted {
+            match output.recv().await.unwrap() {
+                ExecutionEvent::Order(event) => engine.process(&event),
+                ExecutionEvent::Account(account) => portfolio.update_account(&account),
+                other => panic!("unexpected submission event {other:?}"),
+            }
+        }
+        assert_eq!(
+            cache.borrow().order(&id).unwrap().venue_order_id(),
+            Some(SCOPED_ORDER.into())
+        );
+        assert!(
+            venue
+                .targets
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|target| target.split('?').next() == Some("POST /portfolio/events/orders"))
+        );
+        client.disconnect().await.unwrap();
+        client.dispose().unwrap();
+        while let Ok(event) = output.try_recv() {
+            match event {
+                ExecutionEvent::Order(event) => engine.process(&event),
+                ExecutionEvent::Account(account) => portfolio.update_account(&account),
+                other => panic!("unexpected shutdown event {other:?}"),
+            }
+        }
+
+        // Drive the reconnect's recovery explicitly on the owner runtime. The new worker restores
+        // the actual accepted order through the same Cache restoration used by connect.
+        let mut client = venue.client(&cache);
+        client.start().unwrap();
+        let (worker, mut socket) = scoped_foreground_stream(&mut client).await;
+        let (send, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+        let (_commands, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let refresh = AtomicBool::new(false);
+        venue.maker_partial(&order);
+        let outcome = {
+            let recover = worker.recover(&mut incoming, &mut requests, &refresh);
+            tokio::pin!(recover);
+            if matches!(schedule, ScopedProofSchedule::InFlight) {
+                std::future::poll_fn(|cx| {
+                    assert!(std::future::Future::poll(recover.as_mut(), cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+                send.send(venue.notify(SCOPED_PREVIOUS, "0.00", &mut socket).await)
+                    .unwrap();
+            }
+            recover.await.unwrap()
+        };
+
+        let mut held = None;
+        let mut emitted_fills = 0;
+        let mut emitted_positions = 0;
+        while let Ok(event) = output.try_recv() {
+            match event {
+                ExecutionEvent::Order(event @ OrderEventAny::Filled(_)) => {
+                    emitted_fills += 1;
+                    assert!(held.replace(event).is_none());
+                }
+                ExecutionEvent::Order(event) => engine.process(&event),
+                ExecutionEvent::Account(account) => portfolio.update_account(&account),
+                ExecutionEvent::Report(ExecutionReport::Position(report)) => {
+                    emitted_positions += 1;
+                    assert_eq!(report.instrument_id, instrument);
+                    assert_eq!(report.quantity, Quantity::from("1.00"));
+                }
+                other => panic!("unexpected recovery evidence {other:?}"),
+            }
+        }
+        assert_eq!(emitted_fills, 1);
+        assert_eq!(emitted_positions, 1);
+        let held = held.unwrap();
+        let OrderEventAny::Filled(fill) = &held else {
+            unreachable!()
+        };
+        assert_eq!(fill.instrument_id, instrument);
+        assert_eq!(fill.trade_id, trade);
+        assert_eq!(fill.client_order_id, id);
+        assert_eq!(fill.venue_order_id, SCOPED_ORDER.into());
+        assert_eq!(fill.last_px, Price::from("0.600000"));
+        assert_eq!(fill.last_qty, Quantity::from("1.00"));
+        assert_eq!(fill.liquidity_side, LiquiditySide::Maker);
+
+        let read = |actual_outcome: &RecoveryOutcome| {
+            let state = worker.state.lock().unwrap();
+            let registry = state.registry.lock().unwrap();
+            let cache = cache.borrow();
+            let order = cache.order(&id).unwrap();
+            let net: Decimal = cache
+                .positions_open(None, Some(&instrument), None, None, None)
+                .iter()
+                .map(|position| position.signed_decimal_qty())
+                .sum();
+            (
+                is_complete(actual_outcome),
+                worker.ready.load(Ordering::Acquire),
+                registry.state(id, trade),
+                raw_fills.get(),
+                order.filled_qty().as_decimal(),
+                order.leaves_qty().as_decimal(),
+                net,
+            )
+        };
+        let before = read(&outcome);
+        assert_eq!(
+            before,
+            (
+                false,
+                false,
+                Some(ApplicationState::Pending),
+                0,
+                Decimal::ZERO,
+                Decimal::TWO,
+                Decimal::ZERO
+            )
+        );
+        {
+            let state = worker.state.lock().unwrap();
+            let registry = state.registry.lock().unwrap();
+            assert_eq!(registry.attempt_id(id, trade), Some(fill.event_id));
+        }
+
+        engine.process(&held);
+        let applied = read(&outcome);
+        assert_eq!(
+            applied,
+            (
+                false,
+                false,
+                Some(ApplicationState::Accepted),
+                1,
+                Decimal::ONE,
+                Decimal::ONE,
+                Decimal::ONE
+            )
+        );
+        {
+            let state = worker.state.lock().unwrap();
+            let registry = state.registry.lock().unwrap();
+            assert_eq!(registry.proof_of(id, trade), Some(ProofSource::Publication));
+            assert_eq!(registry.accepted_trades(id), vec![trade]);
+        }
+        let reads = venue.targets.lock().unwrap().len();
+        if matches!(
+            schedule,
+            ScopedProofSchedule::Queued | ScopedProofSchedule::QueuedBeforeSelected
+        ) {
+            send.send(venue.notify(SCOPED_PREVIOUS, "0.00", &mut socket).await)
+                .unwrap();
+            if matches!(schedule, ScopedProofSchedule::QueuedBeforeSelected) {
+                send.send(
+                    venue
+                        .notify(instrument.symbol.as_str(), "1.00", &mut socket)
+                        .await,
+                )
+                .unwrap();
+                assert_eq!(incoming.len(), 2);
+            } else {
+                assert_eq!(incoming.len(), 1);
+            }
+        }
+
+        let finish = worker.finish_retained(&mut incoming);
+        let finished = read(&finish.outcome);
+        if matches!(schedule, ScopedProofSchedule::QueuedBeforeSelected) {
+            assert_eq!(finish.continuation, PassContinuation::Stale);
+            assert_eq!(finished, applied);
+            assert!(
+                worker
+                    .state
+                    .lock()
+                    .unwrap()
+                    .notices_positions
+                    .contains_key(&instrument)
+            );
+        } else {
+            assert_eq!(finish.continuation, PassContinuation::Settled);
+            assert_eq!(
+                finished,
+                (
+                    true,
+                    true,
+                    Some(ApplicationState::Accepted),
+                    1,
+                    Decimal::ONE,
+                    Decimal::ONE,
+                    Decimal::ONE
+                )
+            );
+        }
+        assert!(incoming.is_empty());
+        assert_eq!(venue.targets.lock().unwrap().len(), reads);
+        assert!(output.try_recv().is_err());
+        assert!(
+            worker
+                .state
+                .lock()
+                .unwrap()
+                .recovery_targets()
+                .iter()
+                .all(|id| *id == instrument)
+        );
+        venue.assert_no_previous_requests();
+
+        if matches!(schedule, ScopedProofSchedule::CloseHold) {
+            let debt = TradeId::from("4dc337d8-00bb-4d37-983f-c90d3344647d");
+            let now = jiff::Timestamp::now();
+            venue
+                .frames
+                .send(serde_json::json!({
+                    "type": "fill", "msg": {
+                        "trade_id": debt.as_str(), "fill_id": debt.as_str(),
+                        "order_id": SCOPED_ORDER, "market_ticker": instrument.symbol.as_str(),
+                        "ts": now.as_second(), "ts_ms": now.as_millisecond(),
+                        "exchange_index": 3, "subaccount": 0, "post_position_fp": "2.00",
+                        "side": "yes", "action": "buy", "purchased_side": "yes",
+                        "outcome_side": "yes", "book_side": "bid", "is_taker": false,
+                        "count_fp": "1.00", "yes_price_dollars": "0.600000", "fee_cost": "0.00",
+                    },
+                }))
+                .unwrap();
+            loop {
+                if matches!(
+                    socket.recv().await.unwrap(),
+                    KalshiWsEvent::Message {
+                        message: KalshiWsMessage::Fill(_),
+                        ..
+                    }
+                ) {
+                    break;
+                }
+            }
+            let settled_time = get_atomic_clock_realtime().get_time_ns();
+            venue.books.lock().unwrap()["selected_finalized_at"] =
+                jiff::Timestamp::from_nanosecond(i128::from(settled_time.as_u64()))
+                    .unwrap()
+                    .to_string()
+                    .into();
+            let finalized = worker
+                .http
+                .get_market(instrument.symbol.as_str())
+                .await
+                .unwrap()
+                .market;
+            assert_eq!(
+                finalized.status,
+                crate::common::enums::MarketStatus::Finalized
+            );
+            let Field::Value(value) = finalized.settlement_value_dollars else {
+                panic!("settlement must include its payout");
+            };
+            let close_time = timestamp(&finalized.settlement_ts).unwrap();
+            assert_eq!(close_time, settled_time);
+            let close = InstrumentClose::new(
+                instrument,
+                Price::from_decimal(value.0).unwrap(),
+                InstrumentCloseType::ContractExpired,
+                close_time,
+                settled_time,
+            );
+            assert!(!super::super::settlement::publish_close(&data_tx.into(), close).unwrap());
+            assert!(data.try_recv().is_err());
+            let state = worker.state.lock().unwrap();
+            assert!(
+                state
+                    .barrier
+                    .lock()
+                    .unwrap()
+                    .requested()
+                    .iter()
+                    .any(|(id, _, _)| *id == instrument)
+            );
+            let registry = state.registry.lock().unwrap();
+            assert!(registry.notices().contains_key(&debt));
+            assert!(registry.open_fill_instruments().contains(&instrument));
+            drop(registry);
+            drop(state);
+            let cache = cache.borrow();
+            assert!(cache.instrument_close(&instrument).is_none());
+            let net: Decimal = cache
+                .positions_open(None, Some(&instrument), None, None, None)
+                .iter()
+                .map(|position| position.signed_decimal_qty())
+                .sum();
+            assert_eq!(net, Decimal::ONE);
+            assert_eq!(raw_fills.get(), 1);
+        }
+        worker.ws_client.stop().await.unwrap();
+        msgbus::unsubscribe_order_events(topic.as_str().into(), &handler);
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[case::positive("0.75")]
+#[case::negative("-0.75")]
+#[tokio::test]
+async fn scoped_selected_cold_opening_is_typed_even_with_a_previous_notice(#[case] net: &str) {
+    use nautilus_common::{clients::ExecutionClient, live::runner::replace_exec_event_sender};
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let venue = ScopedProofVenue::open().await;
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache.borrow_mut().add_instrument(venue.instrument.clone().into()).unwrap();
+        let (emitter, mut output) = tokio::sync::mpsc::unbounded_channel();
+        replace_exec_event_sender(emitter);
+        let mut client = venue.client(&cache);
+        client.start().unwrap();
+        let (worker, mut socket) = scoped_foreground_stream(&mut client).await;
+        venue.books.lock().unwrap()["positions"] = serde_json::json!({
+            "market_positions": [{
+                "ticker": venue.instrument.id.symbol.as_str(), "exchange_index": 3,
+                "position_fp": net, "market_exposure_dollars": "0.30", "total_traded_dollars": "0.30",
+                "realized_pnl_dollars": "0.00", "fees_paid_dollars": "0.00",
+                "last_updated_ts": "2026-10-17T03:32:00Z",
+            }],
+            "event_positions": [], "cursor": "",
+        });
+        let (send, mut incoming) = tokio::sync::mpsc::unbounded_channel();
+        let (_commands, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let refresh = AtomicBool::new(false);
+        let recover = worker.recover(&mut incoming, &mut requests, &refresh);
+        tokio::pin!(recover);
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(recover.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        }).await;
+        send.send(venue.notify(SCOPED_PREVIOUS, "0.00", &mut socket).await).unwrap();
+        let error = recover.await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<RecoveryContextError>(),
+            Some(RecoveryContextError::Position),
+        ), "{error:#}");
+        assert!(!worker.ready.load(Ordering::Acquire));
+        assert!(output.try_recv().is_err());
+        venue.assert_no_previous_requests();
+        worker.ws_client.stop().await.unwrap();
+    }).await.unwrap();
 }

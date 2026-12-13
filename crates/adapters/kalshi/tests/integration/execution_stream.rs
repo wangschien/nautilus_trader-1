@@ -28,10 +28,12 @@ use std::{
 
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use nautilus_common::{
+    actor::DataActor,
     cache::{Cache, external_netting_position_id},
     clients::{DataClient, ExecutionClient},
-    clock::VirtualClock,
+    clock::{Clock, VirtualClock},
     enums::Environment,
+    factories::{ClientConfig, ExecutionClientFactory},
     live::runner::{replace_data_event_sender, replace_exec_event_sender, set_exec_event_sender},
     messages::{
         DataEvent, ExecutionEvent,
@@ -44,6 +46,7 @@ use nautilus_common::{
     },
     msgbus::{
         self, TypedIntoHandler, publish_instrument,
+        stubs::get_any_saving_handler,
         switchboard::{MessagingSwitchboard, get_instrument_topic},
     },
     testing::wait_until_async,
@@ -89,11 +92,18 @@ use nautilus_model::{
         AccountState, OrderAccepted, OrderEventAny, OrderFilled, OrderPendingCancel,
         OrderPendingUpdate, OrderRejected, OrderSubmitted,
     },
-    identifiers::{AccountId, ClientOrderId, PositionId, StrategyId, TradeId, VenueOrderId},
-    instruments::{BinaryOption, InstrumentAny},
+    identifiers::{
+        AccountId, ClientOrderId, InstrumentId, PositionId, StrategyId, TradeId, VenueOrderId,
+    },
+    instruments::{BinaryOption, Instrument, InstrumentAny},
     orders::{Order, OrderAny, builder::OrderTestBuilder},
     position::Position,
+    reports::PositionStatusReport,
     types::{AccountBalance, Currency, Money, Price, Quantity},
+};
+use nautilus_trading::{
+    nautilus_strategy,
+    strategy::{StrategyConfig, StrategyCore},
 };
 use rstest::rstest;
 use rust_decimal::Decimal;
@@ -117,6 +127,8 @@ struct Peer {
     positions: Arc<Mutex<Value>>,
     positions_settled: Arc<Mutex<Value>>,
     subscriptions: Arc<Mutex<Vec<String>>>,
+    subscription_payloads: Arc<Mutex<Vec<Value>>>,
+    scoped_positions: Arc<ScopedPositionPeer>,
     notification: Arc<Mutex<Option<Value>>>,
     notification_ready: Arc<tokio::sync::Notify>,
     balance_reads: Arc<AtomicUsize>,
@@ -143,7 +155,25 @@ struct Peer {
     websocket: tokio::task::JoinHandle<()>,
 }
 
+#[derive(Default)]
+struct ScopedPositionPeer {
+    enabled: std::sync::atomic::AtomicBool,
+    targets: Mutex<Vec<String>>,
+    pages: Mutex<HashMap<String, Value>>,
+    missing_markets: Mutex<Vec<String>>,
+    event_overrides: Mutex<HashMap<String, Value>>,
+    series_overrides: Mutex<HashMap<String, Value>>,
+    fail_bulk: std::sync::atomic::AtomicBool,
+    notice_sent: tokio::sync::Notify,
+}
+
 impl Peer {
+    async fn scoped(fail: Option<&'static str>) -> Self {
+        let peer = Self::new(fail).await;
+        peer.scoped_positions.enabled.store(true, Ordering::SeqCst);
+        peer
+    }
+
     async fn new(fail: Option<&'static str>) -> Self {
         Self::with_timeout(fail, 2).await
     }
@@ -275,6 +305,8 @@ impl Peer {
         let gate_limits = Arc::clone(&limits_gate);
         let read_limits = Arc::clone(&limits_read);
 
+        let scoped_positions = Arc::new(ScopedPositionPeer::default());
+        let scope_http = Arc::clone(&scoped_positions);
         let http = tokio::spawn(async move {
             loop {
                 let (mut stream, _) = http_listener.accept().await.unwrap();
@@ -291,6 +323,20 @@ impl Peer {
                     .nth(1)
                     .unwrap();
                 let path = target.split('?').next().unwrap();
+                scope_http.targets.lock().unwrap().push(target.to_string());
+                let scoped = scope_http.enabled.load(Ordering::SeqCst);
+                let missing_market = scoped
+                    && path
+                        .strip_prefix("/markets/")
+                        .or_else(|| path.strip_prefix("/historical/markets/"))
+                        .is_some_and(|ticker| {
+                            scope_http
+                                .missing_markets
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .any(|id| id == ticker)
+                        });
 
                 if path == "/portfolio/events/orders/batched" {
                     batches_http
@@ -368,7 +414,20 @@ impl Peer {
                         positions_settled_http.lock().unwrap().clone()
                     }
                     "/portfolio/positions" => {
-                        let positions = positions_http.lock().unwrap().clone();
+                        let cursor = query_value(target, "cursor").unwrap_or_default();
+                        let mut positions = scope_http
+                            .pages
+                            .lock()
+                            .unwrap()
+                            .get(cursor)
+                            .cloned()
+                            .unwrap_or_else(|| positions_http.lock().unwrap().clone());
+                        if scoped && let Some(ticker) = query_value(target, "ticker") {
+                            positions["market_positions"]
+                                .as_array_mut()
+                                .unwrap()
+                                .retain(|row| row["ticker"] == ticker);
+                        }
                         read_position.notify_one();
                         positions
                     }
@@ -377,7 +436,20 @@ impl Peer {
                         f["empty_positions"].clone()
                     }
                     _ if path.starts_with("/events/") => {
-                        json!({"event": definitions["definitions"]["live"]["event"], "markets": []})
+                        let ticker = path.strip_prefix("/events/").unwrap();
+                        let events = scope_http.event_overrides.lock().unwrap();
+                        let event = events
+                            .get(ticker)
+                            .unwrap_or(&definitions["definitions"]["live"]["event"]);
+                        json!({"event": event, "markets": []})
+                    }
+                    _ if missing_market => Value::Null,
+                    _ if path.starts_with("/series/") => {
+                        let ticker = path.strip_prefix("/series/").unwrap();
+                        match scope_http.series_overrides.lock().unwrap().get(ticker) {
+                            Some(series) => json!({"series": series}),
+                            None => definitions["series"].clone(),
+                        }
                     }
                     _ if path.starts_with("/markets/") => {
                         let ticker = path.strip_prefix("/markets/").unwrap();
@@ -389,11 +461,20 @@ impl Peer {
                             .unwrap_or_else(|| market_http.lock().unwrap().clone());
                         json!({"market": market})
                     }
-                    _ if path.starts_with("/series/") => definitions["series"].clone(),
                     _ => panic!("unexpected request {target}"),
                 };
 
-                let status = if fail == Some(path) { 403 } else { 200 };
+                let status = if fail == Some(path)
+                    || (path == "/portfolio/positions"
+                        && query_value(target, "ticker").is_none()
+                        && scope_http.fail_bulk.load(Ordering::SeqCst))
+                {
+                    403
+                } else if missing_market {
+                    404
+                } else {
+                    200
+                };
                 let body = body.to_string();
                 let response = format!(
                     "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -443,6 +524,7 @@ impl Peer {
 
         let subscriptions = Arc::new(Mutex::new(Vec::new()));
         let channels = Arc::clone(&subscriptions);
+        let subscription_payloads = Arc::new(Mutex::new(Vec::new()));
         let sessions = Arc::new(AtomicUsize::new(0));
         let active = Arc::clone(&sessions);
 
@@ -453,9 +535,11 @@ impl Peer {
         let websocket = tokio::spawn(Self::run_websocket(
             websocket_listener,
             channels,
+            Arc::clone(&subscription_payloads),
             active,
             pending,
             Arc::clone(&notification_ready),
+            Arc::clone(&scoped_positions),
         ));
 
         Self {
@@ -468,6 +552,8 @@ impl Peer {
             positions,
             positions_settled,
             subscriptions,
+            subscription_payloads,
+            scoped_positions,
             notification,
             notification_ready,
             balance_reads,
@@ -498,9 +584,11 @@ impl Peer {
     async fn run_websocket(
         websocket_listener: tokio::net::TcpListener,
         channels: Arc<Mutex<Vec<String>>>,
+        payloads: Arc<Mutex<Vec<Value>>>,
         active: Arc<AtomicUsize>,
         pending: Arc<Mutex<Option<Value>>>,
         notification_ready: Arc<tokio::sync::Notify>,
+        scoped_positions: Arc<ScopedPositionPeer>,
     ) {
         loop {
             let (stream, _) = websocket_listener.accept().await.unwrap();
@@ -529,6 +617,7 @@ impl Peer {
 
                 let channel = value["params"]["channels"][0].as_str().unwrap().to_string();
                 channels.lock().unwrap().push(channel.clone());
+                payloads.lock().unwrap().push(value["params"].clone());
                 sid += 1;
                 ws_client.send(Message::text(json!({"type":"subscribed","id":value["id"],"msg":{"channel":channel,"sid":sid}}).to_string())).await.unwrap();
 
@@ -560,12 +649,20 @@ impl Peer {
                         .send(Message::text(notice.to_string()))
                         .await
                         .unwrap();
+                    scoped_positions.notice_sent.notify_one();
                 }
             }
 
             active.fetch_sub(1, Ordering::SeqCst);
         }
     }
+}
+
+fn query_value<'a>(target: &'a str, name: &str) -> Option<&'a str> {
+    target.split_once('?')?.1.split('&').find_map(|entry| {
+        let (key, value) = entry.split_once('=')?;
+        (key == name).then_some(value)
+    })
 }
 
 impl Drop for Peer {
@@ -13738,6 +13835,656 @@ async fn proof_livenode_startup_drains_discovered_fill(#[case] use_start: bool) 
             assert!(shutdown.is_ok(), "{shutdown:?}");
         }
         msgbus::unsubscribe_order_events(topic.into(), &handler);
+    })
+    .await
+    .unwrap();
+}
+
+const PREVIOUS_SCOPE_TICKER: &str = "KXBTC15M-26DEC131530";
+const SECOND_SCOPE_TICKER: &str = "KXETH15M-26OCT162345-45";
+const SCOPED_POSITION_TIMESTAMP: &str = "2026-10-17T03:32:00Z";
+
+fn scoped_client(
+    peer: &Peer,
+    config: &dyn ClientConfig,
+) -> (
+    ExecutionHarness,
+    Box<dyn ExecutionClient>,
+    tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+) {
+    let instrument = bootstrap_instrument();
+    let harness = ExecutionHarness::new(
+        "TEST-001".into(),
+        *KALSHI_CLIENT_ID,
+        peer.config.account_id,
+        instrument.into(),
+    );
+    let (send, output) = tokio::sync::mpsc::unbounded_channel();
+    replace_exec_event_sender(send);
+    let (send, data) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(send);
+    let mut client = KalshiExecutionClientFactory::new()
+        .create(
+            harness.trader_id(),
+            harness.client_id().as_str(),
+            config,
+            harness.cache().clone().into(),
+            harness.clock().clone(),
+        )
+        .unwrap();
+    client.start().unwrap();
+    (harness, client, output, data)
+}
+
+fn assert_scoped_instrument_publications(
+    data: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    expected: &[InstrumentId],
+) {
+    let mut published = Vec::new();
+    while let Ok(event) = data.try_recv() {
+        let DataEvent::Data(Data::Instrument(instrument)) = event else {
+            panic!("expected an instrument publication, got {event:?}");
+        };
+        published.push(instrument.id());
+    }
+    published.sort_unstable();
+    let mut expected = expected.to_vec();
+    expected.sort_unstable();
+    assert_eq!(published, expected);
+}
+
+fn scoped_position(ticker: &str, net: &str) -> Value {
+    json!({
+        "ticker": ticker, "exchange_index": 3, "total_traded_dollars": "0.00",
+        "position_fp": net, "market_exposure_dollars": "0.00",
+        "realized_pnl_dollars": "0.00", "fees_paid_dollars": "0.00",
+        "last_updated_ts": SCOPED_POSITION_TIMESTAMP,
+    })
+}
+
+fn position_page(rows: Vec<Value>, cursor: &str) -> Value {
+    json!({"market_positions": rows, "event_positions": [], "cursor": cursor})
+}
+
+fn previous_settlement_notice() -> Value {
+    json!({
+        "type": "market_position",
+        "msg": {
+            "market_ticker": PREVIOUS_SCOPE_TICKER, "exchange_index": 3, "subaccount": 0,
+            "user_id": "scoped-test-user", "position_fp": "0.00", "volume_fp": "1.00",
+            "position_cost_dollars": "0.00", "realized_pnl_dollars": "0.40",
+            "fees_paid_dollars": "0.00", "position_fee_cost_dollars": "0.00",
+        },
+    })
+}
+
+fn no_previous_position_dependencies(peer: &Peer) {
+    let targets = peer.scoped_positions.targets.lock().unwrap();
+    assert!(
+        targets
+            .iter()
+            .all(|target| !target.contains(PREVIOUS_SCOPE_TICKER)),
+        "{targets:?}"
+    );
+}
+
+#[rstest]
+#[case::unsettled("1.00", "0.60", "0.00")]
+#[case::exited("0.00", "0.00", "0.40")]
+#[tokio::test]
+async fn scoped_startup_reconciles_and_accepts_a_post_only_order_with_previous_exposure(
+    #[case] previous_net: &str,
+    #[case] previous_exposure: &str,
+    #[case] previous_pnl: &str,
+) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let peer = Peer::scoped(None).await;
+        peer.market.lock().unwrap()["open_time"] = "2020-01-01T00:00:00Z".into();
+        peer.market.lock().unwrap()["close_time"] = "2100-01-01T00:00:00Z".into();
+        let mut previous = scoped_position(PREVIOUS_SCOPE_TICKER, previous_net);
+        previous["total_traded_dollars"] = "0.60".into();
+        previous["market_exposure_dollars"] = previous_exposure.into();
+        previous["realized_pnl_dollars"] = previous_pnl.into();
+        *peer.positions.lock().unwrap() = position_page(vec![previous], "");
+
+        let id = bootstrap_instrument().id;
+        let config = peer.config.clone().with_instrument_ids(vec![id]);
+        let (harness, mut client, mut output, _data) = scoped_client(&peer, &config);
+        if previous_net == "0.00" {
+            let mut previous_definition = bootstrap_instrument();
+            previous_definition.id = parse_instrument_id(PREVIOUS_SCOPE_TICKER).unwrap();
+            harness
+                .cache()
+                .borrow_mut()
+                .add_instrument(previous_definition.into())
+                .unwrap();
+        }
+        let queued = connect_consuming_accounts(client.as_mut(), &mut output).await;
+        assert!(queued.is_empty(), "{queued:?}");
+        assert!(client.is_connected());
+        assert!(!client.provides_bulk_position_coverage(id));
+
+        let mass = client.generate_mass_status(Some(0)).await.unwrap().unwrap();
+        assert!(mass.position_reports().is_empty());
+        harness.register_client(client).unwrap();
+        let mut manager = ExecutionManager::new(
+            harness.clock().clone(),
+            harness.cache().clone(),
+            ExecutionManagerConfig {
+                trader_id: harness.trader_id(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let result = manager.reconcile_execution_mass_status(&mass, harness.exec_engine());
+        assert!(result.events.is_empty() && result.unresolved_positions.is_empty());
+
+        let order = native_order(&harness, "SCOPED-SUBMIT", OrderSide::Buy, true);
+        let order_id = order.client_order_id();
+        peer.submissions.ack_gate.add_permits(1);
+        native_submit(&harness, &order, None);
+        loop {
+            let event = output.recv().await.unwrap();
+            let accepted = matches!(
+                &event,
+                ExecutionEvent::Order(OrderEventAny::Accepted(accepted))
+                    if accepted.client_order_id == order_id
+            );
+            AsyncRunner::handle_exec_event(event);
+            if accepted {
+                break;
+            }
+        }
+        assert_eq!(native_status(&harness, order_id), OrderStatus::Accepted);
+        let writes = peer.submissions.writes.lock().unwrap().clone();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0]["post_only"], true);
+        assert_eq!(writes[0]["ticker"], id.symbol.as_str());
+        assert!(
+            harness
+                .cache()
+                .borrow()
+                .positions(None, None, None, None, None)
+                .is_empty()
+        );
+        no_previous_position_dependencies(&peer);
+        native_disconnect(&harness).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[case::transport(true)]
+#[case::opening_cash(false)]
+#[tokio::test]
+async fn scoped_startup_rejects_missing_transport_or_opening_cash(#[case] transport: bool) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut peer = Peer::scoped((!transport).then_some("/portfolio/balance")).await;
+        if transport {
+            peer.websocket.abort();
+            assert!((&mut peer.websocket).await.unwrap_err().is_cancelled());
+        }
+        let config = peer
+            .config
+            .clone()
+            .with_instrument_ids(vec![bootstrap_instrument().id]);
+        let (harness, mut client, mut output, _data) = scoped_client(&peer, &config);
+        client.connect().await.unwrap_err();
+        assert!(!client.is_connected());
+        assert!(output.try_recv().is_err());
+        assert!(
+            harness
+                .cache()
+                .borrow()
+                .account(&peer.config.account_id)
+                .is_none()
+        );
+        let order = native_order(&harness, "SCOPED-STARTUP-FAILED", OrderSide::Buy, true);
+        harness
+            .cache()
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(harness.client_id()), false)
+            .unwrap();
+        let command = SubmitOrder::from_order(
+            &order,
+            harness.trader_id(),
+            Some(harness.client_id()),
+            None,
+            UUID4::new(),
+            get_atomic_clock_realtime().get_time_ns(),
+        );
+        assert!(client.submit_order(command).is_err());
+        assert!(peer.submissions.writes.lock().unwrap().is_empty());
+        if !transport {
+            assert_eq!(peer.subscriptions.lock().unwrap().len(), 3);
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[case::positive("0.75", false)]
+#[case::negative("-0.75", false)]
+#[case::positive_with_previous_notice("0.75", true)]
+#[case::negative_with_previous_notice("-0.75", true)]
+#[tokio::test]
+async fn scoped_startup_preserves_cold_opening_failure(#[case] net: &str, #[case] notify: bool) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let peer = Peer::scoped(None).await;
+        let id = bootstrap_instrument().id;
+        *peer.positions.lock().unwrap() =
+            position_page(vec![scoped_position(id.symbol.as_str(), net)], "");
+        let selection = peer.config.clone().with_instrument_ids(vec![id]);
+        let (_harness, mut client, mut output, mut data) = scoped_client(&peer, &selection);
+        if notify {
+            peer.cutoff_gate
+                .forget_permits(peer.cutoff_gate.available_permits());
+        }
+        let started = tokio::time::Instant::now();
+        let error = {
+            let cutoff = peer.cutoff_read.notified();
+            let connect = client.connect();
+            tokio::pin!(connect);
+            let result = if notify {
+                tokio::select! {
+                    () = cutoff => {
+                        *peer.notification.lock().unwrap() = Some(previous_settlement_notice());
+                        peer.notification_ready.notify_one();
+                        peer.scoped_positions.notice_sent.notified().await;
+                        peer.cutoff_gate.add_permits(1);
+                        connect.await
+                    }
+                    result = &mut connect => panic!("startup ended before collection: {result:?}"),
+                }
+            } else {
+                connect.await
+            };
+            result.unwrap_err()
+        };
+        assert_eq!(
+            error.to_string(),
+            "KALSHI_OPENING_CONTEXT_REQUIRED: position cycle lacks cached opening authority; restore complete cached orders and positions"
+        );
+        assert!(started.elapsed() < Duration::from_secs(peer.config.ws_timeout_secs));
+        assert_scoped_instrument_publications(&mut data, &[id]);
+        assert!(!client.is_connected());
+        assert!(output.try_recv().is_err());
+        no_previous_position_dependencies(&peer);
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[case::original(false)]
+#[case::explicit_empty(true)]
+#[tokio::test]
+async fn scoped_config_empty_matches_unrestricted_cold_opening(#[case] empty: bool) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let peer = Peer::scoped(None).await;
+        let id = bootstrap_instrument().id;
+        let original = peer.config.clone();
+        let explicit = original.clone().with_instrument_ids(Vec::new());
+        let config: &dyn ClientConfig = if empty { &explicit } else { &original };
+        *peer.positions.lock().unwrap() =
+            position_page(vec![scoped_position(id.symbol.as_str(), "-1.00")], "");
+        let (_harness, mut client, _output, mut data) = scoped_client(&peer, config);
+        let error = client.connect().await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("KALSHI_OPENING_CONTEXT_REQUIRED"),
+            "{error:#}"
+        );
+        assert_scoped_instrument_publications(&mut data, &[id]);
+        assert!(!client.is_connected());
+        assert!(
+            peer.scoped_positions
+                .targets
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|target| {
+                    target.starts_with("/portfolio/positions?")
+                        && query_value(target, "ticker").is_none()
+                })
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[case::flat("0.00")]
+#[case::cold_opening("1.00")]
+#[tokio::test]
+async fn scoped_multiple_markets_continue_past_an_excluded_first_page(#[case] second_net: &str) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let peer = Peer::scoped(None).await;
+        let instrument = bootstrap_instrument();
+        let second_event = "KXETH15M-26OCT162345";
+        let second_series = "KXETH15M";
+        let definitions: Value =
+            serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+        let mut market = peer.market.lock().unwrap().clone();
+        market["ticker"] = SECOND_SCOPE_TICKER.into();
+        market["event_ticker"] = second_event.into();
+        let mut event = definitions["definitions"]["live"]["event"].clone();
+        event["event_ticker"] = second_event.into();
+        event["series_ticker"] = second_series.into();
+        event["exchange_index"] = 3.into();
+        let mut series = definitions["series"]["series"].clone();
+        series["ticker"] = second_series.into();
+        series["exchange_index"] = 3.into();
+        let second = parse_instrument(
+            &serde_json::from_value(market.clone()).unwrap(),
+            &serde_json::from_value(event.clone()).unwrap(),
+            UnixNanos::from(1),
+        )
+        .unwrap();
+        peer.market_overrides
+            .lock()
+            .unwrap()
+            .insert(SECOND_SCOPE_TICKER.into(), market);
+        peer.scoped_positions
+            .event_overrides
+            .lock()
+            .unwrap()
+            .insert(second_event.into(), event);
+        peer.scoped_positions
+            .series_overrides
+            .lock()
+            .unwrap()
+            .insert(second_series.into(), series);
+
+        let selected = vec![instrument.id, second.id];
+        let config = peer.config.clone().with_instrument_ids(selected.clone());
+        let (harness, mut client, mut output, mut data) = scoped_client(&peer, &config);
+        let mut previous = instrument.clone();
+        previous.id = parse_instrument_id(PREVIOUS_SCOPE_TICKER).unwrap();
+        for definition in [previous, second] {
+            harness
+                .cache()
+                .borrow_mut()
+                .add_instrument(definition.into())
+                .unwrap();
+        }
+        peer.scoped_positions.pages.lock().unwrap().extend([
+            (
+                String::new(),
+                position_page(
+                    vec![scoped_position(PREVIOUS_SCOPE_TICKER, "1.00")],
+                    "second",
+                ),
+            ),
+            (
+                "second".to_string(),
+                position_page(
+                    vec![
+                        scoped_position(instrument.id.symbol.as_str(), "0.00"),
+                        scoped_position(SECOND_SCOPE_TICKER, second_net),
+                    ],
+                    "",
+                ),
+            ),
+        ]);
+
+        let assert_private_continuation = |from: usize| {
+            let targets = peer.scoped_positions.targets.lock().unwrap();
+            assert!(
+                targets[from..].iter().any(|target| {
+                    target.starts_with("/portfolio/positions?")
+                        && query_value(target, "ticker").is_none()
+                        && query_value(target, "cursor") == Some("second")
+                }),
+                "private recovery requests: {:?}",
+                &targets[from..]
+            );
+        };
+        if second_net != "0.00" {
+            let error = client.connect().await.unwrap_err();
+            let error = format!("{error:#}");
+            assert!(error.contains("KALSHI_OPENING_CONTEXT_REQUIRED"), "{error}");
+            assert!(!client.is_connected());
+            assert_private_continuation(0);
+            assert_scoped_instrument_publications(&mut data, &selected);
+        } else {
+            let mut tickers: Vec<_> = selected.iter().map(|id| id.symbol.as_str()).collect();
+            tickers.sort_unstable();
+            for connection in 0..2 {
+                let before_connect = peer.scoped_positions.targets.lock().unwrap().len();
+                let before_subscriptions = peer.subscription_payloads.lock().unwrap().len();
+                let queued = connect_consuming_accounts(client.as_mut(), &mut output).await;
+                assert!(client.is_connected());
+                assert_private_continuation(before_connect);
+                if connection == 0 {
+                    assert_scoped_instrument_publications(&mut data, &selected);
+                }
+                {
+                    let subscriptions = peer.subscription_payloads.lock().unwrap();
+                    let session = &subscriptions[before_subscriptions..];
+                    assert_eq!(session.len(), 3, "{session:?}");
+                    for channel in ["market_positions", "user_orders", "fill"] {
+                        let mut matches = session
+                            .iter()
+                            .filter(|subscription| subscription["channels"] == json!([channel]));
+                        let subscription = matches.next().unwrap_or_else(|| {
+                            panic!("missing {channel} subscription in {session:?}")
+                        });
+                        assert!(
+                            matches.next().is_none(),
+                            "duplicate {channel} in {session:?}"
+                        );
+                        if channel == "market_positions" {
+                            assert_eq!(subscription["market_tickers"], json!(tickers));
+                        } else {
+                            assert!(subscription.get("market_tickers").is_none());
+                        }
+                    }
+                }
+                replay_bootstrap(&queued);
+                let mass = client.generate_mass_status(Some(0)).await.unwrap().unwrap();
+                let reports = mass.position_reports();
+                assert_eq!(reports.len(), 2);
+                for id in &selected {
+                    assert_eq!(reports[id].len(), 1);
+                    assert_eq!(reports[id][0].quantity, Quantity::from("0.00"));
+                }
+                client.disconnect().await.unwrap();
+            }
+            assert_eq!(peer.subscription_payloads.lock().unwrap().len(), 6);
+        }
+        no_previous_position_dependencies(&peer);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn scoped_zero_lookback_omits_unavailable_previous_definition_and_propagates_selected_failure()
+ {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let peer = Peer::scoped(None).await;
+        let id = bootstrap_instrument().id;
+        let config = peer.config.clone().with_instrument_ids(vec![id]);
+        peer.scoped_positions
+            .missing_markets
+            .lock()
+            .unwrap()
+            .push(PREVIOUS_SCOPE_TICKER.into());
+        *peer.positions.lock().unwrap() = position_page(
+            vec![
+                scoped_position(PREVIOUS_SCOPE_TICKER, "-1.00"),
+                scoped_position(id.symbol.as_str(), "0.00"),
+            ],
+            "",
+        );
+        let (harness, mut client, mut output, mut data) = scoped_client(&peer, &config);
+        let queued = connect_consuming_accounts(client.as_mut(), &mut output).await;
+        assert!(client.is_connected());
+        assert_scoped_instrument_publications(&mut data, &[id]);
+        replay_bootstrap(&queued);
+        let mass = client.generate_mass_status(Some(0)).await.unwrap().unwrap();
+        let reports = mass.position_reports();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[&id].len(), 1);
+        assert_eq!(reports[&id][0].quantity, Quantity::from("0.00"));
+        harness.register_client(client).unwrap();
+        assert_eq!(mass.client_id, harness.client_id());
+        assert!(
+            harness
+                .exec_engine()
+                .borrow()
+                .get_client(&mass.client_id)
+                .is_some_and(|client| client.is_connected())
+        );
+        let mut manager = ExecutionManager::new(
+            harness.clock().clone(),
+            harness.cache().clone(),
+            ExecutionManagerConfig {
+                trader_id: harness.trader_id(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let topic = MessagingSwitchboard::reconciliation_raw_position_status_report_topic();
+        let (handler, saver) = get_any_saving_handler::<PositionStatusReport>(None);
+        msgbus::subscribe_any(topic.into(), handler.clone(), None);
+        let result = manager.reconcile_execution_mass_status(&mass, harness.exec_engine());
+        msgbus::unsubscribe_any(topic.into(), &handler);
+        let published = saver.get_messages();
+        assert_eq!(published.len(), 1, "{published:?}");
+        let report = &published[0];
+        assert_eq!(report.account_id, peer.config.account_id);
+        assert_eq!(report.instrument_id, id);
+        assert_eq!(report.position_side, PositionSide::Flat);
+        assert_eq!(report.quantity, Quantity::from("0.00"));
+        let timestamp = SCOPED_POSITION_TIMESTAMP
+            .parse::<jiff::Timestamp>()
+            .unwrap();
+        assert_eq!(
+            report.ts_last,
+            UnixNanos::from(u64::try_from(timestamp.as_nanosecond()).unwrap())
+        );
+        assert!(result.unresolved_positions.is_empty());
+        assert!(result.events.is_empty(), "{:?}", result.events);
+        assert!(
+            result.external_orders.is_empty(),
+            "{:?}",
+            result.external_orders
+        );
+        native_disconnect(&harness).await;
+
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let client = KalshiExecutionClientFactory::new()
+            .create("TEST-001".into(), "KALSHI", &config, cache.into(), clock)
+            .unwrap();
+        peer.scoped_positions
+            .missing_markets
+            .lock()
+            .unwrap()
+            .push(id.symbol.to_string());
+        let before_control = peer.scoped_positions.targets.lock().unwrap().len();
+        let error = client.generate_mass_status(Some(0)).await.unwrap_err();
+        assert!(format!("{error:#}").contains("404"), "{error:#}");
+        {
+            let targets = peer.scoped_positions.targets.lock().unwrap();
+            assert!(targets[before_control..].contains(&format!("/markets/{}", id.symbol)));
+            assert!(
+                targets[before_control..].contains(&format!("/historical/markets/{}", id.symbol))
+            );
+        }
+        no_previous_position_dependencies(&peer);
+    })
+    .await
+    .unwrap();
+}
+
+#[derive(Debug)]
+struct ScopedStartupProbe {
+    core: StrategyCore,
+    starts: Rc<Cell<usize>>,
+}
+
+impl DataActor for ScopedStartupProbe {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        self.starts.set(self.starts.get() + 1);
+        Ok(())
+    }
+}
+
+nautilus_strategy!(ScopedStartupProbe);
+
+#[tokio::test]
+async fn scoped_livenode_aborts_when_required_startup_mass_collection_fails() {
+    let _node = LIVE_NODE.lock().await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let peer = Peer::scoped(None).await;
+        peer.scoped_positions
+            .fail_bulk
+            .store(true, Ordering::SeqCst);
+        let instrument = bootstrap_instrument();
+        let config = LiveNodeConfig {
+            environment: Environment::Live,
+            trader_id: "TEST-001".into(),
+            exec_engine: LiveExecutionEngineConfig {
+                reconciliation: true,
+                reconciliation_lookback_mins: Some(0),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut node = LiveNodeBuilder::from_config(config)
+            .unwrap()
+            .add_exec_client(
+                None,
+                Box::new(KalshiExecutionClientFactory::new()),
+                Box::new(peer.config.clone().with_instrument_ids(vec![instrument.id])),
+            )
+            .unwrap()
+            .build()
+            .unwrap();
+        node.kernel()
+            .cache
+            .borrow_mut()
+            .add_instrument(instrument.into())
+            .unwrap();
+        let starts = Rc::new(Cell::new(0));
+        node.add_strategy(ScopedStartupProbe {
+            core: StrategyCore::new(StrategyConfig::default()),
+            starts: Rc::clone(&starts),
+        })
+        .unwrap();
+        let error = node.start().await.unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Failed to get mass status"),
+            "{error:#}"
+        );
+        assert_eq!(node.state(), NodeState::Stopped);
+        assert_eq!(starts.get(), 0);
+        assert!(
+            node.kernel()
+                .cache
+                .borrow()
+                .account(&peer.config.account_id)
+                .is_some()
+        );
+        assert!(peer.submissions.writes.lock().unwrap().is_empty());
+        let targets = peer.scoped_positions.targets.lock().unwrap();
+        assert!(
+            targets
+                .iter()
+                .any(|t| t.starts_with("/portfolio/positions?")
+                    && query_value(t, "ticker").is_some())
+        );
+        assert!(
+            targets
+                .iter()
+                .any(|t| t.starts_with("/portfolio/positions?")
+                    && query_value(t, "ticker").is_none())
+        );
     })
     .await
     .unwrap();

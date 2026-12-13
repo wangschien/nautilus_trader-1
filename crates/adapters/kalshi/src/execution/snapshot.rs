@@ -31,10 +31,13 @@ use nautilus_model::{identifiers::InstrumentId, instruments::BinaryOption, order
 use super::fill_registry::FillRegistry;
 use crate::{
     common::enums::{OrderStatusFilter, PositionSettlementStatus},
+    config::position_excluded,
     http::{
         client::KalshiHttpClient,
         error::KalshiHttpError,
-        models::{Field, Fill, HistoricalCutoff, MarketPosition, Order, OrderStatus},
+        models::{
+            Field, Fill, HistoricalCutoff, MarketPosition, Order, OrderStatus, PositionsResponse,
+        },
         parse::Pagination,
         query::{
             AccountQuery, FillsQuery, HistoricalPositionsQuery, HistoryQuery, OrdersQuery,
@@ -209,6 +212,7 @@ pub(super) async fn collect_recovery_snapshot(
     tracked: &[InstrumentId],
     owned: &[OrderAny],
     intake: Option<&Mutex<FillRegistry>>,
+    instrument_ids: &[InstrumentId],
 ) -> Result<KalshiExecutionSnapshot, KalshiHttpError> {
     use nautilus_model::orders::Order as _;
 
@@ -284,7 +288,12 @@ pub(super) async fn collect_recovery_snapshot(
     // Targeted pages record before the next await. Design:33, root 3.
     recover_order_fills(http, account, &orders, owned, &cutoff, &mut fills, intake).await?;
     let orders = retain_orders(orders, &fills, Some(start), owned)?;
-    let positions = collect_positions_current(http, account, None, max_pages).await?;
+    let ticker = match instrument_ids {
+        [id] => Some(id.symbol.as_str()),
+        _ => None,
+    };
+    let positions =
+        collect_positions_current_scoped(http, account, ticker, max_pages, instrument_ids).await?;
     let mut targets: HashSet<_> = tracked.iter().map(|id| id.symbol.to_string()).collect();
     targets.extend(fills.iter().map(|fill| fill.ticker.clone()));
     for position in &positions {
@@ -293,8 +302,13 @@ pub(super) async fn collect_recovery_snapshot(
 
     let mut positions_settled = Vec::new();
     for ticker in targets {
-        positions_settled
-            .extend(collect_positions_settled(http, account, Some(&ticker), max_pages).await?);
+        if position_excluded(instrument_ids, &ticker) {
+            continue;
+        }
+        positions_settled.extend(
+            collect_positions_settled(http, account, Some(&ticker), max_pages, instrument_ids)
+                .await?,
+        );
     }
 
     positions_settled.sort_by(|a, b| a.ticker.cmp(&b.ticker));
@@ -669,6 +683,16 @@ pub(super) async fn collect_positions_current(
     ticker: Option<&str>,
     max_pages: u32,
 ) -> Result<Vec<MarketPosition>, KalshiHttpError> {
+    collect_positions_current_scoped(http, account, ticker, max_pages, &[]).await
+}
+
+async fn collect_positions_current_scoped(
+    http: &KalshiHttpClient,
+    account: &AccountQuery,
+    ticker: Option<&str>,
+    max_pages: u32,
+    instrument_ids: &[InstrumentId],
+) -> Result<Vec<MarketPosition>, KalshiHttpError> {
     let mut positions = HashMap::new();
     collect_pages(
         max_pages,
@@ -686,8 +710,7 @@ pub(super) async fn collect_positions_current(
                 })
                 .await?;
 
-            let empty = page.market_positions.is_empty() && page.event_positions.is_empty();
-            Ok((page.market_positions, page.cursor, empty))
+            Ok(position_page(page, instrument_ids))
         },
     )
     .await?;
@@ -713,7 +736,8 @@ async fn collect_positions(
     max_pages: u32,
 ) -> Result<(Vec<MarketPosition>, Vec<MarketPosition>), KalshiHttpError> {
     let positions = collect_positions_current(http, account, ticker, max_pages).await?;
-    let positions_settled = collect_positions_settled(http, account, ticker, max_pages).await?;
+    let positions_settled =
+        collect_positions_settled(http, account, ticker, max_pages, &[]).await?;
     Ok((positions, positions_settled))
 }
 
@@ -722,6 +746,7 @@ async fn collect_positions_settled(
     account: &AccountQuery,
     ticker: Option<&str>,
     max_pages: u32,
+    instrument_ids: &[InstrumentId],
 ) -> Result<Vec<MarketPosition>, KalshiHttpError> {
     let mut positions_settled = HashMap::new();
     collect_pages(
@@ -741,8 +766,7 @@ async fn collect_positions_settled(
                 })
                 .await?;
 
-            let empty = page.market_positions.is_empty() && page.event_positions.is_empty();
-            Ok((page.market_positions, page.cursor, empty))
+            Ok(position_page(page, instrument_ids))
         },
     )
     .await?;
@@ -771,8 +795,7 @@ async fn collect_positions_settled(
                 })
                 .await?;
 
-            let empty = page.market_positions.is_empty() && page.event_positions.is_empty();
-            Ok((page.market_positions, page.cursor, empty))
+            Ok(position_page(page, instrument_ids))
         },
     )
     .await?;
@@ -783,6 +806,16 @@ async fn collect_positions_settled(
         .collect();
     positions_settled.sort_by(|a, b| a.ticker.cmp(&b.ticker));
     Ok(positions_settled)
+}
+
+fn position_page(
+    mut page: PositionsResponse,
+    instrument_ids: &[InstrumentId],
+) -> (Vec<MarketPosition>, Field<String>, bool) {
+    let empty = page.market_positions.is_empty() && page.event_positions.is_empty();
+    page.market_positions
+        .retain(|position| !position_excluded(instrument_ids, &position.ticker));
+    (page.market_positions, page.cursor, empty)
 }
 
 async fn collect_pages<T, F, Fut>(
@@ -1161,5 +1194,54 @@ mod tests {
                 .rest_rows()
                 .contains_key(&TradeId::from("fill-u"))
         );
+    }
+}
+
+#[cfg(test)]
+mod position_scope_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn scoped_pagination_keeps_the_raw_page_termination_signal() {
+        let ids = [
+            InstrumentId::from("KXBTC15M-26DEC131545.KALSHI"),
+            InstrumentId::from("KXETH15M-26DEC131545.KALSHI"),
+        ];
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut source: PositionsResponse =
+            serde_json::from_value(fixture["positions"].clone()).unwrap();
+        source.market_positions[0].ticker = "KXBTC15M-26DEC131530".to_string();
+        source.event_positions.clear();
+        source.cursor = Field::Value("next".to_string());
+        let mut selected = source.market_positions[0].clone();
+        selected.ticker = ids[1].symbol.to_string();
+        let mut seen = Vec::new();
+        let mut collected = HashMap::new();
+        collect_pages(
+            2,
+            &mut collected,
+            |row: &MarketPosition| row.ticker.clone(),
+            |cursor| {
+                seen.push(cursor.clone());
+                let page = if cursor.is_none() {
+                    position_page(source.clone(), &ids)
+                } else {
+                    position_page(
+                        PositionsResponse {
+                            market_positions: vec![selected.clone()],
+                            event_positions: Vec::new(),
+                            cursor: Field::Value(String::new()),
+                        },
+                        &ids,
+                    )
+                };
+                std::future::ready(Ok(page))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(seen, [None, Some("next".to_string())]);
+        assert_eq!(collected.into_values().collect::<Vec<_>>(), [selected]);
     }
 }

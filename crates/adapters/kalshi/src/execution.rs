@@ -99,7 +99,10 @@ use crate::{
         consts::KALSHI_VENUE,
         parse::{parse_instrument_id, parse_ticker},
     },
-    config::{KalshiDataClientConfig, KalshiExecutionClientConfig},
+    config::{
+        KalshiDataClientConfig, KalshiExecutionClientConfig, position_excluded,
+        validate_instrument_ids,
+    },
     http::{
         client::KalshiHttpClient,
         error::KalshiHttpError,
@@ -184,6 +187,7 @@ pub struct KalshiExecutionClient {
     cache: CacheView,
     clock: &'static AtomicTime,
     config: KalshiExecutionClientConfig,
+    instrument_ids: Arc<[InstrumentId]>,
     http: KalshiHttpClient,
     emitter: ExecutionEventEmitter,
     definitions: Arc<InstrumentDefinitions>,
@@ -215,7 +219,17 @@ impl KalshiExecutionClient {
         config: KalshiExecutionClientConfig,
         cache: CacheView,
     ) -> anyhow::Result<Self> {
+        Self::new_with_instrument_ids(core, config, cache, &[])
+    }
+
+    pub(crate) fn new_with_instrument_ids(
+        core: ExecutionClientCore,
+        config: KalshiExecutionClientConfig,
+        cache: CacheView,
+        instrument_ids: &[InstrumentId],
+    ) -> anyhow::Result<Self> {
         config.validate()?;
+        validate_instrument_ids(instrument_ids)?;
         anyhow::ensure!(
             core.venue == *KALSHI_VENUE && core.account_id == config.account_id,
             "Kalshi execution identity mismatch"
@@ -273,6 +287,7 @@ impl KalshiExecutionClient {
             cache,
             clock,
             config,
+            instrument_ids: Arc::from(instrument_ids),
             http,
             emitter,
             definitions: Arc::default(),
@@ -1565,7 +1580,14 @@ impl ExecutionClient for KalshiExecutionClient {
         ] {
             ws_client.subscribe(KalshiSubscription {
                 channel,
-                market_tickers: Vec::new(),
+                market_tickers: if channel == KalshiChannel::MarketPositions {
+                    self.instrument_ids
+                        .iter()
+                        .map(|id| id.symbol.to_string())
+                        .collect()
+                } else {
+                    Vec::new()
+                },
             })?;
         }
 
@@ -1592,6 +1614,7 @@ impl ExecutionClient for KalshiExecutionClient {
             data_sender: try_get_data_event_sender(),
             state: Arc::clone(&self.private),
             definitions: Arc::clone(&self.definitions),
+            instrument_ids: Arc::clone(&self.instrument_ids),
             instruments: self
                 .core
                 .cache()
@@ -2342,6 +2365,9 @@ impl ExecutionClient for KalshiExecutionClient {
             let mut positions = Vec::new();
 
             for value in &snapshot.positions {
+                if position_excluded(&self.instrument_ids, &value.ticker) {
+                    continue;
+                }
                 let definition = self.definition(&value.ticker, snapshot.ts_init).await?;
                 let report =
                     reports::position(value, &definition, self.core.account_id, snapshot.ts_init)?;
@@ -5073,6 +5099,7 @@ mod tests {
                 data_sender: None,
                 state: Arc::clone(&client.private),
                 definitions: Arc::clone(&client.definitions),
+                instrument_ids: Arc::clone(&client.instrument_ids),
                 instruments: HashSet::from([instrument_id]),
                 ready: Arc::clone(&client.ready),
                 ws_client: ws_client.clone(),
@@ -5884,6 +5911,7 @@ mod tests {
                 data_sender: None,
                 state: Arc::clone(&client.private),
                 definitions: Arc::clone(&client.definitions),
+                instrument_ids: Arc::clone(&client.instrument_ids),
                 instruments: HashSet::from([instrument_id]),
                 ready: Arc::clone(&client.ready),
                 ws_client: ws_client.clone(),
