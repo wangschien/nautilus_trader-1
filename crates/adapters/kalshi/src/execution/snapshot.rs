@@ -18,7 +18,10 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use nautilus_core::{
@@ -26,7 +29,11 @@ use nautilus_core::{
     datetime::{NANOSECONDS_IN_SECOND, try_datetime_to_unix_nanos},
     time::get_atomic_clock_realtime,
 };
-use nautilus_model::{identifiers::InstrumentId, instruments::BinaryOption, orders::OrderAny};
+use nautilus_model::{
+    identifiers::{InstrumentId, TradeId},
+    instruments::BinaryOption,
+    orders::OrderAny,
+};
 
 use super::fill_registry::FillRegistry;
 use crate::{
@@ -44,6 +51,36 @@ use crate::{
 };
 
 const RECOVERY_MAX_PAGES: u32 = 100;
+
+/// Registry and ready flag for one synchronous fill page.
+///
+/// Retention records unresolved debt and leaves the grant in place. A failed
+/// report calls [`FillPageIntake::revoke_if_introduced`] under the registry
+/// guard and sends one Refresh. Recovery passes `on_new_debt: None` so the
+/// in-flight collection does not schedule a second read. A failed worker
+/// collection still revokes through `note_pass_error`.
+pub(super) struct FillPageIntake {
+    pub(super) registry: Arc<Mutex<FillRegistry>>,
+    /// Revoked under the registry guard when a failed report introduced debt.
+    /// A completed report leaves this grant for full-term admission and the worker.
+    pub(super) ready: Arc<AtomicBool>,
+    /// Set under the registry guard when a page introduces unresolved debt.
+    pub(super) introduced: Arc<AtomicBool>,
+    /// Coalesced Refresh. Recovery leaves it unset so a collection does not re-enter.
+    pub(super) on_new_debt: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl FillPageIntake {
+    /// A failed collection revokes the grant. The store stays inside the registry guard.
+    pub(super) fn revoke_if_introduced(&self) -> bool {
+        if !self.introduced.load(Ordering::Acquire) {
+            return false;
+        }
+        let _registry = self.registry.lock().expect("fill registry");
+        self.ready.store(false, Ordering::Release);
+        true
+    }
+}
 
 /// Complete REST source collection for one subaccount and shard.
 ///
@@ -87,7 +124,7 @@ pub async fn collect_snapshot(
     max_pages: u32,
 ) -> Result<KalshiExecutionSnapshot, KalshiHttpError> {
     let ts_init = get_atomic_clock_realtime().get_time_ns();
-    collect_snapshot_at(http, account, lookback_start, max_pages, ts_init).await
+    collect_snapshot_at(http, account, lookback_start, max_pages, ts_init, None).await
 }
 
 pub(super) async fn collect_snapshot_at(
@@ -96,6 +133,7 @@ pub(super) async fn collect_snapshot_at(
     lookback_start: Option<UnixNanos>,
     max_pages: u32,
     ts_init: UnixNanos,
+    intake: Option<&FillPageIntake>,
 ) -> Result<KalshiExecutionSnapshot, KalshiHttpError> {
     if max_pages == 0 || lookback_start.is_some_and(|start| start > ts_init) {
         return Err(KalshiHttpError::Validation(
@@ -113,7 +151,7 @@ pub(super) async fn collect_snapshot_at(
 
     let orders = collect_orders(http, account, None, max_pages).await?;
 
-    let retained_fills = collect_fills(
+    let retained_fills = collect_fills_with(
         http,
         &FillsQuery {
             exchange_index: account.exchange_index,
@@ -124,6 +162,8 @@ pub(super) async fn collect_snapshot_at(
         ts_init,
         &cutoff,
         max_pages,
+        intake,
+        None,
     )
     .await?;
 
@@ -197,7 +237,7 @@ pub(super) async fn collect_recovery_snapshot(
     start: UnixNanos,
     tracked: &[InstrumentId],
     owned: &[OrderAny],
-    intake: Option<&Arc<Mutex<FillRegistry>>>,
+    intake: Option<&FillPageIntake>,
 ) -> Result<KalshiExecutionSnapshot, KalshiHttpError> {
     use nautilus_model::orders::Order as _;
 
@@ -240,6 +280,7 @@ pub(super) async fn collect_recovery_snapshot(
         &cutoff,
         max_pages,
         intake,
+        None,
     )
     .await?;
 
@@ -339,7 +380,7 @@ async fn recover_order_fills(
     owned: &[OrderAny],
     cutoff: &HistoricalCutoff,
     fills: &mut Vec<Fill>,
-    intake: Option<&Arc<Mutex<FillRegistry>>>,
+    intake: Option<&FillPageIntake>,
 ) -> Result<(), KalshiHttpError> {
     use nautilus_model::orders::Order as _;
     let mut retained: HashMap<_, _> = fills
@@ -376,6 +417,7 @@ async fn recover_order_fills(
             cutoff,
             RECOVERY_MAX_PAGES,
             intake,
+            None,
         )
         .await?
         {
@@ -509,6 +551,7 @@ pub(super) async fn collect_fills(
         cutoff,
         max_pages,
         None,
+        None,
     )
     .await
 }
@@ -520,12 +563,14 @@ pub(super) async fn collect_fills_with(
     ts_init: UnixNanos,
     cutoff: &HistoricalCutoff,
     max_pages: u32,
-    intake: Option<&Arc<Mutex<FillRegistry>>>,
+    intake: Option<&FillPageIntake>,
+    retain_until: Option<UnixNanos>,
 ) -> Result<Vec<Fill>, KalshiHttpError> {
     let account = AccountQuery {
         subaccount: query.subaccount,
         exchange_index: query.exchange_index,
     };
+    let bound = retain_until.unwrap_or(ts_init);
 
     let exchange_index = query.exchange_index;
     let start = lookback_start.map(|value| (value.as_u64() / NANOSECONDS_IN_SECOND) as i64);
@@ -564,18 +609,26 @@ pub(super) async fn collect_fills_with(
             retain_fill_page(
                 intake,
                 &account_for_page,
+                query,
                 page,
                 false,
                 lookback_start,
-                ts_init,
+                bound,
             )
         },
     )
     .await?;
 
-    for fill in fills.values() {
-        validate_fill_scope(fill, &account, false)?;
-    }
+    let mut fills = {
+        let mut scoped = HashMap::new();
+        for (key, fill) in fills {
+            // Live shard mismatch is `Err`. `Ok(false)` is not a live row.
+            if validate_fill_scope(&fill, &account, false)? {
+                scoped.insert(key, fill);
+            }
+        }
+        scoped
+    };
 
     let mut archived_fills = HashMap::new();
     let account_for_archive = account.clone();
@@ -596,16 +649,24 @@ pub(super) async fn collect_fills_with(
                 .await?;
 
             let empty = page.fills.is_empty();
-            Ok((page.fills, page.cursor, empty))
+            let mut kept = Vec::with_capacity(page.fills.len());
+            for fill in page.fills {
+                match validate_fill_scope(&fill, &account, true) {
+                    Ok(false) => {}
+                    Ok(true) | Err(_) => kept.push(fill),
+                }
+            }
+            Ok((kept, page.cursor, empty))
         },
         |page| {
             retain_fill_page(
                 intake,
                 &account_for_archive,
+                query,
                 page,
                 true,
                 lookback_start,
-                ts_init,
+                bound,
             )
         },
     )
@@ -621,8 +682,11 @@ pub(super) async fn collect_fills_with(
     let mut retained_fills = Vec::new();
 
     for fill in fills.into_values() {
+        if !fill_in_request(&fill, query) {
+            continue;
+        }
         let timestamp = timestamp(&fill.created_time)?;
-        if lookback_start.is_none_or(|start| timestamp >= start) && timestamp <= ts_init {
+        if lookback_start.is_none_or(|start| timestamp >= start) && timestamp <= bound {
             retained_fills.push((timestamp, fill));
         }
     }
@@ -810,37 +874,93 @@ where
     ))
 }
 
+fn fill_in_request(fill: &Fill, query: &FillsQuery) -> bool {
+    query
+        .ticker
+        .as_ref()
+        .is_none_or(|ticker| fill.ticker == *ticker)
+        && query
+            .order_id
+            .as_ref()
+            .is_none_or(|order| fill.order_id == *order)
+}
+
+fn floor_moved_earlier(before: Option<UnixNanos>, after: Option<UnixNanos>) -> bool {
+    match (before, after) {
+        (None, Some(_)) => true,
+        (Some(before), Some(after)) => after < before,
+        _ => false,
+    }
+}
+
 fn retain_fill_page(
-    intake: Option<&Arc<Mutex<FillRegistry>>>,
+    intake: Option<&FillPageIntake>,
     account: &AccountQuery,
+    query: &FillsQuery,
     page: &[Fill],
     archived: bool,
     lookback_start: Option<UnixNanos>,
-    ts_init: UnixNanos,
+    retain_until: UnixNanos,
 ) -> Result<(), KalshiHttpError> {
-    for fill in page {
-        validate_fill_scope(fill, account, archived)?;
-        let Some(registry) = intake else {
-            continue;
-        };
-        // Record the row before the next page await. A row outside this pass's
-        // lookback is not an obligation of the pass: the same filter drops it
-        // from the snapshot. An in-window row stays even if a later page fails.
-        // Design:33, root 3.
-        let Ok(ts) = timestamp(&fill.created_time) else {
-            continue;
-        };
-        if lookback_start.is_some_and(|start| ts < start) || ts > ts_init {
-            continue;
+    let Some(intake) = intake else {
+        for fill in page {
+            // Scope errors still fail the page when nobody is recording it.
+            validate_fill_scope(fill, account, archived)?;
         }
-        registry.lock().expect("fill registry").retain_rest(
-            &fill.fill_id,
-            &fill.trade_id,
-            &fill.ticker,
-            &fill.order_id,
-            ts,
-            None,
-        );
+        return Ok(());
+    };
+
+    let mut introduced = false;
+    let mut failure = None;
+    {
+        let mut registry = intake.registry.lock().expect("fill registry");
+        for fill in page {
+            match validate_fill_scope(fill, account, archived) {
+                // Foreign historical shard. No obligation, floor, conflict, or ready change.
+                Ok(false) => continue,
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+                Ok(true) if !fill_in_request(fill, query) => continue,
+                Ok(true) => {}
+            }
+            // A missing timestamp is not a scope error. The returned snapshot
+            // still rejects it. Design:33.
+            let Ok(ts) = timestamp(&fill.created_time) else {
+                continue;
+            };
+            if lookback_start.is_some_and(|start| ts < start) || ts > retain_until {
+                continue;
+            }
+            let trade = TradeId::new_checked(fill.trade_id.as_str()).ok();
+            let before_floor = registry.obligation_floor();
+            let before_conflict = registry.has_identity_conflict();
+            let before_rest = trade.is_some_and(|trade| registry.rest_rows().contains_key(&trade));
+            registry.retain_rest(
+                &fill.fill_id,
+                &fill.trade_id,
+                &fill.ticker,
+                &fill.order_id,
+                ts,
+                None,
+            );
+            let after_rest = trade.is_some_and(|trade| registry.rest_rows().contains_key(&trade));
+            let new_debt = (!before_conflict && registry.has_identity_conflict())
+                || (!before_rest && after_rest)
+                || floor_moved_earlier(before_floor, registry.obligation_floor());
+            if new_debt {
+                intake.introduced.store(true, Ordering::Release);
+                introduced = true;
+            }
+        }
+    }
+    // The refresh callback must not run under the registry guard.
+    if introduced && let Some(wake) = &intake.on_new_debt {
+        wake();
+    }
+    if let Some(error) = failure {
+        return Err(error);
     }
     Ok(())
 }
@@ -1025,5 +1145,101 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[rstest]
+    fn archived_foreign_shard_does_not_enter_intake() {
+        use std::sync::atomic::AtomicU32;
+
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let local: Fill = serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
+        let mut foreign = local.clone();
+        foreign.exchange_index = local.exchange_index + 1;
+        foreign.fill_id = "fill-u".into();
+        foreign.trade_id = "fill-u".into();
+        foreign.order_id = "order-b".into();
+        let account = AccountQuery {
+            subaccount: 0,
+            exchange_index: u32::try_from(local.exchange_index).unwrap(),
+        };
+        let registry = FillRegistry::shared();
+        let ready = Arc::new(AtomicBool::new(true));
+        let wakes = Arc::new(AtomicU32::new(0));
+        let wake_count = Arc::clone(&wakes);
+        let intake = FillPageIntake {
+            registry: Arc::clone(&registry),
+            ready: Arc::clone(&ready),
+            introduced: Arc::new(AtomicBool::new(false)),
+            on_new_debt: Some(Arc::new(move || {
+                wake_count.fetch_add(1, Ordering::AcqRel);
+            })),
+        };
+        let query = FillsQuery {
+            exchange_index: account.exchange_index,
+            subaccount: account.subaccount,
+            ..Default::default()
+        };
+        retain_fill_page(
+            Some(&intake),
+            &account,
+            &query,
+            &[foreign.clone(), local.clone()],
+            true,
+            None,
+            UnixNanos::from(u64::MAX),
+        )
+        .unwrap();
+
+        let guard = registry.lock().unwrap();
+        assert!(guard.rest_rows().contains_key(&TradeId::from("fill-a")));
+        assert!(!guard.rest_rows().contains_key(&TradeId::from("fill-u")));
+        assert!(!guard.has_identity_conflict());
+        assert!(guard.obligation_floor().is_some());
+        drop(guard);
+        assert!(
+            ready.load(Ordering::Acquire),
+            "page retention leaves the grant; a failed report revokes it"
+        );
+        assert!(intake.revoke_if_introduced());
+        assert!(!ready.load(Ordering::Acquire));
+        assert_eq!(wakes.load(Ordering::Acquire), 1);
+
+        ready.store(true, Ordering::Release);
+        retain_fill_page(
+            Some(&intake),
+            &account,
+            &query,
+            &[local],
+            true,
+            None,
+            UnixNanos::from(u64::MAX),
+        )
+        .unwrap();
+        assert!(
+            ready.load(Ordering::Acquire),
+            "an exact duplicate leaves the grant"
+        );
+        assert_eq!(wakes.load(Ordering::Acquire), 1);
+
+        let error = retain_fill_page(
+            Some(&intake),
+            &account,
+            &query,
+            &[foreign],
+            false,
+            None,
+            UnixNanos::from(u64::MAX),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("live fill shard mismatch"));
+        assert!(ready.load(Ordering::Acquire));
+        assert!(
+            !registry
+                .lock()
+                .unwrap()
+                .rest_rows()
+                .contains_key(&TradeId::from("fill-u"))
+        );
     }
 }

@@ -1683,31 +1683,28 @@ impl PrivateState {
     /// `Accepted` before the barrier reads open debt, so the window can advance.
     /// Design:45-46, Design:57, Design:592, root 6.
     pub(super) fn observe_cached(&self, cache: &Cache, account: AccountId) {
-        {
-            let mut registry = self.registry.lock().expect("fill registry");
-            let mut clients: Vec<ClientOrderId> = self.orders.keys().copied().collect();
-            for (client, _) in registry.unverified_owned() {
-                if !clients.contains(&client) {
-                    clients.push(client);
-                }
+        let barrier_handle = Arc::clone(&self.barrier);
+        let registry_handle = Arc::clone(&self.registry);
+        // Barrier then registry, matching `finish`. Both stay held from the
+        // open-fill read through observe so a concurrent notice cannot swap the set.
+        let mut barrier = barrier_handle.lock().expect("settlement barrier lock");
+        let mut registry = registry_handle.lock().expect("fill registry");
+        let mut clients: Vec<ClientOrderId> = self.orders.keys().copied().collect();
+        for (client, _) in registry.unverified_owned() {
+            if !clients.contains(&client) {
+                clients.push(client);
             }
-            for client in clients {
-                if let Some(order) = cache.order(&client) {
-                    // OrderRef derefs to the canonical order. Design:45-46, root 6.
-                    registry.hydrate_order(&order);
-                }
-            }
-            registry.adopt_accepted_rest();
         }
-        let open = self
-            .registry
-            .lock()
-            .expect("fill registry")
-            .open_fill_instruments();
-        self.barrier
-            .lock()
-            .expect("settlement barrier lock")
-            .observe(cache, account, &open);
+        for client in clients {
+            if let Some(order) = cache.order(&client) {
+                // OrderRef derefs to the canonical order. Receipt hydration stays
+                // on this owner path, before the paired debt read.
+                registry.hydrate_order(&order);
+            }
+        }
+        registry.adopt_accepted_rest();
+        let open = registry.open_fill_instruments();
+        barrier.observe(cache, account, &open);
     }
 
     /// Insert a chunk guard and leave admission closed. Design:70, root 5.
@@ -9592,7 +9589,7 @@ mod tests {
         let (emitter, mut output) = emitter();
         let (sender, mut closes) = tokio::sync::mpsc::unbounded_channel();
         let sender: EventSender<_> = sender.into();
-        let _registration = Registration::new(sender.clone(), &state.barrier);
+        let _registration = Registration::new(sender.clone(), &state.barrier, &state.registry);
 
         let mut plans = Vec::new();
 
@@ -10516,7 +10513,7 @@ mod tests {
         state.observe_cached(&cache, emitter.account_id());
         let (sender, mut closes) = tokio::sync::mpsc::unbounded_channel();
         let sender: EventSender<_> = sender.into();
-        let _registration = Registration::new(sender.clone(), &state.barrier);
+        let _registration = Registration::new(sender.clone(), &state.barrier, &state.registry);
         let next = UnixNanos::from(u64::MAX - 1000);
         state.advance_recovery(next);
         assert_eq!(state.start, next);

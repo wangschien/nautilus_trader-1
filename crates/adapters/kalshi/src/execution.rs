@@ -88,8 +88,9 @@ use self::{
     mutation::{ADMISSION_TIMEOUT, Command, Mutation, PendingMutation},
     settlement::Registration,
     snapshot::{
-        collect_fills, collect_orders, collect_positions_current, collect_recovery_snapshot,
-        collect_snapshot_at, load_definition, timestamp, validate_definition, validate_order_scope,
+        FillPageIntake, collect_fills, collect_fills_with, collect_orders,
+        collect_positions_current, collect_recovery_snapshot, collect_snapshot_at, load_definition,
+        timestamp, validate_definition, validate_order_scope,
     },
     stream::{PrivateStream, PrivateStreamCommand},
 };
@@ -104,7 +105,7 @@ use crate::{
         models::{
             Field, Fill, MarketPosition, Order as VenueOrder, OrderStatus as VenueOrderStatus,
         },
-        query::FillsQuery,
+        query::{AccountQuery, FillsQuery},
     },
     websocket::{
         client::KalshiWebSocketClient,
@@ -455,26 +456,22 @@ impl KalshiExecutionClient {
             if event.account_id != account_id {
                 return;
             }
-            let open = {
-                let private = private.lock().expect("private state lock is not poisoned");
-                private
-                    .registry
-                    .lock()
-                    .expect("fill registry")
-                    .open_fill_instruments()
-            };
             // CacheView::try_borrow. An unavailable borrow skips this observation.
-            // Design:29, Design:45-46, Design:173.
+            // The account subscription only observes. It does not hydrate receipts.
             let Ok(cache) = cache_view.try_borrow() else {
                 return;
             };
             {
                 let mut private = private.lock().expect("private state lock is not poisoned");
-                private
-                    .barrier
-                    .lock()
-                    .expect("settlement barrier lock")
-                    .observe(&cache, account_id, &open);
+                let barrier = Arc::clone(&private.barrier);
+                let registry = Arc::clone(&private.registry);
+                {
+                    // Private state, then barrier, then registry, held through observe.
+                    let mut barrier = barrier.lock().expect("settlement barrier lock");
+                    let registry = registry.lock().expect("fill registry");
+                    let open = registry.open_fill_instruments();
+                    barrier.observe(&cache, account_id, &open);
+                }
                 // The due mark is latched only for this event. A later same-session
                 // update keeps the latch when no replacement is due.
                 private.note_owner_account(&cache, account_id, event);
@@ -1152,18 +1149,22 @@ impl KalshiExecutionClient {
     fn execution_fill_intake(
         registry: Arc<Mutex<fill_registry::FillRegistry>>,
         ready: Arc<AtomicBool>,
+        scope: AccountQuery,
     ) -> Arc<dyn Fn(&crate::websocket::messages::KalshiWsMessage) + Send + Sync> {
         Arc::new(move |message| {
+            // Same subaccount and shard predicate as the worker. A foreign fill
+            // is not recorded and does not clear readiness.
+            if !stream::relevant(message, &scope) {
+                return;
+            }
             let crate::websocket::messages::KalshiWsMessage::Fill(data) = message else {
                 return;
             };
             let Ok((trade, notice, _)) = context::parse_fill_notice(&data.msg) else {
                 return;
             };
-            registry
-                .lock()
-                .expect("fill registry")
-                .record_ws_notice(trade, notice);
+            let mut registry = registry.lock().expect("fill registry");
+            registry.record_ws_notice(trade, notice);
             ready.store(false, Ordering::Release);
         })
     }
@@ -1295,7 +1296,11 @@ impl ExecutionClient for KalshiExecutionClient {
                 .private
                 .lock()
                 .expect("private state lock is not poisoned");
-            self.settlement_registration = Some(Registration::new(sender, &private.barrier));
+            self.settlement_registration = Some(Registration::new(
+                sender,
+                &private.barrier,
+                &private.registry,
+            ));
         }
 
         self.start_settlement_timer();
@@ -1364,6 +1369,7 @@ impl ExecutionClient for KalshiExecutionClient {
             ws_client.set_fill_intake(Self::execution_fill_intake(
                 registry,
                 Arc::clone(&self.ready),
+                self.config.account_query(),
             ));
         }
         for channel in [
@@ -1979,8 +1985,33 @@ impl ExecutionClient for KalshiExecutionClient {
             ..Default::default()
         };
 
-        let fills =
-            collect_fills(&self.http, &query, cmd.start, ts_init, &cutoff, max_pages).await?;
+        let retain_until = cmd.end.map_or(ts_init, |end| end.min(ts_init));
+        let intake = self.report_intake();
+        // Page retention records identity before the next await. A completed
+        // report leaves the grant for full-term admission. A failed later page
+        // revokes it under the registry guard and asks for one Refresh.
+        let fills = match collect_fills_with(
+            &self.http,
+            &query,
+            cmd.start,
+            ts_init,
+            &cutoff,
+            max_pages,
+            Some(&intake),
+            Some(retain_until),
+        )
+        .await
+        {
+            Ok(fills) => fills,
+            Err(error) => {
+                if intake.revoke_if_introduced()
+                    && let Some(refresh) = &self.refresh
+                {
+                    let _ = refresh.send(PrivateStreamCommand::Refresh);
+                }
+                return Err(error.into());
+            }
+        };
         let mut reports = Vec::new();
 
         for value in &fills {
@@ -2073,14 +2104,27 @@ impl ExecutionClient for KalshiExecutionClient {
             .transpose()?
             .map(|duration| requested_at.saturating_sub(duration));
         let max_pages = 100;
-        let snapshot = collect_snapshot_at(
+        let intake = self.report_intake();
+        let snapshot = match collect_snapshot_at(
             &self.http,
             &self.config.account_query(),
             start,
             max_pages,
             requested_at,
+            Some(&intake),
         )
-        .await?;
+        .await
+        {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                if intake.revoke_if_introduced()
+                    && let Some(refresh) = &self.refresh
+                {
+                    let _ = refresh.send(PrivateStreamCommand::Refresh);
+                }
+                return Err(error.into());
+            }
+        };
         let mut orders = Vec::new();
         let mut omitted = 0;
         let mut omitted_history = HashSet::new();
@@ -2178,6 +2222,23 @@ impl ExecutionClient for KalshiExecutionClient {
 }
 
 impl KalshiExecutionClient {
+    /// Owner report intake. A failed collection revokes ready and sends Refresh.
+    fn report_intake(&self) -> FillPageIntake {
+        let registry = Arc::clone(
+            &self
+                .private
+                .lock()
+                .expect("private state lock is not poisoned")
+                .registry,
+        );
+        FillPageIntake {
+            registry,
+            ready: Arc::clone(&self.ready),
+            introduced: Arc::new(AtomicBool::new(false)),
+            on_new_debt: None,
+        }
+    }
+
     fn validate_historical_omissions(
         &self,
         private: &PrivateState,

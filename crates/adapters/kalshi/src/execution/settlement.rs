@@ -29,12 +29,15 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 
+use super::fill_registry::FillRegistry;
+
 static SCOPES: OnceLock<Mutex<Vec<Scope>>> = OnceLock::new();
 
 struct Scope {
     id: UUID4,
     sender: EventSender<DataEvent>,
     barrier: Weak<Mutex<SettlementBarrier>>,
+    registry: Weak<Mutex<FillRegistry>>,
 }
 
 #[derive(Debug)]
@@ -44,6 +47,7 @@ impl Registration {
     pub(super) fn new(
         sender: EventSender<DataEvent>,
         barrier: &Arc<Mutex<SettlementBarrier>>,
+        registry: &Arc<Mutex<FillRegistry>>,
     ) -> Self {
         let id = UUID4::new();
         let mut scopes = SCOPES
@@ -55,6 +59,7 @@ impl Registration {
             id,
             sender,
             barrier: Arc::downgrade(barrier),
+            registry: Arc::downgrade(registry),
         });
 
         Self(id)
@@ -158,6 +163,17 @@ impl SettlementBarrier {
 
     pub(super) fn is_blocked(&self) -> bool {
         self.blocked
+    }
+
+    /// Remove a refused close so a later pre-settlement read is not treated as final.
+    ///
+    /// `request` records a seal even when it returns false. Recovery then requires
+    /// finalized market metadata for every unreleased request. A released seal stays.
+    #[cfg(test)]
+    pub(super) fn withdraw_unreleased(&mut self, id: InstrumentId) {
+        if self.seals.get(&id).is_some_and(|seal| !seal.released) {
+            self.seals.remove(&id);
+        }
     }
 
     pub(super) fn requested(&self) -> Vec<(InstrumentId, Decimal, UnixNanos)> {
@@ -333,22 +349,35 @@ pub(crate) fn publish_close(
         .iter()
         .filter(|scope| scope.sender.same_channel(sender))
         .collect();
-    let barriers: Option<Vec<_>> = matching
+    let upgraded: Option<Vec<_>> = matching
         .iter()
-        .map(|scope| scope.barrier.upgrade())
+        .map(|scope| scope.barrier.upgrade().zip(scope.registry.upgrade()))
         .collect();
 
-    let Some(barriers) = barriers else {
+    let Some(upgraded) = upgraded else {
         return Ok(false);
     };
 
-    let mut guards: Vec<_> = barriers
+    // Every matching barrier, then every matching registry, in registration order.
+    let mut barriers: Vec<_> = upgraded
         .iter()
-        .map(|barrier| barrier.lock().expect("settlement barrier lock"))
+        .map(|(barrier, _)| barrier.lock().expect("settlement barrier lock"))
+        .collect();
+    let registries: Vec<_> = upgraded
+        .iter()
+        .map(|(_, registry)| registry.lock().expect("fill registry"))
         .collect();
     let mut allowed = true;
-    for state in &mut guards {
+    for state in &mut barriers {
         allowed &= state.request(close)?;
+    }
+    for registry in &registries {
+        if registry
+            .open_fill_instruments()
+            .contains(&close.instrument_id)
+        {
+            allowed = false;
+        }
     }
 
     if !allowed {
@@ -359,7 +388,7 @@ pub(crate) fn publish_close(
         .send(DataEvent::Data(Data::InstrumentClose(close)))
         .map_err(|_| anyhow::anyhow!("close event receiver closed"))?;
 
-    for state in &mut guards {
+    for state in &mut barriers {
         state
             .seals
             .get_mut(&close.instrument_id)
@@ -393,8 +422,10 @@ mod tests {
         let sender: EventSender<_> = sender.into();
         let first = Arc::new(Mutex::new(SettlementBarrier::default()));
         let second = Arc::new(Mutex::new(SettlementBarrier::default()));
-        let first_registration = Registration::new(sender.clone(), &first);
-        let second_registration = Registration::new(sender.clone(), &second);
+        let first_registry = FillRegistry::shared();
+        let second_registry = FillRegistry::shared();
+        let first_registration = Registration::new(sender.clone(), &first, &first_registry);
+        let second_registration = Registration::new(sender.clone(), &second, &second_registry);
         first.lock().unwrap().observed = true;
         assert!(!publish_close(&sender, close()).unwrap());
         assert!(output.try_recv().is_err());
@@ -418,7 +449,8 @@ mod tests {
         let (first, _first_output) = tokio::sync::mpsc::unbounded_channel();
         let first: EventSender<_> = first.into();
         let barrier = Arc::new(Mutex::new(SettlementBarrier::default()));
-        let _registration = Registration::new(first, &barrier);
+        let registry = FillRegistry::shared();
+        let _registration = Registration::new(first, &barrier, &registry);
         let (second, mut output) = tokio::sync::mpsc::unbounded_channel();
         let second: EventSender<_> = second.into();
         assert!(publish_close(&second, close()).unwrap());
@@ -433,7 +465,8 @@ mod tests {
         let (sender, output) = tokio::sync::mpsc::unbounded_channel();
         let sender: EventSender<_> = sender.into();
         let barrier = Arc::new(Mutex::new(SettlementBarrier::default()));
-        let _registration = Registration::new(sender.clone(), &barrier);
+        let registry = FillRegistry::shared();
+        let _registration = Registration::new(sender.clone(), &barrier, &registry);
         barrier.lock().unwrap().observed = true;
         drop(output);
         assert_eq!(
@@ -441,6 +474,71 @@ mod tests {
             "close event receiver closed"
         );
         assert!(!barrier.lock().unwrap().sealed(close().instrument_id));
+    }
+
+    #[rstest]
+    fn fill_debt_on_the_close_instrument_withholds_publication() {
+        let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
+        let sender: EventSender<_> = sender.into();
+        let barrier = Arc::new(Mutex::new(SettlementBarrier::default()));
+        barrier.lock().unwrap().observed = true;
+        let registry = FillRegistry::shared();
+        let _registration = Registration::new(sender.clone(), &barrier, &registry);
+        registry.lock().unwrap().retain_rest(
+            "fill-t2",
+            "fill-t2",
+            "DEMO",
+            "order-a",
+            UnixNanos::from(1),
+            None,
+        );
+        assert!(!publish_close(&sender, close()).unwrap());
+        assert!(output.try_recv().is_err());
+        assert!(!barrier.lock().unwrap().sealed(close().instrument_id));
+
+        let (other_sender, mut other_output) = tokio::sync::mpsc::unbounded_channel();
+        let other_sender: EventSender<_> = other_sender.into();
+        let other_barrier = Arc::new(Mutex::new(SettlementBarrier::default()));
+        other_barrier.lock().unwrap().observed = true;
+        let other_registry = FillRegistry::shared();
+        let _other_registration =
+            Registration::new(other_sender.clone(), &other_barrier, &other_registry);
+        other_registry.lock().unwrap().retain_rest(
+            "fill-u",
+            "fill-u",
+            "OTHER",
+            "order-b",
+            UnixNanos::from(1),
+            None,
+        );
+        assert!(publish_close(&other_sender, close()).unwrap());
+        assert!(matches!(
+            other_output.try_recv().unwrap(),
+            DataEvent::Data(Data::InstrumentClose(actual)) if actual == close()
+        ));
+
+        let (shared, mut shared_output) = tokio::sync::mpsc::unbounded_channel();
+        let shared: EventSender<_> = shared.into();
+        let clean_barrier = Arc::new(Mutex::new(SettlementBarrier::default()));
+        let debt_barrier = Arc::new(Mutex::new(SettlementBarrier::default()));
+        clean_barrier.lock().unwrap().observed = true;
+        debt_barrier.lock().unwrap().observed = true;
+        let clean_registry = FillRegistry::shared();
+        let debt_registry = FillRegistry::shared();
+        debt_registry.lock().unwrap().retain_rest(
+            "fill-t2",
+            "fill-t2",
+            "DEMO",
+            "order-a",
+            UnixNanos::from(2),
+            None,
+        );
+        let _clean = Registration::new(shared.clone(), &clean_barrier, &clean_registry);
+        let _debt = Registration::new(shared.clone(), &debt_barrier, &debt_registry);
+        assert!(!publish_close(&shared, close()).unwrap());
+        assert!(shared_output.try_recv().is_err());
+        assert!(!clean_barrier.lock().unwrap().sealed(close().instrument_id));
+        assert!(!debt_barrier.lock().unwrap().sealed(close().instrument_id));
     }
 
     #[rstest]

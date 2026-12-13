@@ -58,6 +58,14 @@ struct Books {
     orders: serde_json::Value,
     fills: serde_json::Value,
     positions: serde_json::Value,
+    /// Archived `/historical/fills` body. Defaults to the empty fixture.
+    historical_fills: serde_json::Value,
+    /// Fail the next live fills response after this many successful hits.
+    fail_live_fills_after: Option<u32>,
+    /// Fail the next historical fills response after this many successful hits.
+    fail_historical_fills_after: Option<u32>,
+    live_fill_hits: u32,
+    historical_fill_hits: u32,
 }
 
 struct ProofPeer {
@@ -173,6 +181,7 @@ impl ProofPeer {
         position["position_fp"] = fill_qty.into();
         position["exchange_index"] = 3.into();
         position["last_updated_ts"] = "2026-10-17T03:32:00Z".into();
+        let empty_fills = fixtures["empty_fills"].clone();
         let books = Arc::new(std::sync::Mutex::new(Books {
             orders: serde_json::json!({"orders": [venue_order], "cursor": ""}),
             fills: serde_json::json!({"fills": [fill], "cursor": ""}),
@@ -181,6 +190,11 @@ impl ProofPeer {
                 "event_positions": [],
                 "cursor": ""
             }),
+            historical_fills: empty_fills.clone(),
+            fail_live_fills_after: None,
+            fail_historical_fills_after: None,
+            live_fill_hits: 0,
+            historical_fill_hits: 0,
         }));
         let books_http = Arc::clone(&books);
         let balance = fixtures["balance"].clone();
@@ -188,14 +202,27 @@ impl ProofPeer {
         let costs = fixtures["costs"].clone();
         let cutoff = fixtures["cutoff"].clone();
         let empty_orders = fixtures["empty_orders"].clone();
-        let empty_fills = fixtures["empty_fills"].clone();
         let empty_positions = fixtures["empty_positions"].clone();
         let market_reply = serde_json::json!({"market": market_json});
         let http_targets = Arc::new(std::sync::Mutex::new(Vec::new()));
         let observed = Arc::clone(&http_targets);
         let server = serve_recovery(listener, observed, move |target| {
             let path = target.split('?').next().unwrap();
-            let books = books_http.lock().expect("books");
+            let mut books = books_http.lock().expect("books");
+            if path == "/portfolio/fills" {
+                let limit = books.fail_live_fills_after;
+                books.live_fill_hits = books.live_fill_hits.saturating_add(1);
+                if limit.is_some_and(|limit| books.live_fill_hits > limit) {
+                    return (500, serde_json::json!({"error": "page failed"}));
+                }
+            }
+            if path == "/historical/fills" {
+                let limit = books.fail_historical_fills_after;
+                books.historical_fill_hits = books.historical_fill_hits.saturating_add(1);
+                if limit.is_some_and(|limit| books.historical_fill_hits > limit) {
+                    return (500, serde_json::json!({"error": "page failed"}));
+                }
+            }
             let body = match path {
                 "/account/limits" => limits.clone(),
                 "/account/endpoint_costs" => costs.clone(),
@@ -204,7 +231,7 @@ impl ProofPeer {
                 "/portfolio/orders" => books.orders.clone(),
                 "/historical/orders" => empty_orders.clone(),
                 "/portfolio/fills" => books.fills.clone(),
-                "/historical/fills" => empty_fills.clone(),
+                "/historical/fills" => books.historical_fills.clone(),
                 "/portfolio/positions" if target.contains("settlement_status=settled") => {
                     empty_positions.clone()
                 }
@@ -4774,6 +4801,7 @@ fn install_fill_intake(peer: &ProofPeer) {
         .set_fill_intake(super::super::KalshiExecutionClient::execution_fill_intake(
             registry,
             intake_ready,
+            peer.private.config.account_query(),
         ));
 }
 
@@ -6519,6 +6547,7 @@ async fn piece5_stop_before_dequeue_body() {
     let production = super::super::KalshiExecutionClient::execution_fill_intake(
         Arc::clone(&registry),
         Arc::clone(&client.ready),
+        client.config.account_query(),
     );
     let gate_hook = Arc::clone(&gate);
     client
@@ -7764,6 +7793,7 @@ async fn piece5_canceled_installation_body(pause_before_retain: bool) {
     let production = super::super::KalshiExecutionClient::execution_fill_intake(
         Arc::clone(&registry),
         Arc::clone(&client.ready),
+        client.config.account_query(),
     );
     let gate_hook = Arc::clone(&intake_gate);
     client
@@ -8175,4 +8205,723 @@ fn notice_facts_from(
 
 fn obligation_floor_from(registry: &Arc<std::sync::Mutex<FillRegistry>>) -> Option<UnixNanos> {
     registry.lock().expect("fill registry").obligation_floor()
+}
+
+use nautilus_common::{live::sender::EventSender, messages::DataEvent};
+use nautilus_model::{
+    data::{Data, InstrumentClose},
+    enums::InstrumentCloseType,
+};
+
+/// `2026-10-17T03:31:30Z` parsed from T1 `created_time` (not the fixture `ts` field).
+const T1_NANOS: u64 = 1_792_207_890_000_000_000;
+/// `2026-10-17T03:30:00Z`, ninety seconds before T1.
+const FOREIGN_NANOS: u64 = 1_792_207_800_000_000_000;
+
+fn rest_contains(peer: &ProofPeer, trade: &str) -> bool {
+    peer.private
+        .state
+        .lock()
+        .expect("private state")
+        .registry
+        .lock()
+        .expect("fill registry")
+        .rest_rows()
+        .contains_key(&TradeId::from(trade))
+}
+
+fn scoped_fill_frame(
+    peer: &ProofPeer,
+    trade: &str,
+    ts: u64,
+    subaccount: Option<u64>,
+    shard: u64,
+) -> String {
+    let mut msg = serde_json::json!({
+        "trade_id": trade,
+        "fill_id": trade,
+        "order_id": "order-b",
+        "market_ticker": peer.instrument_id.symbol.as_str(),
+        "ts": ts,
+        "exchange_index": shard,
+    });
+    if let Some(account) = subaccount {
+        msg["subaccount"] = serde_json::json!(account);
+    }
+    serde_json::json!({
+        "type": "fill",
+        "sid": 7,
+        "msg": msg,
+    })
+    .to_string()
+}
+
+async fn wait_queued(peer: &ProofPeer, at_least: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while peer.ws_events.len() < at_least {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "execution socket queued {at_least} frames, saw {}",
+            peer.ws_events.len()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+fn http_len(peer: &ProofPeer) -> usize {
+    peer.http_targets.lock().expect("targets").len()
+}
+
+fn saw_order(peer: &ProofPeer, order: &str) -> bool {
+    peer.http_targets
+        .lock()
+        .expect("targets")
+        .iter()
+        .any(|target| target.contains(order))
+}
+
+/// Case 1. A foreign archived shard shares the historical page and never becomes debt.
+#[tokio::test]
+async fn piece7_mixed_archive_skips_foreign_shard() {
+    let mut peer = ProofPeer::open().await;
+    let local = peer.books.lock().expect("books").fills["fills"][0].clone();
+    let mut foreign = local.clone();
+    foreign["exchange_index"] = 9.into();
+    foreign["fill_id"] = "fill-u".into();
+    foreign["trade_id"] = "fill-u".into();
+    foreign["order_id"] = "order-b".into();
+    foreign["created_time"] = "2026-10-17T03:30:00Z".into();
+    peer.books.lock().expect("books").historical_fills = serde_json::json!({
+        "fills": [local, foreign],
+        "cursor": ""
+    });
+
+    let outcome = peer.recover().await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, true);
+    let (_others, held) = split_held(events, peer.trade_id);
+    owner
+        .engine
+        .borrow_mut()
+        .process(&held.expect("held local fill"));
+    let finish = peer.private.finish_retained(&mut peer.receiver);
+    let reading = owner.read(&peer, peer.trade_id, is_complete(&finish.outcome), &counts);
+    assert!(
+        reading.complete && reading.ready,
+        "{finish:?} from {outcome:?}"
+    );
+    assert_eq!(reading.manager, 1);
+    assert_eq!(reading.cache_trades, 1);
+    assert_eq!(reading.state, Some(ApplicationState::Accepted));
+    assert!(!rest_contains(&peer, "fill-u"));
+    assert!(notice_facts(&peer, "fill-u").is_none());
+    assert!(
+        !saw_order(&peer, "order-b"),
+        "foreign fill must not be looked up"
+    );
+    let floor = obligation_floor(&peer);
+    assert_ne!(floor, Some(UnixNanos::from(FOREIGN_NANOS)));
+    assert!(
+        peer.http_targets
+            .lock()
+            .expect("targets")
+            .iter()
+            .any(|target| target.contains("/historical/fills")),
+        "the mixed page has to come from the archive"
+    );
+    drop(owner);
+    peer.shutdown().await;
+}
+
+/// Case 2. Foreign subaccount and foreign shard frames do not revoke a local pass.
+#[tokio::test]
+async fn piece7_foreign_socket_fill_leaves_the_local_pass() {
+    let mut peer = ProofPeer::open_fill_socket().await;
+    install_fill_intake(&peer);
+    settle_socket(&mut peer).await;
+    let _outcome = recover_socket(&mut peer).await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, true);
+    let (_others, held) = split_held(events, peer.trade_id);
+    owner.engine.borrow_mut().process(&held.expect("held T1"));
+
+    let targets = http_len(&peer);
+    peer.notices
+        .send(scoped_fill_frame(
+            &peer,
+            "fill-u",
+            1_760_672_480,
+            Some(4),
+            3,
+        ))
+        .expect("foreign subaccount frame");
+    wait_queued(&peer, 1).await;
+    peer.notices
+        .send(scoped_fill_frame(
+            &peer,
+            "fill-v",
+            1_760_672_481,
+            Some(0),
+            9,
+        ))
+        .expect("foreign shard frame");
+    wait_queued(&peer, 2).await;
+    assert!(notice_facts(&peer, "fill-u").is_none());
+    assert!(notice_facts(&peer, "fill-v").is_none());
+    assert_eq!(owner.read(&peer, peer.trade_id, false, &counts).manager, 1);
+    assert_eq!(
+        http_len(&peer),
+        targets,
+        "a queued foreign fill does not collect"
+    );
+
+    let opened = finish_socket(&mut peer);
+    let accepted = owner.read(&peer, peer.trade_id, is_complete(&opened.outcome), &counts);
+    assert!(accepted.complete && accepted.ready, "{opened:?}");
+    assert_eq!(accepted.manager, 1);
+    assert_eq!(accepted.cache_trades, 1);
+    assert_eq!(peer.ws_events.len(), 0, "commit drains the foreign frames");
+    assert_eq!(
+        http_len(&peer),
+        targets,
+        "draining a foreign fill does not recollect"
+    );
+    assert!(notice_facts(&peer, "fill-u").is_none());
+    assert!(notice_facts(&peer, "fill-v").is_none());
+
+    let targets = http_len(&peer);
+    peer.notices
+        .send(scoped_fill_frame(
+            &peer,
+            "fill-w",
+            1_760_672_482,
+            Some(4),
+            3,
+        ))
+        .expect("foreign frame after the grant");
+    wait_queued(&peer, 1).await;
+    assert!(
+        peer.private.ready.load(Ordering::Acquire),
+        "a foreign frame leaves the grant"
+    );
+    assert!(notice_facts(&peer, "fill-w").is_none());
+    assert_eq!(owner.read(&peer, peer.trade_id, true, &counts).manager, 1);
+
+    peer.notices
+        .send(fill_frame(&peer, TRADE, 1_760_672_490))
+        .expect("local frame");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while notice_facts(&peer, TRADE).is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the local frame was not recorded"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        !peer.private.ready.load(Ordering::Acquire),
+        "a local frame revokes ready"
+    );
+    // The local frame is already queued. `recover_socket` rejects that queue.
+    let recovered = peer
+        .private
+        .recover(&mut peer.ws_events, &mut peer.requests, &peer.refresh_again)
+        .await
+        .expect("one recovery after the local frame");
+    let replay = peer.drain();
+    assert_eq!(count_trade(&replay, peer.trade_id), 0, "{recovered:?}");
+    assert!(http_len(&peer) > targets, "the local frame recovers once");
+    assert_eq!(owner.read(&peer, peer.trade_id, false, &counts).manager, 1);
+    drop(owner);
+    peer.shutdown().await;
+}
+
+fn fill_reports_command(
+    peer: &ProofPeer,
+) -> nautilus_common::messages::execution::GenerateFillReports {
+    nautilus_common::messages::execution::GenerateFillReports::new(
+        nautilus_core::UUID4::new(),
+        UnixNanos::from(10_000),
+        Some(peer.instrument_id),
+        Some(VENUE_ORDER.into()),
+        None,
+        None,
+        None,
+        None,
+    )
+}
+
+fn omit_local_fill(peer: &ProofPeer) {
+    let mut books = peer.books.lock().expect("books");
+    books.fail_live_fills_after = None;
+    books.fail_historical_fills_after = None;
+    books.fills = serde_json::json!({"fills": [], "cursor": ""});
+    books.historical_fills = serde_json::json!({"fills": [], "cursor": ""});
+    books.orders["orders"][0]["fill_count_fp"] = "0.00".into();
+    books.orders["orders"][0]["remaining_count_fp"] = "2.00".into();
+    books.positions["market_positions"][0]["position_fp"] = "0.00".into();
+}
+
+fn restore_local_fill(peer: &ProofPeer, fill: &serde_json::Value, historical: bool) {
+    let mut books = peer.books.lock().expect("books");
+    books.fail_live_fills_after = None;
+    books.fail_historical_fills_after = None;
+    books.orders["orders"][0]["fill_count_fp"] = "1.00".into();
+    books.orders["orders"][0]["remaining_count_fp"] = "1.00".into();
+    books.positions["market_positions"][0]["position_fp"] = "1.00".into();
+    let page = serde_json::json!({"fills": [fill], "cursor": ""});
+    if historical {
+        books.fills = serde_json::json!({"fills": [], "cursor": ""});
+        books.historical_fills = page;
+    } else {
+        books.fills = page;
+        books.historical_fills = serde_json::json!({"fills": [], "cursor": ""});
+    }
+}
+
+async fn assert_withheld_then_applied(peer: &mut ProofPeer, historical: bool) {
+    // The historical entry point has already moved the fill off the live book.
+    let original = {
+        let books = peer.books.lock().expect("books");
+        let page = if historical {
+            &books.historical_fills
+        } else {
+            &books.fills
+        };
+        let fill = page["fills"][0].clone();
+        assert!(
+            fill.is_object(),
+            "the retained fill is missing from its book"
+        );
+        fill
+    };
+    omit_local_fill(peer);
+    let missing = peer.recover().await;
+    assert!(
+        !is_complete(&missing),
+        "a retained fill omitted by REST stays closed: {missing:?}"
+    );
+    let finish = peer.private.finish_retained(&mut peer.receiver);
+    assert!(!is_complete(&finish.outcome), "{finish:?}");
+    assert!(rest_contains(peer, TRADE));
+    assert!(!rest_contains(peer, "fill-u"));
+
+    restore_local_fill(peer, &original, historical);
+    let outcome = peer.recover().await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(peer, &counts, true);
+    let (_others, held) = split_held(events, peer.trade_id);
+    let OrderEventAny::Filled(fill) = held.expect("one application") else {
+        panic!("the restored fill is an OrderFilled");
+    };
+    assert_eq!(fill.last_qty.as_decimal(), Decimal::ONE);
+    assert_eq!(
+        fill.commission.map(|money| money.as_decimal()),
+        Some(Decimal::new(1, 4))
+    );
+    owner
+        .engine
+        .borrow_mut()
+        .process(&OrderEventAny::Filled(fill));
+    let opened = peer.private.finish_retained(&mut peer.receiver);
+    let accepted = owner.read(peer, peer.trade_id, is_complete(&opened.outcome), &counts);
+    assert!(
+        accepted.complete && accepted.ready,
+        "{opened:?} from {outcome:?}"
+    );
+    assert_eq!(accepted.manager, 1);
+    assert_eq!(accepted.cache_trades, 1);
+    assert_eq!(accepted.state, Some(ApplicationState::Accepted));
+
+    let replay = peer.recover().await;
+    let replay_events = peer.drain();
+    assert_eq!(count_trade(&replay_events, peer.trade_id), 0);
+    open_observed_replay(peer, &replay);
+    let again = owner.read(peer, peer.trade_id, true, &counts);
+    assert_eq!(again.manager, 1);
+    assert_eq!(again.cache_trades, 1);
+    drop(owner);
+}
+
+/// Case 3. Page two fails after page one is retained, on both report entry points.
+#[tokio::test]
+async fn piece7_failed_second_page_keeps_page_one() {
+    use nautilus_common::clients::ExecutionClient;
+
+    let mut peer = ProofPeer::open().await;
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let client = admission_client(&peer, Rc::clone(&cache));
+    {
+        let mut books = peer.books.lock().expect("books");
+        let mut extra = books.fills["fills"][0].clone();
+        extra["fill_id"] = "fill-u".into();
+        extra["trade_id"] = "fill-u".into();
+        extra["order_id"] = "order-b".into();
+        books.fills["fills"].as_array_mut().unwrap().push(extra);
+        books.fills["cursor"] = "next".into();
+        books.fail_live_fills_after = Some(1);
+    }
+    let error = client
+        .generate_fill_reports(fill_reports_command(&peer))
+        .await
+        .expect_err("page two fails");
+    assert!(
+        format!("{error:#}").contains("500"),
+        "live page failure: {error:#}"
+    );
+    assert!(rest_contains(&peer, TRADE));
+    assert!(
+        !rest_contains(&peer, "fill-u"),
+        "a nonselected row is not retained"
+    );
+    let floor = obligation_floor(&peer).expect("page one pins a floor");
+    assert!(floor <= UnixNanos::from(T1_NANOS), "{floor:?}");
+    assert!(!peer.private.ready.load(Ordering::Acquire));
+    drop(client);
+    assert_withheld_then_applied(&mut peer, false).await;
+    peer.shutdown().await;
+
+    let mut peer = ProofPeer::open().await;
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let client = admission_client(&peer, cache);
+    let original = peer.books.lock().expect("books").fills["fills"][0].clone();
+    {
+        let mut books = peer.books.lock().expect("books");
+        books.fills = serde_json::json!({"fills": [], "cursor": ""});
+        books.historical_fills = serde_json::json!({"fills": [original], "cursor": "next"});
+        books.fail_historical_fills_after = Some(1);
+    }
+    let error = client
+        .generate_mass_status(None)
+        .await
+        .expect_err("historical page two fails");
+    assert!(
+        format!("{error:#}").contains("500"),
+        "historical page failure: {error:#}"
+    );
+    assert!(rest_contains(&peer, TRADE));
+    let floor = obligation_floor(&peer).expect("historical page one pins a floor");
+    assert!(floor <= UnixNanos::from(T1_NANOS), "{floor:?}");
+    assert!(!peer.private.ready.load(Ordering::Acquire));
+    drop(client);
+    assert_withheld_then_applied(&mut peer, true).await;
+    peer.shutdown().await;
+}
+
+fn position_net(owner: &Owner, peer: &ProofPeer) -> Decimal {
+    owner
+        .cache
+        .borrow()
+        .positions_open(None, Some(&peer.instrument_id), None, None, None)
+        .into_iter()
+        .map(|position| position.signed_qty)
+        .sum()
+}
+
+fn arm_close(
+    peer: &ProofPeer,
+    owner: &Owner,
+) -> (
+    EventSender<DataEvent>,
+    super::super::settlement::Registration,
+    InstrumentClose,
+    tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+) {
+    let session = peer
+        .private
+        .state
+        .lock()
+        .expect("private state")
+        .session
+        .clone();
+    let mut account = peer
+        .emitted_account
+        .clone()
+        .expect("the pass reported an account");
+    account.info = Some(nautilus_core::Params::new(
+        [("kalshi_session".into(), serde_json::Value::String(session))].into(),
+    ));
+    stage_account(&owner.cache, &account);
+    let ts = UnixNanos::from(1_792_800_000_000_000_000);
+    let close = InstrumentClose::new(
+        peer.instrument_id,
+        Price::from("1.000000"),
+        InstrumentCloseType::ContractExpired,
+        ts,
+        ts,
+    );
+    let open = {
+        let state = peer.private.state.lock().expect("private state");
+        state
+            .registry
+            .lock()
+            .expect("fill registry")
+            .open_fill_instruments()
+    };
+    {
+        let state = peer.private.state.lock().expect("private state");
+        let mut barrier = state.barrier.lock().expect("settlement barrier");
+        barrier.track(peer.instrument_id);
+        barrier
+            .prepare(
+                peer.instrument_id,
+                close.close_price.as_decimal(),
+                ts,
+                position_net(owner, peer),
+            )
+            .expect("arm the close");
+        barrier.observe(&owner.cache.borrow(), peer.account_id, &open);
+    }
+    let (raw, output) = tokio::sync::mpsc::unbounded_channel();
+    let sender: EventSender<DataEvent> = raw.into();
+    let barrier = Arc::clone(&peer.private.state.lock().expect("private state").barrier);
+    let registry = Arc::clone(&peer.private.state.lock().expect("private state").registry);
+    let registration =
+        super::super::settlement::Registration::new(sender.clone(), &barrier, &registry);
+    (sender, registration, close, output)
+}
+
+async fn accept_socket(peer: &mut ProofPeer) -> (Owner, Counts) {
+    install_fill_intake(peer);
+    settle_socket(peer).await;
+    let _outcome = recover_socket(peer).await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(peer, &counts, true);
+    let (_others, held) = split_held(events, peer.trade_id);
+    owner.engine.borrow_mut().process(&held.expect("held T1"));
+    let opened = finish_socket(peer);
+    let accepted = owner.read(peer, peer.trade_id, is_complete(&opened.outcome), &counts);
+    assert!(accepted.complete && accepted.ready, "{opened:?}");
+    assert_eq!(accepted.manager, 1);
+    assert_eq!(accepted.cache_trades, 1);
+    (owner, counts)
+}
+
+/// Case 4. Live fill debt withholds the close. A covered applied partial releases it once.
+#[tokio::test]
+async fn piece7_late_partial_withholds_close_until_covered() {
+    let mut peer = ProofPeer::open_fill_socket().await;
+    let (owner, counts) = accept_socket(&mut peer).await;
+    let (sender, registration, close, mut output) = arm_close(&peer, &owner);
+    peer.notices
+        .send(fill_frame(&peer, TRADE_TWO, TRADE_TWO_TS))
+        .expect("late T2");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while notice_facts(&peer, TRADE_TWO).is_none() {
+        assert!(std::time::Instant::now() < deadline, "T2 was not recorded");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(!super::super::settlement::publish_close(&sender, close).expect("close check"));
+    assert!(output.try_recv().is_err(), "debt sends no close");
+    assert!(
+        peer.private
+            .state
+            .lock()
+            .expect("private state")
+            .barrier
+            .lock()
+            .expect("barrier")
+            .requested()
+            .iter()
+            .any(|(id, _, _)| *id == peer.instrument_id),
+        "the close stays pending"
+    );
+    let decision = peer
+        .private
+        .recover(&mut peer.ws_events, &mut peer.requests, &peer.refresh_again)
+        .await;
+    match decision {
+        Ok(outcome) => assert!(!is_complete(&outcome), "{outcome:?}"),
+        Err(error) => assert!(!format!("{error:#}").contains("Complete"), "{error:#}"),
+    }
+    let withheld = finish_socket(&mut peer);
+    assert!(!is_complete(&withheld.outcome), "{withheld:?}");
+    assert!(notice_facts(&peer, TRADE_TWO).is_some());
+    assert_eq!(owner.read(&peer, peer.trade_id, false, &counts).manager, 1);
+    drop(registration);
+    drop(owner);
+    peer.shutdown().await;
+
+    let mut peer = ProofPeer::open_fill_socket().await;
+    let (owner, counts) = accept_socket(&mut peer).await;
+    let (sender, registration, close, mut output) = arm_close(&peer, &owner);
+    // The applied partial's notice is recorded by the same registry writer the
+    // socket hook uses. Nothing is queued, so the covering read can finish.
+    let message: KalshiWsMessage =
+        serde_json::from_str(&fill_frame(&peer, TRADE, 1_760_672_490)).expect("local frame");
+    let KalshiWsMessage::Fill(data) = &message else {
+        panic!("local frame is a fill");
+    };
+    let (trade, notice, _) =
+        super::super::context::parse_fill_notice(&data.msg).expect("applied partial notice");
+    {
+        let state = peer.private.state.lock().expect("private state");
+        state
+            .registry
+            .lock()
+            .expect("fill registry")
+            .record_ws_notice(trade, notice);
+    }
+    peer.private.ready.store(false, Ordering::Release);
+    assert!(notice_facts(&peer, TRADE).is_some());
+    assert!(!super::super::settlement::publish_close(&sender, close).expect("held close"));
+    assert!(output.try_recv().is_err());
+    // The refused request still occupies the barrier. Withdraw it so this covering
+    // read stays the pre-settlement fill collection, then arm the close again.
+    {
+        let state = peer.private.state.lock().expect("private state");
+        state
+            .barrier
+            .lock()
+            .expect("barrier")
+            .withdraw_unreleased(peer.instrument_id);
+    }
+
+    let covered = recover_socket(&mut peer).await;
+    let covered_events = peer.drain();
+    assert_eq!(
+        count_trade(&covered_events, peer.trade_id),
+        0,
+        "{covered:?}"
+    );
+    let finish = finish_socket(&mut peer);
+    assert!(
+        is_complete(&finish.outcome),
+        "fresh REST covers the applied partial: {finish:?}"
+    );
+    let open = {
+        let state = peer.private.state.lock().expect("private state");
+        state
+            .registry
+            .lock()
+            .expect("fill registry")
+            .open_fill_instruments()
+    };
+    {
+        let state = peer.private.state.lock().expect("private state");
+        let mut barrier = state.barrier.lock().expect("barrier");
+        barrier
+            .prepare(
+                peer.instrument_id,
+                close.close_price.as_decimal(),
+                close.ts_event,
+                position_net(&owner, &peer),
+            )
+            .expect("re-arm the covered close");
+        barrier.observe(&owner.cache.borrow(), peer.account_id, &open);
+    }
+    state_registry_retain_other(&peer);
+    assert!(
+        super::super::settlement::publish_close(&sender, close).expect("covered close"),
+        "other-market debt does not veto"
+    );
+    assert!(matches!(
+        output.try_recv().expect("one close"),
+        DataEvent::Data(Data::InstrumentClose(actual)) if actual == close
+    ));
+    assert!(output.try_recv().is_err());
+    assert_eq!(owner.read(&peer, peer.trade_id, true, &counts).manager, 1);
+
+    let debt_barrier = Arc::new(std::sync::Mutex::new(
+        super::super::settlement::SettlementBarrier::default(),
+    ));
+    let debt_registry = FillRegistry::shared();
+    debt_registry.lock().expect("debt registry").retain_rest(
+        "fill-t2",
+        "fill-t2",
+        peer.instrument_id.symbol.as_str(),
+        VENUE_ORDER,
+        UnixNanos::from(1),
+        None,
+    );
+    let mut debt_cache = Cache::default();
+    let debt_account = session_account(peer.account_id, "");
+    debt_cache
+        .add_account(nautilus_model::accounts::AccountAny::from(debt_account))
+        .expect("debt account");
+    {
+        let mut barrier = debt_barrier.lock().expect("debt barrier");
+        barrier.track(peer.instrument_id);
+        barrier
+            .prepare(
+                peer.instrument_id,
+                close.close_price.as_decimal(),
+                close.ts_event,
+                Decimal::ZERO,
+            )
+            .expect("arm the debt scope");
+        barrier.observe(
+            &debt_cache,
+            peer.account_id,
+            &std::collections::HashSet::new(),
+        );
+    }
+    let _debt =
+        super::super::settlement::Registration::new(sender.clone(), &debt_barrier, &debt_registry);
+    assert!(!super::super::settlement::publish_close(&sender, close).expect("second scope"));
+    assert!(
+        output.try_recv().is_err(),
+        "a second scope sends no second close"
+    );
+    drop(registration);
+    drop(owner);
+    peer.shutdown().await;
+}
+
+fn state_registry_retain_other(peer: &ProofPeer) {
+    peer.private
+        .state
+        .lock()
+        .expect("private state")
+        .registry
+        .lock()
+        .expect("fill registry")
+        .retain_rest(
+            "fill-other",
+            "fill-other",
+            "OTHER-MARKET",
+            "order-z",
+            UnixNanos::from(1),
+            None,
+        );
+}
+
+fn session_account(id: AccountId, session: &str) -> AccountState {
+    let total = Money::new(100.0, Currency::USD());
+    let zero = Money::zero(Currency::USD());
+    let mut account = AccountState::new(
+        id,
+        AccountType::Cash,
+        vec![AccountBalance::new(total, zero, total)],
+        Vec::new(),
+        true,
+        nautilus_core::UUID4::new(),
+        UnixNanos::from(1),
+        UnixNanos::from(2),
+        Some(Currency::USD()),
+    );
+    account.info = Some(nautilus_core::Params::new(
+        [(
+            "kalshi_session".into(),
+            serde_json::Value::String(session.to_owned()),
+        )]
+        .into(),
+    ));
+    account
 }

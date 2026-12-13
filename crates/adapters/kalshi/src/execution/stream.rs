@@ -714,6 +714,7 @@ impl PrivateStream {
             Again,
         }
 
+        let scope = self.config.account_query();
         loop {
             let mut state = self
                 .state
@@ -747,9 +748,19 @@ impl PrivateStream {
                         })
                     }
                     Ok(KalshiWsEvent::Message { message, .. }) => {
-                        ready.store(false, Ordering::Release);
-                        state.note_decision();
-                        Step::Ingest(message)
+                        // A queued foreign fill is drained without revoking the pass.
+                        // `scope` is copied so this closure does not reborrow `self`.
+                        if matches!(
+                            message,
+                            crate::websocket::messages::KalshiWsMessage::Fill(_)
+                        ) && !relevant(&message, &scope)
+                        {
+                            Step::Again
+                        } else {
+                            ready.store(false, Ordering::Release);
+                            state.note_decision();
+                            Step::Ingest(message)
+                        }
                     }
                     Ok(KalshiWsEvent::Ready { .. } | KalshiWsEvent::Error { .. }) => {
                         ready.store(false, Ordering::Release);
@@ -1173,8 +1184,14 @@ impl PrivateStream {
                 )
             };
 
+            let intake = super::snapshot::FillPageIntake {
+                registry,
+                ready: Arc::clone(&self.ready),
+                introduced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                on_new_debt: None,
+            };
             let mut snapshot =
-                collect_recovery_snapshot(&http, query, start, &tracked, &owned, Some(&registry))
+                collect_recovery_snapshot(&http, query, start, &tracked, &owned, Some(&intake))
                     .await?;
 
             for id in external {
@@ -1749,7 +1766,7 @@ fn pending_holds(
     Ok(holds)
 }
 
-fn relevant(message: &KalshiWsMessage, scope: &AccountQuery) -> bool {
+pub(super) fn relevant(message: &KalshiWsMessage, scope: &AccountQuery) -> bool {
     let data = match message {
         KalshiWsMessage::UserOrder(data)
         | KalshiWsMessage::Fill(data)
