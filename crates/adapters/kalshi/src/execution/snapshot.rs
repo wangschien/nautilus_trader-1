@@ -1052,7 +1052,7 @@ pub(super) async fn load_definition(
     crate::providers::KalshiInstrumentProvider::parse(&market, &event, &series, ts_init)
 }
 
-pub(super) fn validate_definition(
+pub(crate) fn validate_definition(
     instrument: &BinaryOption,
     exchange_index: u32,
 ) -> anyhow::Result<()> {

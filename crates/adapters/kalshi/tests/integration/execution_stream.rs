@@ -56,6 +56,7 @@ use nautilus_execution::engine::ExecutionEngine;
 use nautilus_kalshi::{
     common::{
         consts::{KALSHI_CLIENT_ID, KALSHI_VENUE},
+        enums::KalshiEnvironment,
         parse::parse_instrument_id,
     },
     config::{KalshiDataClientConfig, KalshiExecutionClientConfig},
@@ -14272,6 +14273,26 @@ const PREVIOUS_SCOPE_TICKER: &str = "KXBTC15M-26DEC131530";
 const SECOND_SCOPE_TICKER: &str = "KXETH15M-26OCT162345-45";
 const SCOPED_POSITION_TIMESTAMP: &str = "2026-10-17T03:32:00Z";
 
+fn scoped_harness(
+    account_id: AccountId,
+) -> (
+    ExecutionHarness,
+    tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+) {
+    let harness = ExecutionHarness::new(
+        "TEST-001".into(),
+        *KALSHI_CLIENT_ID,
+        account_id,
+        bootstrap_instrument().into(),
+    );
+    let (send, output) = tokio::sync::mpsc::unbounded_channel();
+    replace_exec_event_sender(send);
+    let (send, data) = tokio::sync::mpsc::unbounded_channel();
+    replace_data_event_sender(send);
+    (harness, output, data)
+}
+
 fn scoped_client(
     peer: &Peer,
     config: &dyn ClientConfig,
@@ -14281,17 +14302,7 @@ fn scoped_client(
     tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
     tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
 ) {
-    let instrument = bootstrap_instrument();
-    let harness = ExecutionHarness::new(
-        "TEST-001".into(),
-        *KALSHI_CLIENT_ID,
-        peer.config.account_id,
-        instrument.into(),
-    );
-    let (send, output) = tokio::sync::mpsc::unbounded_channel();
-    replace_exec_event_sender(send);
-    let (send, data) = tokio::sync::mpsc::unbounded_channel();
-    replace_data_event_sender(send);
+    let (harness, output, data) = scoped_harness(peer.config.account_id);
     let mut client = KalshiExecutionClientFactory::new()
         .create(
             harness.trader_id(),
@@ -14303,6 +14314,197 @@ fn scoped_client(
         .unwrap();
     client.start().unwrap();
     (harness, client, output, data)
+}
+
+#[rstest]
+#[case::primary(0, KalshiEnvironment::Demo, vec![])]
+#[case::numbered(7, KalshiEnvironment::Production, vec![SECOND_SCOPE_TICKER])]
+#[tokio::test]
+async fn declared_opening_survives_client_lifecycle(
+    #[case] subaccount: u32,
+    #[case] environment: KalshiEnvironment,
+    #[case] other_tickers: Vec<&str>,
+) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let peer = Peer::with_scope(None, 2, subaccount).await;
+        let instrument = bootstrap_instrument();
+        let opening_time = "2026-10-17T03:30:00Z".parse::<UnixNanos>().unwrap();
+        let mut config = peer.config.clone();
+        config.environment = environment;
+        config.account_id = AccountId::new(format!("KALSHI-OPEN-{subaccount}"));
+        let account_id = config.account_id;
+        let mut tickers = other_tickers;
+        if !tickers.is_empty() {
+            tickers.push(instrument.id.symbol.as_str());
+            tickers.sort_unstable();
+            peer.scoped_positions.enabled.store(true, Ordering::SeqCst);
+            *peer.positions.lock().unwrap() =
+                position_page(vec![scoped_position(PREVIOUS_SCOPE_TICKER, "1.00")], "");
+        }
+        let ids = tickers
+            .iter()
+            .map(|ticker| parse_instrument_id(ticker).unwrap())
+            .collect();
+        let scoped = config
+            .with_instrument_ids(ids)
+            .with_opening_window(&instrument, opening_time)
+            .unwrap()
+            .with_opening_window(&instrument, opening_time)
+            .unwrap();
+        let (harness, mut output, _data) = scoped_harness(account_id);
+        let build = || {
+            KalshiExecutionClientFactory::build(
+                harness.trader_id(),
+                harness.client_id().as_str(),
+                &scoped.clone(),
+                harness.cache().clone().into(),
+                harness.clock().clone(),
+            )
+            .unwrap()
+        };
+        let mut client = build();
+        let opening = *client.opening_window().unwrap();
+        assert_eq!(opening.environment(), environment);
+        assert_eq!(opening.account_id(), client.account_id());
+        assert_eq!(opening.account_id(), account_id);
+        assert_eq!(opening.subaccount(), subaccount);
+        assert_eq!(opening.exchange_index(), 3);
+        assert_eq!(opening.instrument_id(), instrument.id);
+        assert_eq!(opening.opening_time(), opening_time);
+        assert!(
+            peer.scoped_positions
+                .request_lines
+                .lock()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(peer.subscription_payloads.lock().unwrap().is_empty());
+
+        client.start().unwrap();
+        let mut sessions = Vec::new();
+        for phase in ["opening", "reconnect", "reset", "replacement"] {
+            assert_eq!(client.opening_window(), Some(&opening), "{phase}");
+            let queued = connect_consuming_accounts(&mut client, &mut output).await;
+            assert!(queued.is_empty(), "{phase}: {queued:?}");
+            assert!(client.is_connected(), "{phase}");
+            assert_eq!(client.opening_window(), Some(&opening), "{phase}");
+            let account = client.get_account().unwrap().last_event().unwrap();
+            let session = account.info.unwrap()["kalshi_session"].clone();
+            assert!(
+                session.is_string() && !sessions.contains(&session),
+                "{phase}"
+            );
+            sessions.push(session);
+
+            match phase {
+                "opening" => {
+                    *peer.notification.lock().unwrap() = Some(json!({"type":"disconnect"}));
+                    peer.notification_ready.notify_one();
+                    wait_until_async(|| async { !client.is_connected() }, Duration::from_secs(5))
+                        .await;
+                    assert_eq!(client.opening_window(), Some(&opening));
+                }
+                "reconnect" => {
+                    client.stop().unwrap();
+                    assert_eq!(client.opening_window(), Some(&opening));
+                    client.reset().unwrap();
+                    assert_eq!(client.opening_window(), Some(&opening));
+                    client.start().unwrap();
+                }
+                "reset" => {
+                    client.disconnect().await.unwrap();
+                    client.dispose().unwrap();
+                    client = build();
+                    client.start().unwrap();
+                }
+                _ => client.disconnect().await.unwrap(),
+            }
+        }
+
+        let subscriptions = peer.subscription_payloads.lock().unwrap();
+        let position_subscriptions: Vec<_> = subscriptions
+            .iter()
+            .filter(|subscription| subscription["channels"] == json!(["market_positions"]))
+            .collect();
+        assert_eq!(position_subscriptions.len(), sessions.len());
+        for subscription in position_subscriptions {
+            if tickers.is_empty() {
+                assert!(subscription.get("market_tickers").is_none());
+            } else {
+                assert_eq!(subscription["market_tickers"], json!(tickers));
+            }
+        }
+        no_previous_position_dependencies(&peer);
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[case::foreign_venue("venue", "instrument venue must be KALSHI")]
+#[case::invalid_ticker("ticker", "invalid Kalshi ticker")]
+#[case::wrong_symbol("symbol", "market ticker does not match")]
+#[case::wrong_shard("shard", "shard mismatch")]
+#[case::wrong_opening_time("time", "must match the instrument activation timestamp")]
+#[case::invalid_interval("interval", "invalid instrument lifecycle interval")]
+#[case::non_usd("currency", "expected a USD Kalshi binary market")]
+#[case::out_of_scope("scope", "outside the position scope")]
+#[case::duplicate_scope("duplicate", "instrument_ids")]
+#[case::invalid_subaccount("subaccount", "must be in [0, 63]")]
+#[case::conflicting_opening("conflict", "a different opening window is already declared")]
+#[tokio::test]
+async fn invalid_opening_declarations_fail_before_transport(
+    #[case] fault: &str,
+    #[case] reason: &str,
+) {
+    let peer = Peer::new(None).await;
+    let mut config = peer.config.clone();
+    let mut instrument = bootstrap_instrument();
+    let mut opening_time = instrument.activation_ns;
+    let mut ids = Vec::new();
+    match fault {
+        "venue" => instrument.id = InstrumentId::from("WINDOW.OTHER"),
+        "ticker" => instrument.id = InstrumentId::from("BAD_TICKER.KALSHI"),
+        "symbol" => instrument.raw_symbol = "OTHER".into(),
+        "shard" => config.exchange_index = 4,
+        "time" => opening_time = UnixNanos::from(opening_time.as_u64() + 1),
+        "interval" => instrument.expiration_ns = instrument.activation_ns,
+        "currency" => instrument.currency = Currency::EUR(),
+        "scope" => ids.push(parse_instrument_id(SECOND_SCOPE_TICKER).unwrap()),
+        "duplicate" => ids.extend([instrument.id; 2]),
+        "subaccount" => config.subaccount = 64,
+        "conflict" => {}
+        _ => unreachable!("{fault}"),
+    }
+    let scoped = config.with_instrument_ids(ids);
+    let result = if fault == "conflict" {
+        let checked = scoped
+            .with_opening_window(&instrument, opening_time)
+            .unwrap();
+        let definitions: Value =
+            serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+        let mut market: Market =
+            serde_json::from_value(definitions["definitions"]["settled"]["market"].clone())
+                .unwrap();
+        let mut event: Event =
+            serde_json::from_value(definitions["definitions"]["settled"]["event"].clone()).unwrap();
+        market.exchange_index = Field::Value(3);
+        event.exchange_index = Field::Value(3);
+        let previous = parse_instrument(&market, &event, UnixNanos::from(1)).unwrap();
+        checked.with_opening_window(&previous, previous.activation_ns)
+    } else {
+        scoped.with_opening_window(&instrument, opening_time)
+    };
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains(reason), "{error}");
+    assert!(
+        peer.scoped_positions
+            .request_lines
+            .lock()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(peer.subscription_payloads.lock().unwrap().is_empty());
 }
 
 fn assert_scoped_instrument_publications(

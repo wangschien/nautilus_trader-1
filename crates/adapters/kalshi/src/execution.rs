@@ -76,6 +76,7 @@ use nautilus_model::{
 use nautilus_network::dst::time::Instant;
 use rust_decimal::Decimal;
 
+pub(crate) use self::snapshot::validate_definition;
 pub use self::{
     context::{OrderPlan, PrivateState},
     reports::{fill as fill_report, order as order_report},
@@ -90,7 +91,7 @@ use self::{
     snapshot::{
         FillPage, collect_fills, collect_fills_with, collect_orders, collect_positions_current,
         collect_recovery_snapshot, collect_snapshot_at, load_definition, timestamp,
-        validate_definition, validate_order_scope,
+        validate_order_scope,
     },
     stream::{PrivateStream, PrivateStreamCommand},
 };
@@ -100,8 +101,8 @@ use crate::{
         parse::{parse_instrument_id, parse_ticker},
     },
     config::{
-        KalshiDataClientConfig, KalshiExecutionClientConfig, position_excluded,
-        validate_instrument_ids,
+        KalshiDataClientConfig, KalshiExecutionClientConfig, KalshiOpeningIdentity,
+        ScopedKalshiExecutionClientConfig, position_excluded,
     },
     http::{
         client::KalshiHttpClient,
@@ -188,6 +189,7 @@ pub struct KalshiExecutionClient {
     clock: &'static AtomicTime,
     config: KalshiExecutionClientConfig,
     instrument_ids: Arc<[InstrumentId]>,
+    opening_window: Option<KalshiOpeningIdentity>,
     http: KalshiHttpClient,
     emitter: ExecutionEventEmitter,
     definitions: Arc<InstrumentDefinitions>,
@@ -228,8 +230,20 @@ impl KalshiExecutionClient {
         cache: CacheView,
         instrument_ids: &[InstrumentId],
     ) -> anyhow::Result<Self> {
-        config.validate()?;
-        validate_instrument_ids(instrument_ids)?;
+        Self::new_scoped(
+            core,
+            config.with_instrument_ids(instrument_ids.to_vec()),
+            cache,
+        )
+    }
+
+    pub(crate) fn new_scoped(
+        core: ExecutionClientCore,
+        scoped: ScopedKalshiExecutionClientConfig,
+        cache: CacheView,
+    ) -> anyhow::Result<Self> {
+        scoped.validate()?;
+        let (config, instrument_ids, opening_window) = scoped.into_parts();
         anyhow::ensure!(
             core.venue == *KALSHI_VENUE && core.account_id == config.account_id,
             "Kalshi execution identity mismatch"
@@ -288,6 +302,7 @@ impl KalshiExecutionClient {
             clock,
             config,
             instrument_ids: Arc::from(instrument_ids),
+            opening_window,
             http,
             emitter,
             definitions: Arc::default(),
@@ -305,6 +320,12 @@ impl KalshiExecutionClient {
             fill_watch: None,
             account_watch: None,
         })
+    }
+
+    /// Returns the checked opening declaration for this client.
+    #[must_use]
+    pub const fn opening_window(&self) -> Option<&KalshiOpeningIdentity> {
+        self.opening_window.as_ref()
     }
 
     fn install_fill_watch(&mut self) {

@@ -175,43 +175,47 @@ impl ExecutionClientFactory for KalshiExecutionClientFactory {
 }
 
 impl KalshiExecutionClientFactory {
-    fn build(
+    /// Builds a concrete Kalshi execution client from a base or scoped configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configuration type, account settings, or credentials are invalid,
+    /// or if transport setup fails.
+    pub fn build(
         trader_id: TraderId,
         name: &str,
         config: &dyn ClientConfig,
         cache: CacheView,
         _clock: Rc<RefCell<dyn Clock>>,
     ) -> anyhow::Result<KalshiExecutionClient> {
-        let (config, instrument_ids) = if let Some(config) = config
+        let scoped = if let Some(config) = config
             .as_any()
-            .downcast_ref::<ScopedKalshiExecutionClientConfig>(
-        ) {
-            (&config.config, config.instrument_ids.as_slice())
+            .downcast_ref::<ScopedKalshiExecutionClientConfig>()
+        {
+            config.clone()
         } else if let Some(config) = config
             .as_any()
             .downcast_ref::<KalshiExecutionClientConfig>()
         {
-            (config, &[][..])
+            config.clone().with_instrument_ids(Vec::new())
         } else {
             anyhow::bail!(
                 "Invalid config type for KalshiExecutionClientFactory. Expected KalshiExecutionClientConfig or ScopedKalshiExecutionClientConfig, was {config:?}"
             );
         };
-        config.validate()?;
-
         let core = ExecutionClientCore::new(
             trader_id,
             ClientId::from(name),
             *KALSHI_VENUE,
             OmsType::Netting,
-            config.account_id,
+            scoped.account_id(),
             AccountType::Cash,
             Some(Currency::USD()),
             // Same CacheView the owner paths borrow. Design:29, Design:173.
             cache.clone(),
         );
 
-        KalshiExecutionClient::new_with_instrument_ids(core, config.clone(), cache, instrument_ids)
+        KalshiExecutionClient::new_scoped(core, scoped, cache)
     }
 }
 
