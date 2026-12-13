@@ -26,11 +26,7 @@ use nautilus_core::{
     datetime::{NANOSECONDS_IN_SECOND, try_datetime_to_unix_nanos},
     time::get_atomic_clock_realtime,
 };
-use nautilus_model::{
-    identifiers::{InstrumentId, TradeId},
-    instruments::BinaryOption,
-    orders::OrderAny,
-};
+use nautilus_model::{identifiers::InstrumentId, instruments::BinaryOption, orders::OrderAny};
 
 use super::fill_registry::FillRegistry;
 use crate::{
@@ -856,33 +852,6 @@ fn fill_in_request(fill: &Fill, query: &FillsQuery) -> bool {
             .is_none_or(|order| fill.order_id == *order)
 }
 
-pub(super) enum ReportFill {
-    Unresolved,
-    PreviouslyApplied,
-    PossibleOmission,
-}
-
-pub(super) fn retain_report_fill(registry: &mut FillRegistry, fill: &Fill, ts: UnixNanos) -> bool {
-    let trade = TradeId::new_checked(&fill.trade_id).ok();
-    let previous = trade.and_then(|trade| registry.rest_rows().get(&trade));
-    let new_observation = previous.is_none_or(|row| {
-        row.venue_order_id != fill.order_id || row.ticker != fill.ticker || ts < row.ts_event
-    });
-    let had_conflict = registry.has_identity_conflict();
-
-    registry.retain_rest(
-        &fill.fill_id,
-        &fill.trade_id,
-        &fill.ticker,
-        &fill.order_id,
-        ts,
-        None,
-    );
-
-    (!had_conflict && registry.has_identity_conflict())
-        || (new_observation && trade.is_some_and(|trade| registry.rest_rows().contains_key(&trade)))
-}
-
 pub(super) struct FillPage<'a> {
     account: &'a AccountQuery,
     query: &'a FillsQuery,
@@ -1117,6 +1086,8 @@ mod tests {
     fn archived_foreign_shard_does_not_enter_intake() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
+        use nautilus_model::identifiers::TradeId;
+
         let fixtures: serde_json::Value =
             serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
         let local: Fill = serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
@@ -1157,9 +1128,7 @@ mod tests {
                 end: UnixNanos::from(u64::MAX),
             }
             .for_each(|fill, ts| {
-                if retain_report_fill(&mut registry, fill, ts) {
-                    ready.store(false, Ordering::Release);
-                }
+                super::super::retain_report_evidence(&mut registry, &ready, fill, ts, true);
             })
         };
         retain(&[foreign.clone(), local.clone()], true).unwrap();
@@ -1178,13 +1147,13 @@ mod tests {
         ready.store(true, Ordering::Release);
         retain(&[local], true).unwrap();
         assert!(
-            ready.load(Ordering::Acquire),
-            "an exact duplicate leaves the grant"
+            !ready.load(Ordering::Acquire),
+            "pending intake does not prove prior delivery"
         );
 
         let error = retain(&[foreign], false).unwrap_err();
         assert!(error.to_string().contains("live fill shard mismatch"));
-        assert!(ready.load(Ordering::Acquire));
+        assert!(!ready.load(Ordering::Acquire));
         assert!(
             !registry
                 .lock()

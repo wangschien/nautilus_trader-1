@@ -224,7 +224,7 @@ pub(super) fn release_send_fence() {
 use serde::Deserialize;
 
 use super::{
-    KalshiExecutionSnapshot,
+    KalshiExecutionSnapshot, ReportOmissions,
     account::AccountLedger,
     fill_registry::{FillNotice, FillRegistry, FillTerms, RollbackCandidate},
     mutation::{Command, PendingMutation},
@@ -4375,14 +4375,35 @@ impl PrivateState {
         cache: &Cache,
         orders: &[OrderStatusReport],
         fills: &[FillReport],
-        omissions: Option<(&HashSet<VenueOrderId>, UnixNanos)>,
+        omissions: Option<ReportOmissions<'_>>,
     ) -> anyhow::Result<()> {
         let mut barrier = self.barrier.lock().expect("settlement barrier lock");
         let mut changed = false;
 
-        if let Some((omitted, through)) = omissions {
-            self.check_report_omissions(cache, &mut barrier, orders, fills, omitted, through)?;
-        }
+        let omitted = if let Some(omissions) = omissions {
+            let validated = omissions.through.and_then(|through| {
+                if let Some(through) = through {
+                    self.check_report_omissions(
+                        cache,
+                        &mut barrier,
+                        orders,
+                        fills,
+                        omissions.orders,
+                        through,
+                    )?;
+                }
+                Ok(())
+            });
+            // The socket producer can publish a notice before the worker consumes it. Hold the
+            // registry through the omission decision, after checks that read it via `projected`.
+            let mut registry = self.registry.lock().expect("fill registry");
+            let ownership = (omissions.recheck)(self, &mut registry);
+            validated?;
+            ownership?;
+            Some(omissions.orders)
+        } else {
+            None
+        };
 
         for report in orders {
             let received = Self::order_report_received(cache, report);
@@ -4406,7 +4427,7 @@ impl PrivateState {
         }
 
         for report in fills {
-            if omissions.is_some_and(|(omitted, _)| omitted.contains(&report.venue_order_id)) {
+            if omitted.is_some_and(|omitted| omitted.contains(&report.venue_order_id)) {
                 continue;
             }
 
@@ -9933,7 +9954,11 @@ mod tests {
                     &cache,
                     &[],
                     std::slice::from_ref(&fill),
-                    omitted.then_some((&omissions, fill.ts_event)),
+                    omitted.then_some(ReportOmissions {
+                        orders: &omissions,
+                        through: Ok(Some(fill.ts_event)),
+                        recheck: &mut |_, _| Ok(()),
+                    }),
                 )
                 .unwrap_err()
                 .to_string(),

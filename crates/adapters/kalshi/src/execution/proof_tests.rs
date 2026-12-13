@@ -137,7 +137,7 @@ impl ProofPeer {
         event_json["exchange_index"] = 3.into();
         let market: crate::http::models::Market =
             serde_json::from_value(market_json.clone()).unwrap();
-        let event: crate::http::models::Event = serde_json::from_value(event_json).unwrap();
+        let event: crate::http::models::Event = serde_json::from_value(event_json.clone()).unwrap();
         let instrument =
             crate::http::parse::parse_instrument(&market, &event, UnixNanos::from(1)).unwrap();
         let instrument_id = instrument.id;
@@ -204,6 +204,8 @@ impl ProofPeer {
         let empty_orders = fixtures["empty_orders"].clone();
         let empty_positions = fixtures["empty_positions"].clone();
         let market_reply = serde_json::json!({"market": market_json});
+        let event_reply = serde_json::json!({"event": event_json, "markets": []});
+        let series_reply = definitions["series"].clone();
         let http_targets = Arc::new(std::sync::Mutex::new(Vec::new()));
         let observed = Arc::clone(&http_targets);
         let server = serve_recovery(listener, observed, move |target| {
@@ -237,6 +239,8 @@ impl ProofPeer {
                 }
                 "/portfolio/positions" | "/historical/positions" => books.positions.clone(),
                 _ if path.starts_with("/markets/") => market_reply.clone(),
+                _ if path.starts_with("/events/") => event_reply.clone(),
+                _ if path.starts_with("/series/") => series_reply.clone(),
                 _ => panic!("unexpected request {target}"),
             };
             (200, body)
@@ -8280,6 +8284,41 @@ fn saw_order(peer: &ProofPeer, order: &str) -> bool {
         .any(|target| target.contains(order))
 }
 
+async fn park_after_request<F: std::future::Future>(
+    peer: &ProofPeer,
+    from: usize,
+    matches: impl Fn(&str) -> bool,
+    mut pending: std::pin::Pin<&mut F>,
+) where
+    F::Output: std::fmt::Debug,
+{
+    use std::{future::poll_fn, task::Poll};
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        poll_fn(|cx| {
+            let saw_request = || {
+                peer.http_targets.lock().unwrap()[from..]
+                    .iter()
+                    .any(|target| matches(target))
+            };
+            if saw_request() {
+                return Poll::Ready(());
+            }
+            if let Poll::Ready(result) = pending.as_mut().poll(cx) {
+                panic!("collection exited before the request fence: {result:?}");
+            }
+            if saw_request() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }),
+    )
+    .await
+    .expect("collection reaches the next request");
+}
+
 /// Case 1. A foreign archived shard shares the historical page and never becomes debt.
 #[tokio::test]
 async fn piece7_mixed_archive_skips_foreign_shard() {
@@ -8598,6 +8637,142 @@ async fn run_fill_report(
     }
 }
 
+#[rstest]
+#[case::live_fill_report(false)]
+#[case::archived_mass_status(true)]
+#[tokio::test]
+async fn piece7_owner_revokes_over_pending_worker_intake(#[case] historical: bool) {
+    let mut peer = ProofPeer::open().await;
+    let mut original = grant_without_local_fill(&mut peer).await;
+    let client = admission_client(&peer, report_cache(&peer));
+    let epoch = peer.ws.connection_epoch().unwrap();
+    let ts = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
+    let time = jiff::Timestamp::from_nanosecond(i128::from(ts.as_u64()))
+        .unwrap()
+        .to_string();
+    original["created_time"] = time.clone().into();
+    restore_local_fill(&peer, &original, historical);
+
+    let path = if historical {
+        "/historical/fills?"
+    } else {
+        "/portfolio/fills?"
+    };
+    let next_page = |target: &str| target.starts_with(path) && target.contains("cursor=next");
+    {
+        let mut books = peer.books.lock().expect("books");
+        books.orders["orders"][0]["last_update_time"] = time.clone().into();
+        books.positions["market_positions"][0]["last_updated_ts"] = time.into();
+        if historical {
+            books.historical_fills["cursor"] = "next".into();
+        } else {
+            books.fills["cursor"] = "next".into();
+        }
+    }
+
+    {
+        let (_socket, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (_sender, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let worker = peer
+            .private
+            .recover(&mut receiver, &mut requests, &peer.refresh_again);
+        tokio::pin!(worker);
+        park_after_request(&peer, http_len(&peer), next_page, worker.as_mut()).await;
+        assert_eq!(obligation_floor(&peer), Some(ts));
+        {
+            let state = peer.private.state.lock().unwrap();
+            let registry = state.registry.lock().unwrap();
+            assert!(registry.rest_rows()[&peer.trade_id].terms.is_none());
+            assert!(!registry.is_accepted(peer.client_id, peer.trade_id));
+        }
+        assert!(peer.private.ready.load(Ordering::Acquire));
+        assert!(passive_connected(&client));
+        assert!(peer.requests.is_empty());
+
+        {
+            let mut books = peer.books.lock().expect("books");
+            if historical {
+                books.fail_historical_fills_after = Some(books.historical_fill_hits + 1);
+            } else {
+                books.fail_live_fills_after = Some(books.live_fill_hits + 1);
+            }
+        }
+        let report = run_fill_report(&client, &peer, historical);
+        tokio::pin!(report);
+        park_after_request(&peer, http_len(&peer), next_page, report.as_mut()).await;
+        assert_eq!(obligation_floor(&peer), Some(ts));
+        assert_eq!(peer.ws.connection_epoch(), Some(epoch));
+        assert!(!peer.private.ready.load(Ordering::Acquire));
+        assert!(!passive_connected(&client));
+        assert_eq!(peer.requests.len(), 1);
+
+        let error = report.await.expect_err("the owner's second page fails");
+        assert!(format!("{error:#}").contains("500"), "{error:#}");
+    }
+    assert_eq!(obligation_floor(&peer), Some(ts));
+    assert!(!passive_connected(&client));
+    assert!(matches!(
+        peer.requests.try_recv(),
+        Ok(PrivateStreamCommand::Refresh)
+    ));
+    assert!(
+        peer.requests.is_empty(),
+        "failure preserves the debt without another refresh"
+    );
+
+    drop(client);
+    assert_withheld_then_applied(&mut peer, historical).await;
+    peer.shutdown().await;
+}
+
+#[tokio::test]
+async fn piece7_covered_reports_preserve_the_worker_grant() {
+    let mut peer = ProofPeer::open().await;
+    let recovered = peer.recover().await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, true);
+    let (_, held) = split_held(events, peer.trade_id);
+    owner.engine.borrow_mut().process(&held.expect("held T1"));
+    open_observed_replay(&mut peer, &recovered);
+    stage_account(&owner.cache, peer.emitted_account.as_ref().unwrap());
+    let client = admission_client(&peer, Rc::clone(&owner.cache));
+    assert!(passive_connected(&client));
+    assert_eq!(obligation_floor(&peer), None);
+
+    for mass in [false, true] {
+        run_fill_report(&client, &peer, mass).await.unwrap();
+        assert!(passive_connected(&client));
+        assert!(peer.requests.is_empty());
+        assert_eq!(obligation_floor(&peer), None);
+        assert!(!rest_contains(&peer, TRADE));
+    }
+
+    // A raw time can differ while the recorded engine event still proves delivery.
+    {
+        let mut books = peer.books.lock().unwrap();
+        books.fills["fills"][0]["created_time"] = "2026-10-17T03:31:30.000000001Z".into();
+        books.fills["cursor"] = "next".into();
+        books.fail_live_fills_after = Some(books.live_fill_hits + 1);
+    }
+    let error = run_fill_report(&client, &peer, false).await.unwrap_err();
+    assert!(format!("{error:#}").contains("500"), "{error:#}");
+    assert!(passive_connected(&client));
+    assert!(peer.requests.is_empty());
+    assert_eq!(obligation_floor(&peer), None);
+    let reading = owner.read(&peer, peer.trade_id, true, &counts);
+    assert_eq!(reading.manager, 1);
+    assert_eq!(reading.cache_trades, 1);
+    assert_eq!(count_trade(&peer.drain(), peer.trade_id), 0);
+
+    drop(client);
+    drop(owner);
+    peer.shutdown().await;
+}
+
 /// Case 3. Both entry points revoke a worker grant before a failed next page.
 #[tokio::test]
 async fn piece7_failed_second_page_keeps_page_one() {
@@ -8787,6 +8962,31 @@ async fn piece7_coverage_error_keeps_revocation() {
     }
 }
 
+// The position becomes flat at T2, one second before the canceled order's final update.
+fn stage_prior_session_fills(peer: &ProofPeer, original: &serde_json::Value) {
+    let mut books = peer.books.lock().expect("books");
+    let mut prior = books.orders["orders"][0].clone();
+    prior["order_id"] = "prior-order".into();
+    prior["client_order_id"] = "".into();
+    prior["status"] = "canceled".into();
+    prior["fill_count_fp"] = "0.75".into();
+    prior["remaining_count_fp"] = "0.00".into();
+    prior["last_update_time"] = "2026-10-17T03:31:32Z".into();
+    books.orders["orders"].as_array_mut().unwrap().push(prior);
+    let mut first = original.clone();
+    first["order_id"] = "prior-order".into();
+    first["fill_id"] = "prior-partial-1".into();
+    first["trade_id"] = "prior-partial-1".into();
+    first["count_fp"] = "0.25".into();
+    let mut second = first.clone();
+    second["fill_id"] = "prior-partial-2".into();
+    second["trade_id"] = "prior-partial-2".into();
+    second["count_fp"] = "0.50".into();
+    second["created_time"] = "2026-10-17T03:31:31Z".into();
+    books.historical_fills = serde_json::json!({"fills": [first, second], "cursor": ""});
+    books.positions["market_positions"][0]["last_updated_ts"] = "2026-10-17T03:31:31Z".into();
+}
+
 #[tokio::test]
 async fn piece7_historical_omission_preserves_worker_window_and_close() {
     use nautilus_common::clients::ExecutionClient;
@@ -8805,26 +9005,7 @@ async fn piece7_historical_omission_preserves_worker_window_and_close() {
         let start = peer.private.state.lock().unwrap().start;
 
         if omitted {
-            let mut books = peer.books.lock().expect("books");
-            let mut prior = books.orders["orders"][0].clone();
-            prior["order_id"] = "prior-order".into();
-            prior["client_order_id"] = "".into();
-            prior["status"] = "canceled".into();
-            prior["fill_count_fp"] = "0.75".into();
-            prior["remaining_count_fp"] = "0.00".into();
-            prior["last_update_time"] = "2026-10-17T03:32:00.000000001Z".into();
-            books.orders["orders"].as_array_mut().unwrap().push(prior);
-            let mut first = original.clone();
-            first["order_id"] = "prior-order".into();
-            first["fill_id"] = "prior-partial-1".into();
-            first["trade_id"] = "prior-partial-1".into();
-            first["count_fp"] = "0.25".into();
-            let mut second = first.clone();
-            second["fill_id"] = "prior-partial-2".into();
-            second["trade_id"] = "prior-partial-2".into();
-            second["count_fp"] = "0.50".into();
-            second["created_time"] = "2026-10-17T03:31:30.000000001Z".into();
-            books.historical_fills = serde_json::json!({"fills": [first, second], "cursor": ""});
+            stage_prior_session_fills(&peer, &original);
         }
 
         let report = client
@@ -8880,6 +9061,303 @@ async fn piece7_historical_omission_preserves_worker_window_and_close() {
         drop(owner);
         peer.shutdown().await;
     }
+}
+
+#[rstest]
+#[case::matching_before_page(true, false, Some("prior-order"), true)]
+#[case::matching_after_deferral(true, true, Some("prior-order"), true)]
+#[case::legacy_after_deferral(true, true, None, true)]
+#[case::unrelated_order(true, true, Some("other-order"), false)]
+#[case::notice_alone(false, false, Some("prior-order"), false)]
+#[tokio::test]
+async fn piece7_omission_checks_queued_notices(
+    #[case] has_history: bool,
+    #[case] after_deferral: bool,
+    #[case] order: Option<&str>,
+    #[case] local_history: bool,
+) {
+    use nautilus_common::clients::ExecutionClient;
+
+    let mut peer = ProofPeer::open_fill_socket().await;
+    settle_socket(&mut peer).await;
+    let original = grant_without_local_fill(&mut peer).await;
+    let counts = Counts::new();
+    let owner = Owner::new(&peer, &counts, true);
+    stage_account(&owner.cache, peer.emitted_account.as_ref().unwrap());
+    let client = admission_client(&peer, report_cache(&peer));
+    assert!(passive_connected(&client));
+    let start = peer.private.state.lock().unwrap().start;
+    if has_history {
+        stage_prior_session_fills(&peer, &original);
+    }
+
+    let queued = Arc::new(tokio::sync::Notify::new());
+    let intake = super::super::KalshiExecutionClient::execution_fill_intake(
+        Arc::clone(&peer.private.state.lock().unwrap().registry),
+        Arc::clone(&peer.private.ready),
+        peer.private.config.account_query(),
+    );
+    peer.ws.set_fill_intake(Arc::new({
+        let queued = Arc::clone(&queued);
+        move |message| {
+            intake(message);
+            queued.notify_one();
+        }
+    }));
+    let second = T1_NANOS + 1_000_000_000;
+    let trade = if order == Some("other-order") {
+        "other-partial-2"
+    } else {
+        "prior-partial-2"
+    };
+    let mut frame: serde_json::Value =
+        serde_json::from_str(&fill_frame(&peer, trade, second / 1_000_000_000)).unwrap();
+    if let Some(id) = order {
+        frame["msg"]["order_id"] = id.into();
+    } else {
+        frame["msg"].as_object_mut().unwrap().remove("order_id");
+    }
+
+    let before = http_len(&peer);
+    let report = {
+        let report = client.generate_mass_status(None);
+        tokio::pin!(report);
+        if after_deferral {
+            park_after_request(
+                &peer,
+                before,
+                |target| target.starts_with("/markets/"),
+                report.as_mut(),
+            )
+            .await;
+            assert!(!rest_contains(&peer, "prior-partial-1"));
+            assert!(!rest_contains(&peer, "prior-partial-2"));
+            assert!(peer.requests.is_empty());
+            assert!(passive_connected(&client));
+        }
+
+        peer.notices.send(frame.to_string()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), queued.notified())
+            .await
+            .unwrap();
+        assert_eq!(peer.ws_events.len(), 1);
+        let (_, sequence, covered, floor) = notice_facts(&peer, trade).unwrap();
+        assert_eq!(sequence, 0, "the worker has not consumed the notice");
+        assert!(!covered);
+        assert_eq!(floor, UnixNanos::from(second));
+        assert_eq!(obligation_floor(&peer), Some(UnixNanos::from(second)));
+        assert!(!passive_connected(&client));
+        report.await
+    };
+
+    let expected_floor = if local_history { T1_NANOS } else { second };
+    if local_history {
+        assert!(report.unwrap_err().is::<RecoveryContextError>());
+        assert!(rest_contains(&peer, "prior-partial-1"));
+        assert!(rest_contains(&peer, "prior-partial-2"));
+        assert!(matches!(
+            peer.requests.try_recv(),
+            Ok(PrivateStreamCommand::Refresh)
+        ));
+    } else {
+        let report = report.unwrap().expect("mass status");
+        assert!(report.fill_reports().is_empty());
+        assert_eq!(report.reports_complete(), !has_history);
+        assert!(!rest_contains(&peer, "prior-partial-1"));
+        assert!(!rest_contains(&peer, "prior-partial-2"));
+    }
+    assert_eq!(peer.ws_events.len(), 1);
+    assert!(notice_facts(&peer, trade).is_some());
+    assert!(peer.requests.is_empty());
+    assert_eq!(peer.private.state.lock().unwrap().start, start);
+    assert_eq!(
+        obligation_floor(&peer),
+        Some(UnixNanos::from(expected_floor))
+    );
+    assert!(!passive_connected(&client));
+
+    // Compare the effective read with the notice alone, excluding another observation of the rows.
+    omit_local_fill(&peer);
+    let before = http_len(&peer);
+    let result = peer
+        .private
+        .recover(&mut peer.receiver, &mut peer.requests, &peer.refresh_again)
+        .await;
+    assert!(!result.as_ref().is_ok_and(is_complete), "{result:?}");
+    let min_ts = format!("min_ts={}", expected_floor / 1_000_000_000 - 1);
+    let targets = peer.http_targets.lock().unwrap();
+    assert!(
+        targets[before..]
+            .iter()
+            .any(|target| target.starts_with("/historical/fills?") && target.contains(&min_ts)),
+        "{:?}",
+        &targets[before..]
+    );
+    drop(targets);
+    assert_eq!(count_trade(&peer.drain(), trade.into()), 0);
+
+    let (sender, _registration, close, mut output) = arm_close(&peer, &owner);
+    assert!(!super::super::settlement::publish_close(&sender, close).unwrap());
+    assert!(output.try_recv().is_err());
+    assert_eq!(counts.manager.load(Ordering::SeqCst), 0);
+    drop(client);
+    drop(owner);
+    peer.shutdown().await;
+}
+
+#[rstest]
+#[case::before_order_assembly(false)]
+#[case::after_omission_proposed(true)]
+#[tokio::test]
+async fn piece7_late_cache_context_uses_ordinary_reports(#[case] after_proposal: bool) {
+    use nautilus_common::clients::ExecutionClient;
+
+    let mut peer = ProofPeer::open().await;
+    let original = grant_without_local_fill(&mut peer).await;
+    stage_prior_session_fills(&peer, &original);
+    {
+        let mut books = peer.books.lock().unwrap();
+        books.orders["orders"][1]["client_order_id"] = "prior-client".into();
+        let mut unfilled = books.orders["orders"][1].clone();
+        books.orders["orders"][1]["status"] = "executed".into();
+        books.orders["orders"][1]["initial_count_fp"] = "0.75".into();
+        unfilled["client_order_id"] = "".into();
+        unfilled["order_id"] = "zz-unfilled".into();
+        unfilled["fill_count_fp"] = "0.00".into();
+        books.orders["orders"]
+            .as_array_mut()
+            .unwrap()
+            .push(unfilled);
+    }
+
+    let cache = report_cache(&peer);
+    let client = admission_client(&peer, Rc::clone(&cache));
+    let report = client.generate_mass_status(None);
+    tokio::pin!(report);
+    let before = http_len(&peer);
+    let targeted = |target: &str| {
+        target.starts_with("/portfolio/fills?") && target.contains("order_id=zz-unfilled")
+    };
+    if after_proposal {
+        park_after_request(&peer, before, targeted, report.as_mut()).await;
+    } else {
+        park_after_request(
+            &peer,
+            before,
+            |target| target.starts_with("/portfolio/positions?"),
+            report.as_mut(),
+        )
+        .await;
+    }
+    assert!(passive_connected(&client));
+    assert!(!rest_contains(&peer, "prior-partial-1"));
+
+    let id = "prior-client".into();
+    let venue = "prior-order".into();
+    let trader = peer.cached_order.trader_id();
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(trader)
+        .strategy_id(peer.strategy_id)
+        .instrument_id(peer.instrument_id)
+        .client_order_id(id)
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("0.75"))
+        .price(Price::from("0.600000"))
+        .build();
+    let ts = UnixNanos::from(T1_NANOS - 30_000_000_000);
+    order
+        .apply(OrderEventAny::Submitted(OrderSubmitted::new(
+            trader,
+            peer.strategy_id,
+            peer.instrument_id,
+            id,
+            peer.account_id,
+            nautilus_core::UUID4::new(),
+            ts,
+            ts,
+        )))
+        .unwrap();
+    order
+        .apply(OrderEventAny::Accepted(OrderAccepted::new(
+            trader,
+            peer.strategy_id,
+            peer.instrument_id,
+            id,
+            venue,
+            peer.account_id,
+            nautilus_core::UUID4::new(),
+            ts,
+            ts,
+            false,
+        )))
+        .unwrap();
+    cache
+        .borrow_mut()
+        .add_order(order, None, None, false)
+        .unwrap();
+
+    if !after_proposal {
+        park_after_request(&peer, before, targeted, report.as_mut()).await;
+        assert!(!passive_connected(&client));
+        assert_eq!(obligation_floor(&peer), Some(UnixNanos::from(T1_NANOS)));
+    }
+
+    let mass = report.await.unwrap().expect("mass status");
+    assert_eq!(mass.order_reports()[&venue].client_order_id, Some(id));
+    let fills = &mass.fill_reports()[&venue];
+    assert_eq!(fills.len(), 2);
+    assert!(fills.iter().all(|fill| fill.client_order_id == Some(id)));
+    assert!(!passive_connected(&client));
+    assert_eq!(obligation_floor(&peer), Some(UnixNanos::from(T1_NANOS)));
+    assert!(matches!(
+        peer.requests.try_recv(),
+        Ok(PrivateStreamCommand::Refresh)
+    ));
+    assert!(peer.requests.is_empty());
+    peer.shutdown().await;
+}
+
+#[tokio::test]
+async fn piece7_fallback_fill_page_preserves_evidence_on_error() {
+    use nautilus_common::clients::ExecutionClient;
+
+    let mut peer = ProofPeer::open().await;
+    let original = grant_without_local_fill(&mut peer).await;
+    stage_prior_session_fills(&peer, &original);
+    let fill = {
+        let mut books = peer.books.lock().unwrap();
+        books.orders["orders"][1]["fill_count_fp"] = "0.00".into();
+        let fill = books.historical_fills["fills"][0].clone();
+        books.historical_fills = serde_json::json!({"fills": [], "cursor": ""});
+        fill
+    };
+    let client = admission_client(&peer, report_cache(&peer));
+    let report = client.generate_mass_status(None);
+    tokio::pin!(report);
+    park_after_request(
+        &peer,
+        http_len(&peer),
+        |target| target.starts_with("/portfolio/positions?"),
+        report.as_mut(),
+    )
+    .await;
+    assert!(passive_connected(&client));
+    assert_eq!(obligation_floor(&peer), None);
+    peer.books.lock().unwrap().fills = serde_json::json!({"fills": [fill], "cursor": ""});
+
+    let error = report
+        .await
+        .expect_err("the nominally unfilled order has a fill");
+    assert!(format!("{error:#}").contains("external order recovery lacks command metadata"));
+    assert!(!passive_connected(&client));
+    assert!(rest_contains(&peer, "prior-partial-1"));
+    assert_eq!(obligation_floor(&peer), Some(UnixNanos::from(T1_NANOS)));
+    assert!(matches!(
+        peer.requests.try_recv(),
+        Ok(PrivateStreamCommand::Refresh)
+    ));
+    assert!(peer.requests.is_empty());
+    peer.shutdown().await;
 }
 
 fn position_net(owner: &Owner, peer: &ProofPeer) -> Decimal {
