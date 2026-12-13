@@ -45,7 +45,7 @@ use nautilus_model::{
     enums::OrderSide,
     identifiers::{ClientOrderId, InstrumentId, TradeId, VenueOrderId},
     orders::{Order, OrderAny},
-    types::{Money, Price, Quantity},
+    types::{Currency, Money, Price, Quantity},
 };
 use rust_decimal::Decimal;
 
@@ -110,6 +110,23 @@ pub(super) struct FillTerms {
     /// Compared with the retained `OrderFilled.ts_event`. Not `ts_init`, an order
     /// update, a notice floor, a position summary, or an account time.
     pub ts_event: UnixNanos,
+}
+
+impl FillTerms {
+    pub(super) fn from_event(fill: &nautilus_model::events::OrderFilled) -> Option<Self> {
+        (fill.currency == Currency::USD()).then_some(())?;
+        let commission = fill.commission?;
+        (commission.currency == Currency::USD()).then_some(())?;
+        Some(Self {
+            side: fill.order_side,
+            quantity: fill.last_qty,
+            price: fill.last_px,
+            commission,
+            venue_order_id: fill.venue_order_id,
+            instrument_id: fill.instrument_id,
+            ts_event: fill.ts_event,
+        })
+    }
 }
 
 /// Retained WebSocket or pre-bind venue evidence. This is not an application state.
@@ -177,29 +194,12 @@ impl NetEffect {
     }
 }
 
-/// One pure reading of what the retained facts prove. It is valid only while
-/// the registry guard that produced it is still held and the facts are unchanged.
-/// It is not permission that can be stored and reused after an unlock.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Evidence {
-    /// The bound order actually carries this fill.
-    pub order_present: bool,
-    /// This private base actually carries the signed contribution, or the seed accounts for it.
-    pub net_present: bool,
-    /// The candidate matches the established facts and may be used for a missing effect.
-    ///
-    /// `None` as the candidate asks only whether the retained facts themselves agree.
-    pub source_eligible: bool,
-    /// Established witnesses disagree, or a required field is unknown.
-    pub disputed: bool,
-    /// Established facts agree and a candidate failed.
-    ///
-    /// Only the guarded finish of a collection that still holds this objection
-    /// may clear it, and only after that collection's effects are installed.
-    pub candidate_blocked: bool,
-    pub verification_due: bool,
-    /// First applicable scoped expectation, including a copy that is still only in intake.
-    pub expectation: Option<FillTerms>,
+/// A decision over a live registry row. Copy source terms across an unlock, then evaluate again.
+pub(super) struct Evidence<'a> {
+    row: Option<&'a BoundFill>,
+    source_eligible: bool,
+    #[cfg(test)]
+    expectation: Option<FillTerms>,
 }
 
 /// What an incoming observation is. One merge compares it with the facts already held.
@@ -215,9 +215,11 @@ enum Incoming {
     /// The other fields stay. A zero candidate fee is not this witness.
     PublishedUnpriced(PartialFill),
     /// Worker or page candidate. It cannot establish the expectation against a contrary publication.
-    Candidate { terms: FillTerms, mapped: bool },
+    Candidate(FillTerms),
     /// Cache order event. It does not establish the expectation and does not clear a candidate.
     Cached(Option<FillTerms>),
+    OrderEffect(FillTerms),
+    NetEffect(NetEffect),
 }
 
 /// Non-fee identity from a publication whose commission was absent.
@@ -350,42 +352,82 @@ impl BoundFill {
     }
 }
 
-/// Owned Accepted evidence that the pure reading still cannot credit.
-fn admission_blocked(row: &BoundFill) -> bool {
-    row.owned && row.state == ApplicationState::Accepted && !row_credits(row)
+impl Evidence<'_> {
+    pub(super) fn source_eligible(&self) -> bool {
+        self.source_eligible
+    }
+
+    pub(super) fn order_present(&self) -> bool {
+        self.row.is_some_and(|row| row.order_effect.is_some())
+    }
+
+    pub(super) fn net_present(&self) -> bool {
+        self.row.is_some_and(|row| row.net_effect.is_some())
+    }
+
+    pub(super) fn installed(&self) -> bool {
+        self.source_eligible && self.order_present() && self.net_present()
+    }
+
+    pub(super) fn credits(&self) -> bool {
+        self.installed()
+            && self
+                .row
+                .is_some_and(|row| !row.candidate_blocked && !row.verification_due)
+    }
 }
 
-fn row_credits(row: &BoundFill) -> bool {
-    !row.disputed
-        && !row.candidate_blocked
-        && !row.verification_due
-        && !row.commission_unknown
-        && row
-            .order_effect
-            .is_some_and(|effect| effect_agrees(row, effect))
-        && row
-            .net_effect
-            .is_some_and(|effect| effect_agrees(row, effect.terms()))
-}
+impl BoundFill {
+    fn witnesses(&self) -> [Option<FillTerms>; 4] {
+        [
+            self.economics,
+            self.applied,
+            self.order_effect,
+            self.net_effect.map(NetEffect::terms),
+        ]
+    }
 
-fn effect_agrees(row: &BoundFill, terms: FillTerms) -> bool {
-    !row.disputed
-        && row.economics.is_none_or(|expected| expected == terms)
-        && row.applied.is_none_or(|applied| applied == terms)
-}
+    fn matches(&self, expectation: Option<FillTerms>, terms: FillTerms) -> bool {
+        self.venue_order_id
+            .is_none_or(|id| id == terms.venue_order_id)
+            && self
+                .instrument_id
+                .is_none_or(|id| id == terms.instrument_id)
+            && expectation.is_none_or(|expected| expected == terms)
+            && self
+                .witnesses()
+                .into_iter()
+                .flatten()
+                .all(|held| held == terms)
+            && self
+                .partial_publication
+                .is_none_or(|known| known.agrees(terms))
+    }
 
-fn established_agree(row: &BoundFill) -> bool {
-    !row.disputed
-        && match (row.economics, row.applied) {
-            (Some(expected), Some(applied)) => expected == applied,
-            _ => true,
+    fn reading(
+        &self,
+        expectation: Option<FillTerms>,
+        candidate: Option<FillTerms>,
+    ) -> Evidence<'_> {
+        let reference = candidate
+            .or(expectation)
+            .or_else(|| self.witnesses().into_iter().flatten().next());
+        let source_eligible = !self.disputed
+            && !self.commission_unknown
+            && reference.is_none_or(|terms| self.matches(expectation, terms));
+        Evidence {
+            row: Some(self),
+            source_eligible,
+            #[cfg(test)]
+            expectation,
         }
-        && row
-            .order_effect
-            .is_none_or(|effect| effect_agrees(row, effect))
-        && row
-            .net_effect
-            .is_none_or(|effect| effect_agrees(row, effect.terms()))
+    }
+
+    fn admission_blocked(&self, expectation: Option<FillTerms>) -> bool {
+        self.owned
+            && self.state == ApplicationState::Accepted
+            && !self.reading(expectation, None).credits()
+    }
 }
 
 /// One declined row copied under the registry guard before scratch is built.
@@ -432,8 +474,6 @@ pub(super) struct FillRegistry {
     occurrence: AtomicU64,
     /// Trades whose Cache fill omitted commission. They stay unclassified.
     unpriced: HashSet<TradeId>,
-    /// Exact mapped sources recorded since the last cutoff. Not a grant.
-    exact_pass: Vec<(ClientOrderId, TradeId)>,
     /// First verified decline of an owned enqueued fill. Later declines cannot replace it.
     ///
     /// Process-local. Repair, purge, stop, disconnect, and reconnect leave it in place.
@@ -740,7 +780,7 @@ impl FillRegistry {
         client: ClientOrderId,
         trade: TradeId,
         candidate: Option<FillTerms>,
-    ) -> Evidence {
+    ) -> Evidence<'_> {
         let expectation = self.expectation(client, trade);
         let Some(row) = self.bound.get(&(client, trade)) else {
             let intake_conflict = candidate.is_some_and(|terms| {
@@ -754,60 +794,26 @@ impl FillRegistry {
                 })
             });
             return Evidence {
-                order_present: false,
-                net_present: false,
+                row: None,
                 source_eligible: candidate.is_none_or(|terms| {
                     !intake_conflict && expectation.is_none_or(|expected| expected == terms)
                 }),
-                disputed: false,
-                candidate_blocked: false,
-                verification_due: false,
+                #[cfg(test)]
                 expectation,
             };
         };
-        let source_eligible = match candidate {
-            // An omitted fee is not a source. A later candidate cannot fill it in.
-            None => established_agree(row) && !row.commission_unknown,
-            Some(terms) => {
-                established_agree(row)
-                    && !row.commission_unknown
-                    && expectation.is_none_or(|expected| expected == terms)
-                    && row.applied.is_none_or(|applied| applied == terms)
-                    && row.order_effect.is_none_or(|effect| effect == terms)
-                    && row.net_effect.is_none_or(|effect| effect.terms() == terms)
-                    && row
-                        .partial_publication
-                        .is_none_or(|known| known.agrees(terms))
-            }
-        };
-        Evidence {
-            order_present: row.order_effect.is_some(),
-            net_present: row.net_effect.is_some(),
-            source_eligible,
-            disputed: row.disputed,
-            candidate_blocked: row.candidate_blocked,
-            verification_due: row.verification_due,
-            expectation,
-        }
+        row.reading(expectation, candidate)
     }
 
-    /// Record one candidate under the guard and return the reading that follows.
-    ///
-    /// An exact mapped candidate is remembered for this pass. It does not clear
-    /// an objection. Only [`Self::discharge_candidate`] does that, and only from
-    /// the guarded finish after the effects it relies on are installed.
+    /// Record the source before any filter can discard it.
     pub(super) fn observe_candidate(
         &mut self,
         client: ClientOrderId,
         trade: TradeId,
         terms: FillTerms,
-        mapped: bool,
-    ) -> Evidence {
-        if self.bound.contains_key(&(client, trade)) {
-            let revoke = self.integrate(client, trade, Incoming::Candidate { terms, mapped });
-            if revoke {
-                self.revoke_ready();
-            }
+    ) -> Evidence<'_> {
+        if self.integrate(client, trade, Incoming::Candidate(terms)) {
+            self.revoke_ready();
         }
         self.evaluate(client, trade, Some(terms))
     }
@@ -846,7 +852,9 @@ impl FillRegistry {
         trade: TradeId,
         terms: FillTerms,
     ) {
-        self.install_effect(client, trade, true, NetEffect::Committed(terms));
+        if self.integrate(client, trade, Incoming::OrderEffect(terms)) {
+            self.revoke_ready();
+        }
     }
 
     /// Record the signed contribution actually committed on this base. This is not a grant.
@@ -856,73 +864,19 @@ impl FillRegistry {
         trade: TradeId,
         effect: NetEffect,
     ) {
-        self.install_effect(client, trade, false, effect);
-    }
-
-    /// Drop seeded net facts the successful base no longer covers. Committed effects stay.
-    pub(super) fn clear_seeded_unless(
-        &mut self,
-        mut covers: impl FnMut(ClientOrderId, TradeId, FillTerms) -> bool,
-    ) {
-        for ((client, trade), row) in &mut self.bound {
-            if let Some(NetEffect::Seeded { terms, .. }) = row.net_effect
-                && !covers(*client, *trade, terms)
-            {
-                row.net_effect = None;
-            }
+        if self.integrate(client, trade, Incoming::NetEffect(effect)) {
+            self.revoke_ready();
         }
     }
 
-    fn install_effect(
-        &mut self,
-        client: ClientOrderId,
-        trade: TradeId,
-        order: bool,
-        effect: NetEffect,
-    ) {
-        let terms = effect.terms();
-        let held_disagrees = self
-            .expectation(client, trade)
-            .is_some_and(|expected| expected != terms);
-        let revoke = {
-            let occurrence = &self.occurrence;
-            let Some(row) = self.bound.get_mut(&(client, trade)) else {
-                return;
-            };
-            let mut raised = false;
-            if order {
-                match row.order_effect {
-                    None => row.order_effect = Some(terms),
-                    Some(existing) if existing != terms => {
-                        row.disputed = true;
-                        row.verification_due = true;
-                        raised = true;
-                    }
-                    Some(_) => {}
-                }
-            } else {
-                match row.net_effect {
-                    None => row.net_effect = Some(effect),
-                    Some(existing) if existing.terms() != terms => {
-                        row.disputed = true;
-                        row.verification_due = true;
-                        raised = true;
-                    }
-                    Some(_) => {}
-                }
-            }
-            if held_disagrees || row.applied.is_some_and(|applied| applied != terms) {
-                row.disputed = true;
-                row.verification_due = true;
-                raised = true;
-            }
-            if raised {
-                row.objection_at = occurrence.fetch_add(1, Ordering::AcqRel) + 1;
-            }
-            row.disputed && row.owned && row.state == ApplicationState::Accepted
-        };
+    /// A successful replacement seed supersedes every contribution on the old net.
+    pub(super) fn replace_net_base(&mut self) {
+        let mut revoke = false;
+        for row in self.bound.values_mut() {
+            let had_net = row.net_effect.take().is_some();
+            revoke |= had_net && row.owned && row.state == ApplicationState::Accepted;
+        }
         if revoke {
-            // The new fact defeats credit.
             self.revoke_ready();
         }
     }
@@ -930,31 +884,46 @@ impl FillRegistry {
     /// Compare `incoming` with the facts already held, then merge what the comparison keeps.
     ///
     /// Returns whether admission must close. The caller revokes before unlocking.
-    /// A matching mapped candidate is recorded on `exact_pass` and does not clear
-    /// `candidate_blocked`. A disagreement renews `objection_at`.
+    /// A disagreement renews the objection occurrence.
     fn integrate(&mut self, client: ClientOrderId, trade: TradeId, incoming: Incoming) -> bool {
         let held = self.expectation(client, trade);
-        let earlier = self.rest.get(&trade).and_then(|intake| intake.terms);
-        let intake_at = self
-            .rest
-            .get(&trade)
-            .map(|intake| intake.observed_at)
-            .unwrap_or(0);
+        let intake = self.rest.get(&trade).filter(|intake| {
+            self.bound.get(&(client, trade)).is_none_or(|row| {
+                !intake_conflicts_binding(intake, row.venue_order_id, row.instrument_id)
+            })
+        });
+        let earlier = intake.and_then(|intake| intake.terms);
+        let intake_at = intake.map(|intake| intake.observed_at).unwrap_or(0);
         let cached_scope_conflict = match &incoming {
             Incoming::Cached(Some(terms)) => self
                 .scoped_rest_terms(trade, terms.venue_order_id, terms.instrument_id)
                 .is_some_and(|expected| expected != *terms),
             _ => false,
         };
-        let (revoke, note_exact) = {
+        let revoke = {
             let occurrence = &self.occurrence;
             let Some(row) = self.bound.get_mut(&(client, trade)) else {
                 return false;
             };
-            let was_blocked = admission_blocked(row);
+            let was_blocked = row.admission_blocked(held);
             let mut raised = false;
-            let mut note_exact = false;
             match incoming {
+                Incoming::OrderEffect(terms) => {
+                    raised = !row.matches(held, terms);
+                    row.order_effect = Some(terms);
+                    row.disputed |= raised;
+                }
+                Incoming::NetEffect(effect) => {
+                    let terms = effect.terms();
+                    raised = !row.matches(held, terms);
+                    if row
+                        .net_effect
+                        .is_none_or(|previous| previous.terms() != terms)
+                    {
+                        row.net_effect = Some(effect);
+                    }
+                    row.disputed |= raised;
+                }
                 Incoming::Floor(ts) => {
                     row.lookback = tighten_lookback(row.lookback, ts);
                 }
@@ -994,112 +963,62 @@ impl FillRegistry {
                         }
                     }
                 }
-                Incoming::Candidate { terms, mapped } => {
+                Incoming::Candidate(terms) => {
                     row.lookback = tighten_lookback(row.lookback, terms.ts_event);
-                    if row
-                        .partial_publication
-                        .is_some_and(|known| !known.agrees(terms))
-                    {
-                        // The published identity is already established. This candidate
-                        // cannot replace it or supply the missing fee, including zero.
-                        if established_agree(row) && !row.disputed {
-                            row.candidate_blocked = true;
-                        } else {
-                            row.disputed = true;
+                    if row.reading(held, Some(terms)).source_eligible {
+                        if row.economics.is_none() {
+                            let at = Self::terms_observed_at(earlier, intake_at, terms, occurrence);
+                            raised = Self::merge_terms(row, terms, false, false, at);
                         }
-                        row.verification_due = true;
-                        raised = true;
-                    } else if row.commission_unknown {
-                        // The publication named the fill and omitted the fee. A candidate
-                        // fee, including an explicit zero, is not that fee and cannot
-                        // become the first expectation.
-                        if established_agree(row) && !row.disputed {
-                            row.candidate_blocked = true;
-                        } else {
-                            row.disputed = true;
-                        }
-                        row.verification_due = true;
-                        raised = true;
-                    } else if held.is_some_and(|expected| expected != terms) {
-                        // A candidate cannot replace the first expectation, and a match
-                        // against one later copy cannot retire the objection.
-                        if established_agree(row) && !row.disputed {
-                            row.candidate_blocked = true;
-                            row.verification_due = true;
-                        } else {
-                            row.disputed = true;
-                            row.verification_due = true;
-                        }
-                        raised = true;
                     } else {
-                        let at = Self::terms_observed_at(earlier, intake_at, terms, occurrence);
-                        raised |= Self::merge_terms(
-                            row,
-                            terms,
-                            false,
-                            earlier.is_some_and(|held_terms| held_terms != terms),
-                            at,
-                        );
-                        let matches = Self::candidate_matches(row, terms);
-                        if mapped && matches && !row.disputed && established_agree(row) {
-                            note_exact = true;
-                        } else if !matches && established_agree(row) && !row.disputed {
-                            row.candidate_blocked = true;
-                            row.verification_due = true;
-                            raised = true;
-                        }
+                        row.candidate_blocked = !row.disputed;
+                        row.verification_due = true;
+                        raised = true;
                     }
                 }
                 Incoming::Published(terms) => {
                     row.lookback = tighten_lookback(row.lookback, terms.ts_event);
-                    row.partial_publication = None;
+                    raised = !row.matches(held, terms);
+                    row.disputed |= raised;
+                    row.applied.get_or_insert(terms);
+                    row.venue_order_id.get_or_insert(terms.venue_order_id);
+                    row.instrument_id.get_or_insert(terms.instrument_id);
                     row.commission_unknown = false;
-                    raised |= Self::merge_applied(row, Some(terms));
                 }
                 Incoming::PublishedUnpriced(known) => {
                     row.lookback = tighten_lookback(row.lookback, known.ts_event);
-                    row.commission_unknown = true;
-                    row.verification_due = true;
-                    raised = true;
-                    match row.partial_publication {
-                        Some(existing) if existing != known => {
-                            row.disputed = true;
-                        }
-                        Some(_) => {}
-                        None => {
-                            if row.economics.is_some_and(|terms| !known.agrees(terms))
-                                || row.applied.is_some_and(|terms| !known.agrees(terms))
-                                || row.order_effect.is_some_and(|terms| !known.agrees(terms))
-                                || row
-                                    .net_effect
-                                    .is_some_and(|effect| !known.agrees(effect.terms()))
-                            {
-                                row.disputed = true;
-                            }
-                            row.partial_publication = Some(known);
-                        }
-                    }
+                    let conflict = row
+                        .partial_publication
+                        .is_some_and(|previous| previous != known)
+                        || row
+                            .witnesses()
+                            .into_iter()
+                            .flatten()
+                            .any(|terms| !known.agrees(terms));
+                    let missing = row.applied.is_none();
+                    raised = conflict || (missing && row.partial_publication.is_none());
+                    row.disputed |= conflict;
+                    row.commission_unknown |= missing;
+                    row.partial_publication.get_or_insert(known);
+                    row.venue_order_id.get_or_insert(known.venue_order_id);
+                    row.instrument_id.get_or_insert(known.instrument_id);
                 }
                 Incoming::Cached(Some(terms)) => {
-                    // A cache event is an established witness. It does not replace the
-                    // first expectation and it does not clear a candidate objection.
-                    // A fee on that event is independent evidence for an unpriced publication.
-                    if cached_scope_conflict
-                        || held.is_some_and(|expected| expected != terms)
-                        || row.economics.is_some_and(|expected| expected != terms)
-                        || row.applied.is_some_and(|applied| applied != terms)
-                        || row
-                            .partial_publication
-                            .is_some_and(|known| !known.agrees(terms))
-                    {
+                    if cached_scope_conflict || !row.matches(held, terms) {
                         row.disputed = true;
-                        row.verification_due = true;
                         raised = true;
-                    } else if row.commission_unknown {
-                        row.commission_unknown = false;
-                        row.partial_publication = None;
-                        if !row.disputed && !row.candidate_blocked {
-                            row.verification_due = false;
+                    } else if !row.disputed {
+                        // A matching canonical event can supply the missing fee or seed
+                        // history. It cannot discharge a rejected worker candidate.
+                        if row.commission_unknown {
+                            row.commission_unknown = false;
+                            if !row.candidate_blocked {
+                                row.verification_due = false;
+                            }
+                        }
+                        if row.economics.is_none() {
+                            let at = Self::terms_observed_at(earlier, intake_at, terms, occurrence);
+                            raised = Self::merge_terms(row, terms, true, false, at);
                         }
                     }
                 }
@@ -1110,17 +1029,11 @@ impl FillRegistry {
                 }
             }
             if raised {
+                row.verification_due = true;
                 row.objection_at = occurrence.fetch_add(1, Ordering::AcqRel) + 1;
             }
-            let revoke = row.owned && !was_blocked && admission_blocked(row);
-            (revoke, note_exact)
+            (raised || !was_blocked) && row.admission_blocked(held.or(row.economics))
         };
-        if note_exact {
-            let key = (client, trade);
-            if !self.exact_pass.contains(&key) {
-                self.exact_pass.push(key);
-            }
-        }
         revoke
     }
 
@@ -1138,16 +1051,6 @@ impl FillRegistry {
         }
     }
 
-    fn candidate_matches(row: &BoundFill, terms: FillTerms) -> bool {
-        row.economics.is_none_or(|expected| expected == terms)
-            && row.applied.is_none_or(|applied| applied == terms)
-            && row.order_effect.is_none_or(|effect| effect == terms)
-            && row.net_effect.is_none_or(|effect| effect.terms() == terms)
-            && row
-                .partial_publication
-                .is_none_or(|known| known.agrees(terms))
-    }
-
     /// First scoped terms stick. A worker candidate contradicted by the publication cannot set them.
     ///
     /// `earlier_conflict` means intake already holds different full terms. Those stay
@@ -1162,7 +1065,7 @@ impl FillRegistry {
     ) -> bool {
         match row.economics {
             Some(existing) if existing != terms => {
-                if established_agree(row) {
+                if row.reading(row.economics, None).source_eligible {
                     row.candidate_blocked = true;
                     row.verification_due = true;
                 } else {
@@ -1214,59 +1117,28 @@ impl FillRegistry {
         }
     }
 
-    fn merge_applied(row: &mut BoundFill, terms: Option<FillTerms>) -> bool {
-        let Some(terms) = terms else {
-            row.disputed = true;
-            row.verification_due = true;
-            return true;
-        };
-        match row.applied {
-            None => {
-                row.applied = Some(terms);
-                if row.economics.is_some_and(|expected| expected != terms)
-                    || row.order_effect.is_some_and(|effect| effect != terms)
-                    || row.net_effect.is_some_and(|effect| effect.terms() != terms)
-                {
-                    row.disputed = true;
-                    row.verification_due = true;
-                    true
-                } else {
-                    false
-                }
-            }
-            Some(existing) if existing != terms => {
-                row.disputed = true;
-                row.verification_due = true;
-                true
-            }
-            Some(_) => false,
-        }
-    }
-
     /// The installed effects already satisfy the one credit rule for this key.
     pub(super) fn credits_installed(&self, client: ClientOrderId, trade: TradeId) -> bool {
-        self.bound.get(&(client, trade)).is_some_and(row_credits)
+        self.evaluate(client, trade, None).credits()
     }
 
     /// Owned `Accepted` keys whose effects are missing or still unresolved.
     pub(super) fn has_missing_accepted_inclusion(&self) -> bool {
-        self.bound.values().any(admission_blocked)
-    }
-
-    /// Same rows as [`Self::has_missing_accepted_inclusion`], with their keys.
-    pub(super) fn missing_accepted_keys(&self) -> Vec<(ClientOrderId, TradeId)> {
         self.bound
             .iter()
-            .filter(|(_, row)| admission_blocked(row))
-            .map(|(key, _)| *key)
-            .collect()
+            .any(|(key, row)| self.admission_blocked(*key, row))
     }
 
-    /// Bound expectation only. Intake stays a separate fact until the merge copies it.
-    pub(super) fn economics(&self, client: ClientOrderId, trade: TradeId) -> Option<FillTerms> {
-        self.bound
-            .get(&(client, trade))
-            .and_then(|row| row.economics)
+    fn admission_blocked(
+        &self,
+        (client, trade): (ClientOrderId, TradeId),
+        row: &BoundFill,
+    ) -> bool {
+        row.admission_blocked(self.expectation(client, trade))
+    }
+
+    fn has_bound_debt(&self, key: (ClientOrderId, TradeId), row: &BoundFill) -> bool {
+        row.owned && (row.state != ApplicationState::Accepted || self.admission_blocked(key, row))
     }
 
     /// The one precedence read. The earlier full terms win, whether they sit on the
@@ -1294,12 +1166,7 @@ impl FillRegistry {
             }
             (Some(bound_terms), _) => Some(bound_terms),
             (None, Some(intake_terms)) => Some(intake_terms),
-            (None, None) => {
-                let row = bound?;
-                let venue = row.venue_order_id?;
-                let instrument = row.instrument_id?;
-                self.scoped_rest_terms(trade, venue, instrument)
-            }
+            (None, None) => None,
         }
     }
 
@@ -1309,16 +1176,6 @@ impl FillRegistry {
     }
 
     /// Drop exact sources from the previous pass. The next read records its own.
-    pub(super) fn clear_exact_sources(&mut self) {
-        self.exact_pass.clear();
-    }
-
-    /// Sources this pass mapped exactly. Taking them leaves the registry empty for the next read.
-    pub(super) fn take_exact_sources(&mut self) -> Vec<(ClientOrderId, TradeId)> {
-        std::mem::take(&mut self.exact_pass)
-    }
-
-    /// Instrument stored with the bound row. Missing identity is not an opening.
     pub(super) fn bound_instrument(
         &self,
         client: ClientOrderId,
@@ -1340,6 +1197,7 @@ impl FillRegistry {
         &self,
         client: ClientOrderId,
         trade: TradeId,
+        terms: FillTerms,
         cutoff: u64,
         reported_net: Option<Decimal>,
         installed_net: Decimal,
@@ -1355,14 +1213,7 @@ impl FillRegistry {
             && row.objection_at <= cutoff
             && row.conflicted_attempt.is_none()
             && row.deferred_rejection.is_none()
-            && established_agree(row)
-            && row
-                .order_effect
-                .is_some_and(|effect| effect_agrees(row, effect))
-            && row
-                .net_effect
-                .is_some_and(|effect| effect_agrees(row, effect.terms()))
-            && !row.commission_unknown
+            && self.evaluate(client, trade, Some(terms)).installed()
             && reported_net.is_some_and(|reported| reported == installed_net)
     }
 
@@ -1374,11 +1225,12 @@ impl FillRegistry {
         &mut self,
         client: ClientOrderId,
         trade: TradeId,
+        terms: FillTerms,
         cutoff: u64,
         reported_net: Option<Decimal>,
         installed_net: Decimal,
     ) -> bool {
-        if !self.can_discharge(client, trade, cutoff, reported_net, installed_net) {
+        if !self.can_discharge(client, trade, terms, cutoff, reported_net, installed_net) {
             return false;
         }
         let Some(row) = self.bound.get_mut(&(client, trade)) else {
@@ -1407,7 +1259,7 @@ impl FillRegistry {
     pub(super) fn missing_blocks_except(&self, clear: &HashSet<(ClientOrderId, TradeId)>) -> bool {
         self.bound
             .iter()
-            .any(|(key, row)| admission_blocked(row) && !clear.contains(key))
+            .any(|(key, row)| self.admission_blocked(*key, row) && !clear.contains(key))
     }
 
     /// Delivery still open after `clear`. A dischargeable Accepted key is not waiting.
@@ -1450,42 +1302,14 @@ impl FillRegistry {
             .collect()
     }
 
-    /// Established witnesses on this key disagree.
-    pub(super) fn row_disputed(&self, client: ClientOrderId, trade: TradeId) -> bool {
-        self.bound
-            .get(&(client, trade))
-            .is_some_and(|row| row.disputed)
-    }
-
-    /// Every known full-term witness for `trade` accepts `agrees`.
-    ///
-    /// No known terms returns true. One contrary witness returns false.
-    /// Trade id alone is not a witness: intake is skipped when its binding conflicts.
-    pub(super) fn known_terms_agree(
+    /// Scoped child debt. Pending delivery can still have installed effects.
+    pub(super) fn open_child_fills(
         &self,
-        trade: TradeId,
-        agrees: impl Fn(&FillTerms) -> bool,
-    ) -> bool {
-        let keys: Vec<(ClientOrderId, TradeId)> = self
-            .bound
-            .keys()
-            .filter(|(_, id)| *id == trade)
-            .copied()
-            .collect();
-        for (client, id) in keys {
-            if let Some(terms) = self.expectation(client, id)
-                && !agrees(&terms)
-            {
-                return false;
-            }
-        }
-        if let Some(intake) = self.rest.get(&trade)
-            && let Some(terms) = intake.terms
-            && !agrees(&terms)
-        {
-            return false;
-        }
-        true
+        child: ClientOrderId,
+    ) -> impl Iterator<Item = TradeId> + '_ {
+        self.bound.iter().filter_map(move |(key, row)| {
+            (key.0 == child && self.has_bound_debt(*key, row)).then_some(key.1)
+        })
     }
 
     /// Declined rows whose provisional order or net effect is still installed.
@@ -1589,12 +1413,16 @@ impl FillRegistry {
                 ids.insert(id);
             }
         }
-        for row in self.bound.values() {
-            if row.owned
-                && (row.state != ApplicationState::Accepted || admission_blocked(row))
-                && let Some(id) = row.instrument_id
-            {
-                ids.insert(id);
+        for (key, row) in &self.bound {
+            if self.has_bound_debt(*key, row) {
+                ids.extend(row.instrument_id);
+                ids.extend(
+                    row.witnesses()
+                        .into_iter()
+                        .flatten()
+                        .map(|terms| terms.instrument_id),
+                );
+                ids.extend(row.partial_publication.map(|terms| terms.instrument_id));
             }
         }
         ids
@@ -1645,16 +1473,15 @@ impl FillRegistry {
                 continue;
             }
             let (client, trade_id) = key;
-            let incoming = match intake.terms {
-                Some(terms) => Incoming::Scoped(terms),
-                None => Incoming::Floor(intake.ts_event),
-            };
-            revoke |= self.integrate(client, trade_id, incoming);
+            self.integrate(client, trade_id, Incoming::Floor(intake.ts_event));
+            if let Some(terms) = intake.terms {
+                revoke |= self.integrate(client, trade_id, Incoming::Scoped(terms));
+            }
             let Some(row) = self.bound.get(&key) else {
                 continue;
             };
             if let Some(terms) = intake.terms {
-                if row.economics != Some(terms) {
+                if row.economics != Some(terms) && !row.candidate_blocked {
                     drop_copy = false;
                 }
             }
@@ -1696,11 +1523,9 @@ impl FillRegistry {
         let rest = self.rest.values().map(|row| row.ts_event).min();
         let bound = self
             .bound
-            .values()
-            .filter(|row| {
-                row.owned && (row.state != ApplicationState::Accepted || admission_blocked(row))
-            })
-            .map(|row| row.lookback)
+            .iter()
+            .filter(|(key, row)| self.has_bound_debt(**key, row))
+            .map(|(_, row)| row.lookback)
             .min();
         [notice, rest, bound].into_iter().flatten().min()
     }
@@ -1810,6 +1635,7 @@ impl FillRegistry {
             .iter()
             .any(|((_, id), row)| *id == trade && row.state == ApplicationState::Accepted)
         {
+            self.bind_intake(trade);
             // Acceptance does not consume an earlier minimum. A time-only page
             // can lower the floor and cannot become the expectation. Full terms
             // move onto the matching row or stay in intake.
@@ -1863,54 +1689,11 @@ impl FillRegistry {
         &self.rest
     }
 
-    /// Move validated intake terms onto the matching bound row, then drop that copy.
-    ///
-    /// Client, trade, instrument, and venue must all match. A page timestamp or a
-    /// search floor is not receipt terms and is removed. A mismatch keeps the intake.
-    /// The bound lookback stays the earliest inclusive floor and is not replaced by
-    /// the receipt instant. One obligation remains, in either location.
-    pub(super) fn adopt_rest(
-        &mut self,
-        client: ClientOrderId,
-        trade: TradeId,
-        instrument: Option<InstrumentId>,
-        venue: VenueOrderId,
-    ) {
-        let Some(intake) = self.rest.get(&trade).cloned() else {
-            return;
-        };
-        let Some(terms) = intake.terms else {
-            // A page time is not receipt terms. Drop it only after a matching
-            // bound row holds the same minimum. Otherwise keep the intake.
-            if self.merge_intake(trade, &intake) {
-                self.rest.remove(&trade);
-            }
-            return;
-        };
-        if !rest_terms_match(&intake, terms, instrument, venue) {
-            return;
-        }
-        let Some(row) = self.bound.get(&(client, trade)) else {
-            return;
-        };
-        if row.venue_order_id.is_some_and(|bound| bound != venue) {
-            return;
-        }
-        if row
-            .instrument_id
-            .is_some_and(|bound| instrument.is_some_and(|id| bound != id))
+    /// Binds intake to the compatible row, preserving its independently observed floor.
+    pub(super) fn bind_intake(&mut self, trade: TradeId) {
+        if let Some(intake) = self.rest.get(&trade).cloned()
+            && self.merge_intake(trade, &intake)
         {
-            return;
-        }
-        let revoke = self.integrate(client, trade, Incoming::Scoped(terms));
-        if revoke {
-            self.revoke_ready();
-        }
-        let landed = self
-            .bound
-            .get(&(client, trade))
-            .is_some_and(|row| row.economics == Some(terms));
-        if landed {
             self.rest.remove(&trade);
         }
     }
@@ -2013,7 +1796,8 @@ impl FillRegistry {
             && row.reserved.is_none()
             && row.order_effect.is_none()
             && row.net_effect.is_none()
-            && row.economics == Some(terms)
+            && self.evaluate(client, trade, Some(terms)).source_eligible
+            && self.expectation(client, trade) == Some(terms)
     }
 
     /// Worker: reserve `Pending` without publishing it. Returns false when a positive or an
@@ -2111,6 +1895,7 @@ impl FillRegistry {
         owned_if_new: bool,
     ) -> bool {
         let intake = self.rest.get(&trade).cloned();
+        let held = self.expectation(client, trade);
         let (already, owned, revoke) = {
             let row = self
                 .bound
@@ -2118,7 +1903,7 @@ impl FillRegistry {
                 .or_insert_with(|| BoundFill::noticed(lookback, owned_if_new));
             let already = row.state == ApplicationState::Accepted;
             let owned = row.owned;
-            let was_blocked = admission_blocked(row);
+            let was_blocked = row.admission_blocked(held);
             row.state = ApplicationState::Accepted;
             row.proof = Some(source);
             row.attempt = None;
@@ -2143,11 +1928,7 @@ impl FillRegistry {
             {
                 row.lookback = tighten_lookback(row.lookback, intake.ts_event);
             }
-            (
-                already,
-                owned,
-                owned && !was_blocked && admission_blocked(row),
-            )
+            (already, owned, !was_blocked && row.admission_blocked(held))
         };
         if revoke {
             self.revoke_ready();
@@ -2293,9 +2074,8 @@ impl FillRegistry {
         if row.state == ApplicationState::Accepted {
             return false;
         }
-        let terms = self.expectation(client, trade);
         let lookup = match order {
-            Some(order) => Self::classify_receipt(order, trade, terms),
+            Some(order) => self.classify_receipt(order, trade),
             None => CacheLookup::Missing,
         };
         match lookup {
@@ -2401,7 +2181,7 @@ impl FillRegistry {
             };
             let trade = fill.trade_id;
             // A cache fill with no commission cannot match validated terms. Design:45-46, root 6.
-            let Some(commission) = fill.commission else {
+            let Some(terms) = FillTerms::from_event(fill) else {
                 let client = order.client_order_id();
                 // Unknown commission cannot certify the fill. Do not open a delivery
                 // row for it: an owner may record the gap without an attempt.
@@ -2415,15 +2195,6 @@ impl FillRegistry {
                     self.revoke_ready();
                 }
                 continue;
-            };
-            let terms = FillTerms {
-                side: fill.order_side,
-                quantity: fill.last_qty,
-                price: fill.last_px,
-                commission,
-                venue_order_id: fill.venue_order_id,
-                instrument_id: fill.instrument_id,
-                ts_event: fill.ts_event,
             };
             // Retained report terms count even before bound economics exist.
             // A disagreement must not seed the expectation or grant CacheReceipt.
@@ -2441,46 +2212,19 @@ impl FillRegistry {
             self.bound
                 .entry((client, trade))
                 .or_insert_with(|| BoundFill::noticed(lookback, owned));
-            let economics_disagree = self
-                .economics(client, trade)
-                .is_some_and(|expected| expected != terms);
-            let applied_disagrees = self
-                .bound
-                .get(&(client, trade))
-                .is_some_and(|row| row.applied.is_some_and(|applied| applied != terms));
-            let revoke = self.integrate(client, trade, Incoming::Cached(Some(terms)));
-            if revoke {
+            if let Some(intake) = intake.as_ref()
+                && !intake_conflicts_binding(
+                    intake,
+                    Some(fill.venue_order_id),
+                    Some(fill.instrument_id),
+                )
+            {
+                self.integrate(client, trade, Incoming::Floor(intake.ts_event));
+            }
+            if self.integrate(client, trade, Incoming::Cached(Some(terms))) {
                 self.revoke_ready();
             }
-            if rest_disagrees || economics_disagree || applied_disagrees {
-                // Conflicting scoped evidence stays unresolved. Design:57, root 6.
-                // The cache event's time is not a substitute for the scoped floor,
-                // and it cannot become the expectation or a receipt.
-                let expected_ts = self
-                    .economics(client, trade)
-                    .map(|expected| expected.ts_event)
-                    .or_else(|| scoped.map(|expected| expected.ts_event));
-                if let Some(expected_ts) = expected_ts {
-                    let revoke = self.integrate(client, trade, Incoming::Floor(expected_ts));
-                    if revoke {
-                        self.revoke_ready();
-                    }
-                }
-                if let Some(intake) = intake.as_ref() {
-                    let venue = scoped
-                        .map(|expected| expected.venue_order_id)
-                        .or(Some(fill.venue_order_id));
-                    let instrument = scoped
-                        .map(|expected| expected.instrument_id)
-                        .or(Some(fill.instrument_id));
-                    if !intake_conflicts_binding(intake, venue, instrument) {
-                        let revoke =
-                            self.integrate(client, trade, Incoming::Floor(intake.ts_event));
-                        if revoke {
-                            self.revoke_ready();
-                        }
-                    }
-                }
+            if !self.evaluate(client, trade, Some(terms)).source_eligible() {
                 continue;
             }
             // Pending is not skipped. Reconnect hydration records the exact receipt.
@@ -2494,15 +2238,6 @@ impl FillRegistry {
                 fill.ts_event,
                 owned,
             );
-            let at = self.occurrence.fetch_add(1, Ordering::AcqRel) + 1;
-            if let Some(row) = self.bound.get_mut(&(client, trade)) {
-                if row.economics.is_none() {
-                    // The caller already rejected a contrary intake. These terms agree.
-                    Self::merge_terms(row, terms, true, false, at);
-                }
-                row.venue_order_id = Some(fill.venue_order_id);
-                row.instrument_id = Some(fill.instrument_id);
-            }
         }
     }
 
@@ -2510,11 +2245,7 @@ impl FillRegistry {
     ///
     /// A missing order that was readable is `Missing`. The caller reports `Unavailable` when
     /// the cache borrow itself fails. An id hit with different economics is `Conflict`.
-    pub(super) fn classify_receipt(
-        order: &OrderAny,
-        trade: TradeId,
-        terms: Option<FillTerms>,
-    ) -> CacheLookup {
+    pub(super) fn classify_receipt(&self, order: &OrderAny, trade: TradeId) -> CacheLookup {
         use nautilus_model::events::OrderEventAny;
 
         let Some(found) = order.events().iter().find_map(|event| {
@@ -2525,17 +2256,11 @@ impl FillRegistry {
         }) else {
             return CacheLookup::Missing;
         };
-        let Some(terms) = terms else {
-            // The order carries the trade, but no validated terms exist to match. Design:57.
-            return CacheLookup::Conflict;
-        };
-        let exact = found.order_side == terms.side
-            && found.last_qty == terms.quantity
-            && found.last_px == terms.price
-            && found.commission == Some(terms.commission)
-            && found.venue_order_id == terms.venue_order_id
-            && found.instrument_id == terms.instrument_id
-            && found.ts_event == terms.ts_event;
+        let client = order.client_order_id();
+        let exact = FillTerms::from_event(found).is_some_and(|terms| {
+            self.expectation(client, trade) == Some(terms)
+                && self.evaluate(client, trade, Some(terms)).source_eligible
+        });
         if exact {
             CacheLookup::Exact
         } else {
@@ -2717,9 +2442,9 @@ impl FillRegistry {
         owners.next().is_none().then_some(first)
     }
 
+    #[cfg(test)]
     fn row_may_retire(&self, row: &BoundFill) -> bool {
-        // Notice retirement is the proved delivery, not the two private effects.
-        // Admission credit stays on `row_credits`, which also requires both effects.
+        // Test fixtures can observe delivery separately from private installation.
         row.state == ApplicationState::Accepted
             && !row.disputed
             && !row.candidate_blocked
@@ -2817,10 +2542,8 @@ impl FillRegistry {
                     {
                         return None;
                     }
-                    let proved = self
-                        .bound
-                        .get(&(*client, *trade))
-                        .is_some_and(|row| self.row_may_retire(row));
+                    let proved = self.is_accepted(*client, *trade)
+                        && self.evaluate(*client, *trade, None).credits();
                     proved.then_some((
                         *trade,
                         notice.instrument,
@@ -2898,15 +2621,10 @@ mod tests {
             Some(first.venue_order_id),
             Some(first.instrument_id),
         );
-        registry.adopt_rest(
-            client,
-            trade,
-            Some(first.instrument_id),
-            first.venue_order_id,
-        );
+        registry.bind_intake(trade);
         assert_eq!(registry.expectation(client, trade), Some(first));
         let cutoff_before = registry.occurrence();
-        registry.observe_candidate(client, trade, later, true);
+        registry.observe_candidate(client, trade, later);
         assert!(
             registry.verification_is_due(client, trade),
             "the later row raises the objection"
@@ -2916,7 +2634,7 @@ mod tests {
             Some(first),
             "the later row does not replace the first terms"
         );
-        registry.observe_candidate(client, trade, first, true);
+        registry.observe_candidate(client, trade, first);
         assert!(
             registry.verification_is_due(client, trade),
             "an exact mapped row does not clear the objection"
@@ -2924,7 +2642,7 @@ mod tests {
         let zero = rust_decimal::Decimal::ZERO;
         let one = rust_decimal::Decimal::ONE;
         assert!(
-            !registry.can_discharge(client, trade, cutoff_before, Some(zero), zero),
+            !registry.can_discharge(client, trade, first, cutoff_before, Some(zero), zero),
             "a cutoff from before the objection cannot clear it"
         );
         registry.record_positive(
@@ -2941,31 +2659,31 @@ mod tests {
             "installing the effects still leaves the objection"
         );
         assert!(
-            !registry.can_discharge(client, trade, u64::MAX, None, zero),
+            !registry.can_discharge(client, trade, first, u64::MAX, None, zero),
             "an omitted opening cannot clear a flat objection"
         );
         assert!(
-            !registry.can_discharge(client, trade, u64::MAX, Some(one), zero),
+            !registry.can_discharge(client, trade, first, u64::MAX, Some(one), zero),
             "a different explicit net cannot clear the objection"
         );
-        assert!(registry.can_discharge(client, trade, u64::MAX, Some(zero), zero));
-        assert!(registry.discharge_candidate(client, trade, u64::MAX, Some(zero), zero));
+        assert!(registry.can_discharge(client, trade, first, u64::MAX, Some(zero), zero));
+        assert!(registry.discharge_candidate(client, trade, first, u64::MAX, Some(zero), zero));
         assert!(!registry.verification_is_due(client, trade));
         assert!(
-            !registry.discharge_candidate(client, trade, u64::MAX, None, zero),
+            !registry.discharge_candidate(client, trade, first, u64::MAX, None, zero),
             "omission cannot discharge after the effects exist"
         );
         let stale_cutoff = registry.occurrence();
-        registry.observe_candidate(client, trade, later, true);
+        registry.observe_candidate(client, trade, later);
         assert!(
-            !registry.can_discharge(client, trade, stale_cutoff, Some(zero), zero),
+            !registry.can_discharge(client, trade, first, stale_cutoff, Some(zero), zero),
             "a renewed objection is newer than the pass that already read"
         );
         assert!(
-            !registry.can_discharge(client, trade, u64::MAX, None, zero),
+            !registry.can_discharge(client, trade, first, u64::MAX, None, zero),
             "a renewed objection still needs an explicit opening"
         );
-        assert!(registry.can_discharge(client, trade, u64::MAX, Some(zero), zero));
+        assert!(registry.can_discharge(client, trade, first, u64::MAX, Some(zero), zero));
     }
 
     use super::*;
@@ -3533,16 +3251,16 @@ mod tests {
         let mut zero = priced;
         zero.commission =
             Money::from_decimal_exact(rust_decimal::Decimal::ZERO, Currency::USD()).expect("zero");
-        let reading = registry.observe_candidate(client, trade, zero, true);
+        let reading = registry.observe_candidate(client, trade, zero);
         assert!(reading.expectation.is_none());
         assert!(!reading.source_eligible);
-        assert!(reading.candidate_blocked);
+        assert!(reading.row.is_some_and(|row| row.candidate_blocked));
         assert_eq!(registry.expectation(client, trade), None);
         assert!(!registry.credits_installed(client, trade));
 
         let mut other = priced;
         other.quantity = Quantity::from("1");
-        registry.observe_candidate(client, trade, other, true);
+        registry.observe_candidate(client, trade, other);
         assert_eq!(
             registry.expectation(client, trade),
             None,
@@ -3558,19 +3276,14 @@ mod tests {
             Some(priced.venue_order_id),
             Some(priced.instrument_id),
         );
-        registry.adopt_rest(
-            client,
-            trade,
-            Some(priced.instrument_id),
-            priced.venue_order_id,
-        );
+        registry.bind_intake(trade);
         assert_eq!(registry.expectation(client, trade), Some(priced));
         assert!(registry.verification_is_due(client, trade));
         registry.install_order_effect(client, trade, priced);
         registry.install_net_effect(client, trade, NetEffect::Committed(priced));
         let zero_net = rust_decimal::Decimal::ZERO;
         assert!(
-            registry.can_discharge(client, trade, u64::MAX, Some(zero_net), zero_net),
+            registry.can_discharge(client, trade, priced, u64::MAX, Some(zero_net), zero_net),
             "the scoped fee is known, and the candidate objection can discharge"
         );
         assert!(
@@ -3578,7 +3291,7 @@ mod tests {
             "discharge, not the scoped page, is what removes the candidate objection"
         );
         assert!(
-            !registry.can_discharge(client, trade, u64::MAX, None, zero_net),
+            !registry.can_discharge(client, trade, priced, u64::MAX, None, zero_net),
             "an omitted opening still cannot discharge"
         );
     }

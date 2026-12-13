@@ -355,17 +355,7 @@ impl KalshiExecutionClient {
                     fill.instrument_id,
                     fill.ts_event,
                 );
-                let terms = fill
-                    .commission
-                    .map(|commission| self::fill_registry::FillTerms {
-                        side: fill.order_side,
-                        quantity: fill.last_qty,
-                        price: fill.last_px,
-                        commission,
-                        venue_order_id: fill.venue_order_id,
-                        instrument_id: fill.instrument_id,
-                        ts_event: fill.ts_event,
-                    });
+                let terms = self::fill_registry::FillTerms::from_event(fill);
                 registry.merge_publication(
                     fill.client_order_id,
                     fill.trade_id,
@@ -434,10 +424,7 @@ impl KalshiExecutionClient {
                 let mut registry = declined_registry.lock().expect("fill registry");
                 let lookup = match &prepared {
                     Err(lookup) => *lookup,
-                    Ok(order) => {
-                        let terms = registry.expectation(fill.client_order_id, fill.trade_id);
-                        fill_registry::FillRegistry::classify_receipt(order, fill.trade_id, terms)
-                    }
+                    Ok(order) => registry.classify_receipt(order, fill.trade_id),
                 };
                 let close = registry.record_decline(
                     fill.client_order_id,
@@ -848,6 +835,25 @@ impl KalshiExecutionClient {
         let mut report = reports::fill(value, &definition, self.core.account_id, source, ts_init)?;
         if let Some(cached) = self.cached_order(source)? {
             self.bind_cached_fill_report(&mut report, &cached)?;
+            if !cached.strategy_id().is_external()
+                && timestamp(&source.created_time).is_ok_and(|ts| report.ts_event >= ts)
+                && timestamp(&source.last_update_time).is_ok_and(|ts| report.ts_event <= ts)
+            {
+                self.private
+                    .lock()
+                    .expect("private state lock is not poisoned")
+                    .registry
+                    .lock()
+                    .expect("fill registry")
+                    .retain_rest(
+                        report.trade_id.as_str(),
+                        report.trade_id.as_str(),
+                        report.instrument_id.symbol.as_str(),
+                        report.venue_order_id.as_str(),
+                        report.ts_event,
+                        Some(context::terms_of(&report)),
+                    );
+            }
         }
 
         Ok(report)
@@ -1071,7 +1077,21 @@ impl KalshiExecutionClient {
                     context::SeedPositionRecord {
                         account: position.account_id,
                         instrument: position.instrument_id,
-                        trades: position.trade_ids.iter().copied().collect(),
+                        trades: position
+                            .trade_ids
+                            .iter()
+                            .map(|trade| {
+                                let witness = position
+                                    .events
+                                    .iter()
+                                    .find(|event| event.trade_id == *trade)
+                                    .and_then(|event| {
+                                        fill_registry::FillTerms::from_event(event)
+                                            .map(|terms| (event.client_order_id, terms))
+                                    });
+                                (*trade, witness)
+                            })
+                            .collect(),
                         corrections,
                     }
                 })

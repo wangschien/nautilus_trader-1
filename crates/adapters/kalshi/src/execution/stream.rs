@@ -30,7 +30,7 @@ use nautilus_common::{
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
-    identifiers::{ClientOrderId, InstrumentId, VenueOrderId},
+    identifiers::{InstrumentId, VenueOrderId},
     instruments::{BinaryOption, InstrumentAny},
     orders::Order,
     reports::PositionStatusReport,
@@ -511,15 +511,8 @@ impl PrivateStream {
             state.ledger = saved_ledger;
             return Err(error);
         }
-        state.record_execution(&plans);
         state.positions = openings;
-        // Capture per-child mapping before `apply_plans` consumes the plans.
-        // Finding 2. An unmapped child is omitted. The whole-pass `mapped`
-        // flag remains the admission conjunct and is not a guard veto.
-        let mapped_children: HashSet<ClientOrderId> =
-            plans.iter().filter_map(OrderPlan::covered_client).collect();
-        // The producer guard stays held through the nonblocking offer inside
-        // `apply_plans`. A retired worker is not direct recovery.
+        // The producer guard stays held through the nonblocking offer.
         let dispatched = self.ws_client.with_held_epoch(|sample| {
             let live = sample();
             let admit = collector_current && live == Some(epoch);
@@ -554,17 +547,19 @@ impl PrivateStream {
                 "retry refused"
             )));
         }
-        dispatched?;
-        if mapped && let Ok(covered) = coverage {
-            // Stage only. `commit_pass` applies coverage and retires under the
-            // final registry guard, after the epoch exclusion. A failed coverage
-            // result, including the cutoff retry, does not reach this bind, so
-            // its provisional matches cannot excuse the market check. Design:101.
-            state.stage_notices(covered);
-            state.bind_staged_coverage(&mapped_children);
-        } else {
-            state.drop_staged_coverage();
-        }
+        let dispatched = dispatched?;
+        let registry_handle = Arc::clone(&state.registry);
+        let mapped = {
+            let mut registry = registry_handle.lock().expect("fill registry");
+            let current = mapped && dispatched.sources_installed(&registry, None);
+            if current && let Ok(covered) = coverage {
+                state.stage_notices(covered, &mut registry);
+                state.bind_staged_coverage(&dispatched.mapped_children);
+            } else {
+                state.drop_staged_coverage();
+            }
+            current
+        };
 
         // Opening facts are frozen with this collection. A later settle flattens
         // the live net, so the pre-settlement exposure is the installed side of
@@ -591,11 +586,9 @@ impl PrivateStream {
             ..
         } in settlements
         {
-            // Settlement seals the market's exposure, so it waits until REST covers its notices
-            if state.has_market_notice(id) {
+            if dispatched.rejected_markets.contains(&id) || state.has_market_notice(id) {
                 continue;
             }
-
             let definition = self
                 .instrument_definition(&id)
                 .context("settlement instrument definition missing")?;
@@ -604,15 +597,22 @@ impl PrivateStream {
                 value,
                 ts_settled,
                 snapshot.ts_init,
+                Some(&dispatched),
                 &self.emitter,
             )?;
         }
 
-        for position in positions {
-            state.apply_position(position, &self.emitter)?;
+        {
+            let registry = registry_handle.lock().expect("fill registry");
+            for position in positions {
+                if dispatched.sources_installed(&registry, Some(position.instrument_id)) {
+                    state.apply_position(position, &self.emitter)?;
+                }
+            }
+            if dispatched.sources_installed(&registry, None) {
+                state.external_leaves = external_leaves;
+            }
         }
-
-        state.external_leaves = external_leaves;
         if let Err(e) = coverage {
             state.clear_retained();
             state.publish_balance(&self.emitter, ts_event, false)?;
@@ -644,7 +644,8 @@ impl PrivateStream {
             mapped,
             amendments.is_err(),
             captured_guards,
-            mapped_children,
+            dispatched.mapped_children,
+            dispatched.fill_sources,
             seen_commands,
             order_evidence,
             mutation_revision,
@@ -1609,6 +1610,10 @@ impl PrivateStream {
                     snapshot.ts_init,
                 )?;
                 report.client_order_id = Some(context.client_order_id());
+                self.state
+                    .lock()
+                    .expect("private state lock is not poisoned")
+                    .observe_recovery_fill(source, &context, &report)?;
                 fills.push(report);
             }
 

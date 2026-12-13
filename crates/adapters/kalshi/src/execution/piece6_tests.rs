@@ -2946,7 +2946,7 @@ async fn piece6_mismatched_venue_time_stays_unresolved() {
     {
         let registry = registry.lock().expect("fill registry");
         let economics = registry
-            .economics(peer.client_id, peer.trade_id)
+            .bound_economics(peer.client_id, peer.trade_id)
             .expect("bound economics stay the scoped terms");
         assert_eq!(
             economics.ts_event, rest_ts,
@@ -3203,7 +3203,7 @@ async fn piece6_unavailable_conflict_does_not_credit_t() {
     {
         let registry = registry.lock().expect("fill registry");
         let economics = registry
-            .economics(peer.client_id, peer.trade_id)
+            .bound_economics(peer.client_id, peer.trade_id)
             .expect("economics");
         assert_ne!(
             economics.ts_event, retained_ts,
@@ -3839,7 +3839,9 @@ async fn piece6_report_before_hydration_keeps_the_contrary_instant() {
     {
         let registry = registry.lock().expect("fill registry");
         assert!(
-            registry.economics(peer.client_id, peer.trade_id).is_none(),
+            registry
+                .bound_economics(peer.client_id, peer.trade_id)
+                .is_none(),
             "A/T has no bound economics before hydration"
         );
         let intake = registry
@@ -4061,7 +4063,7 @@ fn piece6_expect_instant(peer: &ProofPeer, instant: UnixNanos) {
         (None, Some(intake_terms)) => piece6_terms_agree(&intake_terms, &expect, "intake"),
         (None, None) => panic!("validated expectation {instant:?} is missing"),
     }
-    if let Some(reader) = registry.economics(peer.client_id, peer.trade_id) {
+    if let Some(reader) = registry.expectation(peer.client_id, peer.trade_id) {
         piece6_terms_agree(&reader, &expect, "reader");
     }
 }
@@ -4223,7 +4225,9 @@ async fn piece6_opening_error_keeps_the_contrary_instant() {
         let registry = piece6_registry(&peer);
         let registry = registry.lock().expect("fill registry");
         assert!(
-            registry.economics(peer.client_id, peer.trade_id).is_none(),
+            registry
+                .bound_economics(peer.client_id, peer.trade_id)
+                .is_none(),
             "the report is not bound before the owner read"
         );
     }
@@ -7219,20 +7223,15 @@ fn piece6_real_discharge_keeps_omission_closed() {
             Some(VenueOrderId::from("order-b")),
             Some(terms.instrument_id),
         );
-        registry.adopt_rest(
-            client,
-            trade,
-            Some(terms.instrument_id),
-            terms.venue_order_id,
-        );
+        registry.bind_intake(trade);
         let attempt_a = UUID4::new();
         let attempt_b = UUID4::new();
         assert_ne!(attempt_a, attempt_b, "the two attempts are distinct");
         assert!(registry.begin_send(client, trade, attempt_a));
         assert!(registry.begin_send(partial_client, partial_trade, attempt_b));
         let cutoff = registry.occurrence();
-        registry.observe_candidate(client, trade, later, true);
-        registry.observe_candidate(client, trade, terms, true);
+        registry.observe_candidate(client, trade, later);
+        registry.observe_candidate(client, trade, terms);
         registry.record_positive(
             client,
             trade,
@@ -7253,12 +7252,13 @@ fn piece6_real_discharge_keeps_omission_closed() {
         let partial = registry.can_discharge(
             partial_client,
             partial_trade,
+            terms,
             u64::MAX,
             Some(Decimal::ZERO),
             Decimal::ZERO,
         );
         assert!(!partial, "the partial key has no qualifying collection");
-        registry.can_discharge(client, trade, cutoff, reported, installed)
+        registry.can_discharge(client, trade, terms, cutoff, reported, installed)
     }
 
     assert!(
