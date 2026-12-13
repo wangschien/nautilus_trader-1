@@ -1372,7 +1372,7 @@ async fn stale_amend(mode: &str) {
     // and finish stays Incomplete. Design:33, root 3.
     let outcome = peer
         .private
-        .apply_collected(&mut peer.receiver, prepared)
+        .apply_collected(&mut peer.receiver, prepared, &peer.refresh_again)
         .unwrap_or_else(|error| panic!("{mode} apply: {error}"));
     let events = peer.drain();
     assert_eq!(
@@ -3173,6 +3173,7 @@ async fn proof_explicit_refresh_waiting_both_sites_three_readings() {
         CommandBurst {
             application: true,
             refresh: true,
+            ..Default::default()
         },
         &mut peer.receiver,
     );
@@ -3190,7 +3191,7 @@ async fn proof_explicit_refresh_waiting_both_sites_three_readings() {
     let application_only = peer.private.burst_needs_rest(
         CommandBurst {
             application: true,
-            refresh: false,
+            ..Default::default()
         },
         &mut peer.receiver,
     );
@@ -3280,6 +3281,7 @@ async fn proof_explicit_refresh_complete_both_sites_three_readings() {
             CommandBurst {
                 application: true,
                 refresh: true,
+                ..Default::default()
             },
             &mut peer.receiver,
         );
@@ -3306,7 +3308,7 @@ async fn proof_explicit_refresh_complete_both_sites_three_readings() {
         let application_only = peer.private.burst_needs_rest(
             CommandBurst {
                 application: true,
-                refresh: false,
+                ..Default::default()
             },
             &mut peer.receiver,
         );
@@ -4863,8 +4865,7 @@ fn finish_socket(peer: &mut ProofPeer) -> PassFinish {
     peer.private.finish_retained(&mut peer.ws_events)
 }
 
-/// The account callback sends `PrivateStreamCommand::Application` through this wake.
-/// Connect installs the same sender. Design:99.
+/// The fill registry sends its outcomes through the same command channel as connect.
 fn install_worker_wake(peer: &ProofPeer) {
     let wake = peer.command_sender.clone();
     peer.private
@@ -4946,10 +4947,10 @@ fn portfolio_on(cache: &Rc<RefCell<Cache>>) -> nautilus_portfolio::Portfolio {
     )
 }
 
-/// Consume `count` Application wakes and call the production continuation.
+/// Consume `count` owner wakes and call the production continuation.
 ///
 /// The owner callback blocks until `note_decision`. This thread is that worker.
-/// Refresh seen while those Applications are collected is put back afterwards.
+/// Refresh seen while those owner wakes are collected is put back afterwards.
 /// Discarding it would hide work the worker still owes.
 fn drive_wakes(
     private: &PrivateStream,
@@ -4963,14 +4964,14 @@ fn drive_wakes(
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while finished.len() < count {
         match requests.try_recv() {
-            Ok(PrivateStreamCommand::Application) => {
+            Ok(PrivateStreamCommand::Application | PrivateStreamCommand::AccountObserved) => {
                 finished.push(private.finish_retained(events));
             }
             Ok(PrivateStreamCommand::Refresh) => refreshes.push(PrivateStreamCommand::Refresh),
             Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "the installed account watch did not send Application"
+                    "the installed account watch did not send an owner wake"
                 );
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
@@ -4982,7 +4983,7 @@ fn drive_wakes(
     for command in refreshes {
         requeue
             .send(command)
-            .expect("requeue Refresh after the measured Applications");
+            .expect("requeue Refresh after the measured owner wakes");
     }
     finished
 }
@@ -7157,7 +7158,7 @@ async fn piece5_stale_collection_cannot_retire_another_pass() {
     let window_before = peer.private.state.lock().expect("private state").start;
     let q = peer
         .private
-        .apply_collected(&mut peer.ws_events, prepared)
+        .apply_collected(&mut peer.ws_events, prepared, &peer.refresh_again)
         .expect("Q decides");
     let after = notice_facts(&peer, TRADE).expect("Q keeps version 2");
     assert_eq!(after.0, replay.0);
@@ -9734,9 +9735,50 @@ const SCOPED_PREVIOUS_EVENT: &str = "KXBTC15M-26OCT162330";
 const SCOPED_ORDER: &str = "338eb276-86c9-4a52-b524-90d9270563ac";
 const SCOPED_TRADE: &str = "scoped-maker-partial";
 
+struct CutoffArrival {
+    collection: u64,
+    release: tokio::sync::oneshot::Sender<()>,
+}
+
+impl CutoffArrival {
+    fn release(self) {
+        self.release.send(()).expect("cutoff response open");
+    }
+}
+
+struct ProofCutoffs {
+    arrivals: tokio::sync::mpsc::UnboundedReceiver<CutoffArrival>,
+    seen: u64,
+}
+
+impl ProofCutoffs {
+    async fn next(&mut self, venue: &ScopedProofVenue) -> CutoffArrival {
+        let expected = self.seen + 1;
+        let arrival = tokio::time::timeout(Duration::from_secs(5), self.arrivals.recv())
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected cutoff for collection {expected}, requests {:?}",
+                    venue.targets.lock().unwrap()
+                )
+            });
+        assert_eq!(
+            arrival.collection,
+            expected,
+            "{:?}",
+            venue.targets.lock().unwrap()
+        );
+        self.seen = expected;
+        arrival
+    }
+}
+
 struct ScopedProofVenue {
     config: KalshiExecutionClientConfig,
     instrument: BinaryOption,
+    balance_start: u64,
     books: Arc<Mutex<serde_json::Value>>,
     targets: Arc<Mutex<Vec<String>>>,
     frames: tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
@@ -9746,6 +9788,12 @@ struct ScopedProofVenue {
 
 impl ScopedProofVenue {
     async fn open() -> Self {
+        Self::open_with_cutoff(None).await
+    }
+
+    async fn open_with_cutoff(
+        cutoff: Option<tokio::sync::mpsc::UnboundedSender<CutoffArrival>>,
+    ) -> Self {
         use futures_util::{SinkExt, StreamExt};
         use serde_json::{Value, json};
         use tokio_tungstenite::tungstenite::Message;
@@ -9776,11 +9824,17 @@ impl ScopedProofVenue {
         )
         .unwrap();
 
-        let f: Value =
+        let mut f: Value =
             serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        if cutoff.is_some() {
+            f["limits"]["usage_tier"] = "expert".into();
+            f["limits"]["read"] = json!({"refill_rate": 1000, "bucket_capacity": 3000});
+        }
         let mut balance = f["balance"].clone();
         balance["balance_dollars"] = "100.0000".into();
-        balance["updated_ts"] = jiff::Timestamp::now().as_second().into();
+        let balance_start = u64::try_from(jiff::Timestamp::now().as_second()).unwrap();
+        let balance_second = std::cell::Cell::new(balance_start);
+        let numbered = cutoff.is_some();
         let mut previous_market = market.clone();
         previous_market["ticker"] = SCOPED_PREVIOUS.into();
         previous_market["event_ticker"] = SCOPED_PREVIOUS_EVENT.into();
@@ -9821,17 +9875,27 @@ impl ScopedProofVenue {
         })));
         let http_books = Arc::clone(&books);
         let targets = Arc::new(Mutex::new(Vec::new()));
-        let http = tokio::spawn(serve_recovery(
+        let http = tokio::spawn(serve_recovery_with_cutoff(
             listener,
             Arc::clone(&targets),
+            cutoff,
             move |target| {
                 let path = target.split('?').next().unwrap();
                 let mut book = http_books.lock().unwrap();
                 let body = match path {
                     "/account/limits" => f["limits"].clone(),
                     "/account/endpoint_costs" => f["costs"].clone(),
-                    "/historical/cutoff" => f["cutoff"].clone(),
-                    "/portfolio/balance" => balance.clone(),
+                    "/historical/cutoff" => {
+                        if numbered {
+                            balance_second.set(balance_second.get() + 1);
+                        }
+                        f["cutoff"].clone()
+                    }
+                    "/portfolio/balance" => {
+                        let mut snapshot = balance.clone();
+                        snapshot["updated_ts"] = balance_second.get().into();
+                        snapshot
+                    }
                     "/portfolio/orders" => book["orders"].clone(),
                     _ if path.starts_with("/portfolio/orders/") => {
                         let Some(order) = book["orders"]["orders"].get(0) else {
@@ -9915,12 +9979,38 @@ impl ScopedProofVenue {
         Self {
             config,
             instrument,
+            balance_start,
             books,
             targets,
             frames,
             http,
             ws,
         }
+    }
+
+    fn cash_mark(
+        &self,
+        collection: u64,
+        cash: &AccountState,
+        account_id: AccountId,
+        session: &str,
+    ) -> (nautilus_core::UUID4, UnixNanos, String) {
+        let delivered_session = cash
+            .info
+            .as_ref()
+            .and_then(|info| info.get("kalshi_session"))
+            .and_then(serde_json::Value::as_str);
+        assert_eq!(
+            (
+                cash.account_id,
+                cash.ts_event.as_seconds(),
+                delivered_session
+            ),
+            (account_id, self.balance_start + collection, Some(session)),
+            "collection {collection}, delivered Cash {cash:?}, requests {:?}",
+            self.targets.lock().unwrap()
+        );
+        (cash.event_id, cash.ts_event, session.to_owned())
     }
 
     fn client(&self, cache: &Rc<RefCell<Cache>>) -> super::super::KalshiExecutionClient {
@@ -9984,13 +10074,19 @@ impl ScopedProofVenue {
     }
 
     fn maker_partial(&self, order: &OrderAny) {
-        use serde_json::{Value, json};
+        self.maker_partial_quantity(order, Decimal::ONE);
+    }
 
-        let f: Value =
-            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+    fn maker_order_row(
+        &self,
+        order: &OrderAny,
+        quantity: Decimal,
+        now: jiff::Timestamp,
+        fixture: &serde_json::Value,
+    ) -> serde_json::Value {
         let ticker = self.instrument.id.symbol.as_str();
-        let now = jiff::Timestamp::now();
-        let mut venue_order = f["order"]["order"].clone();
+        let cost = (quantity * Decimal::new(60, 2)).round_dp(2).to_string();
+        let mut venue_order = fixture.clone();
         venue_order["order_id"] = SCOPED_ORDER.into();
         venue_order["client_order_id"] = SCOPED_ORDER.into();
         venue_order["ticker"] = ticker.into();
@@ -10001,8 +10097,8 @@ impl ScopedProofVenue {
         venue_order["exchange_index"] = 3.into();
         venue_order["subaccount_number"] = 0.into();
         venue_order["initial_count_fp"] = "2.00".into();
-        venue_order["fill_count_fp"] = "1.00".into();
-        venue_order["remaining_count_fp"] = "1.00".into();
+        venue_order["fill_count_fp"] = quantity.to_string().into();
+        venue_order["remaining_count_fp"] = (Decimal::TWO - quantity).to_string().into();
         venue_order["yes_price_dollars"] = "0.600000".into();
         venue_order["no_price_dollars"] = "0.400000".into();
         venue_order["created_time"] =
@@ -10014,7 +10110,20 @@ impl ScopedProofVenue {
         venue_order["taker_fees_dollars"] = "0.00".into();
         venue_order["maker_fees_dollars"] = "0.00".into();
         venue_order["taker_fill_cost_dollars"] = "0.00".into();
-        venue_order["maker_fill_cost_dollars"] = "0.60".into();
+        venue_order["maker_fill_cost_dollars"] = cost.clone().into();
+
+        venue_order
+    }
+
+    fn maker_partial_quantity(&self, order: &OrderAny, quantity: Decimal) {
+        use serde_json::{Value, json};
+
+        let f: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let ticker = self.instrument.id.symbol.as_str();
+        let now = jiff::Timestamp::now();
+        let cost = (quantity * Decimal::new(60, 2)).round_dp(2).to_string();
+        let venue_order = self.maker_order_row(order, quantity, now, &f["order"]["order"]);
 
         let mut fill = f["fills"]["fills"][0].clone();
         fill["fill_id"] = SCOPED_TRADE.into();
@@ -10024,7 +10133,7 @@ impl ScopedProofVenue {
         fill["market_ticker"] = ticker.into();
         fill["outcome_side"] = "yes".into();
         fill["book_side"] = "bid".into();
-        fill["count_fp"] = "1.00".into();
+        fill["count_fp"] = quantity.to_string().into();
         fill["yes_price_dollars"] = "0.600000".into();
         fill["no_price_dollars"] = "0.400000".into();
         fill["is_taker"] = false.into();
@@ -10037,10 +10146,10 @@ impl ScopedProofVenue {
         let mut position = f["positions"]["market_positions"][0].clone();
         position["ticker"] = ticker.into();
         position["exchange_index"] = 3.into();
-        position["position_fp"] = "1.00".into();
+        position["position_fp"] = quantity.to_string().into();
         position["last_updated_ts"] = now.to_string().into();
-        position["total_traded_dollars"] = "0.60".into();
-        position["market_exposure_dollars"] = "0.60".into();
+        position["total_traded_dollars"] = cost.clone().into();
+        position["market_exposure_dollars"] = cost.into();
         position["realized_pnl_dollars"] = "0.00".into();
         position["fees_paid_dollars"] = "0.00".into();
         let mut books = self.books.lock().unwrap();
@@ -10049,6 +10158,30 @@ impl ScopedProofVenue {
         books["positions"] =
             json!({"market_positions": [position], "event_positions": [], "cursor": ""});
     }
+
+    fn second_partial(&self, trade: TradeId, ts: jiff::Timestamp) {
+        let mut books = self.books.lock().unwrap();
+        let stamp = ts.to_string();
+        let order = &mut books["orders"]["orders"][0];
+        order["fill_count_fp"] = "0.50".into();
+        order["remaining_count_fp"] = "1.50".into();
+        order["last_update_time"] = stamp.clone().into();
+        order["maker_fill_cost_dollars"] = "0.30".into();
+
+        let mut fill = books["fills"]["fills"][0].clone();
+        fill["trade_id"] = trade.as_str().into();
+        fill["fill_id"] = trade.as_str().into();
+        fill["count_fp"] = "0.20".into();
+        fill["created_time"] = stamp.clone().into();
+        fill["ts"] = ts.as_second().into();
+        books["fills"]["fills"].as_array_mut().unwrap().push(fill);
+
+        let position = &mut books["positions"]["market_positions"][0];
+        position["position_fp"] = "0.50".into();
+        position["last_updated_ts"] = stamp.into();
+        position["total_traded_dollars"] = "0.30".into();
+        position["market_exposure_dollars"] = "0.30".into();
+    }
 }
 
 impl Drop for ScopedProofVenue {
@@ -10056,6 +10189,911 @@ impl Drop for ScopedProofVenue {
         self.http.abort();
         self.ws.abort();
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CashDelivery {
+    FillFirst,
+    CashFirst,
+    WithRefresh,
+    MixedBurst { cash_first: bool },
+    WithStaleAmendment,
+    WithSecondFill,
+    WithFinalClose,
+}
+
+#[rstest]
+#[case::fill_before_cash(CashDelivery::FillFirst)]
+#[case::cash_before_fill(CashDelivery::CashFirst)]
+#[case::cash_and_independent_refresh(CashDelivery::WithRefresh)]
+#[case::ordinary_cash_then_refresh(CashDelivery::MixedBurst { cash_first: true })]
+#[case::ordinary_refresh_then_cash(CashDelivery::MixedBurst { cash_first: false })]
+#[case::delayed_amendment_needs_venue(CashDelivery::WithStaleAmendment)]
+#[case::second_fill(CashDelivery::WithSecondFill)]
+#[case::final_close_with_second_fill_unresolved(CashDelivery::WithFinalClose)]
+#[tokio::test]
+async fn real_cash_and_fill_complete_while_recovery_is_parked(#[case] delivery: CashDelivery) {
+    cash_and_fill_recovery(delivery, false).await;
+}
+
+#[rstest]
+#[case::fill_before_cash(CashDelivery::FillFirst)]
+#[case::cash_before_fill(CashDelivery::CashFirst)]
+#[case::second_fill(CashDelivery::WithSecondFill)]
+#[tokio::test]
+async fn direct_manager_invocations_during_cash_recovery(#[case] delivery: CashDelivery) {
+    cash_and_fill_recovery(delivery, true).await;
+}
+
+async fn cash_and_fill_recovery(delivery: CashDelivery, direct_manager: bool) {
+    use nautilus_common::{
+        clients::ExecutionClient,
+        component::Component,
+        messages::{
+            ExecutionEvent,
+            execution::{ModifyOrder, QueryAccount, SubmitOrder},
+        },
+    };
+    use nautilus_model::enums::{OrderStatus, TimeInForce};
+    use nautilus_model::{data::InstrumentClose, enums::InstrumentCloseType};
+    use nautilus_trading::strategy::{Strategy, StrategyConfig, StrategyCore};
+    use serde_json::json;
+
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let (arrived, arrivals) = tokio::sync::mpsc::unbounded_channel();
+        let mut cutoffs = ProofCutoffs { arrivals, seen: 0 };
+        let venue = ScopedProofVenue::open_with_cutoff(Some(arrived)).await;
+        let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
+        nautilus_common::live::runner::replace_exec_event_sender(sender);
+        let (data_sender, mut data) = tokio::sync::mpsc::unbounded_channel();
+        nautilus_common::live::runner::replace_data_event_sender(data_sender.clone());
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let instrument = venue.instrument.id;
+        cache
+            .borrow_mut()
+            .add_instrument(venue.instrument.clone().into())
+            .unwrap();
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::new()));
+        let mut engine = ExecutionEngine::new(Rc::clone(&clock), Rc::clone(&cache), None);
+        let portfolio = Rc::new(RefCell::new(portfolio_on(&cache)));
+        let strategy_id = StrategyId::from("CASH-PROOF-001");
+        let fills = Arc::new(Mutex::new(Vec::new()));
+        let mut client = venue.client(&cache);
+        let trader = client.core.trader_id;
+        let handler = if direct_manager {
+            let manager = RefCell::new(OrderManager::new(clock, Rc::clone(&cache), false));
+            let deliveries = Arc::clone(&fills);
+            TypedHandler::from(move |event: &OrderEventAny| {
+                if let OrderEventAny::Filled(fill) = event {
+                    deliveries.lock().unwrap().push(Piece6Delivery {
+                        client: fill.client_order_id,
+                        trade: fill.trade_id,
+                        event: fill.event_id,
+                    });
+                }
+                manager.borrow_mut().handle_event(event);
+            })
+        } else {
+            let mut strategy = Piece6Strategy {
+                core: StrategyCore::new(
+                    StrategyConfig::builder()
+                        .strategy_id(strategy_id)
+                        .manage_contingent_orders(true)
+                        .build()
+                        .unwrap(),
+                ),
+                fills: Arc::clone(&fills),
+                release_on_fill: None,
+            };
+            strategy
+                .core
+                .register(trader, clock, Rc::clone(&cache), Rc::clone(&portfolio))
+                .unwrap();
+            strategy.initialize().unwrap();
+            strategy.start().unwrap();
+            let strategy = RefCell::new(strategy);
+            TypedHandler::from(move |event: &OrderEventAny| {
+                strategy.borrow_mut().handle_order_event(event.clone());
+            })
+        };
+        let topic = format!("events.order.{strategy_id}");
+        msgbus::subscribe_order_events(topic.as_str().into(), handler.clone(), None);
+
+        client.start().unwrap();
+        let ((), opening) = tokio::join!(async { cutoffs.next(&venue).await.release() }, async {
+            let mut opening = None;
+            let connect = client.connect();
+            tokio::pin!(connect);
+            loop {
+                tokio::select! {
+                    result = &mut connect => { result.unwrap(); break; }
+                    event = output.recv() => {
+                        let ExecutionEvent::Account(account) = event.unwrap() else {
+                            panic!("expected opening Cash");
+                        };
+                        portfolio.borrow_mut().update_account(&account);
+                        assert!(opening.replace(account).is_none());
+                    }
+                }
+            }
+            opening.expect("opening Cash was delivered")
+        });
+        assert!(client.is_connected());
+        let account_id = client.account_id();
+        let cash_mark = |collection, cash: &AccountState| {
+            let session = client.private.lock().unwrap().session.clone();
+            venue.cash_mark(collection, cash, account_id, &session)
+        };
+        let opening_mark = cash_mark(1, &opening);
+        assert_eq!(client.private.lock().unwrap().cleared_cash_mark(), Some(opening_mark));
+
+        // Leave the startup tick's Cash outstanding so later ticks wait during submission
+        cutoffs.next(&venue).await.release();
+        let startup = output.recv().await.unwrap();
+        let ExecutionEvent::Account(earlier) = startup else {
+            panic!("collection 2, expected startup Cash, received {startup:?}");
+        };
+        cash_mark(2, &earlier);
+
+        let id = ClientOrderId::from(SCOPED_ORDER);
+        let trade = TradeId::from(SCOPED_TRADE);
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(trader)
+            .strategy_id(strategy_id)
+            .instrument_id(instrument)
+            .client_order_id(id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("2.00"))
+            .price(Price::from("0.600000"))
+            .time_in_force(TimeInForce::Gtc)
+            .post_only(true)
+            .ts_init(get_atomic_clock_realtime().get_time_ns())
+            .build();
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(client.client_id()), false)
+            .unwrap();
+        client
+            .submit_order(SubmitOrder::from_order(
+                &order,
+                trader,
+                Some(client.client_id()),
+                None,
+                nautilus_core::UUID4::new(),
+                order.ts_init(),
+            ))
+            .unwrap();
+        let ExecutionEvent::Account(reservation) = output.recv().await.unwrap() else {
+            panic!("expected the submission reservation Cash");
+        };
+        let ExecutionEvent::Order(submitted) = output.recv().await.unwrap() else {
+            panic!("expected OrderSubmitted after reservation Cash");
+        };
+        let OrderEventAny::Submitted(event) = &submitted else {
+            panic!("expected OrderSubmitted, received {submitted:?}");
+        };
+        assert_eq!(
+            (reservation.account_id, reservation.ts_event),
+            (account_id, event.ts_event)
+        );
+        assert_eq!(event.client_order_id, id);
+        portfolio.borrow_mut().update_account(&reservation);
+        engine.process(&submitted);
+        while cache.borrow().order(&id).unwrap().status() != OrderStatus::Accepted {
+            match output.recv().await.unwrap() {
+                ExecutionEvent::Order(event) => engine.process(&event),
+                other => panic!("unexpected submission event {other:?}"),
+            }
+        }
+        let submission = cutoffs.next(&venue).await;
+        let submission_collection = submission.collection;
+        let deliver_cash = |collection, cash: &AccountState| {
+            let mark = cash_mark(collection, cash);
+            portfolio.borrow_mut().update_account(cash);
+            let cleared = client.private.lock().unwrap().cleared_cash_mark();
+            assert_eq!(
+                cleared.as_ref(),
+                Some(&mark),
+                "collection {collection}, delivered Cash {mark:?}, cleared Cash {cleared:?}, requests {:?}",
+                venue.targets.lock().unwrap()
+            );
+        };
+        let refresh = || {
+            client
+                .query_account(QueryAccount::new(
+                    trader,
+                    Some(client.client_id()),
+                    client.account_id(),
+                    nautilus_core::UUID4::new(),
+                    get_atomic_clock_realtime().get_time_ns(),
+                    None,
+                    None,
+                ))
+                .unwrap()
+        };
+
+        if delivery == CashDelivery::WithStaleAmendment {
+            let fixtures: serde_json::Value =
+                serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+            let row = venue.maker_order_row(
+                &order,
+                Decimal::ZERO,
+                jiff::Timestamp::now(),
+                &fixtures["order"]["order"],
+            );
+            venue.books.lock().unwrap()["orders"] = json!({"orders": [row], "cursor": ""});
+            submission.release();
+            let event = output.recv().await.unwrap();
+            let ExecutionEvent::Account(submission_cash) = event else {
+                panic!(
+                    "collection {submission_collection}, expected submission Cash, received {event:?}, requests {:?}",
+                    venue.targets.lock().unwrap()
+                );
+            };
+            cash_mark(submission_collection, &submission_cash);
+            let before_amendment = venue.targets.lock().unwrap().len();
+            let cached = cache.borrow().order(&id).unwrap().clone();
+            let price = Price::from("0.500000");
+            client
+                .modify_order(ModifyOrder::new(
+                    trader,
+                    Some(client.client_id()),
+                    strategy_id,
+                    instrument,
+                    id,
+                    cached.venue_order_id(),
+                    None,
+                    Some(price),
+                    None,
+                    nautilus_core::UUID4::new(),
+                    get_atomic_clock_realtime().get_time_ns(),
+                    None,
+                    None,
+                ))
+                .unwrap();
+
+            let amendment = cutoffs.next(&venue).await;
+            let amendment_collection = amendment.collection;
+            deliver_cash(submission_collection, &submission_cash);
+            // Reserve independent coverage while the stale amendment read is parked.
+            refresh();
+            amendment.release();
+            let event = output.recv().await.unwrap();
+            let ExecutionEvent::Account(cash) = event else {
+                panic!(
+                    "collection {amendment_collection}, expected amendment Cash, received {event:?}, requests {:?}",
+                    venue.targets.lock().unwrap()
+                );
+            };
+            let authority = cutoffs.next(&venue).await;
+            let authority_collection = authority.collection;
+            let requests = venue.targets.lock().unwrap().len();
+            let decisions = client.private.lock().unwrap().inflight_finishes().len();
+            deliver_cash(amendment_collection, &cash);
+            loop {
+                {
+                    let state = client.private.lock().unwrap();
+                    if let Some(decision) = state.inflight_finishes().get(decisions) {
+                        let trace = venue.targets.lock().unwrap();
+                        let diagnostic = || format!(
+                            "collection {amendment_collection}, decision {decision:?}, delivered Cash {cash:?}, cleared Cash {:?}, requests {trace:?}",
+                            state.cleared_cash_mark(),
+                        );
+                        assert_eq!(decision.continuation, PassContinuation::NeedsVenue, "{}", diagnostic());
+                        assert!(!decision.complete && !client.ready.load(Ordering::Acquire), "{}", diagnostic());
+                        assert!(state.owner_account_ready(), "{}", diagnostic());
+                        let cache = cache.borrow();
+                        let order = cache.order(&id).unwrap();
+                        assert_eq!(order.price(), cached.price(), "{}", diagnostic());
+                        assert!(order.filled_qty().is_zero(), "{}", diagnostic());
+                        assert_eq!(fills.lock().unwrap().len(), 0, "{}", diagnostic());
+                        assert_eq!(trace.len(), requests, "{}", diagnostic());
+                        assert!(output.is_empty(), "Cash emitted a replacement publication, {}", diagnostic());
+                        break;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+            let writes = venue.targets.lock().unwrap()[before_amendment..]
+                .iter()
+                .filter(|target| target.starts_with("POST "))
+                .count();
+            assert_eq!(writes, 1);
+            {
+                let mut books = venue.books.lock().unwrap();
+                let row = &mut books["orders"]["orders"][0];
+                row["yes_price_dollars"] = "0.500000".into();
+                row["no_price_dollars"] = "0.500000".into();
+                row["last_update_time"] = jiff::Timestamp::now().to_string().into();
+            }
+            authority.release();
+            loop {
+                match output.recv().await.unwrap() {
+                    ExecutionEvent::Order(event) => engine.process(&event),
+                    ExecutionEvent::Account(cash) => {
+                        deliver_cash(authority_collection, &cash);
+                        break;
+                    }
+                    other => panic!("unexpected amendment event {other:?}"),
+                }
+            }
+            assert_eq!(cache.borrow().order(&id).unwrap().price(), Some(price));
+            assert!(client.is_connected());
+            client.disconnect().await.unwrap();
+            client.dispose().unwrap();
+            msgbus::unsubscribe_order_events(topic.as_str().into(), &handler);
+            return;
+        }
+
+        let another_fill = matches!(
+            delivery,
+            CashDelivery::WithSecondFill | CashDelivery::WithFinalClose
+        );
+        let first_qty = if another_fill {
+            Decimal::new(30, 2)
+        } else {
+            Decimal::ONE
+        };
+        venue.maker_partial_quantity(&order, first_qty);
+        submission.release();
+
+        let mut held = None;
+        let due = loop {
+            match output.recv().await.unwrap() {
+                ExecutionEvent::Order(event @ OrderEventAny::Filled(_)) => {
+                    assert!(held.replace(event).is_none());
+                }
+                ExecutionEvent::Order(event) => engine.process(&event),
+                ExecutionEvent::Report(report) => {
+                    engine.reconcile_execution_report(&report);
+                }
+                ExecutionEvent::Account(cash) => {
+                    cash_mark(submission_collection, &cash);
+                    assert!(
+                        held.is_some(),
+                        "collection {submission_collection} published Cash before the fill, requests {:?}",
+                        venue.targets.lock().unwrap()
+                    );
+                    break cash;
+                }
+                other => panic!("unexpected coverage event {other:?}"),
+            }
+        };
+        let fill = held.unwrap();
+        let OrderEventAny::Filled(execution) = &fill else {
+            unreachable!()
+        };
+        assert_eq!((execution.client_order_id, execution.trade_id), (id, trade));
+
+        let parked_start = venue.targets.lock().unwrap().len();
+        refresh();
+        let parked_cutoff = cutoffs.next(&venue).await;
+        let parked = venue.targets.lock().unwrap().len();
+        let baseline = client.private.lock().unwrap().inflight_finishes().len();
+
+        let observe_decision = |number: usize,
+                                expected: PassContinuation,
+                                application: ApplicationState,
+                                quantity: Decimal,
+                                raw: usize| {
+            let client = &client;
+            let cache = &cache;
+            let venue = &venue;
+            let fills = &fills;
+            async move {
+                loop {
+                    {
+                        let private = client.private.lock().unwrap();
+                        let decisions = &private.inflight_finishes()[baseline..];
+                        if let Some(decision) = decisions
+                            .iter()
+                            .skip(number)
+                            .find(|decision| decision.continuation == expected)
+                        {
+                            let registry = private.registry.lock().unwrap();
+                            let cache = cache.borrow();
+                            let order = cache.order(&id).unwrap();
+                            let net: Decimal = cache
+                                .positions_open(None, Some(&instrument), None, None, None)
+                                .iter()
+                                .map(|position| position.signed_decimal_qty())
+                                .sum();
+                            let deliveries = fills.lock().unwrap();
+                            assert_eq!(
+                                (decision.complete, decision.continuation),
+                                (expected == PassContinuation::Settled, expected),
+                                "{decision:?}"
+                            );
+                            assert_eq!(registry.state(id, trade), Some(application));
+                            assert_eq!(deliveries.len(), raw);
+                            assert_eq!(order.filled_qty().as_decimal(), quantity);
+                            assert_eq!(order.leaves_qty().as_decimal(), Decimal::TWO - quantity);
+                            assert_eq!(net, quantity);
+                            assert_eq!(order.trade_ids().contains(&&trade), raw == 1);
+                            assert_eq!(client.ready.load(Ordering::Acquire), decision.complete);
+                            assert_eq!(
+                                venue.targets.lock().unwrap().len(),
+                                parked,
+                                "no HTTP or balance reads while parked"
+                            );
+                            if raw == 1 {
+                                assert_eq!(
+                                    (
+                                        deliveries[0].client,
+                                        deliveries[0].trade,
+                                        deliveries[0].event
+                                    ),
+                                    (id, trade, execution.event_id)
+                                );
+                            }
+                            return;
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+        };
+        portfolio.borrow_mut().update_account(&earlier);
+        observe_decision(
+            0,
+            PassContinuation::Waiting,
+            ApplicationState::Pending,
+            Decimal::ZERO,
+            0,
+        )
+        .await;
+        assert!(client.private.lock().unwrap().cleared_cash_mark().is_none());
+
+        if let CashDelivery::MixedBurst { cash_first } = delivery {
+            let commit = Arc::new(tokio::sync::Notify::new());
+            let (release, parked_commit) = std::sync::mpsc::channel();
+            let parked_commit = Mutex::new(parked_commit);
+            let reached = Arc::clone(&commit);
+            client
+                .private
+                .lock()
+                .unwrap()
+                .set_commit_gap(Some(Arc::new(move || {
+                    reached.notify_one();
+                    parked_commit
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                })));
+            let mixed_collection = parked_cutoff.collection;
+            parked_cutoff.release();
+            commit.notified().await;
+            let wake = client.refresh.as_ref().unwrap();
+            // The account event was already observed above. Queue its wake and a
+            // genuine query together while the worker cannot drain either one.
+            if cash_first {
+                wake.send(PrivateStreamCommand::AccountObserved).unwrap();
+                refresh();
+            } else {
+                refresh();
+                wake.send(PrivateStreamCommand::AccountObserved).unwrap();
+            }
+            let decisions = client.private.lock().unwrap().inflight_finishes().len();
+            release.send(()).unwrap();
+            let cash = loop {
+                match output.recv().await.unwrap() {
+                    ExecutionEvent::Account(cash) => break cash,
+                    ExecutionEvent::Report(report) => {
+                        engine.reconcile_execution_report(&report);
+                    }
+                    other => panic!("ordinary burst emitted {other:?}"),
+                }
+            };
+            let _mixed_cutoff = cutoffs.next(&venue).await;
+            let reads = venue.targets.lock().unwrap().len();
+            assert_eq!(
+                client.private.lock().unwrap().inflight_finishes().len(),
+                decisions
+            );
+            assert!(!client.is_connected());
+            assert_eq!(fills.lock().unwrap().len(), 0);
+            // Apply the real fill after the burst. Its registry wake can still
+            // recheck the retained pass while the mixed burst's read is parked.
+            engine.process(&fill);
+            loop {
+                {
+                    let state = client.private.lock().unwrap();
+                    if let Some(decision) = state.inflight_finishes().get(decisions) {
+                        assert_eq!(decision.continuation, PassContinuation::Waiting);
+                        assert!(!decision.complete && !client.ready.load(Ordering::Acquire));
+                        assert_eq!(
+                            state.registry.lock().unwrap().state(id, trade),
+                            Some(ApplicationState::Accepted)
+                        );
+                        assert_eq!(fills.lock().unwrap().len(), 1);
+                        assert_eq!(
+                            cache.borrow().order(&id).unwrap().filled_qty(),
+                            Quantity::from("1.00")
+                        );
+                        assert_eq!(venue.targets.lock().unwrap().len(), reads);
+                        break;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+            deliver_cash(mixed_collection, &cash);
+            assert!(client.is_connected());
+            client.disconnect().await.unwrap();
+            client.dispose().unwrap();
+            msgbus::unsubscribe_order_events(topic.as_str().into(), &handler);
+            return;
+        }
+
+        if another_fill {
+            let close_hold = delivery == CashDelivery::WithFinalClose;
+            engine.process(&fill);
+            observe_decision(
+                1,
+                PassContinuation::Waiting,
+                ApplicationState::Accepted,
+                first_qty,
+                1,
+            )
+            .await;
+            let trade_two = TradeId::from("scoped-maker-partial-two");
+            let now = jiff::Timestamp::now();
+            let frame = json!({
+                "type": "fill", "msg": {
+                    "trade_id": trade_two.as_str(), "fill_id": trade_two.as_str(),
+                    "order_id": SCOPED_ORDER, "market_ticker": instrument.symbol.as_str(),
+                    "ts": now.as_second(), "ts_ms": now.as_millisecond(),
+                    "exchange_index": 3, "subaccount": 0, "post_position_fp": "0.50",
+                    "side": "yes", "action": "buy", "purchased_side": "yes",
+                    "outcome_side": "yes", "book_side": "bid", "is_taker": false,
+                    "count_fp": "0.20", "yes_price_dollars": "0.600000", "fee_cost": "0.00",
+                },
+            });
+            let registry = Arc::clone(&client.private.lock().unwrap().registry);
+            let covering_cutoff = if !close_hold {
+                // The fresh pass has retained its snapshot by the time this hook runs.
+                // Let the socket's real producer enqueue the second fill in that gap.
+                let frames = venue.frames.clone();
+                let socket = client.ws_client.clone().unwrap();
+                let wake = client.refresh.clone().unwrap();
+                let registry = Arc::clone(&registry);
+                client
+                    .private
+                    .lock()
+                    .unwrap()
+                    .set_commit_gap(Some(Arc::new(move || {
+                        frames.send(frame.clone()).unwrap();
+                        let watchdog = std::time::Instant::now() + Duration::from_secs(5);
+                        while !registry.lock().unwrap().notices().contains_key(&trade_two) {
+                            assert!(
+                                std::time::Instant::now() < watchdog,
+                                "second fill never reached the producer"
+                            );
+                            std::thread::yield_now();
+                        }
+                        socket.with_producer_epoch(|_| ());
+                        wake.send(PrivateStreamCommand::AccountObserved).unwrap();
+                    })));
+
+                let before_commit = client.private.lock().unwrap().inflight_finishes().len();
+                parked_cutoff.release();
+                let obsolete_cash = loop {
+                    match output.recv().await.unwrap() {
+                        ExecutionEvent::Report(report) => {
+                            engine.reconcile_execution_report(&report);
+                        }
+                        ExecutionEvent::Account(cash) => break cash,
+                        other => panic!("obsolete snapshot emitted {other:?}"),
+                    }
+                };
+                assert_ne!(obsolete_cash.event_id, due.event_id);
+                let covering = cutoffs.next(&venue).await;
+                {
+                    let state = client.private.lock().unwrap();
+                    let decision = &state.inflight_finishes()[before_commit];
+                    // The command was queued before the fresh commit. The ordinary
+                    // select gives it priority over any tick. Only the immediate
+                    // venue follow-up can process it inside the next collection.
+                    assert_eq!(decision.continuation, PassContinuation::Absent);
+                    assert!(!decision.complete && !client.ready.load(Ordering::Acquire));
+                    let registry = state.registry.lock().unwrap();
+                    assert!(registry.notices().contains_key(&trade_two));
+                    assert_eq!(registry.state(id, trade), Some(ApplicationState::Accepted));
+                    assert_eq!(fills.lock().unwrap().len(), 1);
+                    let cache = cache.borrow();
+                    let order = cache.order(&id).unwrap();
+                    assert_eq!(order.filled_qty(), Quantity::from("0.30"));
+                    assert_eq!(order.leaves_qty(), Quantity::from("1.70"));
+                    assert_eq!(
+                        cache.position_for_order(&id).unwrap().signed_decimal_qty(),
+                        first_qty
+                    );
+                }
+                Some(covering)
+            } else {
+                venue.frames.send(frame).unwrap();
+                while !registry.lock().unwrap().notices().contains_key(&trade_two) {
+                    tokio::task::yield_now().await;
+                }
+                None
+            };
+
+            let close = if close_hold {
+                venue.books.lock().unwrap()["selected_finalized_at"] = now.to_string().into();
+                let finalized = client
+                    .http
+                    .get_market(instrument.symbol.as_str())
+                    .await
+                    .unwrap()
+                    .market;
+                assert_eq!(finalized.status, MarketStatus::Finalized);
+                let Field::Value(value) = finalized.settlement_value_dollars else {
+                    panic!("finalized market has no settlement value");
+                };
+                let ts = timestamp(&finalized.settlement_ts).unwrap();
+                let close = InstrumentClose::new(
+                    instrument,
+                    Price::from_decimal(value.0).unwrap(),
+                    InstrumentCloseType::ContractExpired,
+                    ts,
+                    ts,
+                );
+                assert!(
+                    !super::super::settlement::publish_close(&data_sender.into(), close).unwrap()
+                );
+                Some(close)
+            } else {
+                None
+            };
+
+            if close_hold {
+                let before_cash = client.private.lock().unwrap().inflight_finishes().len();
+                portfolio.borrow_mut().update_account(&due);
+                loop {
+                    {
+                        let state = client.private.lock().unwrap();
+                        if let Some(decision) = state.inflight_finishes().get(before_cash) {
+                            assert!(!decision.complete, "obsolete pass reopened: {decision:?}");
+                            assert!(matches!(
+                                decision.continuation,
+                                PassContinuation::Absent | PassContinuation::Stale
+                            ));
+                            assert!(!client.ready.load(Ordering::Acquire));
+                            let registry = state.registry.lock().unwrap();
+                            assert!(registry.notices().contains_key(&trade_two));
+                            assert_eq!(registry.state(id, trade), Some(ApplicationState::Accepted));
+                            assert_eq!(fills.lock().unwrap().len(), 1);
+                            let cache = cache.borrow();
+                            let order = cache.order(&id).unwrap();
+                            assert_eq!(order.filled_qty(), Quantity::from("0.30"));
+                            assert_eq!(order.leaves_qty(), Quantity::from("1.70"));
+                            assert_eq!(
+                                cache.position_for_order(&id).unwrap().signed_decimal_qty(),
+                                first_qty
+                            );
+                            break;
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(
+                    venue.targets.lock().unwrap().len(),
+                    parked + usize::from(close_hold)
+                );
+            }
+
+            if let Some(close) = close {
+                let state = client.private.lock().unwrap();
+                assert!(state.barrier.lock().unwrap().requested().contains(&(
+                    instrument,
+                    close.close_price.as_decimal(),
+                    close.ts_event,
+                )));
+                assert!(!std::iter::from_fn(|| data.try_recv().ok()).any(|event| {
+                    matches!(
+                        event,
+                        DataEvent::Data(nautilus_model::data::Data::InstrumentClose(_))
+                    )
+                }));
+                assert!(cache.borrow().instrument_close(&instrument).is_none());
+            } else {
+                venue.second_partial(trade_two, now);
+                let covering_cutoff = covering_cutoff.unwrap();
+                let covering_collection = covering_cutoff.collection;
+                covering_cutoff.release();
+                let mut second = None;
+                let covering_cash = loop {
+                    match output.recv().await.unwrap() {
+                        ExecutionEvent::Order(event @ OrderEventAny::Filled(_)) => {
+                            assert!(second.replace(event).is_none());
+                        }
+                        ExecutionEvent::Report(report) => {
+                            engine.reconcile_execution_report(&report);
+                        }
+                        ExecutionEvent::Account(cash) => break cash,
+                        other => {
+                            panic!("unexpected event while covering the second fill: {other:?}")
+                        }
+                    }
+                };
+                let second = second.expect("the independent collection offers the second fill");
+                let OrderEventAny::Filled(execution) = &second else {
+                    unreachable!()
+                };
+                assert_eq!(
+                    (execution.trade_id, execution.last_qty),
+                    (trade_two, Quantity::from("0.20"))
+                );
+                refresh();
+                let _next_cutoff = cutoffs.next(&venue).await;
+                let reads = venue.targets.lock().unwrap().len();
+                let before_fill = client.private.lock().unwrap().inflight_finishes().len();
+                deliver_cash(covering_collection, &covering_cash);
+                loop {
+                    {
+                        let state = client.private.lock().unwrap();
+                        if let Some(decision) = state.inflight_finishes().get(before_fill) {
+                            assert_eq!(decision.continuation, PassContinuation::Waiting);
+                            assert!(!decision.complete && !client.ready.load(Ordering::Acquire));
+                            assert_eq!(
+                                state.registry.lock().unwrap().state(id, trade_two),
+                                Some(ApplicationState::Pending)
+                            );
+                            assert_eq!(fills.lock().unwrap().len(), 1);
+                            break;
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+                engine.process(&second);
+                loop {
+                    {
+                        let state = client.private.lock().unwrap();
+                        if state.inflight_finishes()[before_fill..]
+                            .iter()
+                            .any(|finish| {
+                                finish.complete && finish.continuation == PassContinuation::Settled
+                            })
+                        {
+                            let registry = state.registry.lock().unwrap();
+                            assert_eq!(registry.accepted_trades(id), [trade, trade_two]);
+                            assert!(client.ready.load(Ordering::Acquire));
+                            let raw = fills.lock().unwrap();
+                            assert_eq!(
+                                raw.iter().map(|fill| fill.trade).collect::<Vec<_>>(),
+                                [trade, trade_two]
+                            );
+                            let cache = cache.borrow();
+                            let order = cache.order(&id).unwrap();
+                            assert_eq!(order.trade_ids(), [&trade, &trade_two]);
+                            assert_eq!(order.filled_qty(), Quantity::from("0.50"));
+                            assert_eq!(order.leaves_qty(), Quantity::from("1.50"));
+                            assert_eq!(
+                                cache.position_for_order(&id).unwrap().signed_decimal_qty(),
+                                Decimal::new(50, 2)
+                            );
+                            assert_eq!(venue.targets.lock().unwrap().len(), reads);
+                            break;
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }
+            client.disconnect().await.unwrap();
+            if close.is_some() {
+                let state = client.private.lock().unwrap();
+                assert!(
+                    state
+                        .barrier
+                        .lock()
+                        .unwrap()
+                        .requested()
+                        .iter()
+                        .any(|(id, _, _)| *id == instrument)
+                );
+                assert_eq!(
+                    cache
+                        .borrow()
+                        .position_for_order(&id)
+                        .unwrap()
+                        .signed_decimal_qty(),
+                    first_qty
+                );
+            }
+            client.dispose().unwrap();
+            msgbus::unsubscribe_order_events(topic.as_str().into(), &handler);
+            return;
+        }
+
+        let later_refresh = delivery == CashDelivery::WithRefresh;
+        if later_refresh {
+            refresh();
+        }
+        if matches!(
+            delivery,
+            CashDelivery::CashFirst | CashDelivery::WithRefresh
+        ) {
+            deliver_cash(submission_collection, &due);
+            observe_decision(
+                1,
+                PassContinuation::Waiting,
+                ApplicationState::Pending,
+                Decimal::ZERO,
+                0,
+            )
+            .await;
+            engine.process(&fill);
+        } else {
+            engine.process(&fill);
+            observe_decision(
+                1,
+                PassContinuation::Waiting,
+                ApplicationState::Accepted,
+                Decimal::ONE,
+                1,
+            )
+            .await;
+            deliver_cash(submission_collection, &due);
+        }
+        observe_decision(
+            2,
+            PassContinuation::Settled,
+            ApplicationState::Accepted,
+            Decimal::ONE,
+            1,
+        )
+        .await;
+        assert!(client.is_connected());
+        assert!(output.is_empty());
+
+        parked_cutoff.release();
+        loop {
+            match output.recv().await.unwrap() {
+                ExecutionEvent::Account(_) => break,
+                ExecutionEvent::Report(report) => {
+                    engine.reconcile_execution_report(&report);
+                }
+                other => panic!("parked read republished execution: {other:?}"),
+            }
+        }
+        if later_refresh {
+            cutoffs.next(&venue).await.release();
+            loop {
+                match output.recv().await.unwrap() {
+                    ExecutionEvent::Account(_) => break,
+                    ExecutionEvent::Report(report) => {
+                        engine.reconcile_execution_report(&report);
+                    }
+                    other => panic!("follow-up republished execution: {other:?}"),
+                }
+            }
+        }
+        let targets = venue.targets.lock().unwrap()[parked_start..].to_vec();
+        let collections = 1 + usize::from(later_refresh);
+        assert_eq!(
+            targets
+                .iter()
+                .filter(|target| *target == "/historical/cutoff")
+                .count(),
+            collections
+        );
+        assert_eq!(
+            targets
+                .iter()
+                .filter(|target| target.starts_with("/portfolio/balance?"))
+                .count(),
+            2 * collections
+        );
+        assert!(
+            targets.iter().all(|target| target.starts_with('/')),
+            "recovery must only read"
+        );
+        client.disconnect().await.unwrap();
+        client.dispose().unwrap();
+        msgbus::unsubscribe_order_events(topic.as_str().into(), &handler);
+    })
+    .await
+    .unwrap();
 }
 
 async fn scoped_foreground_stream(
@@ -10189,7 +11227,9 @@ async fn scoped_previous_settlement_cannot_obstruct_recovery(
         assert!(!prepared.notices.received());
         assert!(prepared.settlements.is_empty());
         assert!(prepared.snapshot.positions_settled.is_empty());
-        let outcome = worker.apply_collected(&mut incoming, prepared).unwrap();
+        let outcome = worker
+            .apply_collected(&mut incoming, prepared, &refresh)
+            .unwrap();
         assert!(matches!(outcome, RecoveryOutcome::Incomplete(_)));
         let ExecutionEvent::Account(account) = output.recv().await.unwrap() else {
             panic!("expected opening cash");
@@ -10492,10 +11532,14 @@ async fn scoped_maker_fill_uses_one_populated_recovery_pass(#[case] schedule: Sc
             }
         }
 
-        let finish = worker.finish_retained(&mut incoming);
+        let (finish, venue_refresh) = worker.recheck_retained(&mut incoming);
         let finished = read(&finish.outcome);
         if matches!(schedule, ScopedProofSchedule::QueuedBeforeSelected) {
             assert_eq!(finish.continuation, PassContinuation::Stale);
+            assert!(
+                venue_refresh,
+                "the dequeued current-contract notice requires recovery"
+            );
             assert_eq!(finished, applied);
             assert!(
                 worker
@@ -10507,6 +11551,7 @@ async fn scoped_maker_fill_uses_one_populated_recovery_pass(#[case] schedule: Sc
             );
         } else {
             assert_eq!(finish.continuation, PassContinuation::Settled);
+            assert!(!venue_refresh);
             assert_eq!(
                 finished,
                 (

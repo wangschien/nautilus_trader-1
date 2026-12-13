@@ -482,6 +482,7 @@ impl KalshiExecutionClient {
         let account_id = self.core.account_id;
         let private = Arc::clone(&self.private);
         let cache_view = self.cache.clone();
+        let wake = self.refresh.clone();
         let handler = TypedHandler::from(move |event: &AccountState| {
             if event.account_id != account_id {
                 return;
@@ -525,14 +526,11 @@ impl KalshiExecutionClient {
             let Some(seen) = seen else {
                 return;
             };
-            private
-                .lock()
-                .expect("private state lock is not poisoned")
-                .registry
-                .lock()
-                .expect("fill registry")
-                .wake_application();
-            wait.wait_after(seen);
+            if let Some(wake) = &wake
+                && wake.send(PrivateStreamCommand::AccountObserved).is_ok()
+            {
+                wait.wait_after(seen);
+            }
         });
         let topic = format!("events.account.{account_id}");
         nautilus_common::msgbus::subscribe_account_state(topic.into(), handler.clone(), None);
@@ -1642,8 +1640,6 @@ impl ExecutionClient for KalshiExecutionClient {
         }
 
         self.install_fill_watch();
-        // Design:99, root 6. Account observation is owner delivery, not the readiness getter.
-        self.install_account_watch();
         let wake = requests.clone();
         self.private
             .lock()
@@ -1673,6 +1669,9 @@ impl ExecutionClient for KalshiExecutionClient {
             .note_worker_spawned();
         self.refresh = Some(requests);
         self.ws_client = Some(ws_client.clone());
+        // Bind the account subscription to this generation's command sender.
+        self.release_account_watch();
+        self.install_account_watch();
         let result = async {
             ws_client.connect().await?;
             nautilus_common::live::dst::time::timeout(
@@ -1721,7 +1720,7 @@ impl ExecutionClient for KalshiExecutionClient {
                                 // wake so finish can store ready, then wait until that decision
                                 // is visible. A pass that stays closed does not fail connect.
                                 if let Some(wake) = &self.refresh {
-                                    let _ = wake.send(PrivateStreamCommand::Application);
+                                    let _ = wake.send(PrivateStreamCommand::AccountObserved);
                                 }
                                 nautilus_common::live::dst::time::timeout(
                                     Duration::from_secs(self.config.ws_timeout_secs),

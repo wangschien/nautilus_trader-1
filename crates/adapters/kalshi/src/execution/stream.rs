@@ -81,35 +81,40 @@ pub(super) enum PrivateStreamCommand {
     Refresh,
     /// An owner-thread fill outcome. Finish the retained pass before reading REST.
     Application,
+    /// The owner observed Cash or released bootstrap. Recheck local completion.
+    AccountObserved,
 }
 
 /// Commands already queued behind the one that woke the worker.
-///
-/// An application outcome is never discarded in favor of a refresh. The
-/// worker finishes the retained pass first and reads REST only when that
-/// pass is stale or still missing venue evidence.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct CommandBurst {
     application: bool,
+    account_observed: bool,
     refresh: bool,
+}
+
+impl CommandBurst {
+    fn add(&mut self, command: PrivateStreamCommand) {
+        match command {
+            PrivateStreamCommand::Application => self.application = true,
+            PrivateStreamCommand::AccountObserved => self.account_observed = true,
+            PrivateStreamCommand::Refresh => self.refresh = true,
+        }
+    }
 }
 
 impl PrivateStreamCommand {
     async fn next_burst(
         requests: &mut tokio::sync::mpsc::UnboundedReceiver<Self>,
     ) -> Option<CommandBurst> {
-        let first = requests.recv().await?;
-        let mut burst = CommandBurst {
-            application: matches!(first, Self::Application),
-            refresh: matches!(first, Self::Refresh),
-        };
+        let mut burst = CommandBurst::default();
+        burst.add(requests.recv().await?);
         // Coalesce only the burst already queued. A later command stays queued.
         for _ in 0..requests.len() {
-            match requests.try_recv() {
-                Ok(Self::Application) => burst.application = true,
-                Ok(Self::Refresh) => burst.refresh = true,
-                Err(_) => break,
-            }
+            let Ok(command) = requests.try_recv() else {
+                break;
+            };
+            burst.add(command);
         }
 
         Some(burst)
@@ -292,7 +297,7 @@ impl PrivateStream {
     ) -> anyhow::Result<RecoveryOutcome> {
         // Design:144, root 3. The production pass is prepare then apply, with no gap.
         let prepared = self.prepare_pass(receiver, requests, refresh_again).await?;
-        self.apply_collected(receiver, prepared)
+        self.apply_collected(receiver, prepared, refresh_again)
     }
 
     /// Collect and prepare one pass, stopping before the stale-plan filter.
@@ -397,6 +402,7 @@ impl PrivateStream {
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
         prepared: PreparedRecovery,
+        refresh_again: &AtomicBool,
     ) -> anyhow::Result<RecoveryOutcome> {
         let PreparedRecovery {
             epoch,
@@ -666,7 +672,7 @@ impl PrivateStream {
         // It is absent unless a test armed it. Production does not yield here.
         #[cfg(test)]
         self.fire_commit_gap();
-        let decision = self.commit_pass(
+        let (decision, venue_refresh) = self.commit_pass(
             receiver,
             Some(GuardEvidence {
                 orders: &snapshot.orders,
@@ -675,6 +681,9 @@ impl PrivateStream {
                 objection_cutoff,
             }),
         )?;
+        if venue_refresh {
+            refresh_again.store(true, Ordering::Release);
+        }
         Ok(decision.outcome)
     }
 
@@ -708,17 +717,17 @@ impl PrivateStream {
     ///
     /// Lock order is private state, then the producer guard, then `finish` takes
     /// the barrier and the registry. `try_recv` and the ready store both run
-    /// before that producer guard drops. Only `Empty` can succeed. A message
-    /// releases the guards and is ingested by `notice`, which makes P stale.
+    /// before that producer guard drops. Only `Empty` can succeed. Return any
+    /// refresh requested by venue evidence dequeued during the decision.
     fn commit_pass(
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
         evidence: Option<GuardEvidence<'_>>,
-    ) -> anyhow::Result<PassFinish> {
+    ) -> anyhow::Result<(PassFinish, bool)> {
         // The producer guard must cover `try_recv` and `finish` together. Releasing
         // it between them lets a fill record revoke ready and then lose to this store.
         enum Step {
-            Done(PassFinish),
+            Done(PassFinish, bool),
             Ingest(crate::websocket::messages::KalshiWsMessage),
             Again,
         }
@@ -731,10 +740,13 @@ impl PrivateStream {
                 .expect("private state lock is not poisoned");
             if !state.has_retained_pass() {
                 state.note_decision();
-                return Ok(PassFinish {
-                    outcome: RecoveryOutcome::Incomplete(anyhow::anyhow!("no retained pass")),
-                    continuation: PassContinuation::Absent,
-                });
+                return Ok((
+                    PassFinish {
+                        outcome: RecoveryOutcome::Incomplete(anyhow::anyhow!("no retained pass")),
+                        continuation: PassContinuation::Absent,
+                    },
+                    false,
+                ));
             }
             let ready = &self.ready;
             let step = self
@@ -743,18 +755,21 @@ impl PrivateStream {
                     Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
                         let decision = state.finish(epoch, evidence.as_ref(), ready);
                         state.note_decision();
-                        Step::Done(decision)
+                        Step::Done(decision, false)
                     }
                     Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                         state.clear_retained();
                         ready.store(false, Ordering::Release);
                         state.note_decision();
-                        Step::Done(PassFinish {
-                            outcome: RecoveryOutcome::Incomplete(anyhow::anyhow!(
-                                "receiver is not connected and empty"
-                            )),
-                            continuation: PassContinuation::Stale,
-                        })
+                        Step::Done(
+                            PassFinish {
+                                outcome: RecoveryOutcome::Incomplete(anyhow::anyhow!(
+                                    "receiver is not connected and empty"
+                                )),
+                                continuation: PassContinuation::Stale,
+                            },
+                            false,
+                        )
                     }
                     Ok(KalshiWsEvent::Message { message, .. }) => {
                         if self.excludes_position(&message)
@@ -768,31 +783,37 @@ impl PrivateStream {
                             Step::Ingest(message)
                         }
                     }
-                    Ok(KalshiWsEvent::Ready { .. } | KalshiWsEvent::Error { .. }) => {
+                    Ok(event @ (KalshiWsEvent::Ready { .. } | KalshiWsEvent::Error { .. })) => {
                         ready.store(false, Ordering::Release);
                         state.invalidate();
                         state.note_decision();
-                        Step::Done(PassFinish {
-                            outcome: RecoveryOutcome::Incomplete(anyhow::anyhow!(
-                                "retained pass is stale"
-                            )),
-                            continuation: PassContinuation::Stale,
-                        })
+                        Step::Done(
+                            PassFinish {
+                                outcome: RecoveryOutcome::Incomplete(anyhow::anyhow!(
+                                    "retained pass is stale"
+                                )),
+                                continuation: PassContinuation::Stale,
+                            },
+                            matches!(event, KalshiWsEvent::Ready { .. }),
+                        )
                     }
                     Ok(_) => Step::Again,
                 });
             match step {
-                Step::Done(decision) => return Ok(decision),
+                Step::Done(decision, venue_refresh) => return Ok((decision, venue_refresh)),
                 Step::Ingest(message) => {
                     // `notice` locks private state. Release both commit guards first.
                     drop(state);
-                    self.notice(&message, None)?;
-                    return Ok(PassFinish {
-                        outcome: RecoveryOutcome::Incomplete(anyhow::anyhow!(
-                            "recovery admission remains closed"
-                        )),
-                        continuation: PassContinuation::Stale,
-                    });
+                    let venue_refresh = self.notice(&message, None)?;
+                    return Ok((
+                        PassFinish {
+                            outcome: RecoveryOutcome::Incomplete(anyhow::anyhow!(
+                                "recovery admission remains closed"
+                            )),
+                            continuation: PassContinuation::Stale,
+                        },
+                        venue_refresh,
+                    ));
                 }
                 Step::Again => {}
             }
@@ -835,31 +856,28 @@ impl PrivateStream {
     /// Finish a retained pass before deciding whether this burst reads REST.
     ///
     /// A still-due explicit Refresh is one covering read after that finish, including
-    /// when the retained pass completes or stays waiting. Application alone, with a
-    /// valid pass, reads nothing. Design:100, root 7.
+    /// when the retained pass completes or stays waiting. Account observation makes
+    /// no request for venue evidence. Design:100, root 7.
     fn burst_needs_rest(
         &self,
         burst: CommandBurst,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
     ) -> bool {
-        if !burst.application {
+        if !burst.application && !burst.account_observed {
             return burst.refresh;
         }
 
-        let finish = self.finish_retained(receiver);
-        if burst.refresh {
-            return true;
-        }
-        // Application alone, with a valid pass, reads nothing. Design:100, root 7.
-        match finish.continuation {
-            PassContinuation::Settled | PassContinuation::Waiting | PassContinuation::Absent => {
-                false
-            }
-            PassContinuation::NeedsVenue | PassContinuation::Stale => true,
-        }
+        let (finish, venue_refresh) = self.recheck_retained(receiver);
+        burst.refresh
+            || venue_refresh
+            || (burst.application
+                && matches!(
+                    finish.continuation,
+                    PassContinuation::NeedsVenue | PassContinuation::Stale
+                ))
     }
 
-    /// An application wake arrived while REST collection is still in flight.
+    /// An owner wake arrived while REST collection is still in flight.
     ///
     /// Finish the retained pass now. The collection keeps running; admission
     /// must not wait for a cutoff the caller releases only after it opens.
@@ -872,10 +890,13 @@ impl PrivateStream {
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
     ) {
         match command {
-            PrivateStreamCommand::Application => {
+            PrivateStreamCommand::Application | PrivateStreamCommand::AccountObserved => {
                 // Finish the retained pass now. The parked read does not replace it.
                 // Design:100, root 7.
-                let finish = self.finish_retained(receiver);
+                let (finish, venue_refresh) = self.recheck_retained(receiver);
+                if venue_refresh {
+                    refresh_again.store(true, Ordering::Release);
+                }
                 #[cfg(test)]
                 {
                     let text = match &finish.outcome {
@@ -908,6 +929,14 @@ impl PrivateStream {
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
     ) -> PassFinish {
+        self.recheck_retained(receiver).0
+    }
+
+    /// Recheck the pass and preserve any independent request from a queued venue event.
+    fn recheck_retained(
+        &self,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+    ) -> (PassFinish, bool) {
         // Same decision as ordinary recovery. No fresh snapshot, so a child is not
         // covered by absence. Design:64, Design:72, root 4 and root 5.
         self.commit_pass(receiver, None).unwrap_or_else(|error| {
@@ -916,10 +945,13 @@ impl PrivateStream {
                 .lock()
                 .expect("private state lock is not poisoned")
                 .note_decision();
-            PassFinish {
-                outcome: RecoveryOutcome::Incomplete(error),
-                continuation: PassContinuation::Stale,
-            }
+            (
+                PassFinish {
+                    outcome: RecoveryOutcome::Incomplete(error),
+                    continuation: PassContinuation::Stale,
+                },
+                true,
+            )
         })
     }
 
@@ -1262,7 +1294,7 @@ impl PrivateStream {
         loop {
             let incoming = tokio::select! {
                 biased;
-                // The owner outcome has to finish the previous pass while this
+                // The owner event can finish the previous pass while this
                 // read is parked. Dropping it until the read returns never opens
                 // admission, because the caller releases the park only after that.
                 command = requests.recv() => ParkedWake::Command(command),
@@ -1841,11 +1873,19 @@ mod tests {
         assert_eq!(
             PrivateStreamCommand::next_burst(&mut requests).await,
             Some(CommandBurst {
-                application: false,
                 refresh: true,
+                ..Default::default()
             })
         );
         assert!(requests.is_empty());
+
+        let private = stream(&KalshiDataClientConfig::default());
+        let (_socket, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        sender.send(PrivateStreamCommand::AccountObserved).unwrap();
+        let cash = PrivateStreamCommand::next_burst(&mut requests)
+            .await
+            .unwrap();
+        assert!(!private.burst_needs_rest(cash, &mut receiver));
 
         sender.send(PrivateStreamCommand::Application).unwrap();
         sender.send(PrivateStreamCommand::Refresh).unwrap();
@@ -1854,17 +1894,51 @@ mod tests {
             Some(CommandBurst {
                 application: true,
                 refresh: true,
+                ..Default::default()
             })
         );
         assert!(requests.is_empty());
+
+        for commands in [
+            [
+                PrivateStreamCommand::AccountObserved,
+                PrivateStreamCommand::Refresh,
+            ],
+            [
+                PrivateStreamCommand::Refresh,
+                PrivateStreamCommand::AccountObserved,
+            ],
+        ] {
+            for command in commands {
+                sender.send(command).unwrap();
+            }
+            let burst = PrivateStreamCommand::next_burst(&mut requests)
+                .await
+                .unwrap();
+            assert_eq!(
+                burst,
+                CommandBurst {
+                    account_observed: true,
+                    refresh: true,
+                    ..Default::default()
+                }
+            );
+            sender.send(PrivateStreamCommand::Refresh).unwrap();
+            assert!(private.burst_needs_rest(burst, &mut receiver));
+            let later = PrivateStreamCommand::next_burst(&mut requests)
+                .await
+                .unwrap();
+            assert!(private.burst_needs_rest(later, &mut receiver));
+            assert!(requests.is_empty());
+        }
 
         sender.send(PrivateStreamCommand::Refresh).unwrap();
         drop(sender);
         assert_eq!(
             PrivateStreamCommand::next_burst(&mut requests).await,
             Some(CommandBurst {
-                application: false,
                 refresh: true,
+                ..Default::default()
             })
         );
         assert!(
@@ -2761,8 +2835,19 @@ mod tests {
         observed: Arc<Mutex<Vec<String>>>,
         reply: impl Fn(&str) -> (u16, serde_json::Value) + Send + 'static,
     ) {
+        serve_recovery_with_cutoff(listener, observed, None, reply).await;
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    async fn serve_recovery_with_cutoff(
+        listener: tokio::net::TcpListener,
+        observed: Arc<Mutex<Vec<String>>>,
+        cutoff: Option<tokio::sync::mpsc::UnboundedSender<CutoffArrival>>,
+        reply: impl Fn(&str) -> (u16, serde_json::Value) + Send + 'static,
+    ) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        let mut collection = 0;
         loop {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut request = Vec::new();
@@ -2803,6 +2888,24 @@ mod tests {
                 "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
+            if target == "/historical/cutoff"
+                && let Some(arrivals) = &cutoff
+            {
+                collection += 1;
+                let (release, released) = tokio::sync::oneshot::channel();
+                arrivals
+                    .send(CutoffArrival {
+                        collection,
+                        release,
+                    })
+                    .unwrap();
+                tokio::spawn(async move {
+                    if released.await.is_ok() {
+                        let _ = socket.write_all(response.as_bytes()).await;
+                    }
+                });
+                continue;
+            }
             socket.write_all(response.as_bytes()).await.unwrap();
         }
     }

@@ -951,7 +951,9 @@ fn piece6_drain(peer: &mut ProofPeer) -> (Vec<PassFinish>, usize) {
     let mut refreshes = Vec::new();
     loop {
         match peer.requests.try_recv() {
-            Ok(PrivateStreamCommand::Application) => incidental.push(finish_socket(peer)),
+            Ok(PrivateStreamCommand::Application | PrivateStreamCommand::AccountObserved) => {
+                incidental.push(finish_socket(peer));
+            }
             Ok(PrivateStreamCommand::Refresh) => refreshes.push(PrivateStreamCommand::Refresh),
             Err(_) => break,
         }
@@ -968,7 +970,7 @@ async fn piece6_consume_refresh(peer: &mut ProofPeer) {
     let burst = PrivateStreamCommand::next_burst(&mut peer.requests)
         .await
         .expect("the query Refresh is queued");
-    if burst.application {
+    if burst.application || burst.account_observed {
         let finish = peer.private.finish_retained(&mut peer.ws_events);
         assert!(
             !is_complete(&finish.outcome),
@@ -990,7 +992,9 @@ fn piece6_note_pending(peer: &mut ProofPeer) -> (usize, usize) {
         match peer.requests.try_recv() {
             Ok(command) => {
                 match command {
-                    PrivateStreamCommand::Application => applications += 1,
+                    PrivateStreamCommand::Application | PrivateStreamCommand::AccountObserved => {
+                        applications += 1;
+                    }
                     PrivateStreamCommand::Refresh => refreshes += 1,
                 }
                 held.push(command);
@@ -1270,8 +1274,8 @@ fn piece6_take_refresh(peer: &mut ProofPeer) -> usize {
     loop {
         match peer.requests.try_recv() {
             Ok(PrivateStreamCommand::Refresh) => refreshes += 1,
-            Ok(PrivateStreamCommand::Application) => {
-                panic!("a decline must not wake Application before Cash is due")
+            Ok(PrivateStreamCommand::Application | PrivateStreamCommand::AccountObserved) => {
+                panic!("unexpected owner wake before Cash is due")
             }
             Err(_) => break,
         }
@@ -6895,7 +6899,9 @@ async fn piece6_flat_cash(
         .prepare_pass(&mut peer.ws_events, &mut peer.requests, &peer.refresh_again)
         .await
         .unwrap_or_else(|error| panic!("{label} prepare: {error:#}"));
-    let result = peer.private.apply_collected(&mut peer.ws_events, prepared);
+    let result = peer
+        .private
+        .apply_collected(&mut peer.ws_events, prepared, &peer.refresh_again);
     let emitted = piece6_split(piece6_take(peer));
     let Err(error) = result else {
         let outcome = result.expect("outcome");
@@ -7337,7 +7343,7 @@ async fn piece6_unsent_owned_fill_recollects_on_released_tick() {
 
     let error = peer
         .private
-        .apply_collected(&mut peer.ws_events, prepared)
+        .apply_collected(&mut peer.ws_events, prepared, &peer.refresh_again)
         .expect_err("lagged zero contradicts the installed opening before dispatch");
     assert!(opening_cycle_conflict(&error), "{error:#}");
     piece6_revoke_opening(&peer, &client, &error, t);
@@ -7699,7 +7705,7 @@ fn piece6_reconcile_fifo(
                         biased;
                         command = requests.recv() => {
                             match command.expect("worker command sender") {
-                                PrivateStreamCommand::Application => {
+                                PrivateStreamCommand::Application | PrivateStreamCommand::AccountObserved => {
                                     decisions.push(private.finish_retained(events));
                                 }
                                 PrivateStreamCommand::Refresh => refreshes += 1,
@@ -8173,7 +8179,7 @@ async fn piece6_pending_report_objection_survives_acceptance(
     while let Ok(command) = peer.requests.try_recv() {
         match command {
             PrivateStreamCommand::Refresh => refreshes += 1,
-            PrivateStreamCommand::Application => {
+            PrivateStreamCommand::Application | PrivateStreamCommand::AccountObserved => {
                 assert!(!is_complete(&finish_socket(&mut peer).outcome))
             }
         }

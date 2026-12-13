@@ -159,6 +159,7 @@ struct Peer {
 struct ScopedPositionPeer {
     enabled: std::sync::atomic::AtomicBool,
     targets: Mutex<Vec<String>>,
+    request_lines: Mutex<Vec<String>>,
     pages: Mutex<HashMap<String, Value>>,
     missing_markets: Mutex<Vec<String>>,
     event_overrides: Mutex<HashMap<String, Value>>,
@@ -315,15 +316,15 @@ impl Peer {
                 }
 
                 let headers = read_headers(&mut stream).await;
-                let target = headers
-                    .lines()
-                    .next()
-                    .unwrap()
-                    .split_whitespace()
-                    .nth(1)
-                    .unwrap();
+                let request_line = headers.lines().next().unwrap();
+                let target = request_line.split_whitespace().nth(1).unwrap();
                 let path = target.split('?').next().unwrap();
                 scope_http.targets.lock().unwrap().push(target.to_string());
+                scope_http
+                    .request_lines
+                    .lock()
+                    .unwrap()
+                    .push(request_line.to_owned());
                 let scoped = scope_http.enabled.load(Ordering::SeqCst);
                 let missing_market = scoped
                     && path
@@ -733,8 +734,10 @@ fn account_or_recovered_order(
 async fn bootstrap_accepts_advancing_timestamps_and_marks_and_reconnect_uses_a_new_session() {
     tokio::time::timeout(Duration::from_secs(15), async {
         let peer = Peer::new(None).await;
-        let (mut client, cache, mut output) = client(&peer);
-        let mut prior = None;
+        let (_harness, mut client, mut output, _data) =
+            bootstrap_consumer(&peer, &bootstrap_instrument(), false);
+        client.start().unwrap();
+        let mut prior: Option<AccountState> = None;
 
         for _ in 0..2 {
             {
@@ -750,10 +753,21 @@ async fn bootstrap_accepts_advancing_timestamps_and_marks_and_reconnect_uses_a_n
                     Poll::Ready(())
                 }).await;
 
-                let state = account(event, &cache);
+                let ExecutionEvent::Account(state) = event else {
+                    panic!("expected opening Cash");
+                };
                 let session = state.info.as_ref().unwrap()["kalshi_session"].clone();
-                assert_ne!(prior.as_ref(), Some(&session));
-                prior = Some(session);
+                if let Some(prior) = &prior {
+                    assert_ne!(prior.event_id, state.event_id);
+                    assert_ne!(prior.info.as_ref().unwrap()["kalshi_session"], session);
+                    AsyncRunner::handle_exec_event(ExecutionEvent::Account(prior.clone()));
+                    std::future::poll_fn(|cx| {
+                        assert!(connect.as_mut().poll(cx).is_pending());
+                        Poll::Ready(())
+                    }).await;
+                }
+                AsyncRunner::handle_exec_event(ExecutionEvent::Account(state.clone()));
+                prior = Some(state.clone());
                 connect.await.unwrap();
                 assert_eq!(state.balances.len(), 1);
                 let balance = state.balances[0];
@@ -768,6 +782,10 @@ async fn bootstrap_accepts_advancing_timestamps_and_marks_and_reconnect_uses_a_n
             assert!(client.is_connected());
             client.disconnect().await.unwrap();
             assert!(!client.is_connected());
+            let requests = peer.cutoff_reads.load(Ordering::SeqCst);
+            AsyncRunner::handle_exec_event(ExecutionEvent::Account(prior.clone().unwrap()));
+            assert!(!client.is_connected());
+            assert_eq!(peer.cutoff_reads.load(Ordering::SeqCst), requests);
         }
 
         assert_eq!(*peer.subscriptions.lock().unwrap(), vec!["fill", "market_positions", "user_orders", "fill", "market_positions", "user_orders"]);
@@ -10027,6 +10045,416 @@ async fn native_cancel_local_rejection_preserves_the_inflight_amendment(#[case] 
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn cash_observation_does_not_recollect_stale_amendment() {
+    let peer = Peer::with_timeout(None, 10).await;
+    {
+        let mut limits = peer.limits.lock().unwrap();
+        limits["usage_tier"] = "expert".into();
+        limits["read"] = json!({"refill_rate": 1000, "bucket_capacity": 3000});
+    }
+    peer.balance.lock().unwrap()["balance_dollars"] = "10.0000".into();
+    peer.submissions.ack_gate.add_permits(1);
+
+    peer.cutoff_gate
+        .forget_permits(peer.cutoff_gate.available_permits());
+    peer.cutoff_gate.add_permits(1);
+    let (harness, mut output, _data) =
+        tokio::time::timeout(Duration::from_secs(10), native_consumer(&peer))
+            .await
+            .expect("opening collection completes");
+    let connected = || {
+        harness
+            .exec_engine()
+            .borrow()
+            .get_client(&harness.client_id())
+            .unwrap()
+            .is_connected()
+    };
+
+    cash_matrix_cutoff(&peer, "startup tick", 2).await;
+    let _startup = cash_matrix_release(&peer, &mut output, "startup tick", 2).await;
+    let order = native_order(&harness, "cash-stale-amend", OrderSide::Buy, true);
+    let id = order.client_order_id();
+    native_submit(&harness, &order, None);
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        native_wait(&mut output, || {
+            native_status(&harness, id) == OrderStatus::Accepted
+        }),
+    )
+    .await
+    .expect("accepted maker order");
+    peer.submissions.written.notified().await;
+    cash_matrix_cutoff(&peer, "submission coverage", 3).await;
+    let _submission = cash_matrix_release(&peer, &mut output, "submission coverage", 3).await;
+
+    let cached = harness.cache().borrow().order(&id).unwrap().clone();
+    let preceding = peer.orders.lock().unwrap().clone();
+    let amended_price = Price::from("0.500000");
+    *peer.changes.mode.lock().unwrap() = "success".into();
+    native_modify(&harness, &cached, None, Some(amended_price));
+    tokio::time::timeout(Duration::from_secs(8), peer.changes.written.notified())
+        .await
+        .expect("amendment reached the venue");
+    let amended = std::mem::replace(&mut *peer.orders.lock().unwrap(), preceding);
+    assert_eq!(amended["orders"][0]["yes_price_dollars"], "0.5000");
+    peer.changes.ack_gate.add_permits(1);
+
+    cash_matrix_cutoff(&peer, "amendment coverage", 4).await;
+    let earlier = cash_matrix_release(&peer, &mut output, "amendment coverage", 4).await;
+    // Keep both publications off the owner until the independent stale reread completes
+    cash_matrix_cutoff(&peer, "independent stale reread", 5).await;
+    let due = cash_matrix_release(&peer, &mut output, "independent stale reread", 5).await;
+    let ExecutionEvent::Account(observed) = &due else {
+        unreachable!()
+    };
+    let cash_id = observed.event_id;
+    let start = peer.scoped_positions.request_lines.lock().unwrap().len();
+
+    // The superseded event can return after the fresh commit. By the time the
+    // exact event returns, the callback has waited for a subsequent decision.
+    AsyncRunner::handle_exec_event(earlier);
+    AsyncRunner::handle_exec_event(due);
+    assert_eq!(
+        harness
+            .cache()
+            .borrow()
+            .account(&harness.account_id())
+            .unwrap()
+            .last_event()
+            .unwrap()
+            .event_id,
+        cash_id
+    );
+    assert!(!connected());
+    assert_eq!(
+        harness.cache().borrow().order(&id).unwrap().price(),
+        cached.price()
+    );
+
+    // If Cash started a collection, the closed cutoff keeps it alive until
+    // this independent refresh is queued. It must then do a second collection.
+    native_refresh(&harness);
+    cash_matrix_cutoff(&peer, "refresh after Cash", 6).await;
+    let next_order = native_order(
+        &harness,
+        "cash-stale-amend-independent",
+        OrderSide::Buy,
+        true,
+    );
+    let next_id = next_order.client_order_id();
+    native_submit(&harness, &next_order, None);
+    tokio::time::timeout(Duration::from_secs(8), peer.submissions.written.notified())
+        .await
+        .expect("the second order reached the venue while recovery is unresolved");
+    assert_eq!(peer.submissions.writes.lock().unwrap().len(), 2);
+    assert!(!connected());
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        native_wait(&mut output, || {
+            native_status(&harness, next_id) == OrderStatus::Submitted
+        }),
+    )
+    .await
+    .expect("the second order and its reservation reached the owner");
+
+    peer.orders.lock().unwrap()["orders"][0] = amended["orders"][0].clone();
+    let balance_stamp = peer.balance.lock().unwrap()["updated_ts"].as_u64().unwrap();
+    peer.cutoff_gate.add_permits(1);
+    let covering = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            match output.recv().await.unwrap() {
+                event @ ExecutionEvent::Order(_) => AsyncRunner::handle_exec_event(event),
+                event @ ExecutionEvent::Account(_) => break event,
+                other => panic!("unexpected authoritative coverage event {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("authoritative collection publishes Cash");
+    assert!(
+        matches!(&covering, ExecutionEvent::Account(cash) if cash.ts_event.as_seconds() == balance_stamp),
+        "collection 6, expected Cash at {balance_stamp}, received {covering:?}"
+    );
+    assert_eq!(
+        harness.cache().borrow().order(&id).unwrap().price(),
+        Some(amended_price)
+    );
+    assert!(!connected());
+
+    // The covering pass waits for its own Cash and the create ack is still
+    // gated. A further cutoff even across a timer tick exposes queued feedback.
+    let feedback = tokio::time::timeout(
+        Duration::from_millis(1250),
+        wait_until_cutoff_after(&peer, 6),
+    )
+    .await;
+    if feedback.is_ok() {
+        let _replacement = cash_matrix_release(&peer, &mut output, "unexpected follow-up", 7).await;
+    }
+    let trace = peer.scoped_positions.request_lines.lock().unwrap()[start..].to_vec();
+    let collections = peer.cutoff_reads.load(Ordering::SeqCst) - 5;
+    let gets = trace.iter().filter(|line| line.starts_with("GET ")).count();
+    let balances = trace
+        .iter()
+        .filter(|line| line.starts_with("GET /portfolio/balance?subaccount=0&exchange_index=3 "))
+        .count();
+    let writes: Vec<_> = trace
+        .iter()
+        .filter(|line| !line.starts_with("GET "))
+        .collect();
+    let amendments = peer.changes.writes.lock().unwrap().len();
+    eprintln!(
+        "REST delayed amendment, Cash {cash_id} after independent collection 5, \
+         {} incremental collections, {} GETs, {} balance GETs, \
+         {amendments} total amendment writes, trace {trace:?}",
+        collections - 1,
+        gets.saturating_sub(9),
+        balances.saturating_sub(2)
+    );
+    assert!(
+        feedback.is_err() && (collections, gets, balances) == (1, 9, 2),
+        "Cash {cash_id}, expected only the independent refresh, \
+         received {collections} collections, {gets} GETs, {balances} balance GETs, {trace:?}"
+    );
+    assert_eq!(amendments, 1);
+    assert_eq!(writes, ["POST /portfolio/events/orders HTTP/1.1"]);
+    assert!(output.is_empty(), "Cash emitted a replacement publication");
+
+    AsyncRunner::handle_exec_event(covering);
+    peer.submissions.ack_gate.add_permits(1);
+    peer.cutoff_gate
+        .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        native_wait(&mut output, || {
+            connected() && native_status(&harness, next_id) == OrderStatus::Accepted
+        }),
+    )
+    .await
+    .expect("independent submission and authoritative amendment resolve");
+    assert_eq!(peer.changes.writes.lock().unwrap().len(), 1);
+    native_disconnect(&harness).await;
+}
+
+async fn cash_matrix_cutoff(peer: &Peer, phase: &str, iteration: usize) {
+    let result = tokio::time::timeout(
+        Duration::from_secs(8),
+        wait_until_cutoff_after(peer, iteration - 1),
+    )
+    .await;
+    assert!(
+        result.is_ok() && peer.cutoff_reads.load(Ordering::SeqCst) == iteration,
+        "{phase}, collection {iteration} cutoff: {:?}",
+        peer.scoped_positions.request_lines.lock().unwrap(),
+    );
+}
+
+async fn cash_matrix_release(
+    peer: &Peer,
+    output: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    phase: &str,
+    iteration: usize,
+) -> ExecutionEvent {
+    let stamp = peer.balance.lock().unwrap()["updated_ts"].as_u64().unwrap();
+    peer.cutoff_gate.add_permits(1);
+    let event = tokio::time::timeout(Duration::from_secs(8), output.recv()).await;
+    assert!(
+        matches!(&event, Ok(Some(ExecutionEvent::Account(cash))) if cash.ts_event.as_seconds() == stamp),
+        "{phase}, collection {iteration} account for timestamp {stamp}: {event:?}, {:?}",
+        peer.scoped_positions.request_lines.lock().unwrap(),
+    );
+    event.unwrap().unwrap()
+}
+
+#[rstest]
+#[case::cash_only("cash", false, 0)]
+#[case::refresh_only("refresh", false, 1)]
+#[case::cash_then_refresh("cash-first", false, 1)]
+#[case::refresh_then_cash("refresh-first", false, 1)]
+#[case::new_order_notice("notice", false, 1)]
+#[case::parked_cash("cash", true, 0)]
+#[case::parked_refresh("refresh", true, 1)]
+#[case::parked_cash_and_refresh("refresh-first", true, 1)]
+#[tokio::test]
+async fn cash_recovery_counts_follow_the_independent_trigger(
+    #[case] trigger: &str,
+    #[case] park: bool,
+    #[case] expected_additional: usize,
+) {
+    let peer = Peer::with_timeout(None, 10).await;
+    {
+        let mut limits = peer.limits.lock().unwrap();
+        limits["usage_tier"] = "expert".into();
+        limits["read"] = json!({"refill_rate": 1000, "bucket_capacity": 3000});
+    }
+    peer.cutoff_gate
+        .forget_permits(peer.cutoff_gate.available_permits());
+    peer.cutoff_gate.add_permits(1);
+    let (harness, mut output, _data) =
+        tokio::time::timeout(Duration::from_secs(10), native_consumer(&peer))
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "opening, collection 1: {:?}",
+                    peer.scoped_positions.request_lines.lock().unwrap()
+                )
+            });
+
+    // Give the worker its startup tick and hold the generated Cash. Its released
+    // Waiting pass suppresses further ticks during submission setup.
+    cash_matrix_cutoff(&peer, "startup tick", 2).await;
+    let earlier = cash_matrix_release(&peer, &mut output, "startup tick", 2).await;
+    let order = native_order(&harness, "cash-ordinary", OrderSide::Buy, true);
+    let id = order.client_order_id();
+    peer.submissions.ack_gate.add_permits(1);
+    native_submit(&harness, &order, None);
+    tokio::time::timeout(
+        Duration::from_secs(8),
+        native_wait(&mut output, || {
+            native_status(&harness, id) == OrderStatus::Accepted
+        }),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "submission, collection 3: {:?}",
+            peer.scoped_positions.request_lines.lock().unwrap()
+        )
+    });
+    cash_matrix_cutoff(&peer, "submission coverage", 3).await;
+    let due = cash_matrix_release(&peer, &mut output, "submission coverage", 3).await;
+    let requests = peer.scoped_positions.request_lines.lock().unwrap().len();
+    let refresh = || {
+        let cmd = QueryAccount::new(
+            harness.trader_id(),
+            Some(harness.client_id()),
+            harness.account_id(),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        );
+        harness
+            .exec_engine()
+            .borrow()
+            .get_client(&harness.client_id())
+            .unwrap()
+            .query_account(cmd)
+            .unwrap();
+    };
+    let connected = || {
+        harness
+            .exec_engine()
+            .borrow()
+            .get_client(&harness.client_id())
+            .unwrap()
+            .is_connected()
+    };
+    assert!(!connected());
+
+    let mut iteration = 3;
+    let mut phases = Vec::new();
+    if park {
+        iteration += 1;
+        refresh();
+        cash_matrix_cutoff(&peer, "park original", iteration).await;
+    }
+    // On the ordinary path, the older publication is observed while the exact
+    // replacement remains due. On the parked path, Cash can finish the old pass.
+    let cash = if park { due } else { earlier };
+    match trigger {
+        "cash" => AsyncRunner::handle_exec_event(cash),
+        "refresh" => refresh(),
+        "cash-first" => {
+            AsyncRunner::handle_exec_event(cash);
+            refresh();
+        }
+        "refresh-first" => {
+            refresh();
+            AsyncRunner::handle_exec_event(cash);
+        }
+        "notice" => {
+            AsyncRunner::handle_exec_event(cash);
+            let mut notice = peer.orders.lock().unwrap()["orders"][0].clone();
+            let updated: jiff::Timestamp = notice["last_update_time"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            notice["last_updated_ts_ms"] = updated.as_millisecond().into();
+            *peer.notification.lock().unwrap() = Some(json!({"type": "user_order", "msg": notice}));
+            peer.notification_ready.notify_one();
+        }
+        _ => unreachable!(),
+    }
+    if park && trigger != "refresh" {
+        assert!(
+            connected(),
+            "Cash completes the prior pass at the closed cutoff gate"
+        );
+    }
+    let phase = [trigger, if park { "parked" } else { "ordinary" }].join(" ");
+    let mut phase_start = requests;
+    if park {
+        let _replacement =
+            cash_matrix_release(&peer, &mut output, "original parked read", iteration).await;
+        // An independently scheduled follow-up can start its first balance as
+        // soon as the original publishes Cash. Split the trace by collection.
+        phase_start += 9;
+        phases.push(("original", requests, phase_start));
+    }
+    for _ in 0..expected_additional {
+        iteration += 1;
+        cash_matrix_cutoff(&peer, &phase, iteration).await;
+        let _replacement = cash_matrix_release(&peer, &mut output, &phase, iteration).await;
+    }
+
+    // Keep replacement Cash undelivered across a tick. A tick only rechecks
+    // Waiting, so the closed cutoff gate exposes an unexpected follow-up.
+    let extra = tokio::time::timeout(
+        Duration::from_millis(1250),
+        wait_until_cutoff_after(&peer, iteration),
+    )
+    .await;
+    let full_trace = peer.scoped_positions.request_lines.lock().unwrap().clone();
+    assert!(
+        extra.is_err() && output.is_empty(),
+        "{phase}, after collection {iteration}: {full_trace:?}"
+    );
+    phases.push(("additional", phase_start, full_trace.len()));
+    for (name, start, end) in phases {
+        eprintln!(
+            "REST {phase} {name}, through collection {iteration}: {:?}",
+            &full_trace[start..end]
+        );
+    }
+    let lines = &full_trace[requests..];
+    let expected_collections = usize::from(park) + expected_additional;
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("GET /historical/cutoff "))
+            .count(),
+        expected_collections,
+        "{phase}, collection {iteration}: {lines:?}"
+    );
+    assert_eq!(
+        lines.iter().filter(|line| line.starts_with("GET /portfolio/balance?subaccount=0&exchange_index=3 ")).count(),
+        expected_collections * 2,
+        "{phase}, collection {iteration}: {lines:?}"
+    );
+    assert!(
+        lines.iter().all(|line| line.starts_with("GET ")),
+        "{phase}: {lines:?}"
+    );
+    assert_eq!(lines.len(), expected_collections * 9, "{phase}: {lines:?}");
+    assert_eq!(peer.submissions.writes.lock().unwrap().len(), 1);
+    assert!(peer.changes.writes.lock().unwrap().is_empty());
+    native_disconnect(&harness).await;
 }
 
 #[rstest]
