@@ -757,16 +757,14 @@ impl KalshiExecutionClient {
             ..Default::default()
         };
 
-        let fills = if let Some((snapshot, intake)) = historical {
-            collect_fills_with(
+        let fills = if let Some((snapshot, _)) = historical {
+            collect_fills(
                 &self.http,
                 &query,
                 None,
                 ts_init,
                 &snapshot.cutoff,
                 max_pages,
-                None,
-                |page| self.retain_report_page(|_| Some(value), page, intake),
             )
             .await?
         } else {
@@ -2620,10 +2618,8 @@ impl KalshiExecutionClient {
             return Ok(ReportFill::PreviouslyApplied);
         }
 
-        if cache.is_some()
-            && !local
-            && !notice.is_some_and(|notice| notice.order.is_none() && notice.ticker == fill.ticker)
-        {
+        // A notice keyed to this trade rules out omission even with incomplete identity
+        if cache.is_some() && !local && notice.is_none() {
             return Ok(ReportFill::NoLocalIndication);
         }
 

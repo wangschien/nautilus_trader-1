@@ -9064,16 +9064,20 @@ async fn piece7_historical_omission_preserves_worker_window_and_close() {
 }
 
 #[rstest]
-#[case::matching_before_page(true, false, Some("prior-order"), true)]
-#[case::matching_after_deferral(true, true, Some("prior-order"), true)]
-#[case::legacy_after_deferral(true, true, None, true)]
-#[case::unrelated_order(true, true, Some("other-order"), false)]
-#[case::notice_alone(false, false, Some("prior-order"), false)]
+#[case::matching_before_page(true, false, Some("prior-order"), true, true)]
+#[case::matching_after_deferral(true, true, Some("prior-order"), true, true)]
+#[case::legacy_after_deferral(true, true, None, true, true)]
+#[case::marketless_before_page(true, false, None, false, true)]
+#[case::marketless_after_deferral(true, true, None, false, true)]
+#[case::unrelated_order(true, true, Some("other-order"), true, false)]
+#[case::notice_alone(false, false, Some("prior-order"), true, false)]
+#[case::marketless_notice_alone(false, false, None, false, false)]
 #[tokio::test]
 async fn piece7_omission_checks_queued_notices(
     #[case] has_history: bool,
     #[case] after_deferral: bool,
     #[case] order: Option<&str>,
+    #[case] has_market: bool,
     #[case] local_history: bool,
 ) {
     use nautilus_common::clients::ExecutionClient;
@@ -9117,9 +9121,15 @@ async fn piece7_omission_checks_queued_notices(
     } else {
         frame["msg"].as_object_mut().unwrap().remove("order_id");
     }
+    if !has_market {
+        frame["msg"]
+            .as_object_mut()
+            .unwrap()
+            .remove("market_ticker");
+    }
 
     let before = http_len(&peer);
-    let report = {
+    let (report, queued_notice) = {
         let report = client.generate_mass_status(None);
         tokio::pin!(report);
         if after_deferral {
@@ -9141,20 +9151,33 @@ async fn piece7_omission_checks_queued_notices(
             .await
             .unwrap();
         assert_eq!(peer.ws_events.len(), 1);
-        let (_, sequence, covered, floor) = notice_facts(&peer, trade).unwrap();
+        let notice = notice_facts(&peer, trade).unwrap();
+        let (_, sequence, covered, floor) = notice;
         assert_eq!(sequence, 0, "the worker has not consumed the notice");
         assert!(!covered);
         assert_eq!(floor, UnixNanos::from(second));
         assert_eq!(obligation_floor(&peer), Some(UnixNanos::from(second)));
         assert!(!passive_connected(&client));
-        report.await
+        (report.await, notice)
     };
 
     let expected_floor = if local_history { T1_NANOS } else { second };
     if local_history {
-        assert!(report.unwrap_err().is::<RecoveryContextError>());
-        assert!(rest_contains(&peer, "prior-partial-1"));
-        assert!(rest_contains(&peer, "prior-partial-2"));
+        let error = report.expect_err("related notice forbids omission");
+        assert!(matches!(
+            error.downcast_ref::<RecoveryContextError>(),
+            Some(RecoveryContextError::Order)
+        ));
+        {
+            let state = peer.private.state.lock().unwrap();
+            let registry = state.registry.lock().unwrap();
+            for (trade, ts) in [("prior-partial-1", T1_NANOS), ("prior-partial-2", second)] {
+                let fill = &registry.rest_rows()[&TradeId::from(trade)];
+                assert_eq!(fill.venue_order_id, "prior-order");
+                assert_eq!(fill.ticker, peer.instrument_id.symbol.as_str());
+                assert_eq!(fill.ts_event, UnixNanos::from(ts));
+            }
+        }
         assert!(matches!(
             peer.requests.try_recv(),
             Ok(PrivateStreamCommand::Refresh)
@@ -9167,13 +9190,14 @@ async fn piece7_omission_checks_queued_notices(
         assert!(!rest_contains(&peer, "prior-partial-2"));
     }
     assert_eq!(peer.ws_events.len(), 1);
-    assert!(notice_facts(&peer, trade).is_some());
+    assert_eq!(notice_facts(&peer, trade), Some(queued_notice));
     assert!(peer.requests.is_empty());
     assert_eq!(peer.private.state.lock().unwrap().start, start);
     assert_eq!(
         obligation_floor(&peer),
         Some(UnixNanos::from(expected_floor))
     );
+    assert!(!peer.private.ready.load(Ordering::Acquire));
     assert!(!passive_connected(&client));
 
     // Compare the effective read with the notice alone, excluding another observation of the rows.
@@ -9197,7 +9221,17 @@ async fn piece7_omission_checks_queued_notices(
     assert_eq!(count_trade(&peer.drain(), trade.into()), 0);
 
     let (sender, _registration, close, mut output) = arm_close(&peer, &owner);
-    assert!(!super::super::settlement::publish_close(&sender, close).unwrap());
+    let close_allowed = !has_market && !local_history;
+    assert_eq!(
+        super::super::settlement::publish_close(&sender, close).unwrap(),
+        close_allowed
+    );
+    if close_allowed {
+        assert!(matches!(
+            output.try_recv(),
+            Ok(DataEvent::Data(Data::InstrumentClose(_)))
+        ));
+    }
     assert!(output.try_recv().is_err());
     assert_eq!(counts.manager.load(Ordering::SeqCst), 0);
     drop(client);
@@ -9317,12 +9351,17 @@ async fn piece7_late_cache_context_uses_ordinary_reports(#[case] after_proposal:
     peer.shutdown().await;
 }
 
+#[rstest]
+#[case::empty(false)]
+#[case::contradictory_fill(true)]
 #[tokio::test]
-async fn piece7_fallback_fill_page_preserves_evidence_on_error() {
+async fn piece7_external_order_fill_probe_is_read_only(#[case] contradictory: bool) {
     use nautilus_common::clients::ExecutionClient;
 
     let mut peer = ProofPeer::open().await;
     let original = grant_without_local_fill(&mut peer).await;
+    let counts = Counts::new();
+    let owner = Owner::new(&peer, &counts, true);
     stage_prior_session_fills(&peer, &original);
     let fill = {
         let mut books = peer.books.lock().unwrap();
@@ -9332,31 +9371,57 @@ async fn piece7_fallback_fill_page_preserves_evidence_on_error() {
         fill
     };
     let client = admission_client(&peer, report_cache(&peer));
+    let start = peer.private.state.lock().unwrap().start;
     let report = client.generate_mass_status(None);
     tokio::pin!(report);
+    let before = http_len(&peer);
     park_after_request(
         &peer,
-        http_len(&peer),
+        before,
         |target| target.starts_with("/portfolio/positions?"),
         report.as_mut(),
     )
     .await;
     assert!(passive_connected(&client));
     assert_eq!(obligation_floor(&peer), None);
-    peer.books.lock().unwrap().fills = serde_json::json!({"fills": [fill], "cursor": ""});
+    if contradictory {
+        peer.books.lock().unwrap().fills = serde_json::json!({"fills": [fill], "cursor": ""});
+    }
 
-    let error = report
-        .await
-        .expect_err("the nominally unfilled order has a fill");
-    assert!(format!("{error:#}").contains("external order recovery lacks command metadata"));
-    assert!(!passive_connected(&client));
-    assert!(rest_contains(&peer, "prior-partial-1"));
-    assert_eq!(obligation_floor(&peer), Some(UnixNanos::from(T1_NANOS)));
-    assert!(matches!(
-        peer.requests.try_recv(),
-        Ok(PrivateStreamCommand::Refresh)
-    ));
+    let result = report.await;
+    if contradictory {
+        let error = result.expect_err("the nominally unfilled order has a fill");
+        assert!(format!("{error:#}").contains("external order recovery lacks command metadata"));
+    } else {
+        let mass = result.unwrap().expect("mass status");
+        assert!(
+            !mass
+                .order_reports()
+                .contains_key(&VenueOrderId::from("prior-order"))
+        );
+        assert!(mass.fill_reports().is_empty());
+    }
+    assert!(
+        peer.http_targets.lock().unwrap()[before..]
+            .iter()
+            .any(|target| {
+                target.starts_with("/portfolio/fills?") && target.contains("order_id=prior-order")
+            })
+    );
+    assert_eq!(peer.private.state.lock().unwrap().start, start);
+    assert!(peer.private.ready.load(Ordering::Acquire));
+    assert!(passive_connected(&client));
+    assert!(!rest_contains(&peer, "prior-partial-1"));
+    assert_eq!(obligation_floor(&peer), None);
     assert!(peer.requests.is_empty());
+
+    let (sender, _registration, close, mut output) = arm_close(&peer, &owner);
+    assert!(super::super::settlement::publish_close(&sender, close).unwrap());
+    assert!(matches!(
+        output.try_recv(),
+        Ok(DataEvent::Data(Data::InstrumentClose(_)))
+    ));
+    assert_eq!(counts.manager.load(Ordering::SeqCst), 0);
     peer.shutdown().await;
 }
 
