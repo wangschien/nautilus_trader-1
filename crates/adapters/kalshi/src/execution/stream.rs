@@ -47,7 +47,9 @@ use super::{
         RecoveryContextError, RecoveryNotices, RecoveryOutcome, RetryRefused, Settlement,
         TransportSample,
     },
-    load_definition, reports, timestamp,
+    load_definition, reports,
+    snapshot::collect_settlement,
+    timestamp,
 };
 use crate::{
     common::enums::MarketStatus,
@@ -55,7 +57,7 @@ use crate::{
     http::{
         client::KalshiHttpClient,
         models::{Field, OrderStatus as VenueStatus},
-        query::{AccountQuery, SettlementsQuery},
+        query::AccountQuery,
     },
     websocket::{
         client::{KalshiWebSocketClient, KalshiWsEvent},
@@ -1391,35 +1393,10 @@ impl PrivateStream {
             let mut net = None;
 
             if needs_opening {
-                let page = self
-                    .http
-                    .get_all_settlements(
-                        SettlementsQuery {
-                            ticker: Some(position.ticker.clone()),
-                            subaccount: self.config.subaccount,
-                            ..Default::default()
-                        },
-                        100,
-                    )
-                    .await?;
-
-                anyhow::ensure!(page.complete, "settlement pagination is incomplete");
-
-                let records: Vec<_> = page
-                    .records
-                    .iter()
-                    .filter(|record| {
-                        record.ticker == position.ticker
-                            && i64::from(record.exchange_index)
-                                == i64::from(self.config.exchange_index)
-                    })
-                    .collect();
-
-                anyhow::ensure!(
-                    records.len() == 1,
-                    "settlement lacks unique contract-count authority"
-                );
-                let record = records[0];
+                let record =
+                    collect_settlement(&self.http, &self.config.account_query(), &position.ticker)
+                        .await?
+                        .context("settlement lacks unique contract-count authority")?;
                 anyhow::ensure!(
                     record.yes_count_fp.0 >= Decimal::ZERO
                         && record.no_count_fp.0 >= Decimal::ZERO
@@ -2908,6 +2885,141 @@ mod tests {
             }
             socket.write_all(response.as_bytes()).await.unwrap();
         }
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::identical(None, "last", None)]
+    #[case::conflicting_revenue(
+        Some("revenue_dollars"),
+        "",
+        Some("parse error: conflicting execution record")
+    )]
+    #[case::conflicting_value(
+        Some("value_dollars"),
+        "",
+        Some("parse error: conflicting execution record")
+    )]
+    #[case::incomplete(None, "next", Some("pagination failed: repeated cursor"))]
+    #[tokio::test]
+    async fn settlement_recovery_requires_complete_consistent_pages(
+        #[case] changed_field: Option<&str>,
+        #[case] continuation: &str,
+        #[case] error: Option<&str>,
+    ) {
+        use serde_json::{Value, json};
+
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let definitions: Value =
+            serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+        let mut market = definitions["definitions"]["settled"]["market"].clone();
+        market["status"] = "finalized".into();
+        let ticker = market["ticker"].as_str().unwrap();
+        let mut position = fixtures["positions"]["market_positions"][0].clone();
+        position["ticker"] = market["ticker"].clone();
+        position["exchange_index"] = market["exchange_index"].clone();
+        position["last_updated_ts"] = market["settlement_ts"].clone();
+        let mut fill = fixtures["fills"]["fills"][0].clone();
+        fill["ticker"] = market["ticker"].clone();
+        let snapshot = KalshiExecutionSnapshot {
+            orders: Vec::new(),
+            fills: vec![serde_json::from_value(fill).unwrap()],
+            positions: Vec::new(),
+            positions_settled: vec![serde_json::from_value(position).unwrap()],
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+            lookback_start: None,
+            ts_init: UnixNanos::from(u64::MAX - 1000),
+        };
+
+        let mut record = fixtures["settlements"]["settlements"][0].clone();
+        record["ticker"] = market["ticker"].clone();
+        record["exchange_index"] = market["exchange_index"].clone();
+        record["settled_time"] = market["settlement_ts"].clone();
+        record["revenue_dollars"] = "3.259901".into();
+        record["value_dollars"] = "1.000000".into();
+        let mut foreign = record.clone();
+        foreign["exchange_index"] = 3.into();
+        foreign["yes_count_fp"] = "99.00".into();
+        let mut replay = record.clone();
+        if let Some(field) = changed_field {
+            replay[field] = "0.123456".into();
+        }
+
+        let first = format!("/portfolio/settlements?ticker={ticker}&subaccount=7");
+        let second = format!("/portfolio/settlements?ticker={ticker}&cursor=next&subaccount=7");
+        let last = format!("/portfolio/settlements?ticker={ticker}&cursor=last&subaccount=7");
+        let market_path = format!("/markets/{ticker}");
+        let replies = HashMap::from([
+            (market_path, json!({"market": market})),
+            ("/account/limits".into(), fixtures["limits"].clone()),
+            ("/account/endpoint_costs".into(), fixtures["costs"].clone()),
+            (
+                first.clone(),
+                json!({"settlements": [record, foreign], "cursor": "next"}),
+            ),
+            (
+                second.clone(),
+                json!({"settlements": [replay], "cursor": continuation}),
+            ),
+            (last.clone(), fixtures["empty_settlements"].clone()),
+        ]);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let transport = KalshiDataClientConfig {
+            api_key_id: Some("settlement-test".into()),
+            private_key: Some(keys::ed25519_pkcs8().into()),
+            base_url_http: Some(format!("http://{}", listener.local_addr().unwrap()).into()),
+            ..Default::default()
+        };
+        let mut private = stream(&transport);
+        private.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
+        private.config.subaccount = 7;
+        private.config.exchange_index = 2;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let server = tokio::spawn(serve_recovery(
+            listener,
+            Arc::clone(&requests),
+            move |target| (200, replies[target].clone()),
+        )); // tokio-import-ok
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            private.prepare_settlements(&snapshot),
+        )
+        .await;
+        server.abort();
+        let result = result.unwrap();
+        let mut expected = vec![first.as_str(), second.as_str()];
+        if let Some(error) = error {
+            assert_eq!(
+                result
+                    .err()
+                    .expect("settlement collection must fail")
+                    .to_string(),
+                error
+            );
+        } else {
+            let settlements = result.unwrap();
+            assert_eq!(settlements.len(), 1);
+            assert_eq!(settlements[0].net, Some(Decimal::new(-125, 2)));
+            expected.push(&last);
+        }
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(
+            requests
+                .iter()
+                .map(String::as_str)
+                .filter(|target| target.starts_with("/portfolio/settlements"))
+                .collect::<Vec<_>>(),
+            expected,
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|target| !target.starts_with("/portfolio/balance"))
+        );
     }
 
     #[cfg(not(all(feature = "simulation", madsim)))]

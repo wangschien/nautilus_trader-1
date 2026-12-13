@@ -90,6 +90,54 @@ fn exact_response_fixtures_roundtrip_every_mapped_field() {
 }
 
 #[rstest]
+#[case::legacy(None, None, Field::Missing, Field::Missing)]
+#[case::null(Some(Value::Null), Some(Value::Null), Field::Null, Field::Null)]
+#[case::zero(
+    Some("0.0000".into()),
+    Some("0.000000".into()),
+    Field::Value(fp("0.0000")),
+    Field::Value(fp("0.000000")),
+)]
+#[case::fractional(
+    Some("3.259901".into()),
+    Some("0.123456".into()),
+    Field::Value(fp("3.259901")),
+    Field::Value(fp("0.123456")),
+)]
+fn settlement_payout_fields_roundtrip(
+    #[case] revenue: Option<Value>,
+    #[case] value: Option<Value>,
+    #[case] expected_revenue: Field<FixedPoint>,
+    #[case] expected_value: Field<FixedPoint>,
+) {
+    let mut wire = fixture("settlements");
+    let row = wire["settlements"][0].as_object_mut().unwrap();
+    row.extend(
+        [("revenue_dollars", revenue), ("value_dollars", value)]
+            .into_iter()
+            .filter_map(|(field, value)| value.map(|value| (field.to_owned(), value))),
+    );
+
+    let response: SettlementsResponse = serde_json::from_value(wire.clone()).unwrap();
+    assert_eq!(response.settlements[0].revenue_dollars, expected_revenue);
+    assert_eq!(response.settlements[0].value_dollars, expected_value);
+    assert_eq!(serde_json::to_value(response).unwrap(), wire);
+}
+
+#[rstest]
+#[case::scientific("1e-3".into())]
+#[case::number(serde_json::json!(1))]
+#[case::overprecision("0.12345678901234567890123456789".into())]
+fn malformed_settlement_payout_is_rejected(
+    #[case] value: Value,
+    #[values("revenue_dollars", "value_dollars")] field: &str,
+) {
+    let mut wire = fixture("settlements");
+    wire["settlements"][0][field] = value;
+    assert!(serde_json::from_value::<SettlementsResponse>(wire).is_err());
+}
+
+#[rstest]
 #[case("0.000000")]
 #[case("-1234567890123456789.123456789")]
 #[case("2.75")]

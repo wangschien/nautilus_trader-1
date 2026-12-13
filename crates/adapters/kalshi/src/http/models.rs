@@ -464,10 +464,16 @@ pub struct Settlement {
     pub no_count_fp: FixedPoint,
     pub no_total_cost_dollars: FixedPoint,
     pub revenue: i64,
+    /// Exact payout after any settlement rounding fee.
+    #[serde(default, skip_serializing_if = "Field::is_missing")]
+    pub revenue_dollars: Field<FixedPoint>,
     pub settled_time: Timestamp,
     pub fee_cost: FixedPoint,
     #[serde(default, skip_serializing_if = "Field::is_missing")]
     pub value: Field<i64>,
+    /// Exact payout per YES contract.
+    #[serde(default, skip_serializing_if = "Field::is_missing")]
+    pub value_dollars: Field<FixedPoint>,
 }
 
 /// A private fill with stable fill, trade, and order identities.

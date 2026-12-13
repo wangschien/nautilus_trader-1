@@ -37,11 +37,12 @@ use crate::{
         error::KalshiHttpError,
         models::{
             Field, Fill, HistoricalCutoff, MarketPosition, Order, OrderStatus, PositionsResponse,
+            Settlement,
         },
         parse::Pagination,
         query::{
             AccountQuery, FillsQuery, HistoricalPositionsQuery, HistoryQuery, OrdersQuery,
-            PositionsQuery,
+            PositionsQuery, SettlementsQuery,
         },
     },
 };
@@ -806,6 +807,40 @@ async fn collect_positions_settled(
         .collect();
     positions_settled.sort_by(|a, b| a.ticker.cmp(&b.ticker));
     Ok(positions_settled)
+}
+
+pub(super) async fn collect_settlement(
+    http: &KalshiHttpClient,
+    account: &AccountQuery,
+    ticker: &str,
+) -> Result<Option<Settlement>, KalshiHttpError> {
+    let mut records = HashMap::new();
+    collect_pages(
+        RECOVERY_MAX_PAGES,
+        &mut records,
+        |record: &Settlement| record.ticker.clone(),
+        |cursor| async move {
+            let mut page = http
+                .get_settlements(&SettlementsQuery {
+                    ticker: Some(ticker.to_owned()),
+                    cursor,
+                    subaccount: account.subaccount,
+                    ..Default::default()
+                })
+                .await?;
+
+            let empty = page.settlements.is_empty();
+            // The venue provides no shard filter for settlements.
+            page.settlements.retain(|record| {
+                record.ticker == ticker
+                    && i64::from(record.exchange_index) == i64::from(account.exchange_index)
+            });
+            Ok((page.settlements, page.cursor, empty))
+        },
+    )
+    .await?;
+
+    Ok(records.remove(ticker))
 }
 
 fn position_page(
