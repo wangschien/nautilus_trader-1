@@ -1184,14 +1184,8 @@ impl PrivateStream {
                 )
             };
 
-            let intake = super::snapshot::FillPageIntake {
-                registry,
-                ready: Arc::clone(&self.ready),
-                introduced: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                on_new_debt: None,
-            };
             let mut snapshot =
-                collect_recovery_snapshot(&http, query, start, &tracked, &owned, Some(&intake))
+                collect_recovery_snapshot(&http, query, start, &tracked, &owned, Some(&registry))
                     .await?;
 
             for id in external {

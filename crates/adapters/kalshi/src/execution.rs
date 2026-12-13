@@ -66,7 +66,7 @@ use nautilus_model::{
     enums::{AccountType, LiquiditySide, OmsType, OrderStatus},
     events::{AccountState, OrderDeniedReason, OrderEventAny, OrderInitialized},
     identifiers::{
-        AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, Venue, VenueOrderId,
+        AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, TradeId, Venue, VenueOrderId,
     },
     instruments::{BinaryOption, Instrument, InstrumentAny},
     orders::{Order, OrderAny},
@@ -88,7 +88,7 @@ use self::{
     mutation::{ADMISSION_TIMEOUT, Command, Mutation, PendingMutation},
     settlement::Registration,
     snapshot::{
-        FillPageIntake, collect_fills, collect_fills_with, collect_orders,
+        FillPage, ReportFill, collect_fills, collect_fills_with, collect_orders,
         collect_positions_current, collect_recovery_snapshot, collect_snapshot_at, load_definition,
         timestamp, validate_definition, validate_order_scope,
     },
@@ -102,6 +102,7 @@ use crate::{
     config::{KalshiDataClientConfig, KalshiExecutionClientConfig},
     http::{
         client::KalshiHttpClient,
+        error::KalshiHttpError,
         models::{
             Field, Fill, MarketPosition, Order as VenueOrder, OrderStatus as VenueOrderStatus,
         },
@@ -1985,52 +1986,24 @@ impl ExecutionClient for KalshiExecutionClient {
             ..Default::default()
         };
 
-        let retain_until = cmd.end.map_or(ts_init, |end| end.min(ts_init));
-        let intake = self.report_intake();
-        // Page retention records identity before the next await. A completed
-        // report leaves the grant for full-term admission. A failed later page
-        // revokes it under the registry guard and asks for one Refresh.
-        let fills = match collect_fills_with(
+        let mut identity_error = None;
+        let fills = collect_fills_with(
             &self.http,
             &query,
             cmd.start,
             ts_init,
             &cutoff,
             max_pages,
-            Some(&intake),
-            Some(retain_until),
+            cmd.end,
+            |page| self.retain_report_page(&orders, page, None, &mut identity_error),
         )
-        .await
-        {
-            Ok(fills) => fills,
-            Err(error) => {
-                if intake.revoke_if_introduced()
-                    && let Some(refresh) = &self.refresh
-                {
-                    let _ = refresh.send(PrivateStreamCommand::Refresh);
-                }
-                return Err(error.into());
-            }
-        };
+        .await?;
+        if let Some(e) = identity_error {
+            return Err(e);
+        }
         let mut reports = Vec::new();
 
         for value in &fills {
-            if cmd
-                .instrument_id
-                .is_some_and(|id| id.symbol.as_str() != value.ticker)
-                || cmd
-                    .venue_order_id
-                    .is_some_and(|id| id.as_str() != value.order_id)
-            {
-                continue;
-            }
-
-            let ts_event = timestamp(&value.created_time)?;
-
-            if cmd.end.is_some_and(|end| ts_event > end) {
-                continue;
-            }
-
             let order = orders
                 .get(value.order_id.as_str())
                 .context("fill lacks order evidence")?;
@@ -2104,27 +2077,21 @@ impl ExecutionClient for KalshiExecutionClient {
             .transpose()?
             .map(|duration| requested_at.saturating_sub(duration));
         let max_pages = 100;
-        let intake = self.report_intake();
-        let snapshot = match collect_snapshot_at(
+        let mut identity_error = None;
+        let snapshot = collect_snapshot_at(
             &self.http,
             &self.config.account_query(),
             start,
             max_pages,
             requested_at,
-            Some(&intake),
+            |orders, page| {
+                self.retain_report_page(orders, page, Some(recovery_start), &mut identity_error)
+            },
         )
-        .await
-        {
-            Ok(snapshot) => snapshot,
-            Err(error) => {
-                if intake.revoke_if_introduced()
-                    && let Some(refresh) = &self.refresh
-                {
-                    let _ = refresh.send(PrivateStreamCommand::Refresh);
-                }
-                return Err(error.into());
-            }
-        };
+        .await?;
+        if let Some(e) = identity_error {
+            return Err(e);
+        }
         let mut orders = Vec::new();
         let mut omitted = 0;
         let mut omitted_history = HashSet::new();
@@ -2222,21 +2189,164 @@ impl ExecutionClient for KalshiExecutionClient {
 }
 
 impl KalshiExecutionClient {
-    /// Owner report intake. A failed collection revokes ready and sends Refresh.
-    fn report_intake(&self) -> FillPageIntake {
-        let registry = Arc::clone(
-            &self
+    fn retain_report_page(
+        &self,
+        orders: &HashMap<String, VenueOrder>,
+        page: FillPage<'_>,
+        recovery_start: Option<UnixNanos>,
+        identity_error: &mut Option<anyhow::Error>,
+    ) -> Result<(), KalshiHttpError> {
+        let mut refresh_due = false;
+        let result = {
+            let private = self
                 .private
                 .lock()
-                .expect("private state lock is not poisoned")
-                .registry,
-        );
-        FillPageIntake {
-            registry,
-            ready: Arc::clone(&self.ready),
-            introduced: Arc::new(AtomicBool::new(false)),
-            on_new_debt: None,
+                .expect("private state lock is not poisoned");
+            let cache = self.cache.try_borrow().ok();
+            let mut registry = private.registry.lock().expect("fill registry");
+            page.for_each(|fill, ts| {
+                let source = orders.get(fill.order_id.as_str());
+                let disposition = self.report_fill_disposition(
+                    &private,
+                    &registry,
+                    cache.as_deref(),
+                    fill,
+                    source,
+                    recovery_start,
+                );
+                if matches!(disposition, Ok(ReportFill::PossibleOmission)) {
+                    return;
+                }
+
+                if snapshot::retain_report_fill(&mut registry, fill, ts)
+                    && !matches!(disposition, Ok(ReportFill::PreviouslyApplied))
+                {
+                    self.ready.store(false, Ordering::Release);
+                    refresh_due = true;
+                }
+                // Match report error timing while preserving the page's evidence under its guards
+                if let Err(e) = disposition {
+                    identity_error.get_or_insert(e);
+                }
+            })
+        };
+        if refresh_due && let Some(refresh) = &self.refresh {
+            let _ = refresh.send(PrivateStreamCommand::Refresh);
         }
+        result
+    }
+
+    fn report_fill_disposition(
+        &self,
+        private: &PrivateState,
+        registry: &fill_registry::FillRegistry,
+        cache: Option<&Cache>,
+        fill: &Fill,
+        source: Option<&VenueOrder>,
+        recovery_start: Option<UnixNanos>,
+    ) -> anyhow::Result<ReportFill> {
+        let Some(source) = source else {
+            // Preserve the venue identity even when the report cannot resolve its source order
+            return Ok(ReportFill::Unresolved);
+        };
+
+        let venue = VenueOrderId::new_checked(&fill.order_id)?;
+        let instrument = parse_instrument_id(&fill.ticker)?;
+        anyhow::ensure!(
+            source.ticker == fill.ticker && fill.market_ticker == fill.ticker,
+            "fill order or instrument identity mismatch"
+        );
+
+        let private_order = private.source_order(source)?;
+        let private_id = private_order.as_ref().map(|order| order.client_order_id());
+        let client_id = if cache.is_some() {
+            self.client_order_id(source)?
+        } else if source.client_order_id.is_empty() {
+            None
+        } else {
+            Some(ClientOrderId::new_checked(&source.client_order_id)?)
+        };
+        anyhow::ensure!(
+            client_id.zip(private_id).is_none_or(|(a, b)| a == b),
+            "private and cached client order identities disagree"
+        );
+        let client_id = client_id.or(private_id);
+        let reverse = cache.and_then(|cache| cache.client_order_id(&venue));
+        let forward = cache
+            .zip(client_id)
+            .and_then(|(cache, id)| cache.venue_order_id(&id));
+        anyhow::ensure!(
+            forward.is_none_or(|id| *id == venue),
+            "cached venue order identity mismatch"
+        );
+        let cached = cache
+            .zip(client_id)
+            .and_then(|(cache, id)| cache.order_ref(&id));
+        if let Some(order) = &cached {
+            anyhow::ensure!(
+                order.venue_order_id().is_none_or(|id| id == venue)
+                    && order.instrument_id() == instrument
+                    && order
+                        .account_id()
+                        .is_none_or(|id| id == self.core.account_id),
+                "cached fill identity mismatch"
+            );
+        }
+        if let Some(order) = &private_order {
+            anyhow::ensure!(
+                order.instrument_id() == instrument
+                    && order
+                        .account_id()
+                        .is_none_or(|id| id == self.core.account_id),
+                "private fill identity mismatch"
+            );
+        }
+
+        let trade = TradeId::new_checked(&fill.trade_id).ok();
+        if fill.fill_id == fill.trade_id
+            && let (Some(order), Some(id), Some(trade)) = (&cached, client_id, trade)
+            && order.trade_ids().contains(&&trade)
+            && order.events().iter().any(|event| {
+                matches!(event, OrderEventAny::Filled(event)
+                    if event.account_id == self.core.account_id
+                        && event.instrument_id == instrument
+                        && event.venue_order_id == venue
+                        && event.client_order_id == id
+                        && event.trade_id == trade)
+            })
+        {
+            return Ok(ReportFill::PreviouslyApplied);
+        }
+
+        // Position and coverage proof comes after the fill pages. Keep these rows in the report
+        // collection so a validated omission cannot add private recovery work.
+        if let Some(start) = recovery_start
+            && fill.fill_id == fill.trade_id
+            && trade.is_some()
+            && matches!(
+                source.status,
+                VenueOrderStatus::Executed | VenueOrderStatus::Canceled
+            )
+            && !source.fill_count_fp.0.is_zero()
+            && source.remaining_count_fp.0.is_zero()
+            && timestamp(&source.last_update_time)? < start.min(private.start)
+            && cache.is_some()
+            && private_order.is_none()
+            && cached.is_none()
+            && reverse.is_none()
+            && forward.is_none()
+            && client_id.is_none_or(|id| !private.submissions.contains(&id))
+            && !registry.notices().iter().any(|(id, notice)| {
+                notice.order == Some(venue)
+                    || (Some(*id) == trade
+                        && notice.order.is_none()
+                        && notice.ticker == fill.ticker)
+            })
+        {
+            return Ok(ReportFill::PossibleOmission);
+        }
+
+        Ok(ReportFill::Unresolved)
     }
 
     fn validate_historical_omissions(

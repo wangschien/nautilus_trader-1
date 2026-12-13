@@ -18,10 +18,7 @@
 use std::{
     collections::{HashMap, HashSet},
     future::Future,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Mutex,
 };
 
 use nautilus_core::{
@@ -51,36 +48,6 @@ use crate::{
 };
 
 const RECOVERY_MAX_PAGES: u32 = 100;
-
-/// Registry and ready flag for one synchronous fill page.
-///
-/// Retention records unresolved debt and leaves the grant in place. A failed
-/// report calls [`FillPageIntake::revoke_if_introduced`] under the registry
-/// guard and sends one Refresh. Recovery passes `on_new_debt: None` so the
-/// in-flight collection does not schedule a second read. A failed worker
-/// collection still revokes through `note_pass_error`.
-pub(super) struct FillPageIntake {
-    pub(super) registry: Arc<Mutex<FillRegistry>>,
-    /// Revoked under the registry guard when a failed report introduced debt.
-    /// A completed report leaves this grant for full-term admission and the worker.
-    pub(super) ready: Arc<AtomicBool>,
-    /// Set under the registry guard when a page introduces unresolved debt.
-    pub(super) introduced: Arc<AtomicBool>,
-    /// Coalesced Refresh. Recovery leaves it unset so a collection does not re-enter.
-    pub(super) on_new_debt: Option<Arc<dyn Fn() + Send + Sync>>,
-}
-
-impl FillPageIntake {
-    /// A failed collection revokes the grant. The store stays inside the registry guard.
-    pub(super) fn revoke_if_introduced(&self) -> bool {
-        if !self.introduced.load(Ordering::Acquire) {
-            return false;
-        }
-        let _registry = self.registry.lock().expect("fill registry");
-        self.ready.store(false, Ordering::Release);
-        true
-    }
-}
 
 /// Complete REST source collection for one subaccount and shard.
 ///
@@ -124,7 +91,15 @@ pub async fn collect_snapshot(
     max_pages: u32,
 ) -> Result<KalshiExecutionSnapshot, KalshiHttpError> {
     let ts_init = get_atomic_clock_realtime().get_time_ns();
-    collect_snapshot_at(http, account, lookback_start, max_pages, ts_init, None).await
+    collect_snapshot_at(
+        http,
+        account,
+        lookback_start,
+        max_pages,
+        ts_init,
+        |_, page| page.for_each(|_, _| {}),
+    )
+    .await
 }
 
 pub(super) async fn collect_snapshot_at(
@@ -133,7 +108,7 @@ pub(super) async fn collect_snapshot_at(
     lookback_start: Option<UnixNanos>,
     max_pages: u32,
     ts_init: UnixNanos,
-    intake: Option<&FillPageIntake>,
+    mut on_page: impl FnMut(&HashMap<String, Order>, FillPage<'_>) -> Result<(), KalshiHttpError>,
 ) -> Result<KalshiExecutionSnapshot, KalshiHttpError> {
     if max_pages == 0 || lookback_start.is_some_and(|start| start > ts_init) {
         return Err(KalshiHttpError::Validation(
@@ -162,8 +137,8 @@ pub(super) async fn collect_snapshot_at(
         ts_init,
         &cutoff,
         max_pages,
-        intake,
         None,
+        |page| on_page(&orders, page),
     )
     .await?;
 
@@ -237,7 +212,7 @@ pub(super) async fn collect_recovery_snapshot(
     start: UnixNanos,
     tracked: &[InstrumentId],
     owned: &[OrderAny],
-    intake: Option<&FillPageIntake>,
+    intake: Option<&Mutex<FillRegistry>>,
 ) -> Result<KalshiExecutionSnapshot, KalshiHttpError> {
     use nautilus_model::orders::Order as _;
 
@@ -279,8 +254,8 @@ pub(super) async fn collect_recovery_snapshot(
         get_atomic_clock_realtime().get_time_ns(),
         &cutoff,
         max_pages,
-        intake,
         None,
+        |page| page.retain(intake),
     )
     .await?;
 
@@ -380,7 +355,7 @@ async fn recover_order_fills(
     owned: &[OrderAny],
     cutoff: &HistoricalCutoff,
     fills: &mut Vec<Fill>,
-    intake: Option<&FillPageIntake>,
+    intake: Option<&Mutex<FillRegistry>>,
 ) -> Result<(), KalshiHttpError> {
     use nautilus_model::orders::Order as _;
     let mut retained: HashMap<_, _> = fills
@@ -416,8 +391,8 @@ async fn recover_order_fills(
             get_atomic_clock_realtime().get_time_ns(),
             cutoff,
             RECOVERY_MAX_PAGES,
-            intake,
             None,
+            |page| page.retain(intake),
         )
         .await?
         {
@@ -551,7 +526,7 @@ pub(super) async fn collect_fills(
         cutoff,
         max_pages,
         None,
-        None,
+        |page| page.for_each(|_, _| {}),
     )
     .await
 }
@@ -563,15 +538,15 @@ pub(super) async fn collect_fills_with(
     ts_init: UnixNanos,
     cutoff: &HistoricalCutoff,
     max_pages: u32,
-    intake: Option<&FillPageIntake>,
-    retain_until: Option<UnixNanos>,
+    requested_end: Option<UnixNanos>,
+    mut on_page: impl FnMut(FillPage<'_>) -> Result<(), KalshiHttpError>,
 ) -> Result<Vec<Fill>, KalshiHttpError> {
     let account = AccountQuery {
         subaccount: query.subaccount,
         exchange_index: query.exchange_index,
     };
-    let bound = retain_until.unwrap_or(ts_init);
 
+    let selection_end = requested_end.map_or(ts_init, |end| end.min(ts_init));
     let exchange_index = query.exchange_index;
     let start = lookback_start.map(|value| (value.as_u64() / NANOSECONDS_IN_SECOND) as i64);
     let end = (ts_init.as_u64() / NANOSECONDS_IN_SECOND + 1) as i64;
@@ -583,7 +558,6 @@ pub(super) async fn collect_fills_with(
             .saturating_sub(1)
             .max(0),
     );
-    let account_for_page = account.clone();
     collect_pages_with(
         max_pages,
         &mut fills,
@@ -606,15 +580,14 @@ pub(super) async fn collect_fills_with(
             Ok((page.fills, page.cursor, empty))
         },
         |page| {
-            retain_fill_page(
-                intake,
-                &account_for_page,
+            on_page(FillPage {
+                account: &account,
                 query,
-                page,
-                false,
-                lookback_start,
-                bound,
-            )
+                rows: page,
+                archived: false,
+                start: lookback_start,
+                end: selection_end,
+            })
         },
     )
     .await?;
@@ -631,7 +604,6 @@ pub(super) async fn collect_fills_with(
     };
 
     let mut archived_fills = HashMap::new();
-    let account_for_archive = account.clone();
     collect_pages_with(
         max_pages,
         &mut archived_fills,
@@ -659,15 +631,14 @@ pub(super) async fn collect_fills_with(
             Ok((kept, page.cursor, empty))
         },
         |page| {
-            retain_fill_page(
-                intake,
-                &account_for_archive,
+            on_page(FillPage {
+                account: &account,
                 query,
-                page,
-                true,
-                lookback_start,
-                bound,
-            )
+                rows: page,
+                archived: true,
+                start: lookback_start,
+                end: selection_end,
+            })
         },
     )
     .await?;
@@ -686,7 +657,7 @@ pub(super) async fn collect_fills_with(
             continue;
         }
         let timestamp = timestamp(&fill.created_time)?;
-        if lookback_start.is_none_or(|start| timestamp >= start) && timestamp <= bound {
+        if lookback_start.is_none_or(|start| timestamp >= start) && timestamp <= selection_end {
             retained_fills.push((timestamp, fill));
         }
     }
@@ -885,84 +856,79 @@ fn fill_in_request(fill: &Fill, query: &FillsQuery) -> bool {
             .is_none_or(|order| fill.order_id == *order)
 }
 
-fn floor_moved_earlier(before: Option<UnixNanos>, after: Option<UnixNanos>) -> bool {
-    match (before, after) {
-        (None, Some(_)) => true,
-        (Some(before), Some(after)) => after < before,
-        _ => false,
-    }
+pub(super) enum ReportFill {
+    Unresolved,
+    PreviouslyApplied,
+    PossibleOmission,
 }
 
-fn retain_fill_page(
-    intake: Option<&FillPageIntake>,
-    account: &AccountQuery,
-    query: &FillsQuery,
-    page: &[Fill],
-    archived: bool,
-    lookback_start: Option<UnixNanos>,
-    retain_until: UnixNanos,
-) -> Result<(), KalshiHttpError> {
-    let Some(intake) = intake else {
-        for fill in page {
-            // Scope errors still fail the page when nobody is recording it.
-            validate_fill_scope(fill, account, archived)?;
-        }
-        return Ok(());
-    };
+pub(super) fn retain_report_fill(registry: &mut FillRegistry, fill: &Fill, ts: UnixNanos) -> bool {
+    let trade = TradeId::new_checked(&fill.trade_id).ok();
+    let previous = trade.and_then(|trade| registry.rest_rows().get(&trade));
+    let new_observation = previous.is_none_or(|row| {
+        row.venue_order_id != fill.order_id || row.ticker != fill.ticker || ts < row.ts_event
+    });
+    let had_conflict = registry.has_identity_conflict();
 
-    let mut introduced = false;
-    let mut failure = None;
-    {
-        let mut registry = intake.registry.lock().expect("fill registry");
-        for fill in page {
-            match validate_fill_scope(fill, account, archived) {
-                // Foreign historical shard. No obligation, floor, conflict, or ready change.
-                Ok(false) => continue,
-                Err(error) => {
-                    failure = Some(error);
-                    break;
-                }
-                Ok(true) if !fill_in_request(fill, query) => continue,
-                Ok(true) => {}
+    registry.retain_rest(
+        &fill.fill_id,
+        &fill.trade_id,
+        &fill.ticker,
+        &fill.order_id,
+        ts,
+        None,
+    );
+
+    (!had_conflict && registry.has_identity_conflict())
+        || (new_observation && trade.is_some_and(|trade| registry.rest_rows().contains_key(&trade)))
+}
+
+pub(super) struct FillPage<'a> {
+    account: &'a AccountQuery,
+    query: &'a FillsQuery,
+    rows: &'a [Fill],
+    archived: bool,
+    start: Option<UnixNanos>,
+    end: UnixNanos,
+}
+
+impl FillPage<'_> {
+    pub(super) fn for_each(
+        &self,
+        mut selected: impl FnMut(&Fill, UnixNanos),
+    ) -> Result<(), KalshiHttpError> {
+        for fill in self.rows {
+            if !validate_fill_scope(fill, self.account, self.archived)?
+                || !fill_in_request(fill, self.query)
+            {
+                continue;
             }
-            // A missing timestamp is not a scope error. The returned snapshot
-            // still rejects it. Design:33.
+            // Assembly still rejects missing timestamps. Other rows can preserve their bounds now
             let Ok(ts) = timestamp(&fill.created_time) else {
                 continue;
             };
-            if lookback_start.is_some_and(|start| ts < start) || ts > retain_until {
-                continue;
-            }
-            let trade = TradeId::new_checked(fill.trade_id.as_str()).ok();
-            let before_floor = registry.obligation_floor();
-            let before_conflict = registry.has_identity_conflict();
-            let before_rest = trade.is_some_and(|trade| registry.rest_rows().contains_key(&trade));
-            registry.retain_rest(
-                &fill.fill_id,
-                &fill.trade_id,
-                &fill.ticker,
-                &fill.order_id,
-                ts,
-                None,
-            );
-            let after_rest = trade.is_some_and(|trade| registry.rest_rows().contains_key(&trade));
-            let new_debt = (!before_conflict && registry.has_identity_conflict())
-                || (!before_rest && after_rest)
-                || floor_moved_earlier(before_floor, registry.obligation_floor());
-            if new_debt {
-                intake.introduced.store(true, Ordering::Release);
-                introduced = true;
+            if self.start.is_none_or(|start| ts >= start) && ts <= self.end {
+                selected(fill, ts);
             }
         }
+        Ok(())
     }
-    // The refresh callback must not run under the registry guard.
-    if introduced && let Some(wake) = &intake.on_new_debt {
-        wake();
+
+    fn retain(self, registry: Option<&Mutex<FillRegistry>>) -> Result<(), KalshiHttpError> {
+        let mut registry = registry.map(|registry| registry.lock().expect("fill registry"));
+        self.for_each(|fill, ts| {
+            if let Some(registry) = &mut registry {
+                registry.retain_rest(
+                    &fill.fill_id,
+                    &fill.trade_id,
+                    &fill.ticker,
+                    &fill.order_id,
+                    ts,
+                    None,
+                );
+            }
+        })
     }
-    if let Some(error) = failure {
-        return Err(error);
-    }
-    Ok(())
 }
 
 fn merge<T: PartialEq>(
@@ -1149,7 +1115,7 @@ mod tests {
 
     #[rstest]
     fn archived_foreign_shard_does_not_enter_intake() {
-        use std::sync::atomic::AtomicU32;
+        use std::sync::atomic::{AtomicBool, Ordering};
 
         let fixtures: serde_json::Value =
             serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
@@ -1164,74 +1130,59 @@ mod tests {
             exchange_index: u32::try_from(local.exchange_index).unwrap(),
         };
         let registry = FillRegistry::shared();
-        let ready = Arc::new(AtomicBool::new(true));
-        let wakes = Arc::new(AtomicU32::new(0));
-        let wake_count = Arc::clone(&wakes);
-        let intake = FillPageIntake {
-            registry: Arc::clone(&registry),
-            ready: Arc::clone(&ready),
-            introduced: Arc::new(AtomicBool::new(false)),
-            on_new_debt: Some(Arc::new(move || {
-                wake_count.fetch_add(1, Ordering::AcqRel);
-            })),
-        };
+        let ts = timestamp(&local.created_time).unwrap();
+        let earlier = UnixNanos::from(ts.as_u64() - 1);
+        registry.lock().unwrap().retain_rest(
+            "earlier-fill",
+            "earlier-fill",
+            &local.ticker,
+            "earlier-order",
+            earlier,
+            None,
+        );
+        let ready = AtomicBool::new(true);
         let query = FillsQuery {
             exchange_index: account.exchange_index,
             subaccount: account.subaccount,
             ..Default::default()
         };
-        retain_fill_page(
-            Some(&intake),
-            &account,
-            &query,
-            &[foreign.clone(), local.clone()],
-            true,
-            None,
-            UnixNanos::from(u64::MAX),
-        )
-        .unwrap();
+        let retain = |rows: &[Fill], archived| -> Result<(), KalshiHttpError> {
+            let mut registry = registry.lock().unwrap();
+            FillPage {
+                account: &account,
+                query: &query,
+                rows,
+                archived,
+                start: None,
+                end: UnixNanos::from(u64::MAX),
+            }
+            .for_each(|fill, ts| {
+                if retain_report_fill(&mut registry, fill, ts) {
+                    ready.store(false, Ordering::Release);
+                }
+            })
+        };
+        retain(&[foreign.clone(), local.clone()], true).unwrap();
 
         let guard = registry.lock().unwrap();
         assert!(guard.rest_rows().contains_key(&TradeId::from("fill-a")));
         assert!(!guard.rest_rows().contains_key(&TradeId::from("fill-u")));
         assert!(!guard.has_identity_conflict());
-        assert!(guard.obligation_floor().is_some());
+        assert_eq!(guard.obligation_floor(), Some(earlier));
         drop(guard);
         assert!(
-            ready.load(Ordering::Acquire),
-            "page retention leaves the grant; a failed report revokes it"
+            !ready.load(Ordering::Acquire),
+            "new local debt revokes ready"
         );
-        assert!(intake.revoke_if_introduced());
-        assert!(!ready.load(Ordering::Acquire));
-        assert_eq!(wakes.load(Ordering::Acquire), 1);
 
         ready.store(true, Ordering::Release);
-        retain_fill_page(
-            Some(&intake),
-            &account,
-            &query,
-            &[local],
-            true,
-            None,
-            UnixNanos::from(u64::MAX),
-        )
-        .unwrap();
+        retain(&[local], true).unwrap();
         assert!(
             ready.load(Ordering::Acquire),
             "an exact duplicate leaves the grant"
         );
-        assert_eq!(wakes.load(Ordering::Acquire), 1);
 
-        let error = retain_fill_page(
-            Some(&intake),
-            &account,
-            &query,
-            &[foreign],
-            false,
-            None,
-            UnixNanos::from(u64::MAX),
-        )
-        .unwrap_err();
+        let error = retain(&[foreign], false).unwrap_err();
         assert!(error.to_string().contains("live fill shard mismatch"));
         assert!(ready.load(Ordering::Acquire));
         assert!(

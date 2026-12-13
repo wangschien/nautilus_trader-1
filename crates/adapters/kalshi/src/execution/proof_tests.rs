@@ -8506,11 +8506,15 @@ async fn assert_withheld_then_applied(peer: &mut ProofPeer, historical: bool) {
     omit_local_fill(peer);
     let missing = peer.recover().await;
     assert!(
-        !is_complete(&missing),
-        "a retained fill omitted by REST stays closed: {missing:?}"
+        matches!(missing, RecoveryOutcome::Incomplete(_)),
+        "{missing:?}"
     );
+    assert!(!peer.private.ready.load(Ordering::Acquire));
     let finish = peer.private.finish_retained(&mut peer.receiver);
-    assert!(!is_complete(&finish.outcome), "{finish:?}");
+    assert!(
+        matches!(finish.outcome, RecoveryOutcome::Incomplete(_)),
+        "{finish:?}"
+    );
     assert!(rest_contains(peer, TRADE));
     assert!(!rest_contains(peer, "fill-u"));
 
@@ -8555,69 +8559,327 @@ async fn assert_withheld_then_applied(peer: &mut ProofPeer, historical: bool) {
     drop(owner);
 }
 
-/// Case 3. Page two fails after page one is retained, on both report entry points.
-#[tokio::test]
-async fn piece7_failed_second_page_keeps_page_one() {
+async fn grant_without_local_fill(peer: &mut ProofPeer) -> serde_json::Value {
+    let fill = peer.books.lock().expect("books").fills["fills"][0].clone();
+    omit_local_fill(peer);
+    let outcome = peer.recover().await;
+    assert_eq!(count_trade(&peer.drain(), peer.trade_id), 0);
+    open_observed_replay(peer, &outcome);
+    fill
+}
+
+fn report_cache(peer: &ProofPeer) -> Rc<RefCell<Cache>> {
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    stage_account(
+        &cache,
+        peer.emitted_account.as_ref().expect("worker account"),
+    );
+    cache
+        .borrow_mut()
+        .add_order(peer.cached_order.clone(), None, None, false)
+        .unwrap();
+    cache
+}
+
+async fn run_fill_report(
+    client: &super::super::KalshiExecutionClient,
+    peer: &ProofPeer,
+    mass: bool,
+) -> anyhow::Result<()> {
     use nautilus_common::clients::ExecutionClient;
 
-    let mut peer = ProofPeer::open().await;
-    let cache = Rc::new(RefCell::new(Cache::default()));
-    let client = admission_client(&peer, Rc::clone(&cache));
-    {
-        let mut books = peer.books.lock().expect("books");
-        let mut extra = books.fills["fills"][0].clone();
-        extra["fill_id"] = "fill-u".into();
-        extra["trade_id"] = "fill-u".into();
-        extra["order_id"] = "order-b".into();
-        books.fills["fills"].as_array_mut().unwrap().push(extra);
-        books.fills["cursor"] = "next".into();
-        books.fail_live_fills_after = Some(1);
+    if mass {
+        client.generate_mass_status(None).await.map(|_| ())
+    } else {
+        client
+            .generate_fill_reports(fill_reports_command(peer))
+            .await
+            .map(|_| ())
     }
-    let error = client
-        .generate_fill_reports(fill_reports_command(&peer))
-        .await
-        .expect_err("page two fails");
-    assert!(
-        format!("{error:#}").contains("500"),
-        "live page failure: {error:#}"
-    );
-    assert!(rest_contains(&peer, TRADE));
-    assert!(
-        !rest_contains(&peer, "fill-u"),
-        "a nonselected row is not retained"
-    );
-    let floor = obligation_floor(&peer).expect("page one pins a floor");
-    assert!(floor <= UnixNanos::from(T1_NANOS), "{floor:?}");
-    assert!(!peer.private.ready.load(Ordering::Acquire));
-    drop(client);
-    assert_withheld_then_applied(&mut peer, false).await;
-    peer.shutdown().await;
+}
 
-    let mut peer = ProofPeer::open().await;
-    let cache = Rc::new(RefCell::new(Cache::default()));
-    let client = admission_client(&peer, cache);
-    let original = peer.books.lock().expect("books").fills["fills"][0].clone();
-    {
-        let mut books = peer.books.lock().expect("books");
-        books.fills = serde_json::json!({"fills": [], "cursor": ""});
-        books.historical_fills = serde_json::json!({"fills": [original], "cursor": "next"});
-        books.fail_historical_fills_after = Some(1);
+/// Case 3. Both entry points revoke a worker grant before a failed next page.
+#[tokio::test]
+async fn piece7_failed_second_page_keeps_page_one() {
+    use std::{
+        future::{Future, poll_fn},
+        task::Poll,
+    };
+
+    for historical in [false, true] {
+        let mut peer = ProofPeer::open().await;
+        let original = grant_without_local_fill(&mut peer).await;
+        let client = admission_client(&peer, report_cache(&peer));
+        assert!(passive_connected(&client));
+        restore_local_fill(&peer, &original, historical);
+        {
+            let mut books = peer.books.lock().expect("books");
+            if historical {
+                books.historical_fills["cursor"] = "next".into();
+                books.fail_historical_fills_after = Some(books.historical_fill_hits + 1);
+            } else {
+                let mut extra = original.clone();
+                extra["fill_id"] = "fill-u".into();
+                extra["trade_id"] = "fill-u".into();
+                extra["order_id"] = "order-b".into();
+                books.fills["fills"].as_array_mut().unwrap().push(extra);
+                books.fills["cursor"] = "next".into();
+                books.fail_live_fills_after = Some(books.live_fill_hits + 1);
+            }
+        }
+        {
+            let report = run_fill_report(&client, &peer, historical);
+            tokio::pin!(report);
+            tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                poll_fn(|cx| {
+                    assert!(
+                        report.as_mut().poll(cx).is_pending(),
+                        "report exited before the page fence"
+                    );
+                    if rest_contains(&peer, TRADE) {
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                }),
+            )
+            .await
+            .expect("report waits on page two");
+
+            assert_eq!(obligation_floor(&peer), Some(UnixNanos::from(T1_NANOS)));
+            assert!(!rest_contains(&peer, "fill-u"));
+            assert!(!peer.private.ready.load(Ordering::Acquire));
+            assert!(!passive_connected(&client));
+            assert_eq!(peer.requests.len(), 1, "page one requested recovery");
+
+            let error = report.await.expect_err("page two fails");
+            assert!(format!("{error:#}").contains("500"), "{error:#}");
+        }
+        assert!(rest_contains(&peer, TRADE));
+        assert_eq!(obligation_floor(&peer), Some(UnixNanos::from(T1_NANOS)));
+        assert!(!peer.private.ready.load(Ordering::Acquire));
+        assert!(!passive_connected(&client));
+        assert!(matches!(
+            peer.requests.try_recv(),
+            Ok(PrivateStreamCommand::Refresh)
+        ));
+        assert!(
+            peer.requests.is_empty(),
+            "failure did not request a second refresh"
+        );
+
+        drop(client);
+        assert_withheld_then_applied(&mut peer, historical).await;
+        peer.shutdown().await;
     }
-    let error = client
-        .generate_mass_status(None)
-        .await
-        .expect_err("historical page two fails");
-    assert!(
-        format!("{error:#}").contains("500"),
-        "historical page failure: {error:#}"
-    );
-    assert!(rest_contains(&peer, TRADE));
-    let floor = obligation_floor(&peer).expect("historical page one pins a floor");
-    assert!(floor <= UnixNanos::from(T1_NANOS), "{floor:?}");
-    assert!(!peer.private.ready.load(Ordering::Acquire));
-    drop(client);
-    assert_withheld_then_applied(&mut peer, true).await;
-    peer.shutdown().await;
+}
+
+#[tokio::test]
+async fn piece7_coverage_error_keeps_revocation() {
+    use nautilus_common::clients::ExecutionClient;
+
+    for mass in [false, true] {
+        let mut peer = ProofPeer::open().await;
+        let mut original = grant_without_local_fill(&mut peer).await;
+        let cache = report_cache(&peer);
+        let mut client = admission_client(&peer, Rc::clone(&cache));
+        client.definitions = Arc::clone(&peer.private.definitions);
+        assert!(passive_connected(&client));
+        let venue = if mass { VENUE_ORDER } else { "order-pending" };
+        if !mass {
+            let mut pending = OrderTestBuilder::new(OrderType::Limit)
+                .trader_id(peer.cached_order.trader_id())
+                .strategy_id(peer.strategy_id)
+                .instrument_id(peer.instrument_id)
+                .client_order_id("client-pending".into())
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from("2.00"))
+                .price(Price::from("0.600000"))
+                .build();
+            peer.private
+                .state
+                .lock()
+                .unwrap()
+                .submit(
+                    &mut pending,
+                    Decimal::new(120, 2),
+                    None,
+                    &peer.private.emitter,
+                )
+                .unwrap();
+            assert!(pending.venue_order_id().is_none());
+            cache
+                .borrow_mut()
+                .add_order(pending, None, None, false)
+                .unwrap();
+            client.refresh = None;
+            original["order_id"] = venue.into();
+            let mut books = peer.books.lock().expect("books");
+            let mut order = books.orders["orders"][0].clone();
+            order["order_id"] = venue.into();
+            order["client_order_id"] = "client-pending".into();
+            books.orders["orders"].as_array_mut().unwrap().push(order);
+        }
+
+        {
+            let mut books = peer.books.lock().expect("books");
+            books.fills = serde_json::json!({"fills": [original], "cursor": ""});
+            let order = books.orders["orders"]
+                .as_array_mut()
+                .unwrap()
+                .last_mut()
+                .unwrap();
+            order["fill_count_fp"] = "2.00".into();
+            order["remaining_count_fp"] = "0.00".into();
+            order["status"] = "executed".into();
+        }
+        assert!(passive_connected(&client));
+        let error = if mass {
+            client
+                .generate_mass_status(None)
+                .await
+                .expect_err("mass coverage shortfall")
+        } else {
+            let mut command = fill_reports_command(&peer);
+            command.venue_order_id = Some(venue.into());
+            client
+                .generate_fill_reports(command)
+                .await
+                .expect_err("fill coverage shortfall")
+        };
+        assert!(
+            format!("{error:#}").contains("order fills are not yet completely visible"),
+            "{error:#}"
+        );
+        assert_eq!(obligation_floor(&peer), Some(UnixNanos::from(T1_NANOS)));
+        assert!(!peer.private.ready.load(Ordering::Acquire));
+        assert!(!passive_connected(&client));
+        if mass {
+            assert!(matches!(
+                peer.requests.try_recv(),
+                Ok(PrivateStreamCommand::Refresh)
+            ));
+        }
+        assert!(peer.requests.is_empty());
+
+        {
+            let mut books = peer.books.lock().expect("books");
+            let order = books.orders["orders"]
+                .as_array_mut()
+                .unwrap()
+                .last_mut()
+                .unwrap();
+            order["status"] = "resting".into();
+            order["fill_count_fp"] = "0.00".into();
+            order["remaining_count_fp"] = "2.00".into();
+        }
+        omit_local_fill(&peer);
+        let outcome = peer.recover().await;
+        assert!(
+            matches!(outcome, RecoveryOutcome::Incomplete(_)),
+            "{outcome:?}"
+        );
+        assert!(!peer.private.ready.load(Ordering::Acquire));
+        assert!(rest_contains(&peer, TRADE));
+        drop(client);
+        peer.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn piece7_historical_omission_preserves_worker_window_and_close() {
+    use nautilus_common::clients::ExecutionClient;
+
+    for omitted in [false, true] {
+        let mut peer = ProofPeer::open().await;
+        let original = grant_without_local_fill(&mut peer).await;
+        let counts = Counts::new();
+        let owner = Owner::new(&peer, &counts, true);
+        stage_account(
+            &owner.cache,
+            peer.emitted_account.as_ref().expect("worker account"),
+        );
+        let client = admission_client(&peer, Rc::clone(&owner.cache));
+        assert!(passive_connected(&client));
+        let start = peer.private.state.lock().unwrap().start;
+
+        if omitted {
+            let mut books = peer.books.lock().expect("books");
+            let mut prior = books.orders["orders"][0].clone();
+            prior["order_id"] = "prior-order".into();
+            prior["client_order_id"] = "".into();
+            prior["status"] = "canceled".into();
+            prior["fill_count_fp"] = "0.75".into();
+            prior["remaining_count_fp"] = "0.00".into();
+            prior["last_update_time"] = "2026-10-17T03:32:00.000000001Z".into();
+            books.orders["orders"].as_array_mut().unwrap().push(prior);
+            let mut first = original.clone();
+            first["order_id"] = "prior-order".into();
+            first["fill_id"] = "prior-partial-1".into();
+            first["trade_id"] = "prior-partial-1".into();
+            first["count_fp"] = "0.25".into();
+            let mut second = first.clone();
+            second["fill_id"] = "prior-partial-2".into();
+            second["trade_id"] = "prior-partial-2".into();
+            second["count_fp"] = "0.50".into();
+            second["created_time"] = "2026-10-17T03:31:30.000000001Z".into();
+            books.historical_fills = serde_json::json!({"fills": [first, second], "cursor": ""});
+        }
+
+        let report = client
+            .generate_mass_status(None)
+            .await
+            .unwrap()
+            .expect("mass status");
+        assert!(report.fill_reports().is_empty());
+        assert!(
+            !report
+                .order_reports()
+                .contains_key(&VenueOrderId::from("prior-order"))
+        );
+        assert_eq!(report.reports_complete(), !omitted);
+        assert_eq!(peer.private.state.lock().unwrap().start, start);
+        assert_eq!(obligation_floor(&peer), None);
+        assert!(!rest_contains(&peer, "prior-partial-1"));
+        assert!(!rest_contains(&peer, "prior-partial-2"));
+        assert!(peer.requests.is_empty());
+        assert!(passive_connected(&client));
+
+        let before = http_len(&peer);
+        let outcome = peer.recover().await;
+        let events = peer.drain();
+        for trade in [TRADE, "prior-partial-1", "prior-partial-2"] {
+            assert_eq!(count_trade(&events, trade.into()), 0);
+        }
+        open_observed_replay(&mut peer, &outcome);
+        let targets = peer.http_targets.lock().expect("targets");
+        let min_ts = format!(
+            "min_ts={}",
+            (start.as_u64() / 1_000_000_000).saturating_sub(1)
+        );
+        assert!(
+            targets[before..]
+                .iter()
+                .any(|target| target.starts_with("/historical/fills?") && target.contains(&min_ts)),
+            "{:?}",
+            &targets[before..]
+        );
+        drop(targets);
+        assert_eq!(obligation_floor(&peer), None);
+
+        let (sender, _registration, close, mut output) = arm_close(&peer, &owner);
+        assert!(super::super::settlement::publish_close(&sender, close).unwrap());
+        assert!(matches!(
+            output.try_recv(),
+            Ok(DataEvent::Data(Data::InstrumentClose(_)))
+        ));
+        assert_eq!(counts.manager.load(Ordering::SeqCst), 0);
+
+        drop(client);
+        drop(owner);
+        peer.shutdown().await;
+    }
 }
 
 fn position_net(owner: &Owner, peer: &ProofPeer) -> Decimal {
