@@ -802,6 +802,24 @@ fn piece6_take(peer: &mut ProofPeer) -> Vec<nautilus_common::messages::Execution
     events
 }
 
+fn piece6_assert_report_cash(peer: &mut ProofPeer, working: Decimal, unsettled: Decimal) {
+    use nautilus_common::messages::ExecutionEvent;
+
+    let events = piece6_take(peer);
+    let [ExecutionEvent::Account(account)] = events.as_slice() else {
+        panic!("expected one local Cash publication from the admitted report: {events:?}");
+    };
+    assert_eq!(account.account_id, peer.account_id);
+    assert!(!account.is_reported);
+    assert_eq!(account.ts_event, UnixNanos::from(BALANCE_VENUE_NANOS));
+    let info = account.info.as_ref().unwrap();
+    let parse = |key| info.get(key).unwrap().as_str().unwrap().parse::<Decimal>().unwrap();
+    assert_eq!(parse("kalshi_working_reservations"), working);
+    assert_eq!(parse("kalshi_unsettled_reservations"), unsettled);
+    assert_eq!(account.balances[0].locked.as_decimal(), working + unsettled);
+    assert_eq!(account.balances[0].free.as_decimal(), Decimal::from(100) - working - unsettled);
+}
+
 struct Piece6Emitted {
     updates: Vec<OrderEventAny>,
     fills: Vec<OrderEventAny>,
@@ -1198,7 +1216,7 @@ fn piece6_size3_removed() -> Piece6Tuple {
         Decimal::ZERO,
         Decimal::from(3),
         Decimal::ZERO,
-        Decimal::new(18, 1),
+        Decimal::new(30_001, 4),
         false,
         false,
     )
@@ -1209,7 +1227,7 @@ fn piece6_size3_installed() -> Piece6Tuple {
         Decimal::from(2),
         Decimal::ONE,
         Decimal::from(2),
-        Decimal::new(6, 1),
+        Decimal::new(18_001, 4),
         true,
         true,
     )
@@ -1643,7 +1661,7 @@ async fn piece6_positive_during_rollback_keeps_t_and_opens() {
     );
     let locked = snap.locked.expect("ledger total is known");
     assert!(
-        piece6_norm(locked) == piece6_norm(Decimal::new(6, 1)),
+        locked == Decimal::new(18_001, 4),
         "locked {locked}"
     );
     let flags = snap
@@ -1866,13 +1884,13 @@ async fn piece6_rollback_wins_then_positive_projects_once() {
         seeded_cache.fee
     );
 
-    // S opened, so the window is that collection's clock. T is a later fill on
-    // the same order and has to fall inside the window. An October stamp is
-    // behind it, and once the declined quantity is installed the owned-order
-    // backfill does not fetch T again.
+    // T must follow the opened window and precede the next collection's clock
     let window = peer.private.state.lock().expect("private state").start;
-    let trade_at = UnixNanos::from(window.as_u64().saturating_add(2_000_000_000));
-    let updated_at = UnixNanos::from(trade_at.as_u64().saturating_add(1_000_000_000));
+    let trade_at = UnixNanos::from(window.as_u64() + 1);
+    let updated_at = UnixNanos::from(trade_at.as_u64() + 1);
+    while get_atomic_clock_realtime().get_time_ns() < updated_at {
+        tokio::task::yield_now().await;
+    }
     peer.push_fill(TRADE, "2.00", &piece6_iso(trade_at));
     piece6_set_fee(&peer, TRADE, "0.0001");
     piece6_set_book(&peer, "4.00", "3.00", "1.00", "3.00");
@@ -2019,7 +2037,7 @@ async fn piece6_rollback_wins_then_positive_projects_once() {
         "hold {hold}"
     );
     let locked = snap.locked.expect("locked");
-    assert!(piece6_norm(locked) == piece6_norm(hold), "locked {locked}");
+    assert_eq!(locked, Decimal::new(36_003, 4));
     let flags = snap
         .inclusions
         .iter()
@@ -2129,10 +2147,8 @@ async fn piece6_rollback_wins_then_positive_projects_once() {
         piece6_norm(net) == piece6_norm(Decimal::from(3)),
         "private net {net}"
     );
-    assert!(
-        piece6_norm(piece6_locked(&peer)) == piece6_norm(Decimal::new(6, 1)),
-        "locked after Q is USD 0.60"
-    );
+    assert_eq!(piece6_client_hold(&peer), Some(Decimal::new(6, 1)));
+    assert_eq!(piece6_locked(&peer), Decimal::new(24_003, 4));
     drop(client);
     drop(desk);
     peer.shutdown().await;
@@ -3329,23 +3345,29 @@ async fn piece6_matching_venue_time_opens_on_exact_receipt() {
     let _preserved_refresh = preserved_refresh;
 
     let requeue = peer.command_sender.clone();
-    let private = &peer.private;
-    let requests = &mut peer.requests;
-    let events = &mut peer.ws_events;
-    let finished = std::thread::scope(|scope| {
-        let worker = scope.spawn(|| drive_wakes(private, requests, events, &requeue, 2));
-        desk.portfolio.borrow_mut().update_account(&account);
-        let mid = piece6_row(&registry, peer.client_id, peer.trade_id);
-        assert_eq!(
-            mid.state,
-            Some(ApplicationState::Pending),
-            "Cash does not accept the held copy"
-        );
-        assert!(!peer.private.ready.load(Ordering::Acquire));
-        pause.store(true, Ordering::SeqCst);
+    desk.portfolio.borrow_mut().update_account(&account);
+    let cash = drive_wakes(
+        &peer.private,
+        &mut peer.requests,
+        &mut peer.ws_events,
+        &requeue,
+        1,
+    );
+    let mid = piece6_row(&registry, peer.client_id, peer.trade_id);
+    assert_eq!(
+        mid.state,
+        Some(ApplicationState::Pending),
+        "Cash does not accept the held copy"
+    );
+    assert!(!peer.private.ready.load(Ordering::Acquire));
+    pause.store(true, Ordering::SeqCst);
+    let (private, requests, events) = (&peer.private, &mut peer.requests, &mut peer.ws_events);
+    let receipt = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| drive_wakes(private, requests, events, &requeue, 1));
         desk.process(&held);
-        worker.join().expect("application driver")
+        worker.join().expect("exact receipt driver")
     });
+    let finished = [&cash[0], &receipt[0]];
     assert!(
         !is_complete(&finished[0].outcome),
         "the Cash wake stays closed: {:?}",
@@ -3568,9 +3590,9 @@ fn piece6_no_retry(
     );
     let locked = piece6_locked(&held.peer);
     assert_eq!(
-        piece6_client_hold(&held.peer).map(piece6_norm),
-        Some(piece6_norm(locked)),
-        "the single client reservation is the ledger lock"
+        piece6_client_hold(&held.peer),
+        Some(Decimal::new(18, 1)),
+        "the client reservation covers the restored working order"
     );
     if let Some(account) = account {
         assert!(
@@ -3800,6 +3822,7 @@ async fn piece6_report_before_hydration_keeps_the_contrary_instant() {
     piece6_clear_fills(&peer);
     let retained_ts = piece6_ns("2026-10-17T03:31:30Z");
     let rest_ts = UnixNanos::from(retained_ts.as_u64().saturating_add(1));
+    peer.private.state.lock().unwrap().ledger.rebase();
     let (desk, client) = piece6_route(&peer, "3.00");
     piece6_position_cover(
         &desk,
@@ -3913,6 +3936,13 @@ async fn piece6_report_before_hydration_keeps_the_contrary_instant() {
         "net {net}"
     );
 
+    // The account refresh has its own entry point. Recovery only publishes an installed total.
+    crate::execution::account::fixtures::seed_total(
+        &mut peer.private.state.lock().unwrap().ledger,
+        Decimal::from(100),
+        UnixNanos::from(BALANCE_VENUE_NANOS),
+    )
+    .unwrap();
     piece6_arm(&mut peer);
     let closed = recover_socket(&mut peer).await;
     let emitted = piece6_split(piece6_take(&mut peer));
@@ -4188,6 +4218,7 @@ async fn piece6_opening_error_keeps_the_contrary_instant() {
     piece6_clear_fills(&peer);
     let retained_ts = piece6_ns("2026-10-17T03:31:30Z");
     let rest_ts = UnixNanos::from(retained_ts.as_u64().saturating_add(1));
+    peer.private.state.lock().unwrap().ledger.rebase();
     let (desk, client) = piece6_route(&peer, "3.00");
     client
         .restore_cache()
@@ -4565,11 +4596,10 @@ async fn piece6_channel_error_keeps_the_predecessor_reservation() {
     assert!(row.reserved.is_none(), "reserved is clear");
     assert!(row.reserved_attempt.is_none(), "reserved_attempt is clear");
     assert!(!row.verification);
-    let locked = piece6_locked(&held.peer);
     assert_eq!(
-        piece6_client_hold(&held.peer).map(piece6_norm),
-        Some(piece6_norm(locked)),
-        "the client reservation is the ledger lock"
+        piece6_client_hold(&held.peer),
+        Some(Decimal::new(18, 1)),
+        "the client reservation covers the restored working order"
     );
     piece6_expect_tuple(
         piece6_removed(&held.peer),
@@ -4700,7 +4730,7 @@ async fn piece6_refused_retry_cannot_grant_on_the_positive(
         );
         let locked = snap.locked.expect("the removal reservation");
         assert!(
-            piece6_norm(locked) == piece6_norm(Decimal::new(18, 1)),
+            locked == Decimal::new(30_001, 4),
             "locked at removal {locked}"
         );
         let session_before_query = state.session.clone();
@@ -4769,8 +4799,8 @@ async fn piece6_refused_retry_cannot_grant_on_the_positive(
         .account
         .expect("refusal publishes the unarmed balance");
     assert!(
-        piece6_norm(piece6_account_locked(&unarmed)) == piece6_norm(Decimal::new(18, 1)),
-        "unarmed Cash locks USD 1.80"
+        piece6_account_locked(&unarmed) == Decimal::new(30_001, 4),
+        "unarmed Cash includes the restored working hold and the execution"
     );
     let floor_before = refused.floor.expect("projection floor");
     if with_fill {
@@ -4787,9 +4817,9 @@ async fn piece6_refused_retry_cannot_grant_on_the_positive(
     let books = Arc::clone(&peer.books);
     let targets_before = targets.lock().expect("targets").len();
     let (mut peer, outcome) = {
-        let park = books.lock().expect("park the balance read");
+        let park = books.lock().expect("park the collection at the cutoff read");
         let worker = piece6_spawn_recover(peer);
-        piece6_wait_target(&targets, targets_before, "/portfolio/balance");
+        piece6_wait_target(&targets, targets_before, "/historical/cutoff");
         assert!(
             !worker.is_finished(),
             "R has no return while the read is parked"
@@ -4858,8 +4888,8 @@ async fn piece6_refused_retry_cannot_grant_on_the_positive(
             );
             let locked = state.ledger.balance().expect("ledger").locked.as_decimal();
             assert!(
-                piece6_norm(locked) == piece6_norm(Decimal::new(18, 1)),
-                "locked stays USD 1.80, got {locked}"
+                locked == Decimal::new(30_001, 4),
+                "locked includes the declined execution, got {locked}"
             );
             let parked = state.inflight_finishes().to_vec();
             assert!(
@@ -5224,6 +5254,7 @@ async fn piece6_later_page_cannot_raise_the_intake_floor() {
         .await
         .expect("validated fill reports");
     assert_eq!(reports[0].ts_event, rest_ts);
+    piece6_assert_report_cash(&mut peer, Decimal::ZERO, Decimal::new(12_001, 4));
     piece6_expect_obligation(&peer, rest_ts);
 
     peer.push_fill(TRADE, "2.00", &piece6_iso(later));
@@ -5399,7 +5430,7 @@ async fn piece6_partial_install_reserves_the_remaining_leaves() {
             "leaves {leaves}"
         );
         assert!(
-            piece6_norm(locked) == piece6_norm(Decimal::from(3)),
+            locked == Decimal::new(54_002, 4),
             "locked {locked}"
         );
         let net = snap
@@ -5493,7 +5524,7 @@ async fn piece6_partial_install_reserves_the_remaining_leaves() {
         commit.net
     );
     assert!(
-        piece6_norm(commit.locked) == piece6_norm(Decimal::new(18, 1)),
+        commit.locked == Decimal::new(42_002, 4),
         "commit locked {}",
         commit.locked
     );
@@ -5518,7 +5549,7 @@ async fn piece6_partial_install_reserves_the_remaining_leaves() {
             Decimal::ZERO,
             Decimal::from(5),
             Decimal::ZERO,
-            Decimal::from(3),
+            Decimal::new(54_002, 4),
             false,
             false,
         ),
@@ -5530,21 +5561,15 @@ async fn piece6_partial_install_reserves_the_remaining_leaves() {
             Decimal::from(2),
             Decimal::from(3),
             Decimal::from(2),
-            Decimal::new(18, 1),
+            Decimal::new(42_002, 4),
             true,
             true,
         ),
         "T after U is refused",
     );
     let locked = piece6_locked(&peer);
-    assert!(
-        piece6_norm(locked) == piece6_norm(Decimal::new(18, 1)),
-        "ledger locks USD 1.80, got {locked}"
-    );
-    assert_eq!(
-        piece6_client_hold(&peer).map(piece6_norm),
-        Some(piece6_norm(locked))
-    );
+    assert_eq!(locked, Decimal::new(42_002, 4));
+    assert_eq!(piece6_client_hold(&peer), Some(Decimal::new(18, 1)));
     let account = emitted_q.account.expect("Q balance before repair");
     assert!(
         piece6_norm(piece6_account_locked(&account)) == piece6_norm(locked),
@@ -5685,8 +5710,8 @@ async fn piece6_installed_amendment_reserves_the_new_size() {
             "leaves {leaves}"
         );
         assert!(
-            piece6_norm(locked) == piece6_norm(Decimal::new(18, 1)),
-            "removal locks USD 1.80, got {locked}"
+            locked == Decimal::new(30_001, 4),
+            "removal retains the executed principal, got {locked}"
         );
         let session_before = guard.session.clone();
         let private_event = guard
@@ -5740,21 +5765,15 @@ async fn piece6_installed_amendment_reserves_the_new_size() {
             Decimal::ZERO,
             Decimal::from(5),
             Decimal::ZERO,
-            Decimal::from(3),
+            Decimal::new(42_001, 4),
             false,
             false,
         ),
         "amended hold",
     );
     let locked = piece6_locked(&held.peer);
-    assert!(
-        piece6_norm(locked) == piece6_norm(Decimal::from(3)),
-        "ledger {locked}"
-    );
-    assert_eq!(
-        piece6_client_hold(&held.peer).map(piece6_norm),
-        Some(piece6_norm(locked))
-    );
+    assert_eq!(locked, Decimal::new(42_001, 4));
+    assert_eq!(piece6_client_hold(&held.peer), Some(Decimal::from(3)));
     let account = emitted.account.expect("balance before repair");
     assert!(piece6_norm(piece6_account_locked(&account)) == piece6_norm(locked));
     let row = piece6_row(&held.registry, held.peer.client_id, held.peer.trade_id);
@@ -6095,9 +6114,9 @@ async fn piece6_error_after_accepted(mut refused: Piece6Refused) -> (Piece6Refus
     let books = Arc::clone(&refused.peer.books);
     let targets = Arc::clone(&refused.peer.http_targets);
     let targets_before = targets.lock().expect("targets").len();
-    let park = books.lock().expect("park the balance read");
+    let park = books.lock().expect("park the order read");
     let worker = piece6_spawn_result(refused.peer);
-    piece6_wait_target(&targets, targets_before, "/portfolio/balance");
+    piece6_wait_target(&targets, targets_before, "/historical/cutoff");
     let finishes_before = refused
         .private_state
         .lock()
@@ -6354,8 +6373,11 @@ async fn piece6_reverse_positive_with_bad_source_installs_nothing(#[case] contra
     assert!(seeded.order_included && seeded.net_included);
 
     let window = peer.private.state.lock().expect("private state").start;
-    let trade_at = UnixNanos::from(window.as_u64().saturating_add(2_000_000_000));
-    let updated_at = UnixNanos::from(trade_at.as_u64().saturating_add(1_000_000_000));
+    let trade_at = UnixNanos::from(window.as_u64() + 1);
+    let updated_at = UnixNanos::from(trade_at.as_u64() + 1);
+    while get_atomic_clock_realtime().get_time_ns() < updated_at {
+        tokio::task::yield_now().await;
+    }
     peer.push_fill(TRADE, "2.00", &piece6_iso(trade_at));
     piece6_set_fee(&peer, TRADE, "0.0001");
     piece6_set_book(&peer, "4.00", "3.00", "1.00", "3.00");
@@ -6420,13 +6442,23 @@ async fn piece6_reverse_positive_with_bad_source_installs_nothing(#[case] contra
         "a bad source does not open: {decision:?}"
     );
     assert_eq!(decision.continuation, PassContinuation::NeedsVenue);
+    assert_eq!(
+        peer.private
+            .state
+            .lock()
+            .unwrap()
+            .ledger
+            .working_amount()
+            .unwrap(),
+        Decimal::new(18, 1)
+    );
     piece6_expect_tuple(
         piece6_installed(&peer),
         (
             Decimal::ONE,
             Decimal::from(3),
             Decimal::ONE,
-            Decimal::new(18, 1),
+            Decimal::new(36_003, 4),
             false,
             false,
         ),
@@ -6531,6 +6563,7 @@ async fn piece6_publication_keeps_the_first_validated_expectation() {
         .expect("scoped fill reports");
     assert_eq!(reports.len(), 1);
     assert_eq!(reports[0].ts_event, instant);
+    piece6_assert_report_cash(&mut peer, Decimal::ZERO, Decimal::new(12_001, 4));
     piece6_expect_instant(&peer, instant);
     let floor = piece6_row(&registry, peer.client_id, peer.trade_id)
         .floor
@@ -6961,7 +6994,7 @@ fn piece6_assert_flat_book(peer: &ProofPeer, desk: &Piece6Desk, raw_each: usize,
     let (_filled, _leaves, net) = piece6_private(peer);
     assert!(piece6_norm(net) == piece6_norm(Decimal::ZERO), "net {net}");
     assert!(
-        piece6_norm(piece6_locked(peer)) == piece6_norm(Decimal::ONE),
+        piece6_locked(peer) == Decimal::new(30_002, 4),
         "locked {}",
         piece6_locked(peer)
     );
@@ -7526,6 +7559,12 @@ async fn piece6_unsent_external_fill_debt_follows_claim(#[case] claim: bool) {
     let mut peer = ProofPeer::open_book("3.00", "0.00", "3.00").await;
     peer.private.state = Arc::new(Mutex::new(PrivateState::new()));
     peer.private.instruments.insert(peer.instrument_id);
+    crate::execution::account::fixtures::seed_total(
+        &mut peer.private.state.lock().unwrap().ledger,
+        Decimal::from(100),
+        UnixNanos::from(BALANCE_VENUE_NANOS),
+    )
+    .unwrap();
     piece6_clear_fills(&peer);
     zero_position_economics(&peer);
     let desk = Piece6Desk::new(&peer);
@@ -7627,6 +7666,12 @@ async fn piece6_external_flat_fixture(claim: bool) -> (ProofPeer, Piece6Desk, Pi
     settle_socket(&mut peer).await;
     peer.private.state = Arc::new(Mutex::new(PrivateState::new()));
     peer.private.instruments.insert(peer.instrument_id);
+    crate::execution::account::fixtures::seed_total(
+        &mut peer.private.state.lock().unwrap().ledger,
+        Decimal::from(100),
+        UnixNanos::from(BALANCE_VENUE_NANOS),
+    )
+    .unwrap();
     zero_position_economics(&peer);
     {
         let mut books = peer.books.lock().unwrap();
@@ -7829,6 +7874,7 @@ async fn piece6_claimed_pending_reports_keep_debt(#[case] mass_first: bool, #[ca
     }
     assert!(!peer.requests.is_empty());
     piece6_consume_refresh(&mut peer).await;
+    piece6_assert_report_cash(&mut peer, Decimal::from(3), Decimal::new(20_002, 4));
     let outcome = recover_socket(&mut peer).await;
     let fill_pass = piece6_pass(&peer, outcome);
     piece6_assert_generation(&fill_pass);
@@ -8254,7 +8300,7 @@ async fn piece6_pending_report_objection_survives_acceptance(
         peer.private.state.lock().unwrap().start = UnixNanos::from(t.as_u64() + 1_000_000_000);
         let request_start = http_len(&peer);
         let (returned, outcome, copy) =
-            piece6_repeat_during_first_balance(peer, &client, t, renewed);
+            piece6_repeat_during_order_read(peer, &client, t, renewed);
         peer = returned;
         let parked_pass = piece6_pass(&peer, outcome);
         let parked_targets = parked_pass.targets;
@@ -8379,7 +8425,7 @@ async fn piece6_pending_report_objection_survives_acceptance(
     peer.shutdown().await;
 }
 
-fn piece6_repeat_during_first_balance(
+fn piece6_repeat_during_order_read(
     peer: ProofPeer,
     client: &Piece6Watches,
     time: UnixNanos,
@@ -8399,7 +8445,7 @@ fn piece6_repeat_during_first_balance(
     let target_start = http_len(&peer);
     let park = books.lock().unwrap();
     let worker = piece6_spawn_recover(peer);
-    piece6_wait_target(&targets, target_start, "/portfolio/balance");
+    piece6_wait_target(&targets, target_start, "/historical/cutoff");
     let (terms, cutoff) = {
         let registry = registry.lock().unwrap();
         let terms = registry.expectation(id, trade).unwrap();
@@ -8427,7 +8473,7 @@ fn piece6_repeat_during_first_balance(
     }
     let mut intake = super::super::ReportIntake::default();
     let client = client.client.borrow();
-    // The HTTP fixture is parked on balance. Run the same conversion and
+    // The HTTP fixture is parked on the cutoff request. Run the same conversion and
     // admission boundary with the separate, validated report call's inputs.
     let collected_at = nautilus_core::time::get_atomic_clock_realtime().get_time_ns();
     let report = client
@@ -8528,6 +8574,7 @@ async fn piece6_report_compares_owned_fill_after_cache_purge(#[case] exact_first
     run_fill_report(&client.client.borrow(), &peer, false)
         .await
         .unwrap();
+    piece6_assert_report_cash(&mut peer, Decimal::ZERO, Decimal::new(6_001, 4));
     piece6_cover(&desk, &peer, peer.trade_id, "1.00", t, "0.0001");
     assert_eq!(desk.manager(peer.trade_id), 1);
     assert!(
@@ -8649,7 +8696,7 @@ async fn piece6_report_compares_owned_fill_after_cache_purge(#[case] exact_first
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn piece6_mass_report_publication_between_observations() {
-    let (peer, desk, client, t) = piece6_bind_unfilled().await;
+    let (mut peer, desk, client, t) = piece6_bind_unfilled().await;
     let registry = piece6_registry(&peer);
     client.attach_ready(&registry);
     let first = UnixNanos::from(t.as_u64() + 1);
@@ -8659,6 +8706,7 @@ async fn piece6_mass_report_publication_between_observations() {
     run_fill_report(&client.client.borrow(), &peer, true)
         .await
         .unwrap();
+    piece6_assert_report_cash(&mut peer, Decimal::ZERO, Decimal::new(12_001, 4));
     piece6_expect_instant(&peer, first);
     assert_eq!(
         piece6_row(&registry, peer.client_id, peer.trade_id).state,
@@ -9176,13 +9224,12 @@ impl FaultgateDesk {
         client.ws_client = Some(peer.ws.clone());
         client.core.set_connected();
         client.core.set_started();
-        client
-            .private
-            .lock()
-            .expect("private state")
-            .ledger
-            .refresh(Decimal::from(100), std::collections::HashMap::new())
-            .expect("cash");
+        crate::execution::account::fixtures::seed_total(
+            &mut client.private.lock().expect("private state").ledger,
+            Decimal::from(100),
+            UnixNanos::default(),
+        )
+        .expect("cash");
         let trader_id = client.core.trader_id;
         let client_id = ExecutionClient::client_id(&client);
         let account_id = ExecutionClient::account_id(&client);

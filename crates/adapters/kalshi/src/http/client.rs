@@ -1433,10 +1433,8 @@ impl KalshiHttpClient {
         }
 
         if self.cancellation.is_cancelled()
-            || !matches!(
-                request.operation,
-                Operation::Read | Operation::BalanceReadOnce
-            ) && self.dispatch_check.as_ref().is_some_and(|check| !check())
+            || !matches!(request.operation, Operation::Read)
+                && self.dispatch_check.as_ref().is_some_and(|check| !check())
         {
             return Err(KalshiHttpError::Canceled {
                 dispatched: dispatched.load(Ordering::Acquire),

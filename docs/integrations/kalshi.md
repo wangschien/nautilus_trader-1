@@ -709,8 +709,8 @@ Kalshi validates market, exchange, and shard trading status when it receives the
 
 - **Admission failures**: Invalid orders are denied before `OrderSubmitted`.
 - **Readiness**: Private order, fill, and market-position notices and uncertain submission outcomes
-  temporarily remove readiness until recovery publishes a fresh account balance and the engine
-  consumes it. Readiness is a recovery observation. It does not gate creates, amendments, native
+  temporarily remove readiness until recovery publishes the account state for the current session
+  and the engine consumes it. Readiness is a recovery observation. It does not gate creates, amendments, native
   decreases, or cancellations. An unresolved or disputed fill can keep recovery open while a valid
   order still goes out.
 - **Hard trade fault**: The first verified engine decline of an owned, successfully enqueued fill
@@ -769,13 +769,13 @@ the account net but cannot reserve a strategy position against an external fill.
 | Batch cancel orders | ✓              | Cancel selected venue order IDs in quota-sized chunks.              |
 | Cancel all orders   | ✓              | Cancel a scoped snapshot of owned active orders.                    |
 | Query order         | ✓              | Requires cached identity and private recovery.                      |
-| Query account       | ✓              | Requests recovery and emits `AccountState`.                         |
+| Query account       | ✓              | Requests a scoped balance refresh subject to the rolling limit.     |
 | Mass status         | ✓              | Scoped order, fill, and position reports.                           |
 
 - **Params**: Order and account queries require `params=None`; an explicitly empty params object is
   also rejected.
-- **Reports**: Use report-generation methods for returned reports; queries emit recovered execution
-  and account events.
+- **Reports**: Use report-generation methods for returned reports. Order queries emit recovered
+  execution events. Account queries emit a balance event only after a successful refresh.
 - **Readiness**: When no native change is pending, `query_order` also restores cached context and
   clears readiness until recovery observes the new account session.
 
@@ -900,10 +900,15 @@ managing an uncertain modification or cancellation again.
   account-level net.
 - **Balance mapping**: The adapter maps the shard's `balance_dollars` available balance to Nautilus
   `total` and sets `free = total - locked`.
-- **Locks**: Holds cover open orders, including submissions that REST does not show yet.
-- **Cash updates**: `total` is the balance that the latest recovery pass reads from REST. The
-  adapter does not derive cash from fills or settlements, so `total` changes only when recovery
-  publishes account state.
+- **Locks**: Locked Cash includes working reservations and unsettled reservations, capped at
+  `total`. Working reservations include submissions that REST does not show yet. Unsettled
+  reservations cover validated fill principal plus reported commission, rounded up to USD
+  `0.0001` per fill. A balance request can release only reservations already outstanding when
+  it began and only when its venue timestamp is in a strictly later second than the fill.
+- **Cash updates**: A successful scoped balance read supplies the authoritative `total` and
+  its venue timestamp. Local reservation updates keep both values and publish with
+  `is_reported=false`. `AccountState.info` carries the authoritative observation time and the
+  exact working and unsettled amounts.
 - **Cash scope**: Reported cash never includes aggregate account value or another shard's balance.
 - **Opening reservations**: BUY reserves `quantity * price`; SELL reserves
   `quantity * (1 - price)`. Holds do not net against an expected reduction, opposite order, or
@@ -918,14 +923,17 @@ Starting from flat cash of USD `100.00` with no fees, a BUY for `2.00` at `0.60`
 order for cash. While both holds exist, the account reports `1.50` locked and `0.00` free. Kalshi
 rejects an order the balance cannot fund, and the rejection releases that order's hold.
 
-| Scenario                              | Cash     | Locked | Free    | Signed net |
-| ------------------------------------- | -------- | ------ | ------- | ---------- |
-| Both orders accepted                  | `100.00` | `2.10` | `97.90` | `0.00`     |
-| SELL canceled                         | `100.00` | `1.20` | `98.80` | `0.00`     |
-| One BUY contract fills after cancel   | `99.40`  | `0.60` | `98.80` | `1.00`     |
-| Both orders fill from the first state | `99.90`  | `0.00` | `99.90` | `-1.00`    |
+| Scenario                                        | Reported total | Working | Unsettled | Locked | Free    | Signed net |
+| ----------------------------------------------- | -------------- | ------- | --------- | ------ | ------- | ---------- |
+| Both orders accepted                            | `100.00`       | `2.10`  | `0.00`    | `2.10` | `97.90` | `0.00`     |
+| SELL canceled                                   | `100.00`       | `1.20`  | `0.00`    | `1.20` | `98.80` | `0.00`     |
+| One BUY contract fills after cancel             | `100.00`       | `0.60`  | `0.60`    | `1.20` | `98.80` | `1.00`     |
+| Qualifying balance observation after the BUY    | `99.40`        | `0.60`  | `0.00`    | `0.60` | `98.80` | `1.00`     |
+| Both orders fill from the first state           | `100.00`       | `0.00`  | `2.10`    | `2.10` | `97.90` | `-1.00`    |
+| Qualifying balance observation after both fills | `99.90`        | `0.00`  | `0.00`    | `0.00` | `99.90` | `-1.00`    |
 
-The last row starts again from the original two-order state rather than following the cancellation.
+The last two rows start from the original two-order state. Local fill publications retain the last
+reported total and reserve both fills until the qualifying balance observation.
 
 #### Signed fill accounting
 
@@ -1023,9 +1031,8 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 - **Failed passes**: Missing identities, fees, pagination, or conflicting evidence fail the pass.
   A pass also fails when report generation, such as a reconciliation query, admits new order or
   fill reports after the pass starts its REST reads. This keeps the pass from settling a market or
-  advancing its history window without those reports. The next pass retries. During cold startup,
-  new private evidence or a balance change between the two balance reads turns a missing-context
-  error into a retry instead of a startup failure.
+  advancing its history window without those reports. The next pass retries. A startup position
+  contradiction permits one opening recollection before the balance read.
 - **Incomplete passes**: Each pass applies the order, fill, and position evidence that REST reports,
   even when REST does not cover every received notice yet. Readiness returns only after a pass
   whose REST evidence covers every notice. Conflicting order terms remain pending across retries
@@ -1071,13 +1078,14 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 
 #### Startup readiness
 
-- **Connection**: `connect()` waits for the current account session and recovered protocol
-  generation. Node startup reconciliation must also finish before order flow. A failed data or execution
-  connection aborts node startup; the startup error names the failed client without provider error text.
+- **Connection**: `connect()` waits for opening execution evidence, one scoped balance refresh, and
+  delivery of the opening Cash event to the current worker generation. Node startup reconciliation
+  must also finish before order flow. A failed data or execution connection aborts node startup.
+  The startup error names the failed client without provider error text.
 - During **cold startup**, recovery compares the balance for the configured subaccount and shard
   with the latest startup fill in completed REST recovery snapshots. A balance timestamp in an
-  earlier second triggers a retry within `ws_timeout_secs`. Recovery accepts a same-second
-  timestamp because the venue timestamp cannot establish posting order within a second.
+  earlier second fails startup. A same-second timestamp permits registration and retains the
+  corresponding unsettled reservation.
 - **Context errors**: `KALSHI_ORDER_CONTEXT_REQUIRED` identifies a filled order without sufficient
   cached context. `KALSHI_OPENING_CONTEXT_REQUIRED` identifies a nonzero position without opening
   authority. The adapter logs each code with its recovery action. Restore complete cached orders
@@ -1105,13 +1113,16 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
   traded volume, including offsetting fills. Purged orders, restarts without retained history, or
   trades through another client can leave gaps. These gaps keep the client unready and withhold
   final closes on its data channel. Starting a new runtime does not reconstruct that history.
-- **Recovery budget**: Each source has a 100-page budget. Recovery reads balance twice. Shared rate
-  limits can delay readiness; budget other clients against the same account limits.
+- **Recovery budget**: Each execution source has a 100-page budget. Execution recovery proceeds
+  independently of balance availability.
 - **Polling**: A one-second timer requests serial recovery while the private WebSocket is active.
-  Passes can run back to back when reads take longer than the interval. Basic and Advanced accounts
-  have one balance read per second.
-- **Account history**: Each recovery pass that applies REST evidence publishes `AccountState`,
-  including unchanged balances. A failed pass publishes no account state.
+  Passes can run back to back when reads take longer than the interval. The account service
+  refreshes independently at the next eligible deadline. Opening, idle, and explicit refreshes
+  share one attempt per rolling 60 seconds per execution client, including failed attempts.
+  The deadline survives a reconnect on the same client. Requests during the interval or during
+  an outstanding refresh produce no account event.
+- **Account history**: Once Cash is initialized, a recovery pass can publish `AccountState` with
+  local reservation amounts and the last validated total.
   Set `LiveExecutionEngineConfig.purge_account_events_interval_mins` and
   `purge_account_events_lookback_mins` to bound in-memory history. Set `purge_from_database=True`
   to also purge persisted Redis account events. This flag also applies to closed-order and
@@ -1226,7 +1237,9 @@ outcome or `100.90` for a NO outcome.
   reconcile every fill through `settlement_ts`.
 - **Restart**: Restore the complete position cycle before applying the close.
 - **Reconciliation**: Deduplicate fills by account scope and fill ID, replay each once, and compare
-  the signed account net and shard cash with fresh venue evidence.
+  the signed account net with venue evidence. For payable settlement, final close waits until
+  the owner observes a balance request sampled after settlement evidence was recorded. A flat
+  close with complete execution evidence can proceed immediately.
 
 :::warning
 Final closes wait for every native execution client on the same runtime data channel. Each client

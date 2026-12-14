@@ -77,13 +77,8 @@ use nautilus_network::dst::time::Instant;
 use rust_decimal::Decimal;
 
 pub(crate) use self::snapshot::validate_definition;
-pub use self::{
-    context::{OrderPlan, PrivateState},
-    reports::{fill as fill_report, order as order_report},
-    snapshot::{KalshiExecutionSnapshot, collect_snapshot},
-    submit::request,
-};
 use self::{
+    account::AccountRefresh,
     context::{RecoveryContextError, StartupCash},
     fill_registry::{CacheLookup, FillRegistry},
     mutation::{ADMISSION_TIMEOUT, Command, Mutation, PendingMutation},
@@ -94,6 +89,12 @@ use self::{
         validate_order_scope,
     },
     stream::{PrivateStream, PrivateStreamCommand},
+};
+pub use self::{
+    context::{OrderPlan, PrivateState},
+    reports::{fill as fill_report, order as order_report},
+    snapshot::{KalshiExecutionSnapshot, collect_snapshot},
+    submit::request,
 };
 use crate::{
     common::{
@@ -131,6 +132,11 @@ struct ReportIntake {
     refresh_due: bool,
     // Eligible conversions and whether they already reached the registry as owned evidence.
     checked_fills: HashMap<(VenueOrderId, TradeId), bool>,
+}
+
+enum ReportFillOwner {
+    Owned,
+    External(ClientOrderId),
 }
 
 enum ReportFill {
@@ -504,53 +510,38 @@ impl KalshiExecutionClient {
         let private = Arc::clone(&self.private);
         let cache_view = self.cache.clone();
         let wake = self.refresh.clone();
+        let ws = self.ws_client.clone();
         let handler = TypedHandler::from(move |event: &AccountState| {
             if event.account_id != account_id {
                 return;
             }
-            // CacheView::try_borrow. An unavailable borrow skips this observation.
-            // The account subscription only observes. It does not hydrate receipts.
             let Ok(cache) = cache_view.try_borrow() else {
                 return;
             };
-            {
-                let mut private = private.lock().expect("private state lock is not poisoned");
-                let barrier = Arc::clone(&private.barrier);
-                let registry = Arc::clone(&private.registry);
+            let installed = {
+                // The subscription can outlive a worker installation.
+                let mut private = private.lock().expect("private state lock");
+                let session = {
+                    // Private state, then barrier, then registry
+                    let mut barrier = private.barrier.lock().expect("settlement barrier lock");
+                    let registry = private.registry.lock().expect("fill registry");
+                    barrier.observe(&cache, account_id, &registry.open_fill_instruments())
+                };
+                private.note_owner_account(session.as_deref(), event);
+                if private.startup_cash.is_some()
+                    && let Some(ws) = &ws
                 {
-                    // Private state, then barrier, then registry, held through observe.
-                    let mut barrier = barrier.lock().expect("settlement barrier lock");
-                    let registry = registry.lock().expect("fill registry");
-                    let open = registry.open_fill_instruments();
-                    barrier.observe(&cache, account_id, &open);
+                    ws.with_producer_epoch(|epoch| {
+                        if private.opening_cash_observed(epoch) {
+                            private.release_worker_generation();
+                        }
+                    });
                 }
-                // The due mark is latched only for this event. A later same-session
-                // update keeps the latch when no replacement is due.
-                private.note_owner_account(&cache, account_id, event);
-            }
+                private.worker_installed()
+            };
             drop(cache);
-            // Record first. Wake the current worker only when one is installed,
-            // then wait for that decision so `ExecutionClient::is_connected` is
-            // current when `Portfolio::update_account` returns. The wait holds
-            // neither private state, the producer guard, the barrier, nor the
-            // registry. A stopped or failed generation is not installed, so
-            // same-client stop and reconnect return here and can drain without
-            // waiting for that generation to decide. Open is the worker's
-            // decision. Design:99, Design:102. `msgbus::subscribe_account_state`.
-            let (wait, seen) = {
-                let state = private.lock().expect("private state lock is not poisoned");
-                let seen = state
-                    .worker_installed()
-                    .then(|| state.decision_wait().current());
-                (state.decision_wait(), seen)
-            };
-            let Some(seen) = seen else {
-                return;
-            };
-            if let Some(wake) = &wake
-                && wake.send(PrivateStreamCommand::AccountObserved).is_ok()
-            {
-                wait.wait_after(seen);
+            if installed && let Some(wake) = &wake {
+                let _ = wake.send(PrivateStreamCommand::AccountObserved);
             }
         });
         let topic = format!("events.account.{account_id}");
@@ -902,7 +893,10 @@ impl KalshiExecutionClient {
         let private = self.private.lock().expect("private state lock");
         let cache = self.core.cache();
         let mut registry = private.registry.lock().expect("fill registry");
-        let recorded = self.observe_scoped_report(&private, &cache, &mut registry, report);
+        let recorded = matches!(
+            self.observe_scoped_report(&private, &cache, &mut registry, report),
+            Some(ReportFillOwner::Owned)
+        );
         intake.checked_fills.insert(key, recorded);
     }
 
@@ -912,7 +906,7 @@ impl KalshiExecutionClient {
         cache: &Cache,
         registry: &mut FillRegistry,
         report: &FillReport,
-    ) -> bool {
+    ) -> Option<ReportFillOwner> {
         let terms = context::terms_of(report);
         let mapped = cache.client_order_id(&report.venue_order_id).copied();
         if report.account_id != self.core.account_id
@@ -921,13 +915,13 @@ impl KalshiExecutionClient {
                 .zip(mapped)
                 .is_some_and(|(id, mapped)| id != mapped)
         {
-            return false;
+            return None;
         }
         let named = report.client_order_id.or(mapped);
         let retained = registry.owned_report_client(named, report.trade_id, terms);
-        let Some(client) = named.or(retained) else {
-            return false;
-        };
+        let attributed = named.or(retained);
+        let client =
+            attributed.unwrap_or_else(|| ClientOrderId::from(report.venue_order_id.as_str()));
         if cache
             .client_id(&client)
             .is_some_and(|route| *route != self.core.client_id)
@@ -935,7 +929,7 @@ impl KalshiExecutionClient {
                 .venue_order_id(&client)
                 .is_some_and(|venue| *venue != report.venue_order_id)
         {
-            return false;
+            return None;
         }
 
         let cached = cache.order_ref(&client);
@@ -949,14 +943,18 @@ impl KalshiExecutionClient {
                     .venue_order_id()
                     .is_some_and(|venue| venue != report.venue_order_id)
             {
-                return false;
+                return None;
             }
             owned |= !order.strategy_id().is_external();
         }
         if owned {
-            registry.observe_report(client, report.trade_id, terms);
+            registry.observe_report(attributed?, report.trade_id, terms);
+            Some(ReportFillOwner::Owned)
+        } else if !position_excluded(&self.instrument_ids, report.instrument_id.symbol.as_str()) {
+            Some(ReportFillOwner::External(client))
+        } else {
+            None
         }
-        owned
     }
 
     fn bind_cached_fill_report(
@@ -996,19 +994,23 @@ impl KalshiExecutionClient {
             .as_ref()
             .map(|(_, intake, _)| &**intake)
             .or(converted);
-        let observed = {
+        let fill_owners = {
             let mut registry = private.registry.lock().expect("fill registry");
             fills
                 .iter()
                 .filter_map(|report| {
                     let key = (report.venue_order_id, report.trade_id);
                     let recorded = *converted?.checked_fills.get(&key)?;
-                    (recorded
-                        || self.observe_scoped_report(&private, &cache, &mut registry, report))
-                    .then_some(key)
+                    let owner = if recorded {
+                        Some(ReportFillOwner::Owned)
+                    } else {
+                        self.observe_scoped_report(&private, &cache, &mut registry, report)
+                    };
+                    owner.map(|owner| (key, owner))
                 })
                 .collect()
         };
+        let unsettled = private.ledger.unsettled_amount()?;
         let mut refresh_due = false;
         let result = if let Some((snapshot, intake, omitted)) = historical {
             let through = if omitted.is_empty() {
@@ -1033,7 +1035,7 @@ impl KalshiExecutionClient {
                 &cache,
                 orders,
                 fills,
-                &observed,
+                &fill_owners,
                 Some(ReportOmissions {
                     orders: omitted,
                     through,
@@ -1041,7 +1043,7 @@ impl KalshiExecutionClient {
                 }),
             )
         } else {
-            private.admit_reports(&cache, orders, fills, &observed, None)
+            private.admit_reports(&cache, orders, fills, &fill_owners, None)
         };
         if result.is_err()
             && private
@@ -1052,9 +1054,14 @@ impl KalshiExecutionClient {
         {
             self.ready.store(false, Ordering::Release);
         }
+        let cash = if private.ledger.unsettled_amount()? != unsettled {
+            private.publish_balance(&self.emitter, false, false)
+        } else {
+            Ok(())
+        };
         drop(private);
         self.wake_report_recovery(refresh_due);
-        result
+        result.and(cash)
     }
 
     fn observe_settlement(&self) {
@@ -1155,17 +1162,20 @@ impl KalshiExecutionClient {
         }
 
         for order in orders {
-            if let Some(InstrumentAny::BinaryOption(definition)) =
-                cache.instrument(&order.instrument_id())
-            {
-                Self::apply_instrument(
-                    self.config.exchange_index,
-                    &self.definitions,
-                    InstrumentAny::BinaryOption(definition.clone()),
-                );
-            }
-
-            private.restore(order.cloned());
+            let in_balance_scope =
+                cache
+                    .instrument(&order.instrument_id())
+                    .is_some_and(|definition| {
+                        Self::apply_instrument(
+                            self.config.exchange_index,
+                            &self.definitions,
+                            definition.clone(),
+                        )
+                    });
+            private.restore_order(
+                order.cloned(),
+                in_balance_scope.then_some(self.core.account_id),
+            );
         }
 
         let open_positions = cache.positions_open(
@@ -1312,15 +1322,15 @@ impl KalshiExecutionClient {
         exchange_index: u32,
         definitions: &InstrumentDefinitions,
         instrument: InstrumentAny,
-    ) {
+    ) -> bool {
         let InstrumentAny::BinaryOption(instrument) = instrument else {
-            return;
+            return false;
         };
 
         if instrument.id.venue != *KALSHI_VENUE
             || validate_definition(&instrument, exchange_index).is_err()
         {
-            return;
+            return false;
         }
 
         let mut definitions = definitions
@@ -1333,6 +1343,28 @@ impl KalshiExecutionClient {
         {
             definitions.insert(instrument.id, instrument);
         }
+        true
+    }
+
+    fn account_refresh(&self) -> anyhow::Result<AccountRefresh> {
+        anyhow::ensure!(
+            self.refresh
+                .as_ref()
+                .is_some_and(|sender| !sender.is_closed()),
+            "Kalshi account bootstrap is not active"
+        );
+        Ok(AccountRefresh {
+            config: self.config.clone(),
+            http: self.http.clone(),
+            emitter: self.emitter.clone(),
+            state: Arc::clone(&self.private),
+            ws: self
+                .ws_client
+                .clone()
+                .context("Kalshi account transport is not installed")?,
+            cancellation: self.session_tasks.cancellation_token(),
+            ready: Arc::clone(&self.ready),
+        })
     }
 
     fn stop_session(&mut self) {
@@ -1617,8 +1649,8 @@ impl ExecutionClient for KalshiExecutionClient {
         let guard = TaskGroupGuard::new(&[&self.session_tasks, &self.command_tasks], move || {
             ready.store(false, Ordering::Release);
             // Dropped `connect` after spawn skips `stop_session`. Retire this
-            // installation so the account callback does not wait on a departed
-            // worker. A guard drop before spawn is not installed and does not
+            // installation so its account callback cannot release a departed worker.
+            // A guard drop before spawn is not installed and does not
             // bump. Design:102.
             private
                 .lock()
@@ -1660,6 +1692,7 @@ impl ExecutionClient for KalshiExecutionClient {
             stream.spawned_generation = state.install_worker_generation();
         }
 
+        let generation = stream.spawned_generation;
         self.install_fill_watch();
         let wake = requests.clone();
         self.private
@@ -1695,97 +1728,49 @@ impl ExecutionClient for KalshiExecutionClient {
         self.install_account_watch();
         let result = async {
             ws_client.connect().await?;
-            nautilus_common::live::dst::time::timeout(
-                Duration::from_secs(self.config.ws_timeout_secs),
-                initialized,
-            )
-            .await
-            .context("Kalshi bootstrap timed out")?
-            .context("Kalshi bootstrap stopped")??;
+            let refresh = self.account_refresh()?;
             nautilus_common::live::dst::time::timeout(
                 Duration::from_secs(self.config.ws_timeout_secs),
                 async {
-                    loop {
-                        if let Some(AccountAny::Cash(account)) = self.get_account() {
-                            anyhow::ensure!(
-                                !account.base.calculate_account_state && !account.allow_borrowing,
-                                "Kalshi bootstrap account policy mismatch"
-                            );
-                            let mut state = self
-                                .private
-                                .lock()
-                                .expect("private state lock is not poisoned");
-                            let epoch = ws_client.connection_epoch();
-                            if epoch.is_some()
-                                && state.epoch == epoch
-                                && account.base.base_last_event().is_some_and(|event| {
-                                    state
-                                        .startup_cash
-                                        .as_ref()
-                                        .is_none_or(|cash| cash.covers(event.ts_event.as_seconds()))
-                                        && event
-                                            .info
-                                            .as_ref()
-                                            .and_then(|info| info.get("kalshi_session"))
-                                            .and_then(serde_json::Value::as_str)
-                                            == Some(state.session.as_str())
-                                })
-                            {
-                                state.startup_cash = None;
-                                state.release_worker_generation();
-                                let tick = state.release_tick();
-                                self.core.set_started();
-                                self.core.set_connected();
-                                drop(state);
-                                // The worker holds the decision. Drop private state before the
-                                // wake so finish can store ready, then wait until that decision
-                                // is visible. A pass that stays closed does not fail connect.
-                                if let Some(wake) = &self.refresh {
-                                    let _ = wake.send(PrivateStreamCommand::AccountObserved);
-                                }
-                                nautilus_common::live::dst::time::timeout(
-                                    Duration::from_secs(self.config.ws_timeout_secs),
-                                    async {
-                                        loop {
-                                            // A Waiting decision is not startup completion while
-                                            // the due Cash mark is still unlatched. The connect
-                                            // select applies that event before this future ends.
-                                            // A closed pass whose mark is already latched still
-                                            // returns. Design:99. Frozen clause 1.
-                                            let opened = {
-                                                let state = self
-                                                    .private
-                                                    .lock()
-                                                    .expect("private state lock is not poisoned");
-                                                state.decision_tick() == tick
-                                                    && state.owner_account_ready()
-                                            };
-                                            if opened {
-                                                break;
-                                            }
-                                            nautilus_common::live::dst::time::sleep(
-                                                Duration::from_millis(1),
-                                            )
-                                            .await;
-                                        }
-                                        Ok::<(), anyhow::Error>(())
-                                    },
-                                )
-                                .await
-                                .context("Kalshi bootstrap release was not decided")??;
-                                break;
-                            }
-                        }
-
-                        nautilus_common::live::dst::time::sleep(Duration::from_millis(10)).await;
+                    initialized.await.context("Kalshi bootstrap stopped")??;
+                    let (completion, observed) = tokio::sync::oneshot::channel();
+                    {
+                        let mut state = self.private.lock().expect("private state lock");
+                        anyhow::ensure!(
+                            state.retry_collector_current(generation),
+                            "Kalshi bootstrap worker was replaced"
+                        );
+                        state
+                            .startup_cash
+                            .as_mut()
+                            .context("Kalshi startup context missing")?
+                            .completion = Some(completion);
                     }
-
-                    Ok::<_, anyhow::Error>(())
+                    anyhow::ensure!(
+                        refresh.refresh(true).await?,
+                        "Kalshi opening account refresh was suppressed"
+                    );
+                    observed
+                        .await
+                        .context("Kalshi bootstrap account observation stopped")??;
+                    let mut state = self.private.lock().expect("private state lock");
+                    ws_client.with_producer_epoch(|epoch| {
+                        anyhow::ensure!(
+                            state.retry_collector_current(generation)
+                                && state.bootstrap_released()
+                                && state.opening_cash_observed(epoch),
+                            "Kalshi bootstrap account observation became stale"
+                        );
+                        self.core.set_started();
+                        self.core.set_connected();
+                        state.startup_cash = None;
+                        Ok::<_, anyhow::Error>(())
+                    })
                 },
             )
             .await
-            .context("Kalshi bootstrap account observation timed out")??;
-
+            .context("Kalshi bootstrap timed out")??;
+            self.session_tasks.spawn(refresh.run_idle())?;
             Ok::<_, anyhow::Error>(())
         }
         .await;
@@ -2031,11 +2016,13 @@ impl ExecutionClient for KalshiExecutionClient {
                 && cmd.params.is_none(),
             "Kalshi account query identity or parameters mismatch"
         );
-        self.refresh
-            .as_ref()
-            .context("Kalshi account bootstrap is not active")?
-            .send(PrivateStreamCommand::Refresh)
-            .map_err(|_| anyhow::anyhow!("Kalshi account refresh stopped"))
+        let refresh = self.account_refresh()?;
+        self.session_tasks.spawn(async move {
+            if let Err(e) = refresh.refresh(false).await {
+                log::warn!("Kalshi account query failed: {e:#}");
+            }
+        })?;
+        Ok(())
     }
 
     fn query_order(&self, cmd: QueryOrder) -> anyhow::Result<()> {
@@ -3503,7 +3490,7 @@ mod tests {
     #[cfg(not(all(feature = "simulation", madsim)))]
     use nautilus_model::events::AccountState;
     use nautilus_model::{
-        enums::{OrderType, TimeInForce},
+        enums::{OrderSide, OrderType, TimeInForce},
         events::OrderEventAny,
         orders::builder::OrderTestBuilder,
     };
@@ -3529,6 +3516,279 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/integration/keys.rs"
         ));
+    }
+
+    #[rstest::rstest]
+    fn account_watch_observes_each_current_worker_installation() {
+        use nautilus_common::clock::VirtualClock;
+        use nautilus_portfolio::{Portfolio, config::PortfolioConfig};
+
+        let config = KalshiExecutionClientConfig {
+            api_key_id: Some("account-watch-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            ..Default::default()
+        };
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let core = ExecutionClientCore::new(
+            "TRADER-001".into(),
+            "KALSHI".into(),
+            *KALSHI_VENUE,
+            OmsType::Netting,
+            config.account_id,
+            AccountType::Cash,
+            Some(Currency::USD()),
+            Rc::clone(&cache),
+        );
+        let mut client =
+            KalshiExecutionClient::new(core, config, Rc::clone(&cache).into()).unwrap();
+        let mut portfolio = Portfolio::new(
+            Rc::new(RefCell::new(VirtualClock::new())),
+            cache,
+            Some(
+                PortfolioConfig::builder()
+                    .equity_curve(false)
+                    .build()
+                    .unwrap(),
+            ),
+        );
+        let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(sender);
+        let (wake, mut commands) = tokio::sync::mpsc::unbounded_channel();
+        client.refresh = Some(wake);
+        client.install_account_watch();
+
+        let source_time = UnixNanos::from(1_000_000_000);
+        for epoch in [1, 2, 3] {
+            {
+                let mut state = client.private.lock().unwrap();
+                state.invalidate();
+                state.install_worker_generation();
+                if epoch < 3 {
+                    state.note_worker_spawned();
+                    state.release_worker_generation();
+                }
+                state.epoch = Some((epoch, epoch));
+                account::fixtures::seed_total(&mut state.ledger, Decimal::ONE, source_time)
+                    .unwrap();
+                state.publish_balance(&client.emitter, false, true).unwrap();
+            }
+            let ExecutionEvent::Account(state) = events.try_recv().unwrap() else {
+                panic!("expected a Cash replacement");
+            };
+            portfolio.update_account(&state);
+            if epoch < 3 {
+                assert!(client.private.lock().unwrap().owner_account_ready());
+                assert!(matches!(
+                    commands.try_recv(),
+                    Ok(PrivateStreamCommand::AccountObserved)
+                ));
+            } else {
+                assert!(!client.private.lock().unwrap().owner_account_ready());
+            }
+            assert!(commands.try_recv().is_err());
+        }
+        client.release_account_watch();
+    }
+
+    #[rstest::rstest]
+    fn cached_fill_reservations_require_the_configured_shard() {
+        use nautilus_model::events::{OrderAccepted, OrderFilled, OrderSubmitted};
+
+        let definitions: serde_json::Value =
+            serde_json::from_str(include_str!("../test_data/instruments.json")).unwrap();
+        for (shard, expected_lock) in [(3, Decimal::new(6, 2)), (4, Decimal::ZERO)] {
+            let mut market = definitions["definitions"]["live"]["market"].clone();
+            let mut event = definitions["definitions"]["live"]["event"].clone();
+            market["exchange_index"] = serde_json::json!(shard);
+            event["exchange_index"] = serde_json::json!(shard);
+            let instrument = crate::http::parse::parse_instrument(
+                &serde_json::from_value(market).unwrap(),
+                &serde_json::from_value(event).unwrap(),
+                UnixNanos::from(1),
+            )
+            .unwrap();
+            let config = KalshiExecutionClientConfig {
+                api_key_id: Some("cached-fill-scope-test".into()),
+                private_key: Some(keys::rsa_pkcs8().into()),
+                exchange_index: 3,
+                ..Default::default()
+            };
+            let instrument_id = instrument.id;
+            let account_id = config.account_id;
+            let cache = Rc::new(RefCell::new(Cache::default()));
+            let core = ExecutionClientCore::new(
+                "TRADER-001".into(),
+                "KALSHI".into(),
+                *KALSHI_VENUE,
+                OmsType::Netting,
+                account_id,
+                AccountType::Cash,
+                Some(Currency::USD()),
+                Rc::clone(&cache),
+            );
+            let client =
+                KalshiExecutionClient::new(core, config, Rc::clone(&cache).into()).unwrap();
+
+            let quantity = Quantity::from("0.10");
+            let price = Price::from("0.60");
+            let mut order = OrderTestBuilder::new(OrderType::Limit)
+                .trader_id(client.core.trader_id)
+                .instrument_id(instrument_id)
+                .client_order_id("cached-fill".into())
+                .side(OrderSide::Buy)
+                .quantity(quantity)
+                .price(price)
+                .build();
+            let id = order.client_order_id();
+            let strategy = order.strategy_id();
+            let trader = order.trader_id();
+            let venue_id = VenueOrderId::from("cached-order");
+            let time = UnixNanos::from(1_000_000_000);
+            order
+                .apply(OrderEventAny::Submitted(OrderSubmitted::new(
+                    trader,
+                    strategy,
+                    instrument_id,
+                    id,
+                    account_id,
+                    UUID4::new(),
+                    time,
+                    time,
+                )))
+                .unwrap();
+            order
+                .apply(OrderEventAny::Accepted(OrderAccepted::new(
+                    trader,
+                    strategy,
+                    instrument_id,
+                    id,
+                    venue_id,
+                    account_id,
+                    UUID4::new(),
+                    time,
+                    time,
+                    false,
+                )))
+                .unwrap();
+            order
+                .apply(OrderEventAny::Filled(OrderFilled::new(
+                    trader,
+                    strategy,
+                    instrument_id,
+                    id,
+                    venue_id,
+                    account_id,
+                    "cached-trade".into(),
+                    OrderSide::Buy,
+                    OrderType::Limit,
+                    quantity,
+                    price,
+                    Currency::USD(),
+                    LiquiditySide::Maker,
+                    UUID4::new(),
+                    time,
+                    time,
+                    false,
+                    None,
+                    Some(Money::zero(Currency::USD())),
+                    None,
+                )))
+                .unwrap();
+
+            cache
+                .borrow_mut()
+                .add_instrument(InstrumentAny::BinaryOption(instrument))
+                .unwrap();
+            cache
+                .borrow_mut()
+                .add_order(order, None, Some(client.client_id()), false)
+                .unwrap();
+            client.restore_cache().unwrap();
+
+            let mut state = client.private.lock().unwrap();
+            assert_eq!(state.orders[&id].order.status(), OrderStatus::Filled);
+            account::fixtures::seed_total(&mut state.ledger, Decimal::ONE, time).unwrap();
+            let amounts = state.ledger.amounts().unwrap();
+            assert_eq!(amounts.unsettled, expected_lock, "cached shard {shard}");
+            assert_eq!(
+                amounts.balance.free.as_decimal(),
+                Decimal::ONE - expected_lock
+            );
+        }
+    }
+
+    #[rstest::rstest]
+    fn report_first_external_fill_reserves_cash_before_reconciliation() {
+        let config = KalshiExecutionClientConfig {
+            api_key_id: Some("external-fill-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            exchange_index: 3,
+            ..Default::default()
+        };
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let core = ExecutionClientCore::new(
+            "TRADER-001".into(),
+            "KALSHI".into(),
+            *KALSHI_VENUE,
+            OmsType::Netting,
+            config.account_id,
+            AccountType::Cash,
+            Some(Currency::USD()),
+            Rc::clone(&cache),
+        );
+        let mut client = KalshiExecutionClient::new(core, config, cache.into()).unwrap();
+        let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(sender);
+        let total = Decimal::new(10001, 4);
+        let source_time = UnixNanos::from(1_000_000_000);
+        account::fixtures::seed_total(
+            &mut client.private.lock().unwrap().ledger,
+            total,
+            source_time,
+        )
+        .unwrap();
+
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../test_data/rest_responses.json")).unwrap();
+        let mut source = fixtures["order"]["order"].clone();
+        source["client_order_id"] = "".into();
+        let source: VenueOrder = serde_json::from_value(source).unwrap();
+        let fill_time = timestamp(&source.created_time).unwrap();
+        let report = FillReport::new(
+            client.core.account_id,
+            parse_instrument_id(&source.ticker).unwrap(),
+            "order-a".into(),
+            "fill-a".into(),
+            OrderSide::Sell,
+            Quantity::from("0.10"),
+            Price::from("0.60"),
+            Money::from_decimal_exact(Decimal::new(1, 4), Currency::USD()).unwrap(),
+            LiquiditySide::Taker,
+            None,
+            None,
+            fill_time,
+            fill_time,
+            None,
+        );
+        let mut intake = ReportIntake::default();
+        client.observe_converted_fill(&source, &report, &mut intake);
+        client
+            .admit_reports(&[], std::slice::from_ref(&report), Some(&intake), None)
+            .unwrap();
+
+        let ExecutionEvent::Account(cash) = output.try_recv().unwrap() else {
+            panic!("expected local Cash publication before reconciliation");
+        };
+        assert!(!cash.is_reported);
+        assert_eq!(cash.ts_event, source_time);
+        assert_eq!(cash.balances[0].total.as_decimal(), total);
+        assert_eq!(cash.balances[0].locked.as_decimal(), Decimal::new(401, 4));
+        assert_eq!(cash.balances[0].free.as_decimal(), Decimal::new(9600, 4));
+
+        client
+            .admit_reports(&[], &[report], Some(&intake), None)
+            .unwrap();
+        assert!(output.try_recv().is_err());
     }
 
     #[cfg(not(all(feature = "simulation", madsim)))]
@@ -4085,10 +4345,12 @@ mod tests {
             .unwrap();
         {
             let mut state = client.private.lock().unwrap();
-            state
-                .ledger
-                .refresh(Decimal::from(3), HashMap::new())
-                .unwrap();
+            account::fixtures::seed_total(
+                &mut state.ledger,
+                Decimal::from(3),
+                UnixNanos::default(),
+            )
+            .unwrap();
             state
                 .submit(&mut order, Decimal::new(7845, 4), None, &client.emitter)
                 .unwrap();
@@ -4248,6 +4510,175 @@ mod tests {
             state.orders[&id].order.price(),
             Some(Price::from("0.600000"))
         );
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test]
+    async fn eligible_account_query_publishes_authoritative_cash_without_recovery() {
+        use std::sync::atomic::AtomicUsize;
+
+        use axum::{Json, Router, http::Uri, routing::get};
+        use nautilus_common::clock::VirtualClock;
+        use nautilus_portfolio::{Portfolio, config::PortfolioConfig};
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let fixtures: serde_json::Value =
+                serde_json::from_str(include_str!("../test_data/rest_responses.json")).unwrap();
+            let limits = fixtures["limits"].clone();
+            let costs = fixtures["costs"].clone();
+            let attempts = Arc::new(AtomicUsize::new(0));
+            let routes = Router::new()
+                .route("/account/limits", get(move || async move { Json(limits) }))
+                .route(
+                    "/account/endpoint_costs",
+                    get(move || async move { Json(costs) }),
+                )
+                .route(
+                    "/portfolio/balance",
+                    get({
+                        let attempts = Arc::clone(&attempts);
+                        move |uri: Uri| async move {
+                            assert_eq!(uri.query(), Some("subaccount=7&exchange_index=3"));
+                            attempts.fetch_add(1, Ordering::SeqCst);
+                            Json(serde_json::json!({
+                                "balance": 200,
+                                "balance_dollars": "2.0002",
+                                "portfolio_value": 900,
+                                "updated_ts": 2,
+                            }))
+                        }
+                    }),
+                );
+            let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let http_address = http.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(http, routes).await.unwrap() });
+
+            let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let ws_address = socket.local_addr().unwrap();
+            let peer = tokio::spawn(async move {
+                let (stream, _) = socket.accept().await.unwrap();
+                let mut websocket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                while websocket.next().await.is_some() {}
+            });
+
+            let config = KalshiExecutionClientConfig {
+                api_key_id: Some("account-query".into()),
+                private_key: Some(keys::rsa_pkcs8().into()),
+                base_url_http: Some(format!("http://{http_address}").into()),
+                base_url_ws: Some(format!("ws://{ws_address}/ws").into()),
+                subaccount: 7,
+                exchange_index: 3,
+                ..Default::default()
+            };
+            let cache = Rc::new(RefCell::new(Cache::default()));
+            let core = ExecutionClientCore::new(
+                "TRADER-001".into(),
+                "KALSHI".into(),
+                *KALSHI_VENUE,
+                OmsType::Netting,
+                config.account_id,
+                AccountType::Cash,
+                Some(Currency::USD()),
+                Rc::clone(&cache),
+            );
+            let mut client =
+                KalshiExecutionClient::new(core, config, Rc::clone(&cache).into()).unwrap();
+            let (ws, _ws_events) = KalshiWebSocketClient::new(client.transport.clone()).unwrap();
+            ws.connect().await.unwrap();
+            let epoch = ws.connection_epoch().unwrap();
+            client.ws_client = Some(ws.clone());
+            let (requests, mut recovery) = tokio::sync::mpsc::unbounded_channel();
+            client.refresh = Some(requests);
+            let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
+            client.emitter.set_sender(sender);
+            {
+                let mut state = client.private.lock().unwrap();
+                state.install_worker_generation();
+                state.note_worker_spawned();
+                state.release_worker_generation();
+                state.epoch = Some(epoch);
+                account::fixtures::seed_total(
+                    &mut state.ledger,
+                    Decimal::new(10001, 4),
+                    UnixNanos::from(1_000_000_000),
+                )
+                .unwrap();
+                state.publish_balance(&client.emitter, false, true).unwrap();
+            }
+            let ExecutionEvent::Account(previous) = output.try_recv().unwrap() else {
+                panic!("expected the Cash snapshot preceding the account query");
+            };
+            let mut portfolio = Portfolio::new(
+                Rc::new(RefCell::new(VirtualClock::new())),
+                cache,
+                Some(
+                    PortfolioConfig::builder()
+                        .equity_curve(false)
+                        .build()
+                        .unwrap(),
+                ),
+            );
+            client.install_account_watch();
+            portfolio.update_account(&previous);
+            assert!(matches!(
+                recovery.try_recv(),
+                Ok(PrivateStreamCommand::AccountObserved)
+            ));
+            {
+                let mut state = client.private.lock().unwrap();
+                assert!(state.owner_account_ready());
+                state.rebase();
+                state.epoch = Some(epoch);
+                // Query jobs use the shared runtime's clock
+                state.next_balance_attempt = Some(Instant::now());
+            }
+
+            client
+                .query_account(QueryAccount::new(
+                    client.core.trader_id,
+                    Some(client.client_id()),
+                    client.account_id(),
+                    UUID4::new(),
+                    UnixNanos::default(),
+                    None,
+                    None,
+                ))
+                .unwrap();
+
+            let ExecutionEvent::Account(cash) = output.recv().await.unwrap() else {
+                panic!("expected an authoritative Cash event from the account query");
+            };
+            assert!(cash.is_reported);
+            assert_eq!(cash.account_id, client.account_id());
+            assert_ne!(cash.event_id, previous.event_id);
+            assert!(cash.ts_event > previous.ts_event);
+            assert_eq!(cash.ts_event, UnixNanos::from(2_000_000_000));
+            assert_eq!(cash.balances[0].total.as_decimal(), Decimal::new(20002, 4));
+            assert_eq!(cash.balances[0].locked.as_decimal(), Decimal::ZERO);
+            assert_eq!(cash.balances[0].free.as_decimal(), Decimal::new(20002, 4));
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            assert!(recovery.try_recv().is_err());
+            assert!(!client.private.lock().unwrap().owner_account_ready());
+
+            portfolio.update_account(&previous);
+            assert!(!client.private.lock().unwrap().owner_account_ready());
+            portfolio.update_account(&cash);
+            assert!(client.private.lock().unwrap().owner_account_ready());
+            for _ in 0..2 {
+                assert!(matches!(
+                    recovery.try_recv(),
+                    Ok(PrivateStreamCommand::AccountObserved)
+                ));
+            }
+            assert!(recovery.try_recv().is_err());
+
+            ws.stop().await.unwrap();
+            client.disconnect().await.unwrap();
+            peer.await.unwrap();
+            server.abort();
+        })
+        .await
+        .unwrap();
     }
 
     #[cfg(not(all(feature = "simulation", madsim)))]

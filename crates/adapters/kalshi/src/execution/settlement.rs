@@ -19,8 +19,9 @@ use std::{
 };
 
 use nautilus_common::{cache::Cache, live::sender::EventSender, messages::DataEvent};
-use nautilus_core::{UUID4, UnixNanos};
+use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
+    accounts::AccountAny,
     data::{Data, InstrumentClose},
     identifiers::{AccountId, ClientOrderId, InstrumentId},
     orders::{Order, OrderAny},
@@ -108,7 +109,8 @@ struct Receipt {
 struct Seal {
     value: Decimal,
     timestamp: UnixNanos,
-    exposure: Option<Decimal>,
+    // Signed exposure and when this settlement's execution evidence was first installed
+    exposure: Option<(Decimal, UnixNanos)>,
     prepared: bool,
     received: bool,
     released: bool,
@@ -221,7 +223,7 @@ impl SettlementBarrier {
         });
 
         if seal.exposure.is_none() {
-            seal.exposure = Some(exposure);
+            seal.exposure = Some((exposure, get_atomic_clock_realtime().get_time_ns()));
         }
 
         seal.prepared = true;
@@ -234,13 +236,13 @@ impl SettlementBarrier {
         cache: &Cache,
         account: AccountId,
         open_fills: &HashSet<InstrumentId>,
-    ) {
+    ) -> Option<String> {
         for id in &self.tracked {
             if let Some(close) = cache.instrument_close(id) {
                 self.seals.entry(*id).or_insert(Seal {
                     value: close.close_price.as_decimal(),
                     timestamp: close.ts_event,
-                    exposure: Some(Decimal::ZERO),
+                    exposure: Some((Decimal::ZERO, UnixNanos::default())),
                     prepared: false,
                     received: false,
                     released: true,
@@ -248,15 +250,24 @@ impl SettlementBarrier {
             }
         }
 
-        self.observed = cache
-            .account(&account)
-            .and_then(|account| account.last_event())
-            .and_then(|event| event.info)
-            .is_some_and(|info| {
-                info.get("kalshi_session")
-                    .and_then(serde_json::Value::as_str)
-                    == Some(self.session.as_str())
-            });
+        let info = match cache.account(&account).as_deref() {
+            Some(AccountAny::Cash(cash))
+                if !cash.base.calculate_account_state && !cash.allow_borrowing =>
+            {
+                cash.base.base_last_event().and_then(|event| event.info)
+            }
+            _ => None,
+        };
+        let session = info
+            .as_ref()
+            .and_then(|info| info.get("kalshi_session"))
+            .and_then(serde_json::Value::as_str);
+        self.observed = session == Some(self.session.as_str());
+        let sampled_at = info
+            .as_ref()
+            .and_then(|info| info.get("kalshi_balance_sampled_at"))
+            .and_then(serde_json::Value::as_u64)
+            .map(UnixNanos::from);
 
         self.receipts.retain(|id, receipt| {
             !cache.order_ref(id).is_some_and(|order| {
@@ -278,7 +289,12 @@ impl SettlementBarrier {
                 .values()
                 .any(|receipt| receipt.instrument_id == *id)
                 && !fills_open
-                && seal.exposure == Some(net);
+                && seal.exposure.is_some_and(|(exposure, prepared_at)| {
+                    let payable = exposure > Decimal::ZERO && seal.value > Decimal::ZERO
+                        || exposure < Decimal::ZERO && seal.value < Decimal::ONE;
+                    exposure == net
+                        && (!payable || sampled_at.is_some_and(|sample| sample > prepared_at))
+                });
             if let Some(close) = cache.instrument_close(id) {
                 if close.close_price.as_decimal() != seal.value || close.ts_event != seal.timestamp
                 {
@@ -294,6 +310,7 @@ impl SettlementBarrier {
                 seal.released = true;
             }
         }
+        session.map(str::to_owned)
     }
 
     /// Track the instrument. The fill obligation itself is the registry row. Design:592.

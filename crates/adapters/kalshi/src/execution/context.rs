@@ -16,12 +16,11 @@
 use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet},
-    sync::{Arc, Condvar, Mutex, atomic::AtomicBool},
-    time::Duration,
+    sync::{Arc, Mutex, atomic::AtomicBool},
 };
 
 use anyhow::Context;
-use nautilus_common::{cache::Cache, messages::ExecutionReport};
+use nautilus_common::{cache::Cache, live::dst::time::Instant, messages::ExecutionReport};
 use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::{ExecutionEventEmitter, execution::context::OrderContext};
 use nautilus_model::{
@@ -225,7 +224,7 @@ use serde::Deserialize;
 
 use super::{
     KalshiExecutionSnapshot, ReportOmissions,
-    account::AccountLedger,
+    account::{AccountLedger, BalanceAmounts, BalanceObservation},
     fill_registry::{FillNotice, FillRegistry, FillTerms, RollbackCandidate},
     mutation::{Command, PendingMutation},
     reports,
@@ -569,52 +568,6 @@ impl std::fmt::Debug for TestGaps {
     }
 }
 
-/// Counts worker decisions. Connect polls `decision_tick`.
-///
-/// The account callback waits on this count only when a worker is installed, so
-/// `ExecutionClient::is_connected` is current when `Portfolio::update_account`
-/// returns. A stopped generation is not installed and is not awaited. This
-/// mutex is not `PrivateState`, and the wait does not hold the commit guards.
-/// Design:102.
-#[derive(Debug)]
-pub(super) struct DecisionWait {
-    generation: Mutex<u64>,
-    changed: Condvar,
-}
-
-impl DecisionWait {
-    fn new() -> Self {
-        Self {
-            generation: Mutex::new(0),
-            changed: Condvar::new(),
-        }
-    }
-
-    pub(super) fn current(&self) -> u64 {
-        *self.generation.lock().expect("decision generation lock")
-    }
-
-    fn note(&self) {
-        let mut generation = self.generation.lock().expect("decision generation lock");
-        *generation = generation.wrapping_add(1);
-        self.changed.notify_all();
-    }
-
-    /// Block until `note` runs after `seen`, or for two seconds.
-    ///
-    /// The worker task lives on the Nautilus runtime. The owner callback does
-    /// not hold private state, the producer guard, the barrier, or the registry.
-    pub(super) fn wait_after(&self, seen: u64) {
-        let guard = self.generation.lock().expect("decision generation lock");
-        let _ = self
-            .changed
-            .wait_timeout_while(guard, Duration::from_secs(2), |generation| {
-                *generation == seen
-            })
-            .expect("decision generation lock");
-    }
-}
-
 /// One position captured from the canonical seed that actually installed.
 ///
 /// Direct trades and strictly later reconciliation corrections are separate facts.
@@ -697,6 +650,8 @@ impl ReductionGate {
 #[derive(Debug)]
 pub struct PrivateState {
     pub(super) ledger: AccountLedger,
+    pub(super) next_balance_attempt: Option<Instant>,
+    pub(super) balance_permit: Arc<tokio::sync::Semaphore>,
     pub(super) barrier: Arc<Mutex<SettlementBarrier>>,
     pub(super) orders: HashMap<ClientOrderId, PrivateOrder>,
     pub(super) session: String,
@@ -749,12 +704,6 @@ pub struct PrivateState {
     spawned_generation: u64,
     /// Release for `worker_generation`. Stop and failed start leave these unequal.
     released_generation: u64,
-    /// Increments when connect releases this installation and wakes the worker.
-    release_tick: u64,
-    /// Last decision stamped by `commit_pass`. Connect waits until this matches `release_tick`.
-    decided_tick: u64,
-    /// Notifies an owner who just latched the due account and is waiting for that decision.
-    decision_wait: Arc<DecisionWait>,
     /// Bumped by every claim, including a claim with no retained pass yet.
     mutation_revision: u64,
     /// Retry attempts already eligible before this pass read. `None` is not a streamed collect.
@@ -871,6 +820,8 @@ impl PrivateState {
     pub fn new() -> Self {
         Self {
             ledger: AccountLedger::new(),
+            next_balance_attempt: None,
+            balance_permit: Arc::new(tokio::sync::Semaphore::new(1)),
             barrier: Arc::new(Mutex::new(SettlementBarrier::default())),
             orders: HashMap::new(),
             session: UUID4::new().to_string(),
@@ -904,9 +855,6 @@ impl PrivateState {
             worker_generation: 0,
             spawned_generation: 0,
             released_generation: 0,
-            release_tick: 0,
-            decided_tick: 0,
-            decision_wait: Arc::new(DecisionWait::new()),
             mutation_revision: 0,
             retry_frozen: None,
             retained: None,
@@ -1042,30 +990,46 @@ impl PrivateState {
         self.spawned_generation = self.worker_generation;
     }
 
-    /// The owner finished connect for the current installation.
-    ///
-    /// The tick lets connect observe the Application wake it sends. The worker
-    /// stamps `decided_tick` when that wake's decision is stored.
+    /// The owner observed the current opening Cash replacement.
     pub(super) fn release_worker_generation(&mut self) {
         self.released_generation = self.worker_generation;
-        self.release_tick = self.release_tick.wrapping_add(1);
     }
 
-    pub(super) fn release_tick(&self) -> u64 {
-        self.release_tick
+    pub(super) fn opening_cash_observed(&self, epoch: Option<(u64, u64)>) -> bool {
+        epoch.is_some()
+            && self.epoch == epoch
+            && self.worker_installed()
+            && self.due_account.is_none()
+            && self.observed_account.as_ref().is_some_and(|mark| {
+                mark.session == self.session
+                    && self.startup_cash.as_ref().is_some_and(|cash| {
+                        self.ledger.observation().is_some_and(|observation| {
+                            observation.sampled_at >= cash.started_at
+                                && mark.ts_event == observation.source
+                                && cash.covers(mark.ts_event.as_seconds())
+                        })
+                    })
+            })
     }
 
-    pub(super) fn decision_tick(&self) -> u64 {
-        self.decided_tick
+    pub(super) fn finish_startup(&mut self, generation: u64, epoch: Option<(u64, u64)>) {
+        if self.retry_collector_current(generation)
+            && self.bootstrap_released()
+            && self.opening_cash_observed(epoch)
+            && let Some(cash) = &mut self.startup_cash
+            && let Some(completion) = cash.completion.take()
+        {
+            let _ = completion.send(Ok(()));
+        }
     }
 
-    pub(super) fn note_decision(&mut self) {
-        self.decided_tick = self.release_tick;
-        self.decision_wait.note();
-    }
-
-    pub(super) fn decision_wait(&self) -> Arc<DecisionWait> {
-        Arc::clone(&self.decision_wait)
+    pub(super) fn account_observation_required(&self, epoch: (u64, u64)) -> bool {
+        self.epoch == Some(epoch)
+            && (self.due_account.is_some()
+                || self
+                    .observed_account
+                    .as_ref()
+                    .is_none_or(|mark| mark.session != self.session))
     }
 
     /// A spawned worker is running for this generation. Direct recovery stays at zero.
@@ -1092,7 +1056,6 @@ impl PrivateState {
 
     /// The generation stamped on a retained pass. Tests read it while a connect
     /// borrow is held. Production compares the field directly. Design:102.
-    #[cfg(test)]
     pub(super) fn worker_generation(&self) -> u64 {
         self.worker_generation
     }
@@ -1122,36 +1085,9 @@ impl PrivateState {
     /// Design:102.
     pub(super) fn retire_installed_worker(&mut self) {
         if self.worker_installed() {
+            self.startup_cash = None;
             self.install_worker_generation();
         }
-    }
-
-    /// A timer may re-read while the due account mark is still unlatched.
-    ///
-    /// A released installed worker that is only waiting for its Cash event stays
-    /// on that pass. Another collection would publish a replacement. Cold start
-    /// has not released this generation, and direct recovery has no worker, so
-    /// those still re-read. An explicit Refresh, a stale pass, and missing venue
-    /// evidence are decided by the caller and do not come through here.
-    /// Design:99. Frozen clause 1.
-    pub(super) fn waiting_rereads_cash(&self) -> bool {
-        if self.due_account.is_none() {
-            return false;
-        }
-        if self.bootstrap_released() && self.worker_installed() {
-            return false;
-        }
-        let blocked = self
-            .barrier
-            .lock()
-            .expect("settlement barrier lock")
-            .is_blocked();
-        let unresolved = self
-            .registry
-            .lock()
-            .expect("fill registry")
-            .has_unresolved_owned();
-        !(blocked || unresolved)
     }
 
     /// Direct recovery never installed a worker, so generation zero is not a pending release.
@@ -1539,6 +1475,7 @@ impl PrivateState {
             );
         }
         registry.retire_bound(&authorized);
+        debug_assert!(!registry.has_unresolved_owned());
         self.advance_recovery_held(pass.started_at, &registry, &barrier);
         self.retained = None;
         ready.store(true, std::sync::atomic::Ordering::Release);
@@ -1617,19 +1554,9 @@ impl PrivateState {
     /// only while the current account still belongs to that session.
     pub(super) fn note_owner_account(
         &mut self,
-        cache: &Cache,
-        account_id: AccountId,
+        current_session: Option<&str>,
         event: &AccountState,
     ) {
-        let current_session = cache
-            .account(&account_id)
-            .and_then(|account| account.last_event())
-            .and_then(|last| last.info.clone())
-            .and_then(|info| {
-                info.get("kalshi_session")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            });
         let event_session = event
             .info
             .as_ref()
@@ -1641,7 +1568,7 @@ impl PrivateState {
             if event.event_id == due.event_id
                 && event.ts_event == due.ts_event
                 && event_session == due.session
-                && current_session.as_deref() == Some(due.session.as_str())
+                && current_session == Some(due.session.as_str())
             {
                 self.observed_account = Some(due);
                 self.due_account = None;
@@ -1652,7 +1579,7 @@ impl PrivateState {
         if self
             .observed_account
             .as_ref()
-            .is_some_and(|mark| current_session.as_deref() != Some(mark.session.as_str()))
+            .is_some_and(|mark| current_session != Some(mark.session.as_str()))
         {
             self.observed_account = None;
         }
@@ -2267,7 +2194,7 @@ impl PrivateState {
             .map(|context| context.order.clone())
             .collect();
         for order in orders {
-            self.project_seeded_order(&order);
+            self.project_seeded_order(&order, None);
         }
     }
 
@@ -2298,7 +2225,7 @@ impl PrivateState {
     }
 
     /// Record the order event that is actually on this order, and seed net only when proved.
-    fn project_seeded_order(&mut self, order: &OrderAny) {
+    fn project_seeded_order(&mut self, order: &OrderAny, cash_account: Option<AccountId>) {
         use super::fill_registry::NetEffect;
 
         let client = order.client_order_id();
@@ -2311,10 +2238,22 @@ impl PrivateState {
                 continue;
             };
             let covering = self.coverage_flag(order.account_id(), fill);
-            installs.push((fill.trade_id, terms, covering));
+            let reserve_cash = cash_account == Some(fill.account_id)
+                && fill.instrument_id == order.instrument_id();
+            installs.push((fill.trade_id, terms, covering, reserve_cash));
         }
         let mut registry = self.registry.lock().expect("fill registry");
-        for (trade, terms, covering) in installs {
+        for (trade, terms, covering, reserve_cash) in installs {
+            if reserve_cash
+                && registry
+                    .evaluate(client, trade, Some(terms))
+                    .source_eligible()
+            {
+                match self.ledger.prepare_fill(trade, terms) {
+                    Ok(charge) => self.ledger.install_fill(trade, charge),
+                    Err(e) => log::warn!("Kalshi cached fill reservation failed: {e:#}"),
+                }
+            }
             registry.install_order_effect(client, trade, terms);
             if let Some(covering) = covering {
                 registry.install_net_effect(client, trade, NetEffect::Seeded { terms, covering });
@@ -2327,6 +2266,11 @@ impl PrivateState {
     /// A new cached order that already has fills rebases private cash when the ledger has a known
     /// total.
     pub fn restore(&mut self, order: OrderAny) {
+        self.restore_order(order, None);
+    }
+
+    /// Seeds Cash only when the caller has verified the cached instrument's balance scope.
+    pub(super) fn restore_order(&mut self, order: OrderAny, cash_account: Option<AccountId>) {
         if self.requires_rebase(&order) {
             self.rebase();
         }
@@ -2365,7 +2309,7 @@ impl PrivateState {
             let mut registry = self.registry.lock().expect("fill registry");
             registry.hydrate_order(&order);
         }
-        self.project_seeded_order(&order);
+        self.project_seeded_order(&order, cash_account);
 
         self.barrier
             .lock()
@@ -2416,12 +2360,12 @@ impl PrivateState {
         next.apply(event.clone())?;
         self.ledger.reserve(id, hold)?;
         if let Err(e) = self
-            .publish_balance(emitter, now, false)
+            .publish_balance(emitter, false, false)
             .and_then(|()| emitter.try_send_order_event(event))
         {
             self.ledger.release(id);
 
-            if let Err(e) = self.publish_balance(emitter, now, false) {
+            if let Err(e) = self.publish_balance(emitter, false, false) {
                 log::warn!("Kalshi admission balance rollback could not be routed: {e}");
             }
 
@@ -2723,7 +2667,7 @@ impl PrivateState {
         self.ledger.release(id);
         // A balance publication failure after that install must not re-emit
         // `OrderRejected`. The caller may resolve this child.
-        if let Err(error) = self.publish_balance(emitter, now, false) {
+        if let Err(error) = self.publish_balance(emitter, false, false) {
             log::error!(
                 "Kalshi rejection for {id} is installed; balance publication failed: {error}"
             );
@@ -2734,47 +2678,85 @@ impl PrivateState {
     pub(super) fn publish_balance(
         &mut self,
         emitter: &ExecutionEventEmitter,
-        ts_event: UnixNanos,
+        reported: bool,
         arm_replacement: bool,
     ) -> anyhow::Result<()> {
-        // Recovery reports the holds once it reads the cash total
-        if self.ledger.total_is_unknown() {
+        let Some(observation) = self.ledger.observation() else {
+            return Ok(());
+        };
+        if !reported
+            && self
+                .startup_cash
+                .as_ref()
+                .is_some_and(|cash| observation.sampled_at < cash.started_at)
+        {
             return Ok(());
         }
+        self.send_balance(
+            emitter,
+            observation,
+            self.ledger.amounts()?,
+            reported,
+            arm_replacement,
+        )
+    }
 
-        let balance = self.ledger.balance()?;
-
-        // Only a recovered session marks the account state that readiness and final closes observe
-        let info = self.epoch.map(|_| {
-            Params::new(
-                [(
-                    "kalshi_session".into(),
-                    serde_json::Value::String(self.session.clone()),
-                )]
-                .into(),
-            )
-        });
+    pub(super) fn send_balance(
+        &mut self,
+        emitter: &ExecutionEventEmitter,
+        observation: BalanceObservation,
+        amounts: BalanceAmounts,
+        reported: bool,
+        arm_replacement: bool,
+    ) -> anyhow::Result<()> {
+        let ts_event = observation.source;
+        let working = amounts.working.to_string();
+        let unsettled = amounts.unsettled.to_string();
+        let metadata = [
+            (
+                "kalshi_balance_observed_at".into(),
+                serde_json::json!(observation.observed_at.as_u64()),
+            ),
+            (
+                "kalshi_balance_sampled_at".into(),
+                serde_json::json!(observation.sampled_at.as_u64()),
+            ),
+            (
+                "kalshi_working_reservations".into(),
+                serde_json::json!(working),
+            ),
+            (
+                "kalshi_unsettled_reservations".into(),
+                serde_json::json!(unsettled),
+            ),
+        ];
+        let session = self
+            .epoch
+            .map(|_| ("kalshi_session".into(), serde_json::json!(self.session)));
+        let info = Params::new(metadata.into_iter().chain(session).collect());
 
         let event_id = UUID4::new();
         let account = AccountState::new(
             emitter.account_id(),
             AccountType::Cash,
-            vec![balance],
+            vec![amounts.balance],
             Vec::new(),
-            true,
+            reported,
             event_id,
             ts_event,
             get_atomic_clock_realtime().get_time_ns(),
             Some(Currency::USD()),
         )
-        .with_info(info);
+        .with_info(Some(info));
         // Arm before enqueue. `try_send_account_state` only queues `AccountState`.
         // The owner task can apply it before this function continues. Arming
         // afterwards lets that apply see no due id, consume the event, and leave
         // the replacement with nothing to latch. A released worker does not read
-        // again while the mark is outstanding. A failed send clears the arm.
+        // again while the mark is outstanding. A failed send restores the prior mark.
         // Design:99. Frozen clause 1.
         let armed = arm_replacement && self.epoch.is_some();
+        let prior_due = self.due_account.clone();
+        let prior_observed = self.observed_account.clone();
         if armed {
             self.due_account = Some(AccountMark {
                 event_id,
@@ -2786,7 +2768,8 @@ impl PrivateState {
         }
         if let Err(error) = emitter.try_send_account_state(account) {
             if armed {
-                self.due_account = None;
+                self.due_account = prior_due;
+                self.observed_account = prior_observed;
             }
             return Err(error);
         }
@@ -2853,11 +2836,14 @@ impl PrivateState {
         Ok(())
     }
 
-    pub(super) fn check_startup_cash(
+    pub(super) fn record_startup_fills(
         &mut self,
-        balance_seconds: u64,
+        generation: u64,
         fills: &[Fill],
     ) -> anyhow::Result<()> {
+        if !self.retry_collector_current(generation) {
+            return Ok(());
+        }
         let Some(cash) = &mut self.startup_cash else {
             return Ok(());
         };
@@ -2869,9 +2855,15 @@ impl PrivateState {
             }
         }
 
-        if !cash.covers(balance_seconds) {
-            self.invalidate();
-            anyhow::bail!("Kalshi startup balance predates a recovered fill");
+        if self.ledger.observation().is_some_and(|observation| {
+            observation.sampled_at >= cash.started_at
+                && !cash.covers(observation.source.as_seconds())
+        }) {
+            if let Some(completion) = cash.completion.take() {
+                let _ = completion.send(Err(anyhow::anyhow!(
+                    "Kalshi startup balance predates a recovered fill"
+                )));
+            }
         }
 
         Ok(())
@@ -3030,7 +3022,7 @@ impl PrivateState {
     // REST reads that follow the cutoff must cover every notice up to it
     pub(super) fn begin_recovery(&mut self) -> u64 {
         // reports_admitted is cleared at the start of the pass, before any await.
-        // Clearing it here would drop a report admitted while the first balance read was parked.
+        // Clearing it here would drop a report admitted while the first recovery read was parked.
         // Design:66, Design:74, root 4.
         self.notices_start = None;
         let registry = self.registry.lock().expect("fill registry");
@@ -4314,7 +4306,7 @@ impl PrivateState {
         cache: &Cache,
         orders: &[OrderStatusReport],
         fills: &[FillReport],
-        observed_fills: &HashSet<(VenueOrderId, TradeId)>,
+        fill_owners: &HashMap<(VenueOrderId, TradeId), super::ReportFillOwner>,
         omissions: Option<ReportOmissions<'_>>,
     ) -> anyhow::Result<()> {
         let mut barrier = self.barrier.lock().expect("settlement barrier lock");
@@ -4373,7 +4365,8 @@ impl PrivateState {
 
             // Conversion already handed off complete owned observations. For an
             // unclassified report keep the searchable bound until it can be bound.
-            if !observed_fills.contains(&(report.venue_order_id, report.trade_id)) {
+            let owner = fill_owners.get(&(report.venue_order_id, report.trade_id));
+            if !matches!(owner, Some(super::ReportFillOwner::Owned)) {
                 self.registry.lock().expect("fill registry").retain_rest(
                     report.trade_id.as_str(),
                     report.trade_id.as_str(),
@@ -4387,6 +4380,50 @@ impl PrivateState {
                 barrier.admit_fill(report);
                 self.start = self.start.min(report.ts_event);
                 changed = true;
+            }
+            if let Some(owner) = owner {
+                let terms = terms_of(report);
+                let registry = self.registry.lock().expect("fill registry");
+                let client =
+                    match owner {
+                        super::ReportFillOwner::Owned => report
+                            .client_order_id
+                            .or_else(|| cache.client_order_id(&report.venue_order_id).copied())
+                            .or_else(|| registry.owned_report_client(None, report.trade_id, terms)),
+                        super::ReportFillOwner::External(id) => {
+                            let ticker = report.instrument_id.symbol.as_str();
+                            let notice_matches = registry
+                                .notices()
+                                .get(&report.trade_id)
+                                .is_none_or(|notice| {
+                                    !notice.malformed_order
+                                        && notice
+                                            .order
+                                            .is_none_or(|venue| venue == report.venue_order_id)
+                                        && notice.instrument.is_none_or(|instrument| {
+                                            instrument == report.instrument_id
+                                        })
+                                        && (notice.ticker.is_empty() || notice.ticker == ticker)
+                                });
+                            let intake_matches = registry
+                                .rest_rows()
+                                .get(&report.trade_id)
+                                .is_none_or(|row| {
+                                    row.venue_order_id == report.venue_order_id.as_str()
+                                        && row.ticker == ticker
+                                        && row.terms.is_none_or(|expected| expected == terms)
+                                });
+                            (notice_matches && intake_matches).then_some(*id)
+                        }
+                    };
+                if client.is_some_and(|id| {
+                    registry
+                        .evaluate(id, report.trade_id, Some(terms))
+                        .source_eligible()
+                }) {
+                    let charge = self.ledger.prepare_fill(report.trade_id, terms)?;
+                    self.ledger.install_fill(report.trade_id, charge);
+                }
             }
         }
 
@@ -4543,6 +4580,49 @@ impl PrivateState {
                 .any(|(id, notice)| {
                     notice.order == Some(venue_id) && fills.iter().all(|fill| fill.trade_id != *id)
                 })
+    }
+
+    fn cancel_awaits_fills(&self, plan: &OrderPlan, registry: &FillRegistry) -> bool {
+        if !plan
+            .after
+            .iter()
+            .any(|event| matches!(event, OrderEventAny::Canceled(_)))
+        {
+            return false;
+        }
+
+        let venue = plan.venue_id;
+        let instrument = plan.original.instrument_id();
+        let external = plan.external.is_some();
+        // The producer can record a newer fill after the pass checked notices
+        (external
+            && (registry.has_identity_conflict()
+                || registry
+                    .rest_rows()
+                    .values()
+                    .any(|row| row.venue_order_id == venue.as_str())))
+            || self
+                .notices_orders
+                .get(&venue)
+                .is_some_and(|notice| notice.filled > plan.result.filled_qty().as_decimal())
+            || registry.notices().iter().any(|(trade, notice)| {
+                !notice.rest_covered
+                    && notice.order.map_or_else(
+                        || {
+                            external
+                                && (notice.ticker.is_empty()
+                                    || notice.ticker == instrument.symbol.as_str())
+                        },
+                        |order| order == venue,
+                    )
+                    && !self.validated_fills.iter().any(|row| {
+                        row.trade == *trade
+                            && row.version == notice.version
+                            && row.venue_order.is_some_and(|order| {
+                                order != venue || plan.sources.iter().any(|(id, _)| id == trade)
+                            })
+                    })
+            })
     }
 
     fn order_is_current(&self, order: &OrderAny, source: &VenueOrder, ts_last: UnixNanos) -> bool {
@@ -4948,6 +5028,7 @@ impl PrivateState {
                 }
                 continue;
             }
+            let charge = self.ledger.prepare_fill(report.trade_id, terms)?;
             let order_included = evidence.order_present();
             let net_included = evidence.net_present();
             let event_id = planned.event.as_ref().map(|event| match event {
@@ -5009,6 +5090,7 @@ impl PrivateState {
                 }
             }
 
+            self.ledger.install_fill(report.trade_id, charge);
             if !order_included {
                 if let Some(event) = planned.event.clone() {
                     if let Err(error) = self
@@ -5124,7 +5206,17 @@ impl PrivateState {
             let instrument = plan.original.instrument_id();
             let mut barrier = barrier_handle.lock().expect("settlement barrier lock");
             let mut registry = registry_handle.lock().expect("fill registry");
+            for &(trade, terms) in &plan.sources {
+                let evidence = registry.evaluate(id, trade, Some(terms));
+                if (evidence.order_present() || registry.is_accepted(id, trade))
+                    && evidence.supports_repair(objection_cutoff)
+                {
+                    let charge = self.ledger.prepare_fill(trade, terms)?;
+                    self.ledger.install_fill(trade, charge);
+                }
+            }
             if rejected.contains(&id)
+                || self.cancel_awaits_fills(&plan, &registry)
                 || plan.sources.iter().any(|&(trade, terms)| {
                     !registry
                         .evaluate(id, trade, Some(terms))
@@ -5187,6 +5279,9 @@ impl PrivateState {
         // The installed original and its reservation are one fact before any
         // later send, including the preliminary execution report.
         self.commit_reservation(id, original_hold);
+        if original_hold.is_some() {
+            self.ledger.release_external(plan.venue_id);
+        }
         #[cfg(test)]
         if let Some(hook) = self.test_gaps.original_reserved.clone() {
             let snapshot = OriginalReservation {
@@ -5272,6 +5367,9 @@ impl PrivateState {
                     .order
                     .apply(event)?;
                 self.commit_reservation(id, amount);
+            }
+            if plan.mapped {
+                self.ledger.release_external(plan.venue_id);
             }
         } else {
             for (event, amount) in plan.after.into_iter().zip(staged_holds) {
@@ -5388,14 +5486,11 @@ fn terminal_progress(order: &OrderAny, source: &VenueOrder) -> bool {
 
 #[derive(Debug, Default)]
 pub(super) struct RecoveryNotices {
-    received: bool,
-    positions: HashSet<InstrumentId>,
+    pub(super) positions: HashSet<InstrumentId>,
 }
 
 impl RecoveryNotices {
     pub(super) fn record(&mut self, message: &KalshiWsMessage) -> anyhow::Result<()> {
-        self.received = true;
-
         if let KalshiWsMessage::MarketPosition(data) = message {
             let ticker = data.msg["market_ticker"]
                 .as_str()
@@ -5404,10 +5499,6 @@ impl RecoveryNotices {
         }
 
         Ok(())
-    }
-
-    pub(super) fn received(&self) -> bool {
-        self.received
     }
 }
 
@@ -5485,6 +5576,7 @@ impl RecoveryOrderTerms {
 
 #[derive(Debug)]
 pub(super) struct StartupCash {
+    pub(super) completion: Option<tokio::sync::oneshot::Sender<anyhow::Result<()>>>,
     started_at: UnixNanos,
     latest_fill_ts: UnixNanos,
 }
@@ -5492,6 +5584,7 @@ pub(super) struct StartupCash {
 impl StartupCash {
     pub(super) fn new(started_at: UnixNanos) -> Self {
         Self {
+            completion: None,
             started_at,
             latest_fill_ts: UnixNanos::default(),
         }
@@ -6079,6 +6172,131 @@ mod tests {
         reports::fill(&fill, instrument, account_id, source, UnixNanos::from(543)).unwrap()
     }
 
+    #[rstest]
+    fn startup_cash_watermark_belongs_to_the_installed_worker() {
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let fill: Fill = serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
+        let fill_time = timestamp(&fill.created_time).unwrap();
+        let balance_time = UnixNanos::from(1_000_000_000);
+        let mut state = PrivateState::new();
+        let old_worker = state.install_worker_generation();
+        state.note_worker_spawned();
+        state.retire_installed_worker();
+        let current_worker = state.install_worker_generation();
+        state.note_worker_spawned();
+        let (completion, mut observed) = tokio::sync::oneshot::channel();
+        let mut cash = StartupCash::new(balance_time);
+        cash.completion = Some(completion);
+        state.startup_cash = Some(cash);
+        super::super::account::fixtures::seed_total(&mut state.ledger, Decimal::ONE, balance_time)
+            .unwrap();
+
+        state
+            .record_startup_fills(old_worker, std::slice::from_ref(&fill))
+            .unwrap();
+        assert!(
+            state
+                .startup_cash
+                .as_ref()
+                .unwrap()
+                .covers(balance_time.as_seconds())
+        );
+        assert!(matches!(
+            observed.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+
+        state.record_startup_fills(current_worker, &[fill]).unwrap();
+        let cash = state.startup_cash.as_ref().unwrap();
+        assert!(!cash.covers(balance_time.as_seconds()));
+        assert!(cash.covers(fill_time.as_seconds()));
+        assert!(observed.try_recv().unwrap().is_err());
+    }
+
+    #[rstest]
+    fn first_cash_after_rebase_resumes_the_retained_pass() {
+        let (emitter, mut output) = emitter();
+        let mut state = PrivateState::new();
+        let generation = state.install_worker_generation();
+        state.note_worker_spawned();
+        state.release_worker_generation();
+        let epoch = (4, 4);
+        let source = UnixNanos::from(1_000_000_000);
+        super::super::account::fixtures::seed_total(&mut state.ledger, Decimal::ONE, source)
+            .unwrap();
+        state.epoch = Some(epoch);
+        state.publish_balance(&emitter, false, true).unwrap();
+        let ExecutionEvent::Account(previous) = output.try_recv().unwrap() else {
+            panic!("expected the original Cash event");
+        };
+        let original_session = state.session.clone();
+        state.note_owner_account(Some(&original_session), &previous);
+        assert!(state.owner_account_ready());
+
+        state.rebase();
+        assert!(!state.account_observation_required(epoch));
+        state.epoch = Some(epoch);
+        state.retain_pass(
+            epoch,
+            source,
+            true,
+            false,
+            Vec::new(),
+            HashSet::new(),
+            HashMap::new(),
+            HashSet::new(),
+            Vec::new(),
+            state.mutation_revision(),
+            generation,
+            u64::MAX,
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        );
+        let ready = AtomicBool::new(false);
+        assert_eq!(
+            state.finish(Some(epoch), None, &ready).continuation,
+            PassContinuation::Waiting
+        );
+
+        let next = UnixNanos::from(2_000_000_000);
+        let observation = BalanceObservation {
+            source: next,
+            observed_at: next,
+            sampled_at: next,
+        };
+        let eligible = HashSet::new();
+        let amounts = state
+            .ledger
+            .validate_total(Decimal::ONE, next, &eligible)
+            .unwrap();
+        let replacement = state.account_observation_required(epoch);
+        state
+            .send_balance(&emitter, observation, amounts, true, replacement)
+            .unwrap();
+        state
+            .ledger
+            .commit_total(Decimal::ONE, observation, &eligible);
+        let ExecutionEvent::Account(current) = output.try_recv().unwrap() else {
+            panic!("expected the authoritative Cash event");
+        };
+
+        let current_session = state.session.clone();
+        state.note_owner_account(Some(&current_session), &previous);
+        assert_eq!(
+            state.finish(Some(epoch), None, &ready).continuation,
+            PassContinuation::Waiting
+        );
+        state.note_owner_account(Some(&current_session), &current);
+        assert_eq!(
+            state.finish(Some(epoch), None, &ready).continuation,
+            PassContinuation::Settled
+        );
+        assert!(ready.load(std::sync::atomic::Ordering::Acquire));
+        assert!(!state.account_observation_required(epoch));
+    }
+
     fn submitted(instrument: &BinaryOption, side: OrderSide, client_id: &str) -> OrderAny {
         let mut order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(instrument.id)
@@ -6108,10 +6326,12 @@ mod tests {
         let mut state = PrivateState::new();
         state.restore(order);
         state.positions.insert(instrument.id, Decimal::ZERO);
-        state
-            .ledger
-            .refresh(Decimal::new(1_000_001, 4), HashMap::new())
-            .unwrap();
+        super::super::account::fixtures::seed_total(
+            &mut state.ledger,
+            Decimal::new(1_000_001, 4),
+            UnixNanos::default(),
+        )
+        .unwrap();
         state
     }
 
@@ -6152,11 +6372,17 @@ mod tests {
 
         state
             .ledger
-            .refresh(
-                Decimal::ONE,
-                HashMap::from([(ReservationId::Venue("external".into()), Decimal::new(25, 2))]),
-            )
+            .install_reservations(HashMap::from([(
+                ReservationId::Venue("external".into()),
+                Decimal::new(25, 2),
+            )]))
             .unwrap();
+        super::super::account::fixtures::seed_total(
+            &mut state.ledger,
+            Decimal::ONE,
+            UnixNanos::default(),
+        )
+        .unwrap();
         let balance = state.ledger.balance().unwrap();
         let (emitter, mut output) = emitter();
         state
@@ -7300,6 +7526,124 @@ mod tests {
     }
 
     #[rstest]
+    fn recovered_external_cancel_preserves_cash_until_late_fill_is_covered() {
+        let instrument = instrument();
+        let mut resting = source(&instrument, OrderSide::Sell);
+        resting.yes_price_dollars = FixedPoint(Decimal::new(60, 2));
+        resting.no_price_dollars = FixedPoint(Decimal::new(40, 2));
+        resting.initial_count_fp = FixedPoint(Decimal::new(30, 2));
+        resting.fill_count_fp = FixedPoint(Decimal::ZERO);
+        resting.remaining_count_fp = resting.initial_count_fp;
+        let client = ClientOrderId::from(resting.client_order_id.as_str());
+        let venue = VenueOrderId::from(resting.order_id.as_str());
+        let ts_init = UnixNanos::from(543);
+        let mut state = PrivateState::new();
+        state.positions.insert(instrument.id, Decimal::ZERO);
+        super::super::account::fixtures::seed_total(
+            &mut state.ledger,
+            Decimal::new(10001, 4),
+            ts_init,
+        )
+        .unwrap();
+        let (emitter, mut output) = emitter();
+        let opening = state
+            .plan_order(&resting, &[], &instrument, &emitter, ts_init)
+            .unwrap()
+            .unwrap();
+        state.apply_plans(vec![opening], &emitter).unwrap();
+        assert!(state.orders[&client].order.strategy_id().is_external());
+        assert_eq!(state.orders[&client].order.venue_order_id(), Some(venue));
+        assert_eq!(
+            state.ledger.client_reservation(client),
+            Some(Decimal::new(12, 2))
+        );
+        while output.try_recv().is_ok() {}
+
+        let mut canceled = resting.clone();
+        canceled.status = VenueStatus::Canceled;
+        canceled.remaining_count_fp = FixedPoint(Decimal::ZERO);
+        let unchecked = state
+            .plan_order(&canceled, &[], &instrument, &emitter, ts_init)
+            .unwrap()
+            .unwrap();
+        assert!(unchecked.result.is_closed());
+
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut fill: Fill = serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
+        fill.ticker.clone_from(&resting.ticker);
+        fill.market_ticker.clone_from(&resting.ticker);
+        fill.book_side = resting.book_side;
+        fill.outcome_side = resting.outcome_side;
+        fill.yes_price_dollars = resting.yes_price_dollars;
+        fill.no_price_dollars = resting.no_price_dollars;
+        fill.count_fp = FixedPoint(Decimal::new(10, 2));
+        fill.fee_cost = FixedPoint(Decimal::ZERO);
+        let (trade, notice, _) = parse_fill_notice(&serde_json::json!({
+            "market_ticker": fill.ticker,
+            "order_id": fill.order_id,
+            "trade_id": fill.trade_id,
+        }))
+        .unwrap();
+        state
+            .registry
+            .lock()
+            .unwrap()
+            .record_ws_notice(trade, notice);
+        state.apply_plans(vec![unchecked], &emitter).unwrap();
+
+        assert!(
+            output.try_recv().is_err(),
+            "the stale cancel must stay private"
+        );
+        assert!(state.orders[&client].order.is_open());
+        state.publish_balance(&emitter, false, false).unwrap();
+        let ExecutionEvent::Account(account) = output.try_recv().unwrap() else {
+            panic!("expected local Cash publication");
+        };
+        assert_eq!(account.balances[0].free.as_decimal(), Decimal::new(8801, 4));
+        assert_eq!(state.ledger.unsettled_amount().unwrap(), Decimal::ZERO);
+
+        canceled.fill_count_fp = fill.count_fp;
+        let report =
+            reports::fill(&fill, &instrument, emitter.account_id(), &canceled, ts_init).unwrap();
+        let plan = state
+            .plan_order(&canceled, &[report], &instrument, &emitter, ts_init)
+            .unwrap()
+            .unwrap();
+        let snapshot = super::super::KalshiExecutionSnapshot {
+            orders: vec![canceled],
+            fills: vec![fill],
+            positions: Vec::new(),
+            positions_settled: Vec::new(),
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+            lookback_start: None,
+            ts_init,
+        };
+        let plans = vec![plan];
+        state
+            .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
+            .unwrap();
+        state.apply_plans(plans, &emitter).unwrap();
+        let ExecutionEvent::Report(ExecutionReport::Fill(fill)) = output.try_recv().unwrap() else {
+            panic!("expected validated external fill before cancellation");
+        };
+        assert_eq!(fill.trade_id, trade);
+        let ExecutionEvent::Report(ExecutionReport::OrderWithFills(order, _)) =
+            output.try_recv().unwrap()
+        else {
+            panic!("expected external cancellation");
+        };
+        assert_eq!(order.order_status, OrderStatus::Canceled);
+        assert_eq!(state.ledger.client_reservation(client), None);
+        assert_eq!(state.ledger.unsettled_amount().unwrap(), Decimal::new(4, 2));
+        assert_eq!(
+            state.ledger.balance().unwrap().free.as_decimal(),
+            Decimal::new(9601, 4)
+        );
+    }
+
+    #[rstest]
     #[case(true)]
     #[case(false)]
     fn external_cached_metadata_routes_reports_and_applies_position_evidence_once(
@@ -7703,10 +8047,12 @@ mod tests {
         state.apply_plans(vec![plan], &emitter).unwrap();
 
         while output.try_recv().is_ok() {}
-        state
-            .ledger
-            .refresh("98.799899".parse().unwrap(), HashMap::new())
-            .unwrap();
+        super::super::account::fixtures::seed_total(
+            &mut state.ledger,
+            "98.799899".parse().unwrap(),
+            UnixNanos::default(),
+        )
+        .unwrap();
         state.orders.clear();
         state.bindings.clear();
         state.restore(cached);
@@ -8169,10 +8515,12 @@ mod tests {
         let total: Decimal = "99.550024".parse().unwrap();
         state
             .ledger
-            .refresh(
-                total,
-                HashMap::from([(ReservationId::Client(id), Decimal::new(5, 1))]),
-            )
+            .install_reservations(HashMap::from([(
+                ReservationId::Client(id),
+                Decimal::new(5, 1),
+            )]))
+            .unwrap();
+        super::super::account::fixtures::seed_total(&mut state.ledger, total, UnixNanos::default())
             .unwrap();
         source.status = VenueStatus::Executed;
         source.remaining_count_fp = FixedPoint(Decimal::ZERO);
@@ -8204,8 +8552,13 @@ mod tests {
         assert_eq!(state.positions[&instrument.id], Decimal::new(75, 2));
         let balance = state.ledger.balance().unwrap();
         assert_eq!(balance.total.as_decimal(), total);
-        assert_eq!(balance.locked.as_decimal(), Decimal::ZERO);
-        assert_eq!(balance.free.as_decimal(), total);
+        assert_eq!(state.ledger.working_amount().unwrap(), Decimal::ZERO);
+        assert_eq!(
+            state.ledger.unsettled_amount().unwrap(),
+            Decimal::new(4501, 4)
+        );
+        assert_eq!(balance.locked.as_decimal(), Decimal::new(4501, 4));
+        assert_eq!(balance.free.as_decimal(), total - Decimal::new(4501, 4));
     }
 
     #[rstest]
@@ -9946,7 +10299,7 @@ mod tests {
         assert_eq!(state.positions[&instrument.id], Decimal::ZERO);
         assert!(
             state
-                .admit_reports(&cache, &[], &[fill], &HashSet::new(), None)
+                .admit_reports(&cache, &[], &[fill], &HashMap::new(), None)
                 .is_err()
         );
         assert!(state.barrier.lock().unwrap().is_blocked());
@@ -10046,7 +10399,7 @@ mod tests {
                 &cache,
                 &[],
                 std::slice::from_ref(&fill),
-                &HashSet::new(),
+                &HashMap::new(),
                 None,
             )
             .unwrap();
@@ -10092,7 +10445,7 @@ mod tests {
                     &cache,
                     &[],
                     std::slice::from_ref(&fill),
-                    &HashSet::new(),
+                    &HashMap::new(),
                     omitted.then_some(ReportOmissions {
                         orders: &omissions,
                         through: Ok(Some(fill.ts_event)),
@@ -10118,10 +10471,12 @@ mod tests {
         let instrument = instrument();
         let mut state = PrivateState::new();
         state.positions.insert(instrument.id, Decimal::ZERO);
-        state
-            .ledger
-            .refresh(Decimal::from(100_000), HashMap::new())
-            .unwrap();
+        super::super::account::fixtures::seed_total(
+            &mut state.ledger,
+            Decimal::from(100_000),
+            UnixNanos::default(),
+        )
+        .unwrap();
         let (emitter, _output) = emitter();
         let original = submitted(&instrument, OrderSide::Buy, "client-a");
         let mut first = source(&instrument, OrderSide::Buy);
@@ -10440,11 +10795,14 @@ mod tests {
 
         state
             .ledger
-            .refresh(
-                Decimal::ONE,
-                HashMap::from([(reservation, Decimal::new(1, 1))]),
-            )
+            .install_reservations(HashMap::from([(reservation, Decimal::new(1, 1))]))
             .unwrap();
+        super::super::account::fixtures::seed_total(
+            &mut state.ledger,
+            Decimal::ONE,
+            UnixNanos::default(),
+        )
+        .unwrap();
         let mut notice =
             serde_json::from_str::<Value>(include_str!("../../test_data/websocket_messages.json"))
                 .unwrap()["order_created_payload"]
@@ -10529,7 +10887,7 @@ mod tests {
                 } else {
                     &[]
                 },
-                &HashSet::new(),
+                &HashMap::new(),
                 None,
             )
             .unwrap();
@@ -10960,10 +11318,12 @@ mod tests {
         let position_qty: Decimal = net.parse().unwrap();
         let mut state = PrivateState::new();
         state.positions.insert(instrument.id, net.parse().unwrap());
-        state
-            .ledger
-            .refresh(Decimal::from(10), HashMap::new())
-            .unwrap();
+        super::super::account::fixtures::seed_total(
+            &mut state.ledger,
+            Decimal::from(10),
+            UnixNanos::default(),
+        )
+        .unwrap();
         let state = Arc::new(Mutex::new(state));
         let barrier = Arc::new(std::sync::Barrier::new(3));
         let (emitter, mut output) = emitter();
@@ -11121,10 +11481,12 @@ mod tests {
             .price(Price::from("0.600100"))
             .build();
         let mut state = PrivateState::new();
-        state
-            .ledger
-            .refresh(Decimal::from(10), HashMap::new())
-            .unwrap();
+        super::super::account::fixtures::seed_total(
+            &mut state.ledger,
+            Decimal::from(10),
+            UnixNanos::default(),
+        )
+        .unwrap();
         state.epoch = recovered.then_some((1, 2));
         let (emitter, mut output) = emitter();
 
@@ -11137,7 +11499,11 @@ mod tests {
         };
 
         assert_eq!(
-            account.info.map(|info| info["kalshi_session"].clone()),
+            account
+                .info
+                .as_ref()
+                .and_then(|info| info.get("kalshi_session"))
+                .cloned(),
             recovered.then(|| Value::String(state.session.clone()))
         );
         assert_eq!(account.balances[0].locked.as_decimal(), Decimal::ONE);
@@ -11157,10 +11523,12 @@ mod tests {
             .time_in_force(tif)
             .build();
         let mut state = PrivateState::new();
-        state
-            .ledger
-            .refresh(Decimal::from(10), HashMap::new())
-            .unwrap();
+        super::super::account::fixtures::seed_total(
+            &mut state.ledger,
+            Decimal::from(10),
+            UnixNanos::default(),
+        )
+        .unwrap();
         let (emitter, mut output) = emitter();
         state
             .submit(&mut order, Decimal::ONE, None, &emitter)
