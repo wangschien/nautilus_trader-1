@@ -3187,11 +3187,11 @@ impl KalshiExecutionClient {
             .clone()
             .context("Kalshi private recovery missing")?;
         let epoch = ws_client
-            .connection_epoch()
+            .with_producer_epoch(std::convert::identity)
             .context("Kalshi private transport is not active")?;
 
         anyhow::ensure!(
-            self.core.is_connected() && ws_client.is_active(),
+            self.core.is_connected(),
             "Kalshi submission requires an active execution connection"
         );
 
@@ -3411,11 +3411,11 @@ impl KalshiExecutionClient {
             .clone()
             .context("Kalshi private recovery missing")?;
         let epoch = ws_client
-            .connection_epoch()
+            .with_producer_epoch(std::convert::identity)
             .context("Kalshi private transport is not active")?;
 
         anyhow::ensure!(
-            self.core.is_connected() && ws_client.is_active(),
+            self.core.is_connected(),
             "Kalshi change requires an active execution connection"
         );
 

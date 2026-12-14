@@ -9952,6 +9952,7 @@ enum FaultgateHttpMode {
     ParkLimits,
     ParkBatch,
     RejectBalance,
+    ChangeResponse(u16, &'static str),
 }
 
 struct FaultgateHttp {
@@ -10051,7 +10052,9 @@ impl FaultgateHttp {
                             && path == "/portfolio/events/orders/batched"
                             && !held_batch
                     }
-                    FaultgateHttpMode::RejectBalance => false,
+                    FaultgateHttpMode::RejectBalance | FaultgateHttpMode::ChangeResponse(..) => {
+                        false
+                    }
                 };
                 if park {
                     if method == "GET" {
@@ -10069,6 +10072,17 @@ impl FaultgateHttp {
                     && path == "/portfolio/events/orders"
                 {
                     (400, serde_json::json!({"code": "insufficient_balance"}))
+                } else if let FaultgateHttpMode::ChangeResponse(status, code) = mode
+                    && matches!(
+                        (method, path),
+                        ("DELETE", "/portfolio/events/orders/faultgate-maker-venue")
+                            | (
+                                "POST",
+                                "/portfolio/events/orders/faultgate-maker-venue/amend"
+                            )
+                    )
+                {
+                    (status, serde_json::json!({"code": code}))
                 } else if method == "GET" && path == "/account/limits" {
                     (200, fixtures["limits"].clone())
                 } else if method == "GET" && path == "/account/endpoint_costs" {
@@ -10100,6 +10114,269 @@ impl FaultgateHttp {
         self.open.store(true, Ordering::Release);
         self.wake.notify_waiters();
     }
+}
+
+fn faultgate_seed_maker(desk: &mut FaultgateDesk) -> OrderAny {
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(desk.trader_id)
+        .strategy_id("FAULT-001".into())
+        .instrument_id(desk.instrument_id)
+        .client_order_id("faultgate-maker".into())
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("1.25"))
+        .price(Price::from("0.600000"))
+        .time_in_force(nautilus_model::enums::TimeInForce::Gtc)
+        .post_only(true)
+        .build();
+    desk.cache_order(&order);
+    let id = order.client_order_id();
+    {
+        let mut state = desk.client.private.lock().unwrap();
+        state
+            .submit(
+                &mut order,
+                "0.75".parse().unwrap(),
+                None,
+                &desk.client.emitter,
+            )
+            .unwrap();
+        state
+            .acknowledge(
+                id,
+                VenueOrderId::from("faultgate-maker-venue"),
+                order.ts_last(),
+                Decimal::ZERO,
+                &desk.client.emitter,
+            )
+            .unwrap();
+    }
+    assert!(matches!(
+        desk.drain().as_slice(),
+        [OrderEventAny::Submitted(_), OrderEventAny::Accepted(_)]
+    ));
+    desk.cache.borrow().order(&id).unwrap().clone()
+}
+
+fn faultgate_change(order: &OrderAny, amend: bool) -> super::super::mutation::Command {
+    use nautilus_common::messages::execution::{CancelOrder, ModifyOrder};
+
+    use super::super::mutation::Command;
+
+    if amend {
+        Command::Modify(ModifyOrder::new(
+            order.trader_id(),
+            None,
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            order.venue_order_id(),
+            None,
+            Some(Price::from("0.55")),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+    } else {
+        Command::Cancel(CancelOrder::new(
+            order.trader_id(),
+            None,
+            order.strategy_id(),
+            order.instrument_id(),
+            order.client_order_id(),
+            order.venue_order_id(),
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+    }
+}
+
+fn assert_faultgate_maker(desk: &FaultgateDesk, initial: &OrderAny) {
+    use nautilus_model::enums::OrderStatus;
+
+    let id = initial.client_order_id();
+    let state = desk.client.private.lock().unwrap();
+    let cache = desk.cache.borrow();
+    let cached = cache.order(&id).unwrap();
+    for order in [&state.orders[&id].order, &cached] {
+        assert_eq!(order.status(), OrderStatus::Accepted);
+        assert!(order.is_post_only());
+        assert_eq!(order.venue_order_id(), initial.venue_order_id());
+        assert_eq!(order.price(), initial.price());
+        assert_eq!(order.quantity(), initial.quantity());
+        assert_eq!(order.filled_qty(), initial.filled_qty());
+        assert_eq!(order.leaves_qty(), initial.leaves_qty());
+    }
+    assert_eq!(
+        state.ledger.client_reservation(id),
+        Some("0.75".parse().unwrap())
+    );
+    let balance = state.ledger.balance().unwrap();
+    assert_eq!(
+        [balance.total, balance.locked, balance.free],
+        ["100", "0.75", "99.25"].map(piece6_money)
+    );
+}
+
+#[rstest]
+#[case::cancel_bucket(429, "too_many_requests", false, false, true)]
+#[case::cancel_route_failure(429, "too_many_requests", false, true, false)]
+#[case::cancel_unknown_429(429, "unknown_quota", false, false, false)]
+#[case::cancel_server_failure(503, "too_many_requests", false, false, false)]
+#[case::amend_bucket(429, "too_many_requests", true, false, false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn individual_change_quota_outcome_preserves_command_authority(
+    #[case] status: u16,
+    #[case] code: &'static str,
+    #[case] amend: bool,
+    #[case] close_receiver: bool,
+    #[case] rejected: bool,
+) {
+    use super::super::{stream::PrivateStreamCommand, submit::RATE_LIMITED_REASON};
+
+    let peer = ProofPeer::open().await;
+    let http = FaultgateHttp::open(FaultgateHttpMode::ChangeResponse(status, code)).await;
+    let mut desk = FaultgateDesk::open_at(&peer, Some(http.base.clone()));
+    let order = faultgate_seed_maker(&mut desk);
+    let (refresh, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    desk.client.refresh = Some(refresh);
+    if close_receiver {
+        desk.events.close();
+    }
+
+    let command = faultgate_change(&order, amend);
+    let mutation = desk.client.prepare_change(&command, &order).unwrap();
+    mutation.run().await;
+
+    assert_eq!(desk.events.len(), usize::from(rejected));
+    let events = desk.drain();
+    if rejected {
+        let [OrderEventAny::CancelRejected(event)] = events.as_slice() else {
+            panic!("expected one cancellation rejection: {events:?}");
+        };
+        assert_eq!(event.trader_id, order.trader_id());
+        assert_eq!(event.strategy_id, order.strategy_id());
+        assert_eq!(event.instrument_id, order.instrument_id());
+        assert_eq!(event.client_order_id, order.client_order_id());
+        assert_eq!(event.venue_order_id, order.venue_order_id());
+        assert_eq!(event.account_id, Some(desk.account_id));
+        assert_eq!(event.causation_id, Some(command.id()));
+        assert_eq!(event.reason.as_str(), RATE_LIMITED_REASON);
+    } else {
+        assert!(events.is_empty());
+        assert!(matches!(
+            requests.try_recv(),
+            Ok(PrivateStreamCommand::Refresh)
+        ));
+    }
+    assert!(matches!(
+        requests.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    assert!(!desk.client.ready.load(Ordering::Acquire));
+    {
+        let state = desk.client.private.lock().unwrap();
+        let pending = state.mutations.get(&order.client_order_id());
+        if rejected {
+            assert!(pending.is_none());
+        } else {
+            let pending = pending.expect("original claim remains outstanding");
+            assert_eq!(pending.command_id, command.id());
+            assert!(pending.dispatched);
+            assert!(pending.acknowledgement.is_none());
+        }
+        assert!(state.mutations_dispatched.contains(&command.id()));
+    }
+    assert_faultgate_maker(&desk, &order);
+    peer.shutdown().await;
+}
+
+#[rstest]
+#[case::create_admission(true, false)]
+#[case::amend_admission(false, false)]
+#[case::amend_post_quota(false, true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prepared_command_revalidates_transport_before_write(
+    #[case] create: bool,
+    #[case] post_quota: bool,
+) {
+    use nautilus_common::{messages::execution::SubmitOrder, testing::wait_until_async};
+
+    let peer = ProofPeer::open().await;
+    let http = FaultgateHttp::open(FaultgateHttpMode::ParkLimits).await;
+    let mut desk = FaultgateDesk::open_at(&peer, Some(http.base.clone()));
+    let maker = faultgate_seed_maker(&mut desk);
+    let ws = &peer.ws;
+    let stop_socket = |epoch| async move {
+        assert_eq!(ws.connection_epoch(), Some(epoch));
+        ws.stop().await.unwrap();
+        assert_ne!(ws.connection_epoch(), Some(epoch));
+    };
+
+    if create {
+        let order = desk.order("faultgate-unsent-create");
+        desk.cache_order(&order);
+        let command = SubmitOrder::from_order(
+            &order,
+            desk.trader_id,
+            Some(desk.client_id),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+        );
+        let submission = desk.client.submission(order, &command).unwrap().unwrap();
+        stop_socket(submission.epoch).await;
+        submission.run().await;
+        let events = desk.drain();
+        let [OrderEventAny::Denied(event)] = events.as_slice() else {
+            panic!("expected one local create denial: {events:?}");
+        };
+        assert_eq!(event.client_order_id, command.client_order_id);
+        assert_eq!(event.trader_id, command.trader_id);
+        assert_eq!(event.strategy_id, command.strategy_id);
+        assert_eq!(event.instrument_id, command.instrument_id);
+        assert_eq!(event.causation_id, None);
+        assert!(event.reason.contains("active execution connection"));
+        assert!(desk.hold(&command.client_order_id).is_none());
+    } else {
+        let command = faultgate_change(&maker, true);
+        let mutation = desk.client.prepare_change(&command, &maker).unwrap();
+        let epoch = mutation.epoch;
+        if post_quota {
+            let task = tokio::spawn(mutation.run());
+            wait_until_async(
+                || async { http.parked.load(Ordering::Acquire) },
+                Duration::from_secs(5),
+            )
+            .await;
+            stop_socket(epoch).await;
+            http.release();
+            task.await.unwrap();
+        } else {
+            stop_socket(epoch).await;
+            mutation.run().await;
+        }
+        let events = desk.drain();
+        let [OrderEventAny::ModifyDenied(event)] = events.as_slice() else {
+            panic!("expected one local amend denial: {events:?}");
+        };
+        assert_eq!(event.client_order_id, maker.client_order_id());
+        assert_eq!(event.venue_order_id, maker.venue_order_id());
+        assert_eq!(event.account_id, Some(desk.account_id));
+        assert_eq!(event.causation_id, Some(command.id()));
+    }
+    assert!(
+        http.targets
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|target| target.starts_with("GET "))
+    );
+    assert_faultgate_maker(&desk, &maker);
+    peer.shutdown().await;
 }
 
 fn faultgate_seed_long(desk: &FaultgateDesk, strategy: &str) {

@@ -9971,6 +9971,8 @@ impl MutationPeer {
 
         let (status, body) = match mode.as_str() {
             "unknown" | "lost" => (503, fixtures["reject_temporary"].to_string()),
+            "cancel-bucket" => (429, r#"{"code":"too_many_requests"}"#.into()),
+            "cancel-undocumented-429" => (429, r#"{"error":"unknown"}"#.into()),
             "not-found" => (404, fixtures["reject_missing_order"].to_string()),
             "reject" | "late-reject" => (400, fixtures["reject_parameters"].to_string()),
             "malformed" => (200, "{".into()),
@@ -9995,6 +9997,17 @@ impl MutationPeer {
         tokio::spawn(async move {
             let permit = gate.acquire().await.unwrap();
             permit.forget();
+
+            if mode == "cancel-timeout" {
+                // The client closes the unanswered request when its HTTP deadline expires
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            }
+
+            if matches!(mode.as_str(), "cancel-timeout" | "cancel-connection-loss") {
+                drop(stream);
+                return;
+            }
+
             let response = format!(
                 "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -11187,6 +11200,192 @@ async fn maker_native_change_preserves_identity_and_cash(
     })
     .await
     .unwrap();
+}
+
+#[rstest]
+#[tokio::test]
+async fn maker_cancel_bucket_rejection_preserves_resting_order() {
+    use nautilus_model::events::OrderEventType::{Accepted, CancelRejected, Submitted};
+
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        let (harness, mut output, _data) = maker_consumer(&peer).await;
+        let (order, mut events) = submit_cancel_outcome_maker(&peer, &harness, &mut output).await;
+        let resting = peer.orders.lock().unwrap().clone();
+        *peer.changes.mode.lock().unwrap() = "cancel-bucket".into();
+        let command_id = native_cancel(&harness, &order);
+        peer.changes.written.notified().await;
+        assert!(!maker_ready(&harness));
+        peer.changes.ack_gate.add_permits(1);
+
+        events.extend(
+            native_wait_observing(&mut output, assert_no_maker_order_reports, || {
+                maker_ready(&harness)
+            })
+            .await,
+        );
+        native_disconnect(&harness).await;
+        events.extend(drain_maker_events(&mut output));
+        assert_maker_events(
+            &harness,
+            &order,
+            "native-1",
+            &events,
+            &[Submitted, Accepted, CancelRejected],
+        );
+        let OrderEventAny::CancelRejected(rejection) = &events[2] else {
+            unreachable!();
+        };
+        assert_eq!(rejection.causation_id, Some(command_id));
+        assert_eq!(rejection.reason.as_str(), "rate limited (HTTP 429)");
+        assert_eq!(*peer.orders.lock().unwrap(), resting);
+        assert_maker_order(
+            &harness,
+            &order,
+            "native-1",
+            OrderStatus::Accepted,
+            ["0.60", "0", "1.25"],
+            None,
+        );
+        assert_maker_cash(&harness, ["1.0001", "0.7500", "0.2501"]);
+        let writes = peer.changes.writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_change_wire(&writes[0], "cancel", &order, 0);
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[case::timeout("cancel-timeout", None)]
+#[case::connection_loss("cancel-connection-loss", None)]
+#[case::undocumented_429("cancel-undocumented-429", Some(429))]
+#[case::server_503("unknown", Some(503))]
+#[tokio::test]
+async fn maker_ambiguous_cancel_reconciles_without_replay(
+    #[case] mode: &str,
+    #[case] status: Option<u16>,
+) {
+    use nautilus_model::events::OrderEventType::{Accepted, Canceled, Submitted};
+
+    tokio::time::timeout(Duration::from_secs(25), async {
+        let peer = Peer::with_timeout(None, 1).await;
+        let (harness, mut output, _data) = maker_consumer(&peer).await;
+        let (order, mut events) = submit_cancel_outcome_maker(&peer, &harness, &mut output).await;
+        let resting = peer.orders.lock().unwrap().clone();
+        *peer.changes.mode.lock().unwrap() = mode.into();
+        let (response_sent, response_status) = tokio::sync::oneshot::channel();
+        *peer.changes.response_status.lock().unwrap() = Some(response_sent);
+        native_cancel(&harness, &order);
+        peer.changes.written.notified().await;
+        peer.changes.ack_gate.add_permits(1);
+        assert_eq!(response_status.await.ok(), status);
+
+        // Complete a resting collection and observe the next collection start
+        hold_maker_cutoff(&peer, &harness).await;
+        let seen = peer.cutoff_reads.load(Ordering::SeqCst);
+        let cash_stamp = peer.balance.lock().unwrap()["updated_ts"].as_u64().unwrap();
+        let cash_seen = Cell::new(false);
+        peer.cutoff_gate.add_permits(1);
+        let unchanged = native_wait_observing(
+            &mut output,
+            |event| {
+                assert_no_maker_order_reports(event);
+                if matches!(event, ExecutionEvent::Account(cash) if cash.ts_event.as_seconds() == cash_stamp) {
+                    cash_seen.set(true);
+                }
+            },
+            || cash_seen.get() && peer.cutoff_reads.load(Ordering::SeqCst) > seen,
+        )
+        .await;
+        assert!(unchanged.is_empty());
+        assert!(drain_maker_events(&mut output).is_empty());
+        assert!(
+            !maker_ready(&harness),
+            "resting evidence must leave the cancel unresolved"
+        );
+        assert_eq!(*peer.orders.lock().unwrap(), resting);
+        assert_maker_order(
+            &harness,
+            &order,
+            "native-1",
+            OrderStatus::Accepted,
+            ["0.60", "0", "1.25"],
+            None,
+        );
+        assert_maker_cash(&harness, ["1.0001", "0.7500", "0.2501"]);
+        assert_eq!(peer.changes.writes.lock().unwrap().len(), 1);
+
+        {
+            let mut rows = peer.orders.lock().unwrap();
+            let row = &mut rows["orders"][0];
+            let now = jiff::Timestamp::now();
+            assert!(now > row["last_update_time"].as_str().unwrap().parse().unwrap());
+            row["status"] = "canceled".into();
+            row["remaining_count_fp"] = "0.00".into();
+            row["last_update_time"] = now.to_string().into();
+        }
+        peer.cutoff_gate
+            .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+        events.extend(
+            native_wait_observing(&mut output, assert_no_maker_order_reports, || {
+                maker_ready(&harness)
+                    && native_status(&harness, order.client_order_id()) == OrderStatus::Canceled
+            })
+            .await,
+        );
+        native_disconnect(&harness).await;
+        events.extend(drain_maker_events(&mut output));
+        assert_maker_events(
+            &harness,
+            &order,
+            "native-1",
+            &events,
+            &[Submitted, Accepted, Canceled],
+        );
+        assert_maker_order(
+            &harness,
+            &order,
+            "native-1",
+            OrderStatus::Canceled,
+            ["0.60", "0", "1.25"],
+            None,
+        );
+        assert_maker_cash(&harness, ["1.0001", "0", "1.0001"]);
+        let writes = peer.changes.writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_change_wire(&writes[0], "cancel", &order, 0);
+    })
+    .await
+    .unwrap();
+}
+
+async fn submit_cancel_outcome_maker(
+    peer: &Peer,
+    harness: &ExecutionHarness,
+    output: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+) -> (OrderAny, Vec<OrderEventAny>) {
+    let order = native_order_builder(harness, "maker-cancel-outcome", OrderSide::Buy)
+        .post_only(true)
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let id = order.client_order_id();
+    peer.submissions.ack_gate.add_permits(1);
+    native_submit(harness, &order, None);
+    let events = native_wait_observing(output, assert_no_maker_order_reports, || {
+        maker_ready(harness) && native_status(harness, id) == OrderStatus::Accepted
+    })
+    .await;
+    assert_maker_order(
+        harness,
+        &order,
+        "native-1",
+        OrderStatus::Accepted,
+        ["0.60", "0", "1.25"],
+        None,
+    );
+    assert_maker_cash(harness, ["1.0001", "0.7500", "0.2501"]);
+    (harness.cache().borrow().order(&id).unwrap().clone(), events)
 }
 
 #[rstest]
