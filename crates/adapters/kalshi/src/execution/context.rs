@@ -716,6 +716,7 @@ pub struct PrivateState {
     pub(super) external_leaves: HashMap<(InstrumentId, OrderSide), Decimal>,
     positions_ts: HashMap<InstrumentId, UnixNanos>,
     positions_initialized: bool,
+    pub(super) opening_observations: Option<HashMap<InstrumentId, OpeningObservation>>,
     /// Provenance of the successful canonical seed. A failed or skipped seed adds nothing.
     seed_records: Vec<SeedPositionRecord>,
     notices_orders: HashMap<VenueOrderId, OrderNotice>,
@@ -888,6 +889,7 @@ impl PrivateState {
             external_leaves: HashMap::new(),
             positions_ts: HashMap::new(),
             positions_initialized: false,
+            opening_observations: None,
             seed_records: Vec::new(),
             notices_orders: HashMap::new(),
             notices_positions: HashMap::new(),
@@ -2993,7 +2995,19 @@ impl PrivateState {
             .filter(|(_, net)| !net.is_zero())
             .map(|(id, _)| *id)
             .chain(self.notices_positions.keys().copied())
+            .chain(
+                self.opening_observations
+                    .iter()
+                    .flatten()
+                    .map(|(&id, _)| id),
+            )
             .collect()
+    }
+
+    pub(super) fn observed_opening(&self, id: InstrumentId) -> bool {
+        self.opening_observations
+            .iter()
+            .any(|rows| rows.contains_key(&id))
     }
 
     pub(super) fn external_order_notices(&self) -> Vec<VenueOrderId> {
@@ -4551,7 +4565,7 @@ impl PrivateState {
 
     /// Opening nets from contributions still missing on this base. Design:106, root 2.
     pub(super) fn missing_net_base(
-        &self,
+        &mut self,
         plans: &[OrderPlan],
         positions: &[MarketPosition],
         settlements: &[Settlement],
@@ -4571,32 +4585,96 @@ impl PrivateState {
                 -fill.last_qty.as_decimal()
             };
 
-            let delta: &mut Decimal = deltas.entry(fill.instrument_id).or_insert(Decimal::ZERO);
+            let (delta, latest) = deltas
+                .entry(fill.instrument_id)
+                .or_insert((Decimal::ZERO, fill.ts_event));
             *delta = delta
                 .checked_add(signed)
                 .context("initial position delta overflow")?;
+            *latest = (*latest).max(fill.ts_event);
         }
 
-        for position in positions {
-            let id = crate::common::parse::parse_instrument_id(&position.ticker)?;
-            let delta = deltas.remove(&id).unwrap_or(Decimal::ZERO);
-            openings.insert(id, self.opening(id, position.position_fp.0, delta)?);
-        }
-
-        for settlement in settlements {
-            let id = &settlement.instrument_id;
-            let delta = deltas.remove(id).unwrap_or(Decimal::ZERO);
-            if let Some(net) = settlement.net {
-                openings.insert(*id, self.opening(*id, net, delta)?);
-            } else {
+        let current = positions.iter().map(|row| {
+            let id = crate::common::parse::parse_instrument_id(&row.ticker)?;
+            let time = timestamp(&Field::Value(row.last_updated_ts));
+            Ok::<_, anyhow::Error>((id, Some(row.position_fp.0), time, false))
+        });
+        let settled = settlements
+            .iter()
+            .map(|s| Ok((s.instrument_id, s.net, Ok(s.ts_event), true)));
+        let mut resolved = 0;
+        let mut opening_error = None;
+        for row in current.chain(settled) {
+            let (id, net, time, settled) = row?;
+            let contribution = deltas.remove(&id);
+            let Some(net) = net else {
                 anyhow::ensure!(
-                    openings.contains_key(id),
+                    openings.contains_key(&id),
                     "settlement lacks cached opening authority"
                 );
+                continue;
+            };
+            let delta = contribution.map_or(Decimal::ZERO, |(delta, _)| delta);
+            match self.opening(id, net, delta) {
+                Ok(opening) => {
+                    openings.insert(id, opening);
+                }
+                Err(e) => {
+                    let Some(observations) = &mut self.opening_observations else {
+                        return Err(e);
+                    };
+                    if !matches!(e.downcast_ref(), Some(RecoveryContextError::Position)) {
+                        opening_error.get_or_insert(e);
+                        continue;
+                    }
+                    observations.entry(id).or_insert(OpeningObservation {
+                        net,
+                        ts: time?,
+                        settled,
+                    });
+                    self.barrier
+                        .lock()
+                        .expect("settlement barrier lock")
+                        .track(id);
+                    continue;
+                }
+            }
+            if let Some(first) = self
+                .opening_observations
+                .as_ref()
+                .and_then(|rows| rows.get(&id))
+            {
+                let ts = time?;
+                let continuous = net == first.net
+                    && ts >= first.ts
+                    && (!first.settled || settled && ts == first.ts);
+                let supported = contribution.map_or_else(
+                    || self.positions_ts.contains_key(&id) && self.positions.get(&id) == Some(&net),
+                    |(_, latest)| latest < first.ts,
+                );
+                let pending_close = !settled
+                    && self
+                        .barrier
+                        .lock()
+                        .expect("settlement barrier lock")
+                        .requested()
+                        .iter()
+                        .any(|(target, _, _)| *target == id);
+                resolved += usize::from(continuous && supported && !pending_close);
             }
         }
 
-        anyhow::ensure!(deltas.is_empty(), "fills lack explicit position coverage");
+        if let Some(e) = opening_error {
+            return Err(e);
+        }
+        anyhow::ensure!(
+            deltas.keys().all(|id| self.observed_opening(*id)),
+            "fills lack explicit position coverage"
+        );
+        anyhow::ensure!(
+            self.opening_observations.as_ref().map_or(0, HashMap::len) == resolved,
+            RecoveryContextError::Position
+        );
         Ok(openings)
     }
 
@@ -5229,6 +5307,9 @@ impl PrivateState {
             .entry(id)
             .and_modify(|last| *last = (*last).max(timestamp))
             .or_insert(timestamp);
+        if let Some(observations) = &mut self.opening_observations {
+            observations.remove(&id);
+        }
         Ok(())
     }
 
@@ -5273,25 +5354,26 @@ impl PrivateState {
             .unwrap_or(Decimal::ZERO);
         barrier.prepare(instrument.id, value, ts_event, exposure)?;
         let mut positions = self.positions.clone();
-        if !apply_settlement(&mut positions, instrument.id, value)? {
-            return Ok(());
+        if apply_settlement(&mut positions, instrument.id, value)? {
+            let report = PositionStatusReport::new(
+                emitter.account_id(),
+                instrument.id,
+                PositionSide::Flat,
+                Quantity::zero(instrument.size_precision),
+                ts_event,
+                ts_init,
+                None,
+                None,
+                None,
+            );
+
+            emitter.try_send_execution_report(ExecutionReport::Position(Box::new(report)))?;
+            self.positions = positions;
+            self.positions_ts.insert(instrument.id, ts_event);
         }
-
-        let report = PositionStatusReport::new(
-            emitter.account_id(),
-            instrument.id,
-            PositionSide::Flat,
-            Quantity::zero(instrument.size_precision),
-            ts_event,
-            ts_init,
-            None,
-            None,
-            None,
-        );
-
-        emitter.try_send_execution_report(ExecutionReport::Position(Box::new(report)))?;
-        self.positions = positions;
-        self.positions_ts.insert(instrument.id, ts_event);
+        if let Some(observations) = &mut self.opening_observations {
+            observations.remove(&instrument.id);
+        }
         Ok(())
     }
 }
@@ -5557,6 +5639,13 @@ pub(super) enum RecoveryContextError {
         "KALSHI_OPENING_CONTEXT_REQUIRED: position cycle lacks cached opening authority; restore complete cached orders and positions"
     )]
     Position,
+}
+
+#[derive(Debug)]
+pub(super) struct OpeningObservation {
+    net: Decimal,
+    ts: UnixNanos,
+    settled: bool,
 }
 
 #[derive(Debug, Deserialize)]

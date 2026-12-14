@@ -140,6 +140,7 @@ struct Peer {
     history_position_reads: Arc<AtomicUsize>,
     balance_read: Arc<tokio::sync::Notify>,
     position_read: Arc<tokio::sync::Notify>,
+    position_response_gate: Arc<Mutex<Option<PositionResponseGate>>>,
     sessions: Arc<AtomicUsize>,
     submissions: Arc<SubmissionPeer>,
     changes: Arc<MutationPeer>,
@@ -167,6 +168,17 @@ struct ScopedPositionPeer {
     series_overrides: Mutex<HashMap<String, Value>>,
     fail_bulk: std::sync::atomic::AtomicBool,
     notice_sent: tokio::sync::Notify,
+    balance_trace: Mutex<Option<tokio::sync::oneshot::Sender<StartupWireTrace>>>,
+}
+
+struct StartupWireTrace {
+    requests: Vec<String>,
+    balances: usize,
+}
+
+struct PositionResponseGate {
+    requested: tokio::sync::oneshot::Sender<()>,
+    respond: tokio::sync::oneshot::Receiver<()>,
 }
 
 impl Peer {
@@ -178,6 +190,22 @@ impl Peer {
 
     async fn new(fail: Option<&'static str>) -> Self {
         Self::with_timeout(fail, 2).await
+    }
+
+    fn park_next_position_response(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (requested, request) = tokio::sync::oneshot::channel();
+        let (release, respond) = tokio::sync::oneshot::channel();
+        let mut gate = self.position_response_gate.lock().unwrap();
+        assert!(
+            gate.replace(PositionResponseGate { requested, respond })
+                .is_none()
+        );
+        (request, release)
     }
 
     async fn with_timeout(fail: Option<&'static str>, http_timeout_secs: u64) -> Self {
@@ -240,6 +268,8 @@ impl Peer {
         let read = Arc::clone(&balance_read);
         let position_read = Arc::new(tokio::sync::Notify::new());
         let read_position = Arc::clone(&position_read);
+        let position_response_gate = Arc::new(Mutex::new(None::<PositionResponseGate>));
+        let position_gate_http = Arc::clone(&position_response_gate);
         let orders = Arc::new(Mutex::new(f["empty_orders"].clone()));
         let orders_http = Arc::clone(&orders);
         let order_lookup = Arc::new(Mutex::new(None::<Value>));
@@ -381,7 +411,14 @@ impl Peer {
                     "/account/endpoint_costs" => costs_http.lock().unwrap().clone(),
                     "/portfolio/balance" => {
                         let balance = current.lock().unwrap().clone();
-                        reads.fetch_add(1, Ordering::SeqCst);
+                        let count = reads.fetch_add(1, Ordering::SeqCst) + 1;
+                        if let Some(capture) = scope_http.balance_trace.lock().unwrap().take() {
+                            let trace = StartupWireTrace {
+                                requests: scope_http.request_lines.lock().unwrap().clone(),
+                                balances: count,
+                            };
+                            let _ = capture.send(trace);
+                        }
                         read.notify_one();
                         balance
                     }
@@ -416,6 +453,13 @@ impl Peer {
                         positions_settled_http.lock().unwrap().clone()
                     }
                     "/portfolio/positions" => {
+                        let gate = position_gate_http.lock().unwrap().take();
+                        if let Some(PositionResponseGate { requested, respond }) = gate {
+                            let _ = requested.send(());
+                            if respond.await.is_err() {
+                                continue;
+                            }
+                        }
                         let cursor = query_value(target, "cursor").unwrap_or_default();
                         let mut positions = scope_http
                             .pages
@@ -566,6 +610,7 @@ impl Peer {
             history_position_reads,
             balance_read,
             position_read,
+            position_response_gate,
             sessions,
             submissions,
             changes,
@@ -1018,13 +1063,14 @@ async fn recovery_reports_scoped_cash_and_retries_stale_openings(
             }
 
             if changed == "stale_opening_position" {
-                tokio::select! {
+                peer.balance_gate.add_permits(2);
+                let error = tokio::select! {
                     biased;
-                    result = &mut connect => panic!("stale opening completed recovery: {result:?}"),
                     event = output.recv() => panic!("stale opening published an event: {event:?}"),
-                    () = wait_for_read(initial_reads + 3) => {},
-                }
-                assert_eq!(reads.load(Ordering::SeqCst), initial_reads + 3);
+                    result = &mut connect => result.unwrap_err(),
+                };
+                assert_eq!(error.to_string(), STARTUP_POSITION_CONTEXT_REQUIRED);
+                assert_eq!(reads.load(Ordering::SeqCst), initial_reads + 4);
             } else {
                 let event = tokio::select! {
                     result = &mut connect => panic!("connect returned before account observation: {result:?}"),
@@ -3129,6 +3175,860 @@ async fn startup_rejects_unrecoverable_filled_order_without_readiness_timeout(#[
         assert_eq!(error.to_string(), "KALSHI_ORDER_CONTEXT_REQUIRED: filled quantity lacks command metadata; restore persisted orders");
         assert!(!client.is_connected());
     }).await.unwrap();
+}
+
+const STARTUP_POSITION_CONTEXT_REQUIRED: &str = "KALSHI_OPENING_CONTEXT_REQUIRED: position cycle lacks cached opening authority; restore complete cached orders and positions";
+const STARTUP_ORDER_CONTEXT_REQUIRED: &str = "KALSHI_ORDER_CONTEXT_REQUIRED: filled quantity lacks command metadata; restore persisted orders";
+
+fn assert_startup_trace(trace: &StartupWireTrace, passes: usize) {
+    let ordinary = [
+        "/portfolio/balance",
+        "/historical/cutoff",
+        "/portfolio/orders",
+        "/historical/orders",
+        "/portfolio/orders",
+        "/portfolio/fills",
+        "/historical/fills",
+        "/portfolio/positions",
+        "/portfolio/balance",
+    ];
+    let requests: Vec<_> = trace
+        .requests
+        .iter()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            let method = parts.next().unwrap();
+            let target = parts.next().unwrap();
+            assert_eq!(method, "GET", "unexpected venue write: {line}");
+            let path = target.split('?').next().unwrap();
+            match path {
+                "/account/limits" | "/account/endpoint_costs" => None,
+                _ => Some((method, target, path)),
+            }
+        })
+        .collect();
+    assert_eq!(
+        (requests.len(), trace.balances),
+        (passes * 9, passes * 2),
+        "recovery GETs and balance GETs: {requests:?}"
+    );
+    for pass in requests.chunks_exact(ordinary.len()) {
+        for (index, (&(method, target, path), expected)) in pass.iter().zip(ordinary).enumerate() {
+            assert_eq!((method, path), ("GET", expected), "{target}");
+            assert_eq!(query_value(target, "ticker"), None, "{target}");
+            assert_eq!(query_value(target, "order_id"), None, "{target}");
+            assert_eq!(
+                query_value(target, "status"),
+                (index == 4).then_some("resting"),
+                "{target}"
+            );
+            if path.starts_with("/portfolio/") {
+                assert_eq!(query_value(target, "exchange_index"), Some("3"), "{target}");
+            }
+            if path != "/historical/cutoff" {
+                assert_eq!(query_value(target, "subaccount"), Some("0"), "{target}");
+            }
+        }
+    }
+}
+
+fn startup_trace(peer: &Peer) -> StartupWireTrace {
+    StartupWireTrace {
+        requests: peer.scoped_positions.request_lines.lock().unwrap().clone(),
+        balances: peer.balance_reads.load(Ordering::SeqCst),
+    }
+}
+
+fn capture_startup_trace(peer: &Peer) -> tokio::sync::oneshot::Receiver<StartupWireTrace> {
+    let (capture, captured) = tokio::sync::oneshot::channel();
+    assert!(
+        peer.scoped_positions
+            .balance_trace
+            .lock()
+            .unwrap()
+            .replace(capture)
+            .is_none()
+    );
+    captured
+}
+
+async fn startup_recovery_peer() -> Peer {
+    let mut peer = Peer::with_timeout(None, 10).await;
+    peer.config.ws_timeout_secs = 10;
+    peer.balance.lock().unwrap()["updated_ts"] = jiff::Timestamp::now().as_second().into();
+    let mut limits = peer.limits.lock().unwrap();
+    limits["usage_tier"] = "expert".into();
+    limits["read"] = json!({"refill_rate": 1000, "bucket_capacity": 3000});
+    drop(limits);
+    peer
+}
+
+fn startup_position(peer: &Peer, instrument: InstrumentId, net: &str, ts: jiff::Timestamp) {
+    let mut row = scoped_position(instrument.symbol.as_str(), net);
+    row["last_updated_ts"] = ts.to_string().into();
+    let cost = (dec(net).abs() * dec("0.6000")).to_string();
+    row["total_traded_dollars"] = cost.clone().into();
+    row["market_exposure_dollars"] = cost.into();
+    *peer.positions.lock().unwrap() = position_page(vec![row], "");
+}
+
+fn startup_maker(
+    peer: &Peer,
+    instrument: InstrumentId,
+    created: jiff::Timestamp,
+    fills: &[(&str, &str, jiff::Timestamp)],
+) {
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+    let filled: Decimal = fills.iter().map(|(_, qty, _)| dec(qty)).sum();
+    let leaves = dec("0.75") - filled;
+    let updated = fills.last().map_or(created, |(_, _, ts)| *ts);
+    let ticker = instrument.symbol.as_str();
+    let mut order = fixture["order"]["order"].clone();
+    order["ticker"] = ticker.into();
+    order["client_order_id"] = "".into();
+    order["book_side"] = "bid".into();
+    order["outcome_side"] = "yes".into();
+    order["status"] = if leaves.is_zero() {
+        "executed"
+    } else {
+        "resting"
+    }
+    .into();
+    order["initial_count_fp"] = "0.75".into();
+    order["fill_count_fp"] = filled.to_string().into();
+    order["remaining_count_fp"] = leaves.to_string().into();
+    order["yes_price_dollars"] = "0.6000".into();
+    order["no_price_dollars"] = "0.4000".into();
+    order["created_time"] = created.to_string().into();
+    order["last_update_time"] = updated.to_string().into();
+    *peer.orders.lock().unwrap() = json!({"orders": [order], "cursor": ""});
+
+    let fills: Vec<_> = fills
+        .iter()
+        .map(|(id, qty, ts)| {
+            let mut fill = fixture["fills"]["fills"][0].clone();
+            fill["fill_id"] = (*id).into();
+            fill["trade_id"] = (*id).into();
+            fill["ticker"] = ticker.into();
+            fill["market_ticker"] = ticker.into();
+            fill["book_side"] = "bid".into();
+            fill["outcome_side"] = "yes".into();
+            fill["count_fp"] = (*qty).into();
+            fill["yes_price_dollars"] = "0.6000".into();
+            fill["no_price_dollars"] = "0.4000".into();
+            fill["fee_cost"] = "0.00".into();
+            fill["is_taker"] = false.into();
+            fill["created_time"] = ts.to_string().into();
+            fill["ts"] = ts.as_second().into();
+            fill
+        })
+        .collect();
+    *peer.fills.lock().unwrap() = json!({"fills": fills, "cursor": ""});
+}
+
+#[allow(
+    clippy::await_holding_refcell_ref,
+    reason = "the startup harness applies account events while execution reports wait for replay"
+)]
+async fn recover_startup_maker(initial_partial: bool, notify: bool) {
+    let peer = startup_recovery_peer().await;
+    let instrument = bootstrap_instrument();
+    let (harness, mut client, mut output, _data) = bootstrap_consumer(&peer, &instrument, false);
+    client.on_instrument(instrument.clone().into());
+    let (position_requested, send_position) = peer.park_next_position_response();
+
+    let early = jiff::Timestamp::now();
+    let created = early
+        .checked_sub(jiff::SignedDuration::from_secs(1))
+        .unwrap();
+    let mut fills = Vec::new();
+    if initial_partial {
+        fills.push(("fill-a", "0.25", early));
+    }
+    startup_maker(&peer, instrument.id, created, &fills);
+    if notify {
+        peer.cutoff_gate
+            .forget_permits(peer.cutoff_gate.available_permits());
+        peer.cutoff_gate.add_permits(1);
+    }
+    let expected_filled = if initial_partial { "0.75" } else { "0.50" };
+    let expected_leaves = if initial_partial { "0.00" } else { "0.25" };
+
+    client.start().unwrap();
+    harness.register_client(Box::new(client)).unwrap();
+    let queued = {
+        let mut engine = harness.exec_engine().borrow_mut();
+        let client = engine.get_client_adapter_mut(&harness.client_id()).unwrap();
+        let change_at_position_read = async {
+            position_requested.await.unwrap();
+            // Distinct trade IDs share a timestamp in the two-partial fixture
+            let fill_ts = if initial_partial {
+                early
+            } else {
+                jiff::Timestamp::now()
+            };
+            fills.push(("fill-b", "0.50", fill_ts));
+            if notify {
+                let mut update = peer.orders.lock().unwrap()["orders"][0].clone();
+                update["fill_count_fp"] = "0.50".into();
+                update["remaining_count_fp"] = "0.25".into();
+                update["last_updated_ts_ms"] = fill_ts.as_millisecond().into();
+                *peer.notification.lock().unwrap() =
+                    Some(json!({"type": "user_order", "msg": update}));
+                peer.notification_ready.notify_one();
+                peer.scoped_positions.notice_sent.notified().await;
+            } else {
+                startup_maker(&peer, instrument.id, created, &fills);
+            }
+            startup_position(
+                &peer,
+                instrument.id,
+                expected_filled,
+                jiff::Timestamp::now(),
+            );
+            peer.balance.lock().unwrap()["updated_ts"] = fill_ts.as_second().into();
+
+            let first = capture_startup_trace(&peer);
+            let (recollection_requested, send_recollection) = peer.park_next_position_response();
+            send_position.send(()).unwrap();
+            assert_startup_trace(&first.await.unwrap(), 1);
+            if notify {
+                wait_until_cutoff_after(&peer, 1).await;
+                startup_maker(&peer, instrument.id, created, &fills);
+                peer.cutoff_gate.add_permits(1);
+            }
+            recollection_requested.await.unwrap();
+            // An independently due periodic tick can run as soon as the worker finishes startup
+            let captured = capture_startup_trace(&peer);
+            send_recollection.send(()).unwrap();
+            captured.await.unwrap()
+        };
+        let (trace, queued) = tokio::time::timeout(Duration::from_secs(9), async {
+            tokio::join!(
+                change_at_position_read,
+                connect_consuming_accounts(client.as_mut(), &mut output)
+            )
+        })
+        .await
+        .expect("startup maker fill recovery timed out");
+        assert_startup_trace(&trace, 2);
+        queued
+    };
+
+    let expected_fills: Vec<_> = fills
+        .iter()
+        .map(|(id, qty, _)| (TradeId::from(*id), Quantity::from(*qty)))
+        .collect();
+    let reported: Vec<_> = queued
+        .iter()
+        .filter_map(|event| match event {
+            ExecutionEvent::Report(ExecutionReport::Fill(fill)) => {
+                Some((fill.trade_id, fill.last_qty))
+            }
+            ExecutionEvent::Order(OrderEventAny::Filled(fill)) => {
+                Some((fill.trade_id, fill.last_qty))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reported, expected_fills);
+    replay_bootstrap(&queued);
+    let connected = || {
+        harness
+            .exec_engine()
+            .borrow()
+            .get_client(&harness.client_id())
+            .unwrap()
+            .is_connected()
+    };
+    wait_until_async(|| async { connected() }, Duration::from_secs(3)).await;
+    assert!(connected());
+    {
+        let cache = harness.cache().borrow();
+        let account = cache.account(&peer.config.account_id).unwrap();
+        assert_eq!(
+            account.last_event().unwrap().balances[0].total.as_decimal(),
+            dec("1.0001"),
+        );
+        let order = cache.order_ref(&ClientOrderId::from("order-a")).unwrap();
+        assert_eq!(order.order_side(), OrderSide::Buy);
+        assert_eq!(order.filled_qty(), Quantity::from(expected_filled));
+        assert_eq!(order.leaves_qty(), Quantity::from(expected_leaves));
+        let applied: Vec<_> = order
+            .events()
+            .into_iter()
+            .filter_map(|event| match event {
+                OrderEventAny::Filled(fill) => Some((fill.trade_id, fill.last_qty)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(applied, expected_fills);
+        let positions = cache.positions_open(
+            None,
+            Some(&instrument.id),
+            None,
+            Some(&peer.config.account_id),
+            None,
+        );
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].signed_decimal_qty(), dec(expected_filled));
+    }
+
+    native_disconnect(&harness).await;
+}
+
+#[tokio::test]
+async fn startup_recovers_maker_fill_after_fill_selection_without_ws() {
+    recover_startup_maker(false, false).await;
+}
+
+#[tokio::test]
+async fn startup_recovers_second_partial_after_fill_selection_without_ws() {
+    recover_startup_maker(true, false).await;
+}
+
+#[tokio::test]
+async fn startup_recovers_queued_notice_with_delayed_maker_detail() {
+    recover_startup_maker(false, true).await;
+}
+
+#[rstest]
+#[case::later(1, 0, "0.50")]
+#[case::equal(0, 0, "0.50")]
+#[case::regressing(-2, -1, "0.50")]
+#[case::changed_quantity(-2, 1, "0.75")]
+#[tokio::test]
+async fn startup_later_fill_cannot_explain_observed_opening(
+    #[case] fill_offset: i64,
+    #[case] position_offset: i64,
+    #[case] net: &str,
+) {
+    let peer = startup_recovery_peer().await;
+    let instrument = bootstrap_instrument();
+    let (harness, mut client, mut output, _data) = bootstrap_consumer(&peer, &instrument, false);
+    client.on_instrument(instrument.clone().into());
+    let created = jiff::Timestamp::now();
+    startup_maker(&peer, instrument.id, created, &[]);
+    peer.cutoff_gate
+        .forget_permits(peer.cutoff_gate.available_permits());
+    peer.cutoff_gate.add_permits(1);
+    let (requested, respond) = peer.park_next_position_response();
+
+    let recollect = async {
+        requested.await.unwrap();
+        let observed = jiff::Timestamp::now();
+        let at = |millis| {
+            observed
+                .checked_add(jiff::SignedDuration::from_millis(millis))
+                .unwrap()
+        };
+        startup_position(&peer, instrument.id, "0.50", observed);
+        respond.send(()).unwrap();
+        wait_until_cutoff_after(&peer, 1).await;
+        let fill_time = if fill_offset > 0 {
+            jiff::Timestamp::now()
+        } else {
+            at(fill_offset)
+        };
+        startup_maker(
+            &peer,
+            instrument.id,
+            created,
+            &[("new-fill", net, fill_time)],
+        );
+        startup_position(&peer, instrument.id, net, at(position_offset));
+        peer.cutoff_gate.add_permits(1);
+    };
+    let connect = async {
+        tokio::select! {
+            result = client.connect() => result,
+            event = output.recv() => panic!("unresolved opening published {event:?}"),
+        }
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(9), async {
+        tokio::join!(connect, recollect)
+    })
+    .await
+    .expect("startup exceeded the fixture deadline");
+    assert_eq!(
+        result.unwrap_err().to_string(),
+        STARTUP_POSITION_CONTEXT_REQUIRED
+    );
+    assert_startup_trace(&startup_trace(&peer), 2);
+    assert!(!client.is_connected());
+    assert!(output.try_recv().is_err());
+    let cache = harness.cache().borrow();
+    assert!(cache.account(&peer.config.account_id).is_none());
+    assert!(cache.orders(None, None, None, None, None).is_empty());
+    assert!(cache.positions(None, None, None, None, None).is_empty());
+}
+
+#[tokio::test]
+async fn startup_requires_a_proof_for_every_observed_opening() {
+    let peer = startup_recovery_peer().await;
+    let instrument = bootstrap_instrument();
+    let mut omitted = instrument.clone();
+    omitted.id = parse_instrument_id(SECOND_SCOPE_TICKER).unwrap();
+    omitted.raw_symbol = omitted.id.symbol;
+    let (harness, mut client, mut output, _data) = bootstrap_consumer(&peer, &instrument, false);
+    harness
+        .cache()
+        .borrow_mut()
+        .add_instrument(omitted.clone().into())
+        .unwrap();
+    client.on_instrument(omitted.clone().into());
+    let created = jiff::Timestamp::now();
+    startup_maker(&peer, instrument.id, created, &[]);
+    peer.cutoff_gate
+        .forget_permits(peer.cutoff_gate.available_permits());
+    peer.cutoff_gate.add_permits(1);
+    let (first, respond) = peer.park_next_position_response();
+
+    let schedule = async {
+        first.await.unwrap();
+        let observed = jiff::Timestamp::now();
+        let fill_time = observed
+            .checked_sub(jiff::SignedDuration::from_millis(1))
+            .unwrap();
+        startup_position(&peer, instrument.id, "0.50", observed);
+        let mut other = scoped_position(omitted.id.symbol.as_str(), "-0.75");
+        other["last_updated_ts"] = observed.to_string().into();
+        peer.positions.lock().unwrap()["market_positions"]
+            .as_array_mut()
+            .unwrap()
+            .push(other);
+        respond.send(()).unwrap();
+        wait_until_cutoff_after(&peer, 1).await;
+        startup_maker(
+            &peer,
+            instrument.id,
+            created,
+            &[("earlier-fill", "0.50", fill_time)],
+        );
+        startup_position(&peer, instrument.id, "0.50", observed);
+        peer.cutoff_gate.add_permits(1);
+    };
+    let trace = reject_startup_context(
+        &peer,
+        &harness,
+        &mut client,
+        &mut output,
+        STARTUP_POSITION_CONTEXT_REQUIRED,
+        schedule,
+    )
+    .await;
+    assert_omitted_opening_trace(trace, omitted.id, 1);
+}
+
+#[tokio::test]
+async fn startup_retains_first_opening_through_an_independent_cash_error() {
+    let peer = startup_recovery_peer().await;
+    let instrument = bootstrap_instrument();
+    let (harness, mut client, mut output, _data) = bootstrap_consumer(&peer, &instrument, false);
+    let created = jiff::Timestamp::now();
+    startup_maker(&peer, instrument.id, created, &[]);
+    peer.cutoff_gate
+        .forget_permits(peer.cutoff_gate.available_permits());
+    peer.cutoff_gate.add_permits(2);
+    let (first, respond) = peer.park_next_position_response();
+
+    let schedule = async {
+        first.await.unwrap();
+        let observed = jiff::Timestamp::now();
+        startup_position(&peer, instrument.id, "0.50", observed);
+        let (second, respond_second) = peer.park_next_position_response();
+        respond.send(()).unwrap();
+        second.await.unwrap();
+        let later_fill = jiff::Timestamp::now();
+        let new_position = later_fill
+            .checked_add(jiff::SignedDuration::from_millis(1))
+            .unwrap();
+        startup_position(&peer, instrument.id, "0.75", new_position);
+        assert_startup_trace(
+            &capture_and_release_position(&peer, respond_second, "-1.0000").await,
+            2,
+        );
+        wait_until_cutoff_after(&peer, 2).await;
+        peer.balance.lock().unwrap()["balance_dollars"] = "1.0001".into();
+        startup_maker(
+            &peer,
+            instrument.id,
+            created,
+            &[("later-fill", "0.75", later_fill)],
+        );
+        peer.cutoff_gate.add_permits(1);
+    };
+    let trace = reject_startup_context(
+        &peer,
+        &harness,
+        &mut client,
+        &mut output,
+        STARTUP_POSITION_CONTEXT_REQUIRED,
+        schedule,
+    )
+    .await;
+    assert_startup_trace(&trace, 3);
+}
+
+#[tokio::test]
+async fn startup_reconnect_preserves_unresolved_opening_with_order_only_seed() {
+    let peer = startup_recovery_peer().await;
+    let instrument = bootstrap_instrument();
+    let (harness, mut client, mut output, _data) = bootstrap_consumer(&peer, &instrument, false);
+    let strategy = bootstrap_ownership(&harness, &instrument, true, false);
+    let canceled = nautilus_model::events::OrderCanceled::new(
+        harness.trader_id(),
+        strategy,
+        instrument.id,
+        ClientOrderId::from("order-a"),
+        UUID4::new(),
+        UnixNanos::from(2),
+        UnixNanos::from(2),
+        false,
+        Some(VenueOrderId::from("order-a")),
+        Some(harness.account_id()),
+        None,
+    );
+    harness
+        .cache()
+        .borrow_mut()
+        .update_order(&OrderEventAny::Canceled(canceled))
+        .unwrap();
+    startup_position(&peer, instrument.id, "0.75", jiff::Timestamp::now());
+    let trace = reject_startup_context(
+        &peer,
+        &harness,
+        &mut client,
+        &mut output,
+        STARTUP_POSITION_CONTEXT_REQUIRED,
+        async {},
+    )
+    .await;
+    assert_startup_trace(&trace, 2);
+
+    peer.scoped_positions.request_lines.lock().unwrap().clear();
+    peer.balance_reads.store(0, Ordering::SeqCst);
+    *peer.positions.lock().unwrap() = position_page(Vec::new(), "");
+    let trace = reject_startup_context(
+        &peer,
+        &harness,
+        &mut client,
+        &mut output,
+        STARTUP_POSITION_CONTEXT_REQUIRED,
+        async {},
+    )
+    .await;
+    assert_omitted_opening_trace(trace, instrument.id, 2);
+}
+
+fn assert_omitted_opening_trace(trace: StartupWireTrace, id: InstrumentId, missing_passes: usize) {
+    let reads: Vec<_> = trace
+        .requests
+        .iter()
+        .map(|line| {
+            let mut parts = line.split_whitespace();
+            assert_eq!(parts.next(), Some("GET"), "{line}");
+            parts.next().unwrap()
+        })
+        .filter(|target| !target.starts_with("/account/"))
+        .collect();
+    assert_eq!(
+        (reads.len(), trace.balances),
+        (18 + 2 * missing_passes, 4),
+        "{reads:?}"
+    );
+    for (path, shard) in [
+        ("/portfolio/positions", Some("3")),
+        ("/historical/positions", None),
+    ] {
+        let targets: Vec<_> = reads
+            .iter()
+            .filter(|target| {
+                target.split('?').next() == Some(path)
+                    && (shard.is_none()
+                        || query_value(target, "settlement_status") == Some("settled"))
+            })
+            .collect();
+        assert_eq!(targets.len(), missing_passes, "{reads:?}");
+        for target in targets {
+            assert_eq!(query_value(target, "ticker"), Some(id.symbol.as_str()));
+            assert_eq!(query_value(target, "subaccount"), Some("0"));
+            assert_eq!(query_value(target, "exchange_index"), shard);
+        }
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn startup_opening_gap_exhausts_one_recollection(
+    #[values("0.75", "-0.75")] net: &str,
+    #[values(false, true)] restore_order: bool,
+) {
+    let peer = startup_recovery_peer().await;
+    let instrument = bootstrap_instrument();
+    let (harness, mut client, mut output, _data) = bootstrap_consumer(&peer, &instrument, false);
+    let now = jiff::Timestamp::now();
+    startup_position(&peer, instrument.id, net, now);
+    if restore_order {
+        bootstrap_ownership(&harness, &instrument, true, false);
+        startup_maker(&peer, instrument.id, now, &[]);
+        let mut orders = peer.orders.lock().unwrap();
+        let order = &mut orders["orders"][0];
+        order["client_order_id"] = "order-a".into();
+        order["yes_price_dollars"] = "0.6004".into();
+        order["no_price_dollars"] = "0.3996".into();
+        *peer.order_lookup.lock().unwrap() = Some(order.clone());
+    }
+    let trace = reject_startup_context(
+        &peer,
+        &harness,
+        &mut client,
+        &mut output,
+        STARTUP_POSITION_CONTEXT_REQUIRED,
+        async {},
+    )
+    .await;
+    assert_startup_trace(&trace, 2);
+}
+
+#[tokio::test]
+async fn startup_transfer_cannot_extend_opening_retry() {
+    assert_startup_transfer_failure(false).await;
+}
+
+#[tokio::test]
+async fn startup_transfer_does_not_retry_missing_order_context() {
+    assert_startup_transfer_failure(true).await;
+}
+
+async fn assert_startup_transfer_failure(order_error: bool) {
+    let peer = startup_recovery_peer().await;
+    let instrument = bootstrap_instrument();
+    let (harness, mut client, mut output, _data) = bootstrap_consumer(&peer, &instrument, false);
+    let now = jiff::Timestamp::now();
+    let first = peer.park_next_position_response();
+    let (diagnostic, passes) = if order_error {
+        startup_canceled_maker(&peer, instrument.id, now);
+        (STARTUP_ORDER_CONTEXT_REQUIRED, 1)
+    } else {
+        startup_position(&peer, instrument.id, "0.75", now);
+        (STARTUP_POSITION_CONTEXT_REQUIRED, 2)
+    };
+    let transfers = async {
+        let (requested, respond) = first;
+        requested.await.unwrap();
+        peer.balance.lock().unwrap()["balance_dollars"] = "2.0001".into();
+        let second = (!order_error).then(|| peer.park_next_position_response());
+        respond.send(()).unwrap();
+        if let Some((requested, respond)) = second {
+            requested.await.unwrap();
+            peer.balance.lock().unwrap()["balance_dollars"] = "3.0001".into();
+            respond.send(()).unwrap();
+        }
+    };
+    let trace = reject_startup_context(
+        &peer,
+        &harness,
+        &mut client,
+        &mut output,
+        diagnostic,
+        transfers,
+    )
+    .await;
+    assert_startup_trace(&trace, passes);
+}
+
+fn startup_canceled_maker(peer: &Peer, instrument: InstrumentId, now: jiff::Timestamp) {
+    startup_maker(peer, instrument, now, &[("fill-a", "0.25", now)]);
+    peer.orders.lock().unwrap()["orders"][0]["status"] = "canceled".into();
+    startup_position(peer, instrument, "0.25", now);
+    peer.balance.lock().unwrap()["updated_ts"] = now.as_second().into();
+}
+
+#[tokio::test]
+async fn startup_continuous_partials_exhaust_opening_retry() {
+    let peer = startup_recovery_peer().await;
+    let instrument = bootstrap_instrument();
+    let (harness, mut client, mut output, _data) = bootstrap_consumer(&peer, &instrument, false);
+    let now = jiff::Timestamp::now();
+    startup_maker(&peer, instrument.id, now, &[]);
+    let (first_requested, first_release) = peer.park_next_position_response();
+    let partials = async {
+        first_requested.await.unwrap();
+        let first = jiff::Timestamp::now();
+        let mut fills = vec![("fill-a", "0.25", first)];
+        startup_maker(&peer, instrument.id, now, &fills);
+        startup_position(&peer, instrument.id, "0.25", first);
+        peer.balance.lock().unwrap()["updated_ts"] = first.as_second().into();
+        let (second_requested, second_release) = peer.park_next_position_response();
+        first_release.send(()).unwrap();
+
+        second_requested.await.unwrap();
+        let second = jiff::Timestamp::now();
+        fills.push(("fill-b", "0.50", second));
+        startup_maker(&peer, instrument.id, now, &fills);
+        startup_position(&peer, instrument.id, "0.75", second);
+        peer.balance.lock().unwrap()["updated_ts"] = second.as_second().into();
+        second_release.send(()).unwrap();
+    };
+    let trace = reject_startup_context(
+        &peer,
+        &harness,
+        &mut client,
+        &mut output,
+        STARTUP_POSITION_CONTEXT_REQUIRED,
+        partials,
+    )
+    .await;
+    assert_startup_trace(&trace, 2);
+}
+
+#[tokio::test]
+async fn startup_opening_retry_does_not_reset() {
+    let peer = startup_recovery_peer().await;
+    let instrument = bootstrap_instrument();
+    let (harness, mut client, mut output, _data) = bootstrap_consumer(&peer, &instrument, false);
+    startup_position(&peer, instrument.id, "0.75", jiff::Timestamp::now());
+    let (first_requested, first_release) = peer.park_next_position_response();
+    let interpose_cash_error = async {
+        first_requested.await.unwrap();
+        let (second_requested, second_release) = peer.park_next_position_response();
+        first_release.send(()).unwrap();
+
+        second_requested.await.unwrap();
+        let (third_requested, third_release) = peer.park_next_position_response();
+        assert_startup_trace(
+            &capture_and_release_position(&peer, second_release, "-1.0000").await,
+            2,
+        );
+        peer.balance.lock().unwrap()["balance_dollars"] = "1.0001".into();
+        third_requested.await.unwrap();
+        third_release.send(()).unwrap();
+    };
+    let trace = reject_startup_context(
+        &peer,
+        &harness,
+        &mut client,
+        &mut output,
+        STARTUP_POSITION_CONTEXT_REQUIRED,
+        interpose_cash_error,
+    )
+    .await;
+    // The existing periodic tick starts the third pass after the ordinary Cash error
+    assert_startup_trace(&trace, 3);
+}
+
+#[tokio::test]
+async fn startup_opening_retry_preserves_new_order_error() {
+    let peer = startup_recovery_peer().await;
+    let instrument = bootstrap_instrument();
+    let (harness, mut client, mut output, _data) = bootstrap_consumer(&peer, &instrument, false);
+    startup_position(&peer, instrument.id, "0.75", jiff::Timestamp::now());
+    let (requested, respond) = peer.park_next_position_response();
+    let replace_opening_with_order_error = async {
+        requested.await.unwrap();
+        startup_canceled_maker(&peer, instrument.id, jiff::Timestamp::now());
+        respond.send(()).unwrap();
+    };
+    let trace = reject_startup_context(
+        &peer,
+        &harness,
+        &mut client,
+        &mut output,
+        STARTUP_ORDER_CONTEXT_REQUIRED,
+        replace_opening_with_order_error,
+    )
+    .await;
+    assert_startup_trace(&trace, 2);
+}
+
+async fn capture_and_release_position(
+    peer: &Peer,
+    respond: tokio::sync::oneshot::Sender<()>,
+    cash: &str,
+) -> StartupWireTrace {
+    peer.balance.lock().unwrap()["balance_dollars"] = cash.into();
+    let trace = capture_startup_trace(peer);
+    respond.send(()).unwrap();
+    trace.await.unwrap()
+}
+
+#[rstest]
+#[tokio::test]
+async fn startup_consistent_cash_uses_one_collection(#[values("1.0001", "2.0001")] cash: &str) {
+    let peer = startup_recovery_peer().await;
+    let (harness, mut client, mut output, _data) =
+        bootstrap_consumer(&peer, &bootstrap_instrument(), false);
+    let (requested, respond) = peer.park_next_position_response();
+    let finish_collection = async {
+        requested.await.unwrap();
+        capture_and_release_position(&peer, respond, cash).await
+    };
+    let (trace, queued) = tokio::time::timeout(Duration::from_secs(9), async {
+        tokio::join!(
+            finish_collection,
+            connect_consuming_accounts(&mut client, &mut output)
+        )
+    })
+    .await
+    .unwrap();
+    assert_startup_trace(&trace, 1);
+    assert!(queued.is_empty());
+    assert!(client.is_connected());
+    assert_eq!(
+        harness
+            .cache()
+            .borrow()
+            .account(&peer.config.account_id)
+            .unwrap()
+            .last_event()
+            .unwrap()
+            .balances[0]
+            .total
+            .as_decimal(),
+        dec(cash),
+    );
+    client.disconnect().await.unwrap();
+}
+
+async fn reject_startup_context(
+    peer: &Peer,
+    harness: &ExecutionHarness,
+    client: &mut KalshiExecutionClient,
+    output: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    expected: &str,
+    schedule: impl Future<Output = ()>,
+) -> StartupWireTrace {
+    client.on_instrument(bootstrap_instrument().into());
+    let order_id = ClientOrderId::from("order-a");
+    let before = harness
+        .cache()
+        .borrow()
+        .order_ref(&order_id)
+        .map(|order| (*order).clone());
+    let (error, ()) = tokio::time::timeout(Duration::from_secs(9), async {
+        tokio::join!(client.connect(), schedule)
+    })
+    .await
+    .expect("startup contradiction did not return before the bootstrap timeout");
+    assert_eq!(error.unwrap_err().to_string(), expected);
+    assert!(!client.is_connected());
+    assert!(output.try_recv().is_err());
+    let cache = harness.cache().borrow();
+    assert!(cache.account(&peer.config.account_id).is_none());
+    assert_eq!(
+        cache.orders(None, None, None, None, None).len(),
+        usize::from(before.is_some())
+    );
+    if let Some(before) = before {
+        assert_eq!(
+            cache.order_ref(&order_id).unwrap().events(),
+            before.events()
+        );
+    }
+    assert!(cache.positions(None, None, None, None, None).is_empty());
+    startup_trace(peer)
 }
 
 #[rstest]
@@ -14724,7 +15624,7 @@ async fn scoped_startup_preserves_cold_opening_failure(#[case] net: &str, #[case
                         *peer.notification.lock().unwrap() = Some(previous_settlement_notice());
                         peer.notification_ready.notify_one();
                         peer.scoped_positions.notice_sent.notified().await;
-                        peer.cutoff_gate.add_permits(1);
+                        peer.cutoff_gate.add_permits(2);
                         connect.await
                     }
                     result = &mut connect => panic!("startup ended before collection: {result:?}"),
@@ -14739,6 +15639,7 @@ async fn scoped_startup_preserves_cold_opening_failure(#[case] net: &str, #[case
             "KALSHI_OPENING_CONTEXT_REQUIRED: position cycle lacks cached opening authority; restore complete cached orders and positions"
         );
         assert!(started.elapsed() < Duration::from_secs(peer.config.ws_timeout_secs));
+        assert_eq!(peer.cutoff_reads.load(Ordering::SeqCst), 2);
         assert_scoped_instrument_publications(&mut data, &[id]);
         assert!(!client.is_connected());
         assert!(output.try_recv().is_err());

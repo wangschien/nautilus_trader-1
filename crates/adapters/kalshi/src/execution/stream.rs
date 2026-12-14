@@ -181,6 +181,7 @@ impl PrivateStream {
         startup: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     ) {
         let mut startup = Some(startup);
+        let mut opening_retry_used = false;
 
         let mut interval = time::interval(Duration::from_secs(1));
         interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
@@ -239,6 +240,12 @@ impl PrivateStream {
                 continue;
             }
 
+            if startup.is_some() {
+                let mut state = self.state.lock().expect("private state lock");
+                if state.retry_collector_current(self.spawned_generation) {
+                    state.opening_observations.get_or_insert_with(HashMap::new);
+                }
+            }
             let refresh_again = AtomicBool::new(false);
             let result = tokio::select! {
                 biased;
@@ -251,14 +258,19 @@ impl PrivateStream {
                 Ok(outcome) => {
                     // The connect handshake is the epoch and account mark. It is not Complete.
                     // Owned fills can still be pending while the borrow is released.
-                    let epoch_ready = self
-                        .state
-                        .lock()
-                        .expect("private state lock is not poisoned")
-                        .epoch
-                        .is_some();
-                    if epoch_ready && let Some(startup) = startup.take() {
-                        let _ = startup.send(Ok(()));
+                    {
+                        let mut state = self.state.lock().expect("private state lock");
+                        if state.epoch.is_some()
+                            && state
+                                .opening_observations
+                                .as_ref()
+                                .is_some_and(HashMap::is_empty)
+                            && state.retry_collector_current(self.spawned_generation)
+                            && let Some(startup) = startup.take()
+                        {
+                            state.opening_observations = None;
+                            let _ = startup.send(Ok(()));
+                        }
                     }
                     if let RecoveryOutcome::Incomplete(e) = outcome {
                         log::debug!(
@@ -267,16 +279,32 @@ impl PrivateStream {
                     }
                 }
                 Err(e) => {
-                    let fatal = e.downcast_ref::<RecoveryContextError>().is_some();
                     // Design:97-100, root 4. The opening contradiction is handled in note_pass_error.
                     let closed = self.note_pass_error(&e);
-                    log::warn!("Kalshi private recovery remains incomplete: {e}");
+                    let context_error = e.downcast_ref::<RecoveryContextError>();
+                    let startup_opening_gap = startup.is_some()
+                        && matches!(context_error, Some(RecoveryContextError::Position));
+                    if !startup_opening_gap {
+                        log::warn!("Kalshi private recovery remains incomplete: {e}");
+                    }
 
                     if closed {
                         break;
                     }
 
-                    if fatal && let Some(startup) = startup.take() {
+                    if startup_opening_gap {
+                        if !opening_retry_used {
+                            opening_retry_used = true;
+                            log::warn!("KALSHI_STARTUP_OPENING_GAP pass=1/2 action=recollect");
+                            parked_refresh = true;
+                            continue;
+                        }
+                        log::warn!("KALSHI_STARTUP_OPENING_GAP pass=2/2 action=fail");
+                    }
+
+                    if context_error.is_some()
+                        && let Some(startup) = startup.take()
+                    {
                         let _ = startup.send(Err(e));
                         break;
                     }
@@ -376,7 +404,7 @@ impl PrivateStream {
                     receiver,
                     &mut notices,
                 );
-                return retry_if_active(Err(e), cash_changed || notices.received());
+                return Err(e);
             }
         };
 
@@ -489,10 +517,16 @@ impl PrivateStream {
         // Design:70, root 5.
         let coverage_holds = holds.clone();
 
-        let openings = retry_if_active(
-            state.missing_net_base(&plans, &snapshot.positions, &settlements),
-            cash_changed || notices.received(),
-        )?;
+        log::trace!(
+            "Kalshi recovery observations: cash_changed={cash_changed}, notices_received={}",
+            notices.received()
+        );
+        let collector_current = state.retry_collector_current(self.spawned_generation);
+        anyhow::ensure!(
+            state.opening_observations.is_none() || collector_current,
+            "startup collector was replaced"
+        );
+        let openings = state.missing_net_base(&plans, &snapshot.positions, &settlements)?;
         let amendments = state.check_amendments(&plans);
         let mapped = plans.iter().all(|plan| plan.mapped);
         state.check_settlements(&plans, &settlements)?;
@@ -506,7 +540,6 @@ impl PrivateStream {
         // planning session to this snapshot, not to the session that invalidation
         // is about to establish. An earlier stop already changed both.
         let session_before = state.session.clone();
-        let collector_current = state.retry_collector_current(self.spawned_generation);
 
         if exposure_changed || plans.iter().any(OrderPlan::has_events) || coverage.is_err() {
             self.ready.store(false, Ordering::Release);
@@ -637,6 +670,16 @@ impl PrivateStream {
             state.clear_retained();
             state.publish_balance(&self.emitter, ts_event, false)?;
             return Ok(RecoveryOutcome::Incomplete(e));
+        }
+        if state
+            .opening_observations
+            .as_ref()
+            .is_some_and(|observations| !observations.is_empty())
+        {
+            state.clear_retained();
+            return Ok(RecoveryOutcome::Incomplete(anyhow::anyhow!(
+                "startup opening proof was not installed"
+            )));
         }
         state.epoch = Some(epoch);
         state.publish_balance(&self.emitter, ts_event, true)?;
@@ -1383,20 +1426,22 @@ impl PrivateStream {
                 "settlement predates position evidence"
             );
             let id = crate::common::parse::parse_instrument_id(&position.ticker)?;
-            let needs_opening = !self
-                .state
-                .lock()
-                .expect("private state lock is not poisoned")
-                .positions
-                .contains_key(&id);
+            let (needs_opening, observed) = {
+                let state = self.state.lock().expect("private state lock");
+                let observed = state.observed_opening(id);
+                (!state.positions.contains_key(&id) || observed, observed)
+            };
 
             let mut net = None;
 
             if needs_opening {
                 let record =
                     collect_settlement(&self.http, &self.config.account_query(), &position.ticker)
-                        .await?
-                        .context("settlement lacks unique contract-count authority")?;
+                        .await?;
+                if record.is_none() && observed {
+                    continue;
+                }
+                let record = record.context("settlement lacks unique contract-count authority")?;
                 anyhow::ensure!(
                     record.yes_count_fp.0 >= Decimal::ZERO
                         && record.no_count_fp.0 >= Decimal::ZERO
@@ -1429,6 +1474,14 @@ impl PrivateStream {
             .requested();
 
         for (id, value, ts_event) in requests {
+            if self
+                .state
+                .lock()
+                .expect("private state lock")
+                .observed_opening(id)
+            {
+                continue;
+            }
             if settlements
                 .iter()
                 .any(|settlement| settlement.instrument_id == id)
@@ -1715,16 +1768,6 @@ fn opening_cycle_conflict(error: &anyhow::Error) -> bool {
             .to_string()
             .contains("position cycle lacks cached opening authority")
     })
-}
-
-// Concurrent execution can explain missing context, so startup retries instead of failing
-fn retry_if_active<T>(result: anyhow::Result<T>, active: bool) -> anyhow::Result<T> {
-    match result {
-        Err(e) if active && e.is::<RecoveryContextError>() => {
-            anyhow::bail!("Kalshi account changed during recovery: {e}")
-        }
-        result => result,
-    }
 }
 
 /// Reservations of orders already installed, plus external venue holds.
@@ -3636,6 +3679,604 @@ mod tests {
     // `recover` and `finish_retained` and read the registry. A public poll is not a proof.
     #[cfg(not(all(feature = "simulation", madsim)))]
     include!("proof_tests.rs");
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::position(false, 2)]
+    #[case::order(true, 1)]
+    #[tokio::test]
+    async fn startup_unrelated_notice_cannot_extend_context_retry(
+        #[case] order_error: bool,
+        #[case] passes: usize,
+    ) {
+        use serde_json::json;
+
+        let peer = ProofPeer::open().await;
+        let (cutoff, arrived) = tokio::sync::mpsc::unbounded_channel();
+        let venue = ScopedProofVenue::open_with_cutoff(Some(cutoff)).await;
+        let mut cutoffs = ProofCutoffs {
+            arrivals: arrived,
+            seen: 0,
+        };
+        let state = Arc::new(Mutex::new(PrivateState::new()));
+        venue.maker_partial(&peer.cached_order);
+        {
+            let mut books = venue.books.lock().unwrap();
+            if order_error {
+                let order = &mut books["orders"]["orders"][0];
+                order["status"] = "canceled".into();
+                order["client_order_id"] = "".into();
+                order["created_time"] = order["last_update_time"].clone();
+            } else {
+                books["orders"]["orders"] = json!([]);
+                books["fills"]["fills"] = json!([]);
+            }
+        }
+
+        let mut private = peer.private;
+        let mut transport = peer.transport;
+        transport.base_url_http = venue.config.base_url_http.clone();
+        private.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
+        private.instruments.insert(peer.instrument_id);
+        private.state = Arc::clone(&state);
+        let ready = Arc::clone(&private.ready);
+        let generation = private.ws_client.connection_epoch().unwrap().0;
+        let (startup, result) = tokio::sync::oneshot::channel();
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let send_notices = async {
+            for (yes, no) in [("0.6000", "0.4000"), ("0.6100", "0.3900")]
+                .into_iter()
+                .take(passes)
+            {
+                let arrival = cutoffs.next(&venue).await;
+                let now = jiff::Timestamp::now();
+                let mut order = venue.maker_order_row(
+                    &peer.cached_order,
+                    Decimal::ZERO,
+                    now,
+                    &fixtures["order"]["order"],
+                );
+                order["order_id"] = "unrelated-order".into();
+                order["client_order_id"] = "".into();
+                order["created_time"] = now.to_string().into();
+                order["last_updated_ts_ms"] = now.as_millisecond().into();
+                order["yes_price_dollars"] = yes.into();
+                order["no_price_dollars"] = no.into();
+                let mut books = venue.books.lock().unwrap();
+                let orders = books["orders"]["orders"].as_array_mut().unwrap();
+                orders.truncate(usize::from(order_error));
+                orders.push(order.clone());
+                drop(books);
+                peer.event_sender
+                    .send(KalshiWsEvent::Message {
+                        generation,
+                        message: serde_json::from_value(
+                            json!({"type": "user_order", "sid": 1, "msg": order}),
+                        )
+                        .unwrap(),
+                    })
+                    .unwrap();
+                arrival.release();
+            }
+        };
+        let worker = private.run(
+            peer.receiver,
+            peer.requests,
+            CancellationToken::new(),
+            startup,
+        );
+        tokio::time::timeout(Duration::from_secs(9), async {
+            tokio::join!(worker, send_notices)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "startup worker timed out, requests {:?}",
+                venue.targets.lock().unwrap()
+            )
+        });
+        let e = result.await.unwrap().unwrap_err();
+        assert!(
+            matches!(
+                (order_error, e.downcast_ref::<RecoveryContextError>()),
+                (true, Some(RecoveryContextError::Order))
+                    | (false, Some(RecoveryContextError::Position))
+            ),
+            "{e:#}"
+        );
+        assert!(!ready.load(Ordering::Acquire));
+        assert!(peer.emitted.is_empty());
+        {
+            let mut state = state.lock().unwrap();
+            assert_eq!(
+                state.begin_recovery(),
+                passes as u64,
+                "worker must ingest every notice"
+            );
+            assert!(state.orders.is_empty());
+            assert!(state.positions.is_empty());
+        }
+        let targets = venue.targets.lock().unwrap();
+        let paths: Vec<_> = targets
+            .iter()
+            .map(|target| target.split('?').next().unwrap())
+            .filter(|path| !matches!(*path, "/account/limits" | "/account/endpoint_costs"))
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "/portfolio/balance",
+                "/historical/cutoff",
+                "/portfolio/orders",
+                "/historical/orders",
+                "/portfolio/orders",
+                "/portfolio/fills",
+                "/historical/fills",
+                "/portfolio/positions",
+                "/portfolio/balance",
+            ]
+            .repeat(passes),
+            "{targets:?}"
+        );
+        peer.http_task.abort();
+        peer.ws_task.abort();
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::missing("", false, 20)]
+    #[case::live("/portfolio/positions", true, 22)]
+    #[case::historical("/historical/positions", true, 22)]
+    #[case::missing_count("/portfolio/positions", false, 22)]
+    #[tokio::test]
+    async fn startup_settlement_cannot_erase_observed_opening(
+        #[case] tier: &'static str,
+        #[case] count: bool,
+        #[case] expected_gets: usize,
+    ) {
+        check_startup_opening_settlement(tier, count, expected_gets, None).await;
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test]
+    async fn startup_observed_opening_recovers_with_authoritative_settlement() {
+        check_startup_opening_settlement("/portfolio/positions", true, 22, Some(-1)).await;
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test]
+    async fn startup_settlement_cannot_attribute_a_later_fill_to_the_opening() {
+        check_startup_opening_settlement("/portfolio/positions", true, 22, Some(1)).await;
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    async fn check_startup_opening_settlement(
+        tier: &'static str,
+        count: bool,
+        expected_gets: usize,
+        fill_offset: Option<i64>,
+    ) {
+        use nautilus_common::messages::{ExecutionEvent, ExecutionReport};
+        use nautilus_model::{
+            data::InstrumentClose, enums::InstrumentCloseType, events::OrderCanceled,
+        };
+        use serde_json::{Value, json};
+
+        use super::super::settlement::{Registration, publish_close};
+
+        let mut peer = ProofPeer::open().await;
+        let id = peer.instrument_id;
+        let now = jiff::Timestamp::now();
+        let settled_at = now
+            .checked_add(jiff::SignedDuration::from_millis(2))
+            .unwrap();
+        let settled_ts = timestamp(&Field::Value(settled_at)).unwrap();
+        let close = InstrumentClose::new(
+            id,
+            Price::from("1.00"),
+            InstrumentCloseType::ContractExpired,
+            settled_ts,
+            settled_ts,
+        );
+        let state = Arc::new(Mutex::new(PrivateState::new()));
+        let mut order = peer.cached_order.clone();
+        order
+            .apply(OrderEventAny::Canceled(OrderCanceled::new(
+                order.trader_id(),
+                order.strategy_id(),
+                id,
+                order.client_order_id(),
+                nautilus_core::UUID4::new(),
+                UnixNanos::from(3),
+                UnixNanos::from(3),
+                false,
+                order.venue_order_id(),
+                order.account_id(),
+                None,
+            )))
+            .unwrap();
+        assert!(order.is_closed() && order.filled_qty().is_zero());
+        let (data, mut closes) = tokio::sync::mpsc::unbounded_channel();
+        let data = EventSender::from(data);
+        let registration = {
+            let mut state = state.lock().unwrap();
+            state.restore(order.clone());
+            state.seed_positions([]).unwrap();
+            assert_eq!(state.positions.get(&id), Some(&Decimal::ZERO));
+            Registration::new(data.clone(), &state.barrier, &state.registry)
+        };
+        peer.private.state = Arc::clone(&state);
+        let owner = Owner::new(&peer, &Counts::new(), false);
+        owner
+            .cache
+            .borrow_mut()
+            .add_order(order, None, None, false)
+            .unwrap();
+        let recovered = fill_offset.is_some_and(|offset| offset < 0);
+
+        let mut fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        fixtures["balance"]["balance_dollars"] = "100.0000".into();
+        fixtures["limits"]["usage_tier"] = "expert".into();
+        fixtures["limits"]["read"] = json!({"refill_rate": 1000, "bucket_capacity": 3000});
+        let defs: Value =
+            serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+        let mut market = defs["definitions"]["live"]["market"].clone();
+        market["ticker"] = id.symbol.as_str().into();
+        market["exchange_index"] = 3.into();
+        market["status"] = "finalized".into();
+        market["settlement_ts"] = settled_at.to_string().into();
+        market["settlement_value_dollars"] = "1.00".into();
+
+        let mut current = fixtures["positions"].clone();
+        let row = &mut current["market_positions"][0];
+        row["ticker"] = id.symbol.as_str().into();
+        row["exchange_index"] = 3.into();
+        row["last_updated_ts"] = now.to_string().into();
+        row["position_fp"] = "0.75".into();
+        let mut settled = current.clone();
+        settled["market_positions"][0]["position_fp"] = "0.00".into();
+        let mut settlements = fixtures["settlements"].clone();
+        let record = &mut settlements["settlements"][0];
+        record["ticker"] = id.symbol.as_str().into();
+        record["exchange_index"] = 3.into();
+        record["settled_time"] = settled_at.to_string().into();
+        record["yes_count_fp"] = "0.75".into();
+        record["no_count_fp"] = "0.00".into();
+        if !count {
+            settlements["settlements"] = json!([]);
+        }
+
+        let mut orders_with_fill = fixtures["empty_orders"].clone();
+        let mut fills = fixtures["empty_fills"].clone();
+        if let Some(offset) = fill_offset {
+            let trade_time = now
+                .checked_add(jiff::SignedDuration::from_millis(offset))
+                .unwrap();
+            let created = now
+                .checked_sub(jiff::SignedDuration::from_millis(2))
+                .unwrap();
+            let mut order = fixtures["order"]["order"].clone();
+            order["ticker"] = id.symbol.as_str().into();
+            order["order_id"] = "delayed-order".into();
+            order["client_order_id"] = "".into();
+            order["exchange_index"] = 3.into();
+            order["book_side"] = "bid".into();
+            order["outcome_side"] = "yes".into();
+            order["status"] = "executed".into();
+            order["created_time"] = created.to_string().into();
+            order["last_update_time"] = trade_time.to_string().into();
+            order["initial_count_fp"] = "0.75".into();
+            order["remaining_count_fp"] = "0.00".into();
+            order["fill_count_fp"] = "0.75".into();
+            order["yes_price_dollars"] = "0.6000".into();
+            order["no_price_dollars"] = "0.4000".into();
+            orders_with_fill["orders"] = json!([order]);
+
+            let mut fill = fixtures["fills"]["fills"][0].clone();
+            fill["fill_id"] = "delayed-fill".into();
+            fill["trade_id"] = "delayed-fill".into();
+            fill["order_id"] = "delayed-order".into();
+            fill["ticker"] = id.symbol.as_str().into();
+            fill["market_ticker"] = id.symbol.as_str().into();
+            fill["exchange_index"] = 3.into();
+            fill["book_side"] = "bid".into();
+            fill["outcome_side"] = "yes".into();
+            fill["count_fp"] = "0.75".into();
+            fill["yes_price_dollars"] = "0.6000".into();
+            fill["no_price_dollars"] = "0.4000".into();
+            fill["fee_cost"] = "0.00".into();
+            fill["is_taker"] = false.into();
+            fill["created_time"] = trade_time.to_string().into();
+            fill["ts"] = trade_time.as_second().into();
+            fills["fills"] = json!([fill]);
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        peer.transport.base_url_http =
+            Some(format!("http://{}", listener.local_addr().unwrap()).into());
+        peer.private.http = KalshiHttpClient::new_authenticated(&peer.transport).unwrap();
+        peer.private.instruments.insert(id);
+        let ready = Arc::clone(&peer.private.ready);
+        let targets = Arc::new(Mutex::new(Vec::new()));
+        let (cutoff, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+        let finalized = Arc::new(AtomicBool::new(false));
+        let market_finalized = Arc::clone(&finalized);
+        let server = tokio::spawn(serve_recovery_with_cutoff(
+            listener,
+            Arc::clone(&targets),
+            Some(cutoff),
+            move |target| {
+                let path = target.split('?').next().unwrap();
+                let body = match path {
+                    "/account/limits" => fixtures["limits"].clone(),
+                    "/account/endpoint_costs" => fixtures["costs"].clone(),
+                    "/portfolio/balance" => {
+                        let mut balance = fixtures["balance"].clone();
+                        balance["updated_ts"] = (now.as_second()
+                            + i64::from(market_finalized.load(Ordering::Acquire))
+                            + 1)
+                        .into();
+                        balance
+                    }
+                    "/historical/cutoff" => fixtures["cutoff"].clone(),
+                    "/portfolio/orders" if market_finalized.load(Ordering::Acquire) => {
+                        orders_with_fill.clone()
+                    }
+                    "/portfolio/orders" | "/historical/orders" => fixtures["empty_orders"].clone(),
+                    "/portfolio/fills" if market_finalized.load(Ordering::Acquire) => fills.clone(),
+                    "/portfolio/fills" | "/historical/fills" => fixtures["empty_fills"].clone(),
+                    "/historical/positions" | "/portfolio/positions"
+                        if target.contains("settlement_status=settled")
+                            || path == "/historical/positions" =>
+                    {
+                        assert!(market_finalized.load(Ordering::Acquire));
+                        if path == tier {
+                            settled.clone()
+                        } else {
+                            fixtures["empty_positions"].clone()
+                        }
+                    }
+                    "/portfolio/positions" if !market_finalized.load(Ordering::Acquire) => {
+                        current.clone()
+                    }
+                    "/portfolio/positions" => fixtures["empty_positions"].clone(),
+                    "/portfolio/settlements" => settlements.clone(),
+                    _ if path == format!("/markets/{}", id.symbol) => {
+                        assert!(market_finalized.load(Ordering::Acquire));
+                        json!({"market": market})
+                    }
+                    _ => panic!("unexpected startup request {target}"),
+                };
+                (200, body)
+            },
+        ));
+
+        let cancel = CancellationToken::new();
+        let (startup, result) = tokio::sync::oneshot::channel();
+        let drive = async {
+            let first = arrivals.recv().await.unwrap();
+            assert_eq!(first.collection, 1);
+            first.release();
+            let second = arrivals.recv().await.unwrap();
+            assert_eq!(second.collection, 2);
+            assert!(
+                peer.emitted.is_empty(),
+                "the first pass must fail before publication"
+            );
+            finalized.store(true, Ordering::Release);
+            assert!(!publish_close(&data, close).unwrap());
+            second.release();
+            let result: anyhow::Result<()> = result.await.unwrap();
+            if recovered && result.is_ok() {
+                assert!(state.lock().unwrap().opening_observations.is_none());
+                assert!(!publish_close(&data, close).unwrap());
+                let mut reports = Vec::new();
+                let mut flat_report = None;
+                let mut account = None;
+                while let Ok(event) = peer.emitted.try_recv() {
+                    match event {
+                        ExecutionEvent::Report(ExecutionReport::Position(report)) => {
+                            assert!(flat_report.replace(report).is_none());
+                        }
+                        ExecutionEvent::Report(report) => reports.push(report),
+                        ExecutionEvent::Account(cash) => assert!(account.replace(cash).is_none()),
+                        other => panic!("unexpected settlement event {other:?}"),
+                    }
+                }
+                let flat_report = flat_report.expect("settlement publishes its flat position");
+                assert!(flat_report.quantity.is_zero());
+                let account = account.expect("startup publishes Cash");
+                stage_account(&owner.cache, &account);
+                {
+                    let mut state = state.lock().unwrap();
+                    state.note_owner_account(&owner.cache.borrow(), peer.account_id, &account);
+                    state.observe_cached(&owner.cache.borrow(), peer.account_id);
+                }
+                assert!(
+                    !publish_close(&data, close).unwrap(),
+                    "Cash alone cannot release the close"
+                );
+
+                let trade_id = TradeId::from("delayed-fill");
+                let reported_fills: Vec<_> = reports
+                    .iter()
+                    .filter_map(|report| match report {
+                        ExecutionReport::Fill(fill) => Some((fill.trade_id, fill.last_qty)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(reported_fills, vec![(trade_id, Quantity::from("0.75"))]);
+                for report in &reports {
+                    owner.engine.borrow_mut().reconcile_execution_report(report);
+                }
+                let canonical_net = || -> Decimal {
+                    owner
+                        .cache
+                        .borrow()
+                        .positions_open(None, Some(&id), None, Some(&peer.account_id), None)
+                        .iter()
+                        .map(|position| position.signed_decimal_qty())
+                        .sum()
+                };
+                assert_eq!(canonical_net(), Decimal::new(75, 2));
+                assert_eq!(
+                    owner
+                        .cache
+                        .borrow()
+                        .order(&ClientOrderId::from("delayed-order"))
+                        .unwrap()
+                        .trade_ids(),
+                    vec![&trade_id],
+                );
+                assert!(
+                    !publish_close(&data, close).unwrap(),
+                    "the owner still has to observe the receipt"
+                );
+                state
+                    .lock()
+                    .unwrap()
+                    .observe_cached(&owner.cache.borrow(), peer.account_id);
+                assert!(publish_close(&data, close).unwrap());
+                let DataEvent::Data(close_data @ Data::InstrumentClose(actual)) =
+                    closes.try_recv().unwrap()
+                else {
+                    panic!("settlement did not publish the close");
+                };
+                assert_eq!(actual, close);
+                assert!(closes.try_recv().is_err());
+                ExecutionEngine::subscribe_venue_instrument_closes(&owner.engine, id.venue);
+                let mut data_engine = nautilus_data::engine::DataEngine::new(
+                    Rc::new(RefCell::new(VirtualClock::new())),
+                    Rc::clone(&owner.cache),
+                    None,
+                );
+                data_engine.process_data(close_data);
+                owner
+                    .engine
+                    .borrow_mut()
+                    .reconcile_position_report(&flat_report);
+                assert_eq!(canonical_net(), Decimal::ZERO);
+                assert_eq!(
+                    owner.cache.borrow().instrument_close(&id).copied(),
+                    Some(close)
+                );
+            }
+            cancel.cancel();
+            result
+        };
+        let worker = peer
+            .private
+            .run(peer.receiver, peer.requests, cancel.clone(), startup);
+        let (_, result) = tokio::time::timeout(Duration::from_secs(9), async {
+            tokio::join!(worker, drive)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "settlement startup timed out, trace {:?}",
+                targets.lock().unwrap()
+            )
+        });
+
+        let trace = targets.lock().unwrap();
+        let requests: Vec<_> = trace
+            .iter()
+            .filter(|target| !target.starts_with("/account/"))
+            .collect();
+        let published = peer.emitted.try_recv().ok();
+        if recovered {
+            assert!(result.is_ok(), "{result:?}, requests {requests:?}");
+        } else {
+            assert!(
+                matches!(
+                    result
+                        .as_ref()
+                        .err()
+                        .and_then(|e| e.downcast_ref::<RecoveryContextError>()),
+                    Some(RecoveryContextError::Position)
+                ),
+                "startup result {result:?}, publication {published:?}, trace {requests:?}"
+            );
+        }
+        assert!(published.is_none());
+        assert!(!ready.load(Ordering::Acquire));
+        assert_eq!(requests.len(), expected_gets, "{requests:?}");
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|target| target.starts_with("/portfolio/balance?"))
+                .count(),
+            4
+        );
+        assert!(
+            requests.iter().all(|target| target.starts_with('/')),
+            "{requests:?}"
+        );
+        for (path, shard) in [
+            ("/portfolio/positions?", true),
+            ("/historical/positions?", false),
+            ("/portfolio/settlements?", false),
+        ] {
+            let matching: Vec<_> = requests
+                .iter()
+                .filter(|target| {
+                    target.starts_with(path)
+                        && (path != "/portfolio/positions?"
+                            || target.contains("settlement_status=settled"))
+                })
+                .collect();
+            assert_eq!(
+                matching.len(),
+                usize::from(path != "/portfolio/settlements?" || expected_gets == 22)
+            );
+            for target in matching {
+                assert!(
+                    target.contains(&format!("ticker={}", id.symbol)),
+                    "{target}"
+                );
+                assert!(target.contains("subaccount=0"), "{target}");
+                assert_eq!(target.contains("exchange_index="), shard, "{target}");
+                if shard {
+                    assert!(target.contains("exchange_index=3"), "{target}");
+                }
+            }
+        }
+        if !recovered {
+            let mut state = state.lock().unwrap();
+            assert!(state.epoch.is_none());
+            assert_eq!(state.positions.get(&id), Some(&Decimal::ZERO));
+            assert_eq!(
+                state.barrier.lock().unwrap().requested(),
+                vec![(id, Decimal::ONE, settled_ts)]
+            );
+            state.invalidate();
+            let observed = session_account(peer.account_id, &state.session);
+            stage_account(&owner.cache, &observed);
+            state.note_owner_account(&owner.cache.borrow(), peer.account_id, &observed);
+            state.observe_cached(&owner.cache.borrow(), peer.account_id);
+            assert_eq!(
+                state.barrier.lock().unwrap().requested(),
+                vec![(id, Decimal::ONE, settled_ts)]
+            );
+            drop(state);
+            assert!(!publish_close(&data, close).unwrap());
+            assert!(closes.try_recv().is_err());
+            assert!(
+                owner
+                    .cache
+                    .borrow()
+                    .positions(None, None, None, None, None)
+                    .is_empty()
+            );
+        }
+        drop(registration);
+        server.abort();
+        peer.http_task.abort();
+        peer.ws_task.abort();
+    }
+
     // Piece 6 proofs call the same private `finish_retained`. The stream body is unchanged.
     #[cfg(not(all(feature = "simulation", madsim)))]
     include!("piece6_tests.rs");
