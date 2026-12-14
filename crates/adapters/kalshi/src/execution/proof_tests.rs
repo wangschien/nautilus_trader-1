@@ -1323,6 +1323,59 @@ async fn proof_case_02_ws_before_and_during_rest_three_readings() {
     peer.shutdown().await;
 }
 
+#[rstest]
+fn maker_notice_requires_matching_rest_venue_order() {
+    use serde_json::{Value, json};
+
+    let fixtures: Value =
+        serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+    let frames: Value =
+        serde_json::from_str(include_str!("../../test_data/websocket_messages.json")).unwrap();
+    let mut frame = frames["fill_native"].clone();
+    let ticker = "KXBTC15M-26OCT162330-30";
+    let time: jiff::Timestamp = "2026-10-16T01:02:03Z".parse().unwrap();
+    let terms = json!({
+        "trade_id": "current-fill", "fill_id": "current-fill", "market_ticker": ticker,
+        "count_fp": "0.25", "book_side": "bid", "outcome_side": "yes", "is_taker": false,
+        "yes_price_dollars": "0.600000", "no_price_dollars": "0.400000", "fee_cost": "0.000000",
+        "ts": time.as_second(),
+    });
+    let mut fill = fixtures["fills"]["fills"][0].clone();
+    for (key, value) in terms.as_object().unwrap() {
+        frame["msg"][key] = value.clone();
+        fill[key] = value.clone();
+    }
+    frame["msg"]["ts_ms"] = time.as_millisecond().into();
+    fill["ticker"] = ticker.into();
+    fill["created_time"] = time.to_string().into();
+
+    let mut state = PrivateState::new();
+    state
+        .notice(&serde_json::from_value(frame).unwrap(), false)
+        .unwrap();
+    let mut snapshot = KalshiExecutionSnapshot {
+        orders: Vec::new(),
+        fills: vec![serde_json::from_value(fill).unwrap()],
+        positions: Vec::new(),
+        positions_settled: Vec::new(),
+        cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+        lookback_start: None,
+        ts_init: timestamp(&Field::Value(time)).unwrap(),
+    };
+    let notices = RecoveryNotices::default();
+    for (venue, trade, covered) in [
+        ("unmatched-order", "current-fill", false),
+        ("order-a", "current-fill", true),
+        ("order-a", "different-trade", false),
+        ("order-a", "current-fill", true),
+    ] {
+        snapshot.fills[0].order_id = venue.into();
+        snapshot.fills[0].trade_id = trade.into();
+        let result = state.check_notices(&snapshot, &[], &notices, u64::MAX);
+        assert_eq!(result.is_ok(), covered, "{venue}, {trade}: {result:?}");
+    }
+}
+
 /// Case 4. An amend rejection between prepare and commit drops the plan.
 /// Named, legacy, and REST-only intake each stay Noticed and closed.
 /// Design:33, Design:55, Design:144, root 3.
@@ -11664,6 +11717,159 @@ async fn scoped_maker_fill_uses_one_populated_recovery_pass(#[case] schedule: Sc
         }
         worker.ws_client.stop().await.unwrap();
         msgbus::unsubscribe_order_events(topic.as_str().into(), &handler);
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[case::yes("yes", "1.000000")]
+#[case::no("no", "0.000000")]
+#[tokio::test]
+async fn maker_pending_close_survives_delayed_final_metadata(
+    #[case] result: &str,
+    #[case] payout: &str,
+) {
+    use nautilus_common::messages::DataEvent;
+    use nautilus_model::{
+        data::{Data, InstrumentClose},
+        enums::InstrumentCloseType,
+    };
+    use serde_json::{Value, json};
+
+    use super::super::settlement::{Registration, publish_close};
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let definitions: Value =
+            serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+        let definition = &definitions["definitions"]["settled"];
+        let mut market = definition["market"].clone();
+        market["status"] = "determined".into();
+        market["result"] = result.into();
+        market["settlement_value_dollars"] = payout.into();
+        let ts = timestamp(&Field::Value(
+            market["settlement_ts"].as_str().unwrap().parse().unwrap(),
+        ))
+        .unwrap();
+        let instrument = crate::http::parse::parse_instrument(
+            &serde_json::from_value(market.clone()).unwrap(),
+            &serde_json::from_value(definition["event"].clone()).unwrap(),
+            ts,
+        )
+        .unwrap();
+        let id = instrument.id;
+        let close = InstrumentClose::new(
+            id,
+            Price::from(payout),
+            InstrumentCloseType::ContractExpired,
+            ts,
+            ts,
+        );
+        let requested = vec![(id, Decimal::from_str_exact(payout).unwrap(), ts)];
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let transport = KalshiDataClientConfig {
+            base_url_http: Some(format!("http://{}", listener.local_addr().unwrap()).into()),
+            ..Default::default()
+        };
+        let market = Arc::new(Mutex::new(market));
+        let response = Arc::clone(&market);
+        let server = tokio::spawn(serve_recovery(listener, Arc::default(), move |target| {
+            assert_eq!(target, format!("/markets/{}", id.symbol));
+            (200, json!({"market": *response.lock().unwrap()}))
+        })); // tokio-import-ok
+
+        let mut worker = stream(&transport);
+        worker.config.exchange_index = 2;
+        worker.instruments.insert(id);
+        let (send, mut output) = tokio::sync::mpsc::unbounded_channel();
+        let sender: nautilus_common::live::sender::EventSender<DataEvent> = send.into();
+        let mut cache = Cache::default();
+        cache.add_instrument(instrument.clone().into()).unwrap();
+        let account = worker.emitter.account_id();
+        let (barrier, registry) = {
+            let mut state = worker.state.lock().unwrap();
+            state.invalidate();
+            state.positions.insert(id, Decimal::ZERO);
+            state.barrier.lock().unwrap().track(id);
+            cache
+                .update_account_state(&session_account(account, &state.session))
+                .unwrap();
+            state.observe_cached(&cache, account);
+            (Arc::clone(&state.barrier), Arc::clone(&state.registry))
+        };
+        let _registration = Registration::new(sender.clone(), &barrier, &registry);
+        assert!(!publish_close(&sender, close).unwrap());
+        assert!(output.is_empty());
+        assert_eq!(barrier.lock().unwrap().requested(), requested);
+
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let snapshot = KalshiExecutionSnapshot {
+            orders: Vec::new(),
+            fills: Vec::new(),
+            positions: Vec::new(),
+            positions_settled: Vec::new(),
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+            lookback_start: None,
+            ts_init: ts,
+        };
+        assert_eq!(
+            worker
+                .prepare_settlements(&snapshot)
+                .await
+                .err()
+                .expect("determined metadata must withhold the settlement")
+                .to_string(),
+            "final close lacks authoritative settlement metadata"
+        );
+        {
+            let mut state = worker.state.lock().unwrap();
+            state.invalidate();
+            cache
+                .update_account_state(&session_account(account, &state.session))
+                .unwrap();
+            state.observe_cached(&cache, account);
+        }
+        assert_eq!(barrier.lock().unwrap().requested(), requested);
+        assert!(output.is_empty());
+
+        market.lock().unwrap()["status"] = "finalized".into();
+        let settlements = worker.prepare_settlements(&snapshot).await.unwrap();
+        let [settlement] = settlements.as_slice() else {
+            panic!("expected one validated settlement");
+        };
+        assert_eq!(
+            (
+                settlement.instrument_id,
+                settlement.value,
+                settlement.ts_event
+            ),
+            requested[0]
+        );
+        assert_eq!(settlement.net, None);
+        {
+            let mut state = worker.state.lock().unwrap();
+            state
+                .settle(
+                    &instrument,
+                    settlement.value,
+                    settlement.ts_event,
+                    ts,
+                    None,
+                    &worker.emitter,
+                )
+                .unwrap();
+            state.observe_cached(&cache, account);
+        }
+        assert!(publish_close(&sender, close).unwrap());
+        let DataEvent::Data(Data::InstrumentClose(actual)) = output.try_recv().unwrap() else {
+            panic!("expected the requested instrument close");
+        };
+        assert_eq!(actual, close);
+        assert!(output.is_empty());
+        assert!(barrier.lock().unwrap().requested().is_empty());
+        server.abort();
     })
     .await
     .unwrap();
