@@ -709,6 +709,7 @@ pub struct PrivateState {
     accounting_base: u64,
     pub(super) start: UnixNanos,
     pub(super) startup_cash: Option<StartupCash>,
+    pub(super) startup_initialized: Option<tokio::sync::oneshot::Sender<anyhow::Result<()>>>,
     pub(super) submissions: HashSet<ClientOrderId>,
     pub(super) batches: BatchCommands,
     pub(super) batches_blocking_admission: Vec<BatchGuard>,
@@ -878,6 +879,7 @@ impl PrivateState {
             accounting_base: 0,
             start: get_atomic_clock_realtime().get_time_ns(),
             startup_cash: None,
+            startup_initialized: None,
             submissions: HashSet::new(),
             batches: BatchCommands::default(),
             batches_blocking_admission: Vec::new(),
@@ -1027,6 +1029,7 @@ impl PrivateState {
     /// Returns the generation this installation's worker carries from spawn.
     /// Connect copies it onto the worker before the task starts. Design:102.
     pub(super) fn install_worker_generation(&mut self) -> u64 {
+        self.startup_initialized = None;
         self.worker_generation = self.worker_generation.wrapping_add(1);
         self.worker_generation
     }
@@ -1061,9 +1064,14 @@ impl PrivateState {
             })
     }
 
-    pub(super) fn finish_startup(&mut self, generation: u64, epoch: Option<(u64, u64)>) {
-        if self.retry_collector_current(generation)
-            && self.bootstrap_released()
+    fn finish_startup(&mut self, epoch: Option<(u64, u64)>) {
+        if self.epoch == epoch
+            && let Some(startup) = self.startup_initialized.take()
+        {
+            self.opening_observations = None;
+            let _ = startup.send(Ok(()));
+        }
+        if self.bootstrap_released()
             && self.opening_cash_observed(epoch)
             && let Some(cash) = &mut self.startup_cash
             && let Some(completion) = cash.completion.take()
@@ -1235,6 +1243,9 @@ impl PrivateState {
 
     pub(super) fn clear_retained(&mut self) {
         self.retained = None;
+        if self.startup_cash.is_some() || self.startup_initialized.is_some() {
+            self.epoch = None;
+        }
         self.registry
             .lock()
             .expect("fill registry")
@@ -1500,6 +1511,11 @@ impl PrivateState {
                 continuation,
             }
         };
+        if !(needs_venue || guards || blocked) {
+            self.finish_startup(epoch_now);
+        } else if self.startup_cash.is_some() || self.startup_initialized.is_some() {
+            self.epoch = None;
+        }
         if needs_venue || guards {
             return closed(PassContinuation::NeedsVenue);
         }
@@ -2618,16 +2634,41 @@ impl PrivateState {
         }
 
         if uncovered_fill {
-            let sequence = self.next_notice();
-            let notice = self.notices_orders.entry(venue_id).or_default();
-            notice.filled = notice.filled.max(filled);
-            notice.instrument = Some(instrument_id);
-            notice.sequence = sequence;
-            self.rewind_recovery(started);
+            self.retain_cumulative(venue_id, instrument_id, filled, started);
             self.invalidate();
         }
 
         Ok(())
+    }
+
+    fn retain_cumulative(
+        &mut self,
+        venue_id: VenueOrderId,
+        instrument_id: InstrumentId,
+        filled: Decimal,
+        start: UnixNanos,
+    ) -> &mut OrderNotice {
+        let sequence = self.next_notice();
+        self.rewind_recovery(start);
+        let notice = self.notices_orders.entry(venue_id).or_default();
+        notice.filled = notice.filled.max(filled);
+        notice.instrument = Some(instrument_id);
+        notice.sequence = sequence;
+        notice
+    }
+
+    pub(super) fn retain_fill_gap(&mut self, gap: &MissingFillDetail) {
+        self.retain_cumulative(
+            gap.venue_order_id,
+            gap.instrument_id,
+            gap.required,
+            gap.earliest,
+        )
+        .rest_shortfall = true;
+        if let Some(receipt) = &gap.receipt {
+            let mut barrier = self.barrier.lock().expect("settlement barrier lock");
+            barrier.admit_order(receipt);
+        }
     }
 
     pub(super) fn resolve_mutation(
@@ -3972,7 +4013,13 @@ impl PrivateState {
             "invalid executed order counts"
         );
 
-        if self.order_is_stale(source, fills, &order, ts_last) {
+        let reported = source.fill_count_fp.0;
+        let required = self
+            .notices_orders
+            .get(&venue_id)
+            .filter(|notice| notice.rest_shortfall)
+            .map_or(reported, |notice| notice.filled.max(reported));
+        if required == reported && self.order_is_stale(source, fills, &order, ts_last) {
             return Ok(None);
         }
 
@@ -4132,10 +4179,40 @@ impl PrivateState {
             }
         }
 
-        anyhow::ensure!(
-            order.filled_qty().as_decimal() == source.fill_count_fp.0,
-            "private order fill coverage is incomplete"
-        );
+        let available = order.filled_qty().as_decimal();
+        if available != reported || required > reported {
+            let registry = self.registry.lock().expect("fill registry");
+            let has_omission = |trade| {
+                registry.is_accepted(id, trade)
+                    && !registry.evaluate(id, trade, None).credits()
+                    && !fills.iter().any(|fill| fill.trade_id == trade)
+            };
+            anyhow::ensure!(
+                mapped
+                    && !withheld
+                    && available <= reported
+                    && !registry
+                        .open_child_fills(id, venue_id, instrument.id)
+                        .any(has_omission),
+                "private order fill coverage is incomplete"
+            );
+            drop(registry);
+            let receipt = reports::order(
+                source,
+                instrument,
+                emitter.account_id(),
+                Some(&original),
+                ts_init,
+            )?;
+            anyhow::bail!(MissingFillDetail {
+                venue_order_id: venue_id,
+                instrument_id: instrument.id,
+                earliest: original.ts_init().min(ts_accepted),
+                available,
+                required,
+                receipt,
+            });
+        }
 
         if !withheld
             && mapped
@@ -4953,6 +5030,12 @@ impl PrivateState {
             .is_none_or(|context| context.order.last_event() == plan.original.last_event())
     }
 
+    pub(super) fn has_dispatch_opening(&self, plan: &OrderPlan) -> bool {
+        let id = plan.original.instrument_id();
+        self.positions_ts.contains_key(&id) && self.positions.contains_key(&id)
+            || plan.fresh.iter().all(|fill| !fill.net)
+    }
+
     /// Hold of one order that is already installed. `None` releases a closed order.
     ///
     /// A proposed plan result is not a reservation. The amount is computed before
@@ -5665,6 +5748,8 @@ impl StartupCash {
 struct OrderNotice {
     instrument: Option<InstrumentId>,
     filled: Decimal,
+    /// Validated REST detail was insufficient for the cumulative quantity.
+    rest_shortfall: bool,
     updated: Option<UnixNanos>,
     confirmed_at: Option<UnixNanos>,
     partial: PartialOrderNotice,
@@ -5904,6 +5989,19 @@ impl DispatchedPlans {
                         .corroborates(self.objection_cutoff)
             })
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "MissingFillDetail {venue_order_id} ({instrument_id}) from {earliest}: {available} of {required}"
+)]
+pub(super) struct MissingFillDetail {
+    pub venue_order_id: VenueOrderId,
+    pub instrument_id: InstrumentId,
+    pub earliest: UnixNanos,
+    pub available: Decimal,
+    pub required: Decimal,
+    receipt: Option<OrderStatusReport>,
 }
 
 #[derive(Debug)]

@@ -43,13 +43,13 @@ use super::{
     account::ReservationId,
     collect_recovery_snapshot,
     context::{
-        CapturedGuard, GuardEvidence, OrderPlan, PassContinuation, PassFinish, PrivateState,
-        RecoveryContextError, RecoveryNotices, RecoveryOutcome, RetryRefused, Settlement,
-        TransportSample, VenueBindings, parse_fill_notice, wire_order_id,
+        CapturedGuard, GuardEvidence, MissingFillDetail, OrderPlan, PassContinuation, PassFinish,
+        PrivateState, RecoveryContextError, RecoveryNotices, RecoveryOutcome, RetryRefused,
+        Settlement, TransportSample, VenueBindings, parse_fill_notice, wire_order_id,
     },
     fill_registry::FillRegistry,
     load_definition, reports,
-    snapshot::{OrderFillIndices, collect_settlement},
+    snapshot::{MissingParent, OrderFillIndices, collect_settlement},
     timestamp,
 };
 use crate::{
@@ -57,7 +57,7 @@ use crate::{
     config::KalshiExecutionClientConfig,
     http::{
         client::KalshiHttpClient,
-        models::{Field, OrderStatus as VenueStatus},
+        models::{Field, Order as VenueOrder, OrderStatus as VenueStatus},
         query::AccountQuery,
     },
     websocket::{
@@ -164,6 +164,8 @@ struct PreparedRecovery {
     notices: RecoveryNotices,
     settlements: Vec<Settlement>,
     plans: Vec<OrderPlan>,
+    missing_parents: Vec<MissingParent>,
+    missing_details: DetailGaps,
     holds: std::collections::HashMap<ReservationId, Decimal>,
     /// Guard token and membership captured before the first read. Design:64, Design:70.
     captured_guards: Vec<CapturedGuard>,
@@ -178,7 +180,13 @@ impl PrivateStream {
         cancellation: CancellationToken,
         startup: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
     ) {
-        let mut startup = Some(startup);
+        {
+            let mut state = self.state.lock().expect("private state lock");
+            if state.worker_generation() == self.spawned_generation {
+                state.startup_initialized = Some(startup);
+                state.opening_observations.get_or_insert_with(HashMap::new);
+            }
+        }
         let mut opening_retry_used = false;
 
         let mut interval = time::interval(Duration::from_secs(1));
@@ -238,12 +246,6 @@ impl PrivateStream {
                 continue;
             }
 
-            if startup.is_some() {
-                let mut state = self.state.lock().expect("private state lock");
-                if state.retry_collector_current(self.spawned_generation) {
-                    state.opening_observations.get_or_insert_with(HashMap::new);
-                }
-            }
             let refresh_again = AtomicBool::new(false);
             let result = tokio::select! {
                 biased;
@@ -254,22 +256,6 @@ impl PrivateStream {
 
             match result {
                 Ok(outcome) => {
-                    // The connect handshake is the epoch and account mark. It is not Complete.
-                    // Owned fills can still be pending while the borrow is released.
-                    {
-                        let mut state = self.state.lock().expect("private state lock");
-                        if state.epoch.is_some()
-                            && state
-                                .opening_observations
-                                .as_ref()
-                                .is_some_and(HashMap::is_empty)
-                            && state.retry_collector_current(self.spawned_generation)
-                            && let Some(startup) = startup.take()
-                        {
-                            state.opening_observations = None;
-                            let _ = startup.send(Ok(()));
-                        }
-                    }
                     if let RecoveryOutcome::Incomplete(e) = outcome {
                         log::debug!(
                             "Kalshi private recovery applied venue evidence, readiness pending: {e:#}"
@@ -280,8 +266,11 @@ impl PrivateStream {
                     // Design:97-100, root 4. The opening contradiction is handled in note_pass_error.
                     let closed = self.note_pass_error(&e);
                     let context_error = e.downcast_ref::<RecoveryContextError>();
-                    let startup_opening_gap = startup.is_some()
-                        && matches!(context_error, Some(RecoveryContextError::Position));
+                    let mut state = self.state.lock().expect("private state lock");
+                    let starting = state.startup_initialized.is_some()
+                        && state.retry_collector_current(self.spawned_generation);
+                    let startup_opening_gap =
+                        starting && matches!(context_error, Some(RecoveryContextError::Position));
                     if !startup_opening_gap {
                         log::warn!("Kalshi private recovery remains incomplete: {e}");
                     }
@@ -300,8 +289,9 @@ impl PrivateStream {
                         log::warn!("KALSHI_STARTUP_OPENING_GAP pass=2/2 action=fail");
                     }
 
-                    if context_error.is_some()
-                        && let Some(startup) = startup.take()
+                    if starting
+                        && context_error.is_some()
+                        && let Some(startup) = state.startup_initialized.take()
                     {
                         let _ = startup.send(Err(e));
                         break;
@@ -377,21 +367,28 @@ impl PrivateStream {
             started_at,
             notices_cutoff,
             by_order,
+            missing_parents,
         } = self
             .collect(receiver, requests, refresh_again, &query, &mut notices)
             .await?;
 
+        let mut gaps = Vec::new();
         let prepared = async {
             let settlements = self.prepare_settlements(&snapshot).await?;
             self.load_definitions(&snapshot, &settlements).await?;
             // Plans hold cancellations against every notice received so far
             self.check_preparation(receiver, &mut notices).await?;
-            let (plans, holds) = self.prepare_orders(&snapshot, &by_order, started_at)?;
-            Ok::<_, anyhow::Error>((settlements, plans, holds))
+            let orders = self
+                .prepare_orders(&snapshot, &by_order, started_at)
+                .map_err(|(e, missing)| {
+                    gaps = missing;
+                    e
+                })?;
+            Ok::<_, anyhow::Error>((settlements, orders))
         }
         .await;
 
-        let (settlements, plans, holds) = match prepared {
+        let (settlements, (plans, holds, missing_details)) = match prepared {
             Ok(prepared) => prepared,
             Err(e) => {
                 self.confirm_orders_after_failed_preparation(
@@ -401,6 +398,21 @@ impl PrivateStream {
                     &mut notices,
                 )
                 .await;
+                if !gaps.is_empty() {
+                    let mut state = self.state.lock().expect("private state lock");
+                    self.ws_client.with_producer_epoch(|current| {
+                        if current == Some(epoch)
+                            && state.retry_collector_current(self.spawned_generation)
+                            && !state.reports_admitted
+                        {
+                            for (source, gap) in &gaps {
+                                if state.source_order(source).is_ok() {
+                                    state.retain_fill_gap(gap);
+                                }
+                            }
+                        }
+                    });
+                }
                 return Err(e);
             }
         };
@@ -413,6 +425,8 @@ impl PrivateStream {
             notices,
             settlements,
             plans,
+            missing_parents,
+            missing_details,
             holds,
             captured_guards,
             objection_cutoff,
@@ -464,6 +478,8 @@ impl PrivateStream {
             notices,
             settlements,
             plans,
+            missing_parents,
+            missing_details,
             holds,
             captured_guards,
             objection_cutoff,
@@ -511,7 +527,11 @@ impl PrivateStream {
         // Design:33, root 3.
         state.intake_snapshot_fills(snapshot);
         plans.retain(|plan| state.plan_is_current(plan));
-
+        let partial = !missing_parents.is_empty() || !missing_details.is_empty();
+        for gap in missing_details.iter() {
+            state.retain_fill_gap(gap);
+        }
+        let startup = state.startup_cash.is_some() || state.opening_observations.is_some();
         // REST can lack notices received after its reads began; those wait for the next pass
         let (coverage, pending) = match state.check_notices(snapshot, &plans, notices, u64::MAX) {
             Ok(()) => (Ok(u64::MAX), None),
@@ -539,28 +559,47 @@ impl PrivateStream {
             state.opening_observations.is_none() || collector_current,
             "startup collector was replaced"
         );
-        let openings = state.missing_net_base(&plans, &snapshot.positions, &settlements)?;
+        let (openings, positions, exposure_changed) = if partial {
+            let mut barrier = state.barrier.lock().expect("settlement barrier lock");
+            for settlement in &settlements {
+                barrier.check_signature(
+                    settlement.instrument_id,
+                    settlement.value,
+                    settlement.ts_event,
+                )?;
+            }
+            plans.retain(|plan| !startup && state.has_dispatch_opening(plan));
+            (None, Vec::new(), false)
+        } else {
+            let openings = state.missing_net_base(&plans, &snapshot.positions, &settlements)?;
+            if startup && let Some(gap) = coverage.as_ref().err().or(pending.as_ref()) {
+                anyhow::bail!("startup awaits venue proof: {gap:#}");
+            }
+            state.check_settlements(&plans, &settlements)?;
+            let projected = state.preview(&plans, &openings, &settlements)?;
+            let positions = self.prepare_positions(snapshot, &projected)?;
+            let changed = projected != state.positions || external_leaves != state.external_leaves;
+            (Some(openings), positions, changed)
+        };
         let amendments = state.check_amendments(&plans);
         let mapped = plans.iter().all(|plan| plan.mapped);
-        state.check_settlements(&plans, &settlements)?;
-        let projected = state.preview(&plans, &openings, &settlements)?;
-        let positions = self.prepare_positions(snapshot, &projected)?;
-
-        let exposure_changed =
-            projected != state.positions || external_leaves != state.external_leaves;
 
         // The pass's own invalidation below replaces the session. Compare the
         // planning session to this snapshot, not to the session that invalidation
         // is about to establish. An earlier stop already changed both.
         let session_before = state.session.clone();
 
-        if exposure_changed || plans.iter().any(OrderPlan::has_events) || coverage.is_err() {
+        if partial
+            || exposure_changed
+            || plans.iter().any(OrderPlan::has_events)
+            || coverage.is_err()
+        {
             self.ready.store(false, Ordering::Release);
             state.invalidate();
         }
 
         let registry_handle = Arc::clone(&state.registry);
-        {
+        if let Some(openings) = openings {
             let registry = registry_handle.lock().expect("fill registry");
             let installed = installed_reservations(
                 &state,
@@ -570,12 +609,12 @@ impl PrivateStream {
                 coverage.is_ok() && pending.is_none(),
             )?;
             state.ledger.install_reservations(installed)?;
+            state.positions = openings;
         }
-        state.positions = openings;
         // The producer guard stays held through the nonblocking offer.
         let dispatched = self.ws_client.with_held_epoch(|sample| {
-            let live = sample();
-            let admit = collector_current && live == Some(*epoch);
+            let admit = collector_current && sample() == Some(*epoch);
+            anyhow::ensure!(!partial || admit, "partial recovery collector changed");
             for plan in &mut plans {
                 plan.admit_retries(&session_before, admit, state.retry_frozen.as_ref());
             }
@@ -612,6 +651,14 @@ impl PrivateStream {
             ))));
         }
         let dispatched = dispatched?;
+        if partial {
+            if !startup {
+                state.publish_balance(&self.emitter, false, false)?;
+            }
+            return Ok(Some(RecoveryOutcome::Incomplete(anyhow::anyhow!(
+                "{missing_parents:?} {missing_details:?}"
+            ))));
+        }
         let mapped = {
             let mut registry = registry_handle.lock().expect("fill registry");
             let current = mapped && dispatched.sources_installed(&registry, None);
@@ -798,9 +845,6 @@ impl PrivateStream {
                     .with_producer_epoch(|epoch| match receiver.try_recv() {
                         Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
                             let decision = state.finish(epoch, evidence.as_ref(), ready);
-                            if decision.continuation != PassContinuation::Stale {
-                                state.finish_startup(self.spawned_generation, epoch);
-                            }
                             Step::Done(decision, false)
                         }
                         Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
@@ -1244,7 +1288,7 @@ impl PrivateStream {
                 )
             };
 
-            let (snapshot, by_order) = collect_recovery_snapshot(
+            let (snapshot, by_order, missing_parents) = collect_recovery_snapshot(
                 &http,
                 query,
                 start,
@@ -1266,6 +1310,7 @@ impl PrivateStream {
                 started_at,
                 notices_cutoff,
                 by_order,
+                missing_parents,
             })
         };
 
@@ -1543,22 +1588,24 @@ impl PrivateStream {
         Ok(())
     }
 
-    fn prepare_orders(
+    fn prepare_orders<'a>(
         &self,
-        snapshot: &KalshiExecutionSnapshot,
+        snapshot: &'a KalshiExecutionSnapshot,
         by_order: &OrderFillIndices,
         started_at: UnixNanos,
-    ) -> anyhow::Result<(Vec<OrderPlan>, HashMap<ReservationId, Decimal>)> {
+    ) -> Result<PreparedOrders, OrderPreparationFailure<'a>> {
         let mut holds = HashMap::new();
         let mut plans = Vec::new();
+        let mut missing = Vec::new();
 
         // Rebuild declined projections before any order is cloned into a plan. Design:108, root 2.
         self.state
             .lock()
             .expect("private state lock is not poisoned")
-            .rollback_declined_projections()?;
+            .rollback_declined_projections()
+            .map_err(|e| (e, Vec::new()))?;
 
-        for source in &snapshot.orders {
+        let results = snapshot.orders.iter().map(|source| {
             let id = crate::common::parse::parse_instrument_id(&source.ticker)?;
             let definition = self
                 .instrument_definition(&id)
@@ -1594,7 +1641,7 @@ impl PrivateStream {
                 );
 
                 if source.status != VenueStatus::Resting {
-                    continue;
+                    return Ok(());
                 }
 
                 let side = reports::direction(source.book_side, source.outcome_side)?;
@@ -1608,7 +1655,7 @@ impl PrivateStream {
                     )?,
                 );
 
-                continue;
+                return Ok(());
             };
 
             let mut fills = Vec::new();
@@ -1630,7 +1677,7 @@ impl PrivateStream {
                 fills.push(report);
             }
 
-            let plan = self
+            let result = self
                 .state
                 .lock()
                 .expect("private state lock is not poisoned")
@@ -1641,7 +1688,14 @@ impl PrivateStream {
                     &self.emitter,
                     snapshot.ts_init,
                     context.clone(),
-                )?;
+                );
+            let plan = match result {
+                Ok(plan) => plan,
+                Err(e) => {
+                    missing.push((source, e.downcast::<MissingFillDetail>()?));
+                    return Ok(());
+                }
+            };
 
             if plan
                 .as_ref()
@@ -1668,9 +1722,17 @@ impl PrivateStream {
             if let Some(plan) = plan {
                 plans.push(plan);
             }
+            Ok(())
+        });
+        // Validate every sibling while preserving the first error.
+        if let Err(e) = results.fold(Ok(()), Result::and) {
+            return Err((e, missing));
         }
-
-        Ok((plans, holds))
+        Ok((
+            plans,
+            holds,
+            missing.into_iter().map(|(_, gap)| gap).collect(),
+        ))
     }
 
     fn instrument_definition(&self, id: &InstrumentId) -> Option<BinaryOption> {
@@ -1682,8 +1744,13 @@ impl PrivateStream {
     }
 }
 
+type DetailGaps = Vec<MissingFillDetail>;
+type PreparedOrders = (Vec<OrderPlan>, HashMap<ReservationId, Decimal>, DetailGaps);
+type OrderPreparationFailure<'a> = (anyhow::Error, Vec<(&'a VenueOrder, MissingFillDetail)>);
+
 struct CollectedRecovery {
     by_order: OrderFillIndices,
+    missing_parents: Vec<MissingParent>,
     snapshot: KalshiExecutionSnapshot,
     started_at: UnixNanos,
     notices_cutoff: u64,
@@ -2598,13 +2665,18 @@ mod tests {
         private.emitter.set_sender(sender);
         let result = private.prepare_orders(&snapshot, &index_fills(&snapshot), snapshot.ts_init);
 
+        let (plans, holds, missing) = result.unwrap();
         if delayed {
-            assert_eq!(
-                result.err().unwrap().to_string(),
-                "private order fill coverage is incomplete"
-            );
+            assert!(plans.is_empty());
+            assert!(holds.is_empty());
+            assert_eq!(missing.len(), 2);
+            for (index, gap) in missing.iter().enumerate() {
+                assert_eq!(gap.venue_order_id.as_str(), format!("external-{index}"));
+                assert_eq!(gap.available, Decimal::ZERO);
+                assert_eq!(gap.required, Decimal::ONE);
+            }
         } else {
-            let (plans, holds) = result.unwrap();
+            assert!(missing.is_empty());
             assert_eq!(plans.len(), 2);
             assert!(holds.is_empty());
             assert!(
@@ -2620,6 +2692,7 @@ mod tests {
                 .prepare_orders(&snapshot, &index_fills(&snapshot), snapshot.ts_init)
                 .err()
                 .unwrap()
+                .0
                 .to_string(),
             "external fill instrument must be loaded before execution connects"
         );
@@ -2725,7 +2798,7 @@ mod tests {
             ts_init: UnixNanos::from(3),
         };
 
-        let (plans, holds) = private
+        let (plans, holds, _) = private
             .prepare_orders(&snapshot, &index_fills(&snapshot), snapshot.ts_init)
             .unwrap();
 
@@ -2756,7 +2829,7 @@ mod tests {
         next.created_time = Field::Value("2026-10-16T02:02:02.200000002Z".parse().unwrap());
         snapshot.fills.push(next);
 
-        let (plans, holds) = private
+        let (plans, holds, _) = private
             .prepare_orders(&snapshot, &index_fills(&snapshot), snapshot.ts_init)
             .unwrap();
 
@@ -2987,7 +3060,7 @@ mod tests {
 
             let tracked = if canceled_empty { Vec::new() } else { vec![id] };
 
-            let (snapshot, _) = collect_recovery_snapshot(
+            let (snapshot, _, _) = collect_recovery_snapshot(
                 &http,
                 &AccountQuery {
                     subaccount: 0,
@@ -4045,7 +4118,7 @@ mod tests {
 
             stream.http = KalshiHttpClient::new_authenticated(&private).unwrap();
             let recovery_start = stream.state.lock().unwrap().start;
-            let (snapshot, _) = collect_recovery_snapshot(
+            let (snapshot, _, _) = collect_recovery_snapshot(
                 &stream.http,
                 &stream.config.account_query(),
                 recovery_start,

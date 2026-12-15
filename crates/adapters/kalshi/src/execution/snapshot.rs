@@ -28,6 +28,7 @@ use nautilus_core::{
 };
 use nautilus_execution::reconciliation::inferred_reconciliation_trade_ids;
 use nautilus_model::{
+    enums::OrderSide,
     events::OrderEventAny,
     identifiers::{InstrumentId, TradeId, VenueOrderId},
     instruments::BinaryOption,
@@ -142,7 +143,7 @@ pub(super) async fn collect_snapshot_at(
     .await?
     .into_sorted();
 
-    let retained_orders = retain_orders(orders, &retained_fills, lookback_start, &BTreeMap::new())?;
+    let retained_orders = retain_orders(orders, &retained_fills, lookback_start, None)?;
 
     let (positions, positions_settled) = collect_positions(http, account, None, max_pages).await?;
     Ok(KalshiExecutionSnapshot {
@@ -160,18 +161,31 @@ fn retain_orders(
     orders: HashMap<String, Order>,
     fills: &[Fill],
     lookback_start: Option<UnixNanos>,
-    required: &ParentRequirements,
+    required: Option<&ParentRequirements>,
 ) -> Result<Vec<Order>, KalshiHttpError> {
-    let mut required_orders: HashSet<_> = required.keys().map(VenueOrderId::as_str).collect();
+    let mut required_orders: HashSet<_> = required
+        .into_iter()
+        .flat_map(BTreeMap::keys)
+        .map(VenueOrderId::as_str)
+        .collect();
 
     for fill in fills {
-        let Some(order) = orders.get(&fill.order_id) else {
-            return Err(KalshiHttpError::Parse(
-                "fill has no authoritative order evidence".into(),
-            ));
-        };
+        let parent = orders.get(&fill.order_id);
+        if parent.is_none() {
+            let Some(required) = required else {
+                return Err(KalshiHttpError::Parse(
+                    "fill has no authoritative order evidence".into(),
+                ));
+            };
+            let expected = required
+                .get(&VenueOrderId::from(fill.order_id.as_str()))
+                .and_then(|(_, _, side)| *side);
+            validate_orphan(fill, expected).map_err(|e| KalshiHttpError::Parse(e.to_string()))?;
+        }
 
-        if order.ticker != fill.ticker || fill.ticker != fill.market_ticker {
+        if fill.ticker != fill.market_ticker
+            || parent.is_some_and(|order| order.ticker != fill.ticker)
+        {
             return Err(KalshiHttpError::Parse(
                 "fill and order market identities differ".into(),
             ));
@@ -200,7 +214,36 @@ fn retain_orders(
     Ok(retained_orders)
 }
 
+fn validate_orphan(fill: &Fill, expected: Option<OrderSide>) -> anyhow::Result<()> {
+    use nautilus_model::types::{Currency, Money};
+
+    use crate::{common::consts, data::parse};
+    crate::common::parse::parse_instrument_id(&fill.ticker)?;
+    let side = super::reports::direction(fill.book_side, fill.outcome_side)?;
+    anyhow::ensure!(
+        expected.is_none_or(|expected| expected == side),
+        "orphan fill direction contradicts bound order"
+    );
+    super::reports::complementary(fill.yes_price_dollars, fill.no_price_dollars)?;
+    parse::price(fill.yes_price_dollars, consts::PRICE_PRECISION)?;
+    parse::size(fill.count_fp, consts::SIZE_PRECISION)?;
+    anyhow::ensure!(fill.fee_cost.0 >= Decimal::ZERO, "negative fill fee");
+    Money::from_decimal_exact(fill.fee_cost.0, Currency::USD())?;
+    Ok(())
+}
+
 pub(super) type OrderFillIndices = HashMap<String, Vec<usize>>;
+
+#[derive(Debug, thiserror::Error)]
+#[error("MissingParent {venue_order_id} ({ticker:?}), earliest fill {earliest:?}")]
+pub(super) struct MissingParent {
+    pub venue_order_id: VenueOrderId,
+    pub ticker: Option<ustr::Ustr>,
+    pub earliest: Option<UnixNanos>,
+}
+
+type ParentGaps = Vec<MissingParent>;
+pub(super) type RecoveryRows = (KalshiExecutionSnapshot, OrderFillIndices, ParentGaps);
 
 pub(super) async fn collect_recovery_snapshot(
     http: &KalshiHttpClient,
@@ -211,7 +254,7 @@ pub(super) async fn collect_recovery_snapshot(
     external: &HashMap<VenueOrderId, Option<InstrumentId>>,
     intake: Option<&Mutex<FillRegistry>>,
     instrument_ids: &[InstrumentId],
-) -> Result<(KalshiExecutionSnapshot, OrderFillIndices), KalshiHttpError> {
+) -> Result<RecoveryRows, KalshiHttpError> {
     let max_pages = RECOVERY_MAX_PAGES;
     let cutoff = http.get_historical_cutoff().await?;
     if !matches!(cutoff.market_positions_last_updated_ts, Field::Value(_)) {
@@ -274,7 +317,7 @@ pub(super) async fn collect_recovery_snapshot(
         [id] => Some(id.symbol.as_str()),
         _ => None,
     };
-    for (id, (expected, _)) in &parents {
+    for (id, (expected, _, _)) in &parents {
         if orders.contains_key(id.as_str()) {
             continue;
         }
@@ -300,7 +343,7 @@ pub(super) async fn collect_recovery_snapshot(
                         collect_orders(http, account, Some(ticker.as_str()), max_pages).await?;
                     for (key, order) in fallback {
                         let id = VenueOrderId::from(key.as_str());
-                        if let Some((Some(expected), _)) = parents.get(&id)
+                        if let Some((Some(expected), _, _)) = parents.get(&id)
                             && expected.as_str() != order.ticker
                         {
                             return Err(identity_mismatch());
@@ -315,17 +358,18 @@ pub(super) async fn collect_recovery_snapshot(
         }
     }
     let mut missing = Vec::new();
-    for (id, (expected, earliest)) in &parents {
+    for (id, (expected, earliest, _)) in &parents {
         match orders.get(id.as_str()) {
             Some(order) if expected.is_some_and(|ticker| ticker.as_str() != order.ticker) => {
                 return Err(identity_mismatch());
             }
             Some(_) => {}
-            None => missing.push(format!("MissingParent {id}, earliest fill {earliest:?}")),
+            None => missing.push(MissingParent {
+                venue_order_id: *id,
+                ticker: expected.or_else(|| ticker.map(ustr::Ustr::from)),
+                earliest: *earliest,
+            }),
         }
-    }
-    if !missing.is_empty() {
-        return Err(KalshiHttpError::Parse(missing.join(", ")));
     }
     let mut targets = BTreeMap::<_, BTreeMap<_, _>>::new();
     {
@@ -390,7 +434,7 @@ pub(super) async fn collect_recovery_snapshot(
         }
     }
     let (fills, by_order) = reader.index.finish_recovery();
-    let orders = retain_orders(orders, &fills, Some(start), &parents)?;
+    let orders = retain_orders(orders, &fills, Some(start), Some(&parents))?;
     let positions =
         collect_positions_current_scoped(http, account, ticker, max_pages, instrument_ids).await?;
     let mut targets: HashSet<_> = tracked.iter().map(|id| id.symbol.to_string()).collect();
@@ -420,10 +464,11 @@ pub(super) async fn collect_recovery_snapshot(
         lookback_start: Some(start),
         ts_init: get_atomic_clock_realtime().get_time_ns(),
     };
-    Ok((snapshot, by_order))
+    Ok((snapshot, by_order, missing))
 }
 
-type ParentRequirements = BTreeMap<VenueOrderId, (Option<ustr::Ustr>, Option<UnixNanos>)>;
+type ParentRequirements =
+    BTreeMap<VenueOrderId, (Option<ustr::Ustr>, Option<UnixNanos>, Option<OrderSide>)>;
 
 fn parent_requirements(
     owned: &[OrderAny],
@@ -432,13 +477,14 @@ fn parent_requirements(
 ) -> Result<ParentRequirements, KalshiHttpError> {
     let mut parents: ParentRequirements = external
         .iter()
-        .map(|(&id, instrument)| (id, (instrument.map(|id| id.symbol.inner()), None)))
+        .map(|(&id, instrument)| (id, (instrument.map(|id| id.symbol.inner()), None, None)))
         .collect();
     let owned = owned.iter().filter_map(|order| {
         Some((
             order.venue_order_id()?,
             order.instrument_id().symbol.inner(),
             None,
+            Some(order.order_side()),
         ))
     });
     let selected = fills.rows.iter().map(|(fill, ts)| {
@@ -446,16 +492,18 @@ fn parent_requirements(
             VenueOrderId::from(fill.order_id.as_str()),
             ustr::Ustr::from(&fill.ticker),
             Some(*ts),
+            None,
         )
     });
-    for (id, expected, time) in owned.chain(selected) {
-        let (ticker, earliest) = parents.entry(id).or_default();
+    for (id, expected, time, side) in owned.chain(selected) {
+        let (ticker, earliest, owned_side) = parents.entry(id).or_default();
         if ticker.is_some_and(|ticker| ticker != expected) {
             return Err(KalshiHttpError::Parse(
                 "fill and order market identities differ".into(),
             ));
         }
         *ticker = Some(expected);
+        *owned_side = owned_side.or(side);
         if let Some(time) = time {
             *earliest = Some(earliest.map_or(time, |ts| ts.min(time)));
         }

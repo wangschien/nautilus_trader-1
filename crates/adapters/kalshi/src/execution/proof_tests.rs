@@ -489,10 +489,13 @@ impl ProofPeer {
     }
 
     async fn recover(&mut self) -> RecoveryOutcome {
+        self.recover_result().await.expect("populated pass")
+    }
+
+    async fn recover_result(&mut self) -> anyhow::Result<RecoveryOutcome> {
         self.private
             .recover(&mut self.receiver, &mut self.requests, &self.refresh_again)
             .await
-            .expect("populated pass")
     }
 
     fn drain(&mut self) -> Vec<nautilus_common::messages::ExecutionEvent> {
@@ -13111,11 +13114,184 @@ async fn settlement_credit_cannot_discharge_unresolved_execution() {
     flat.shutdown().await;
 }
 
+#[tokio::test]
+async fn cumulative_gap_without_fill_rows_holds_close() {
+    assert_cumulative_gap_holds_close(None).await;
+}
+
+#[tokio::test]
+async fn cumulative_gap_survives_sibling_error() {
+    for sibling in ["order-0", "order-b"] {
+        assert_cumulative_gap_holds_close(Some(sibling)).await;
+    }
+}
+
+async fn assert_cumulative_gap_holds_close(failing_sibling: Option<&str>) {
+    use nautilus_common::messages::{ExecutionEvent, ExecutionReport};
+
+    use super::super::settlement::{Registration, publish_close};
+
+    let mut peer = ProofPeer::open_book("0.50", "0.00", "0.50").await;
+    peer.set_fill("0.00", "0.50", "0.00");
+    let sibling_id = failing_sibling.unwrap_or("order-b");
+    let b = restore_sibling(&peer, "client-b", sibling_id, "0.50");
+    {
+        let mut books = peer.books.lock().unwrap();
+        let mut sibling = books.orders["orders"][0].clone();
+        sibling["client_order_id"] = "client-b".into();
+        sibling["order_id"] = sibling_id.into();
+        books.orders["orders"].as_array_mut().unwrap().push(sibling);
+    }
+    let baseline = peer.recover().await;
+    peer.drain();
+    open_observed_replay(&mut peer, &baseline);
+    let owner = Owner::new(&peer, &Counts::new(), true);
+    let (barrier, registry) = {
+        let state = peer.private.state.lock().unwrap();
+        owner
+            .cache
+            .borrow_mut()
+            .add_order(state.orders[&b].order.clone(), None, None, false)
+            .unwrap();
+        assert!(state.start > peer.cached_order.ts_init());
+        (Arc::clone(&state.barrier), Arc::clone(&state.registry))
+    };
+
+    let (data, mut closes) = tokio::sync::mpsc::unbounded_channel();
+    let data = EventSender::from(data);
+    let _registration = Registration::new(data.clone(), &barrier, &registry);
+    let settled = "2026-10-24T00:00:00Z";
+    let ts = timestamp(&Field::Value(settled.parse().unwrap())).unwrap();
+    let close = InstrumentClose::new(
+        peer.instrument_id,
+        Price::from("0.00"),
+        InstrumentCloseType::ContractExpired,
+        ts,
+        ts,
+    );
+
+    peer.set_fill("0.50", "0.00", "0.50");
+    {
+        let mut books = peer.books.lock().unwrap();
+        books.orders["orders"][0]["status"] = "executed".into();
+    }
+    if failing_sibling.is_some() {
+        peer.books.lock().unwrap().orders["orders"][1]["no_price_dollars"] = "0.45".into();
+        let e = peer
+            .recover_result()
+            .await
+            .expect_err("invalid sibling price");
+        assert_eq!(e.to_string(), "inconsistent complementary execution prices");
+        assert!(!peer.private.note_pass_error(&e));
+        assert!(peer.drain().is_empty());
+        let earliest = peer.cached_order.ts_init();
+        assert_eq!(peer.private.state.lock().unwrap().start, earliest);
+    } else {
+        assert!(!is_complete(&peer.recover().await));
+        assert!(
+            peer.drain()
+                .iter()
+                .all(|event| matches!(event, ExecutionEvent::Account(_)))
+        );
+    }
+    assert!(!peer.private.ready.load(Ordering::Acquire));
+    assert!(peer.private.state.lock().unwrap().epoch.is_none());
+    {
+        let registry = registry.lock().unwrap();
+        assert!(registry.rest_rows().is_empty());
+        assert!(registry.notices().is_empty());
+        assert!(registry.open_fill_instruments().is_empty());
+    }
+    assert!(!publish_close(&data, close).unwrap());
+
+    {
+        let mut books = peer.books.lock().unwrap();
+        books.finalized_at = Some(settled.into());
+        books.orders["orders"][0]["status"] = "resting".into();
+        books.orders["orders"][1]["status"] = "canceled".into();
+        books.orders["orders"][1]["remaining_count_fp"] = "0.00".into();
+        if failing_sibling.is_some() {
+            books.orders["orders"][1]["no_price_dollars"] = "0.40".into();
+        }
+    }
+    peer.set_fill("0.30", "0.20", "0.50");
+    assert!(!is_complete(&peer.recover().await));
+    for event in peer.drain() {
+        match event {
+            ExecutionEvent::Order(event @ OrderEventAny::Canceled(_)) => {
+                assert_eq!(event.client_order_id(), b);
+                owner.engine.borrow_mut().process(&event);
+            }
+            ExecutionEvent::Account(_) => {}
+            event => panic!("unexpected gap publication {event:?}"),
+        }
+    }
+    assert!(owner.cache.borrow().is_order_closed(&b));
+    peer.push_fill(TRADE, "0.30", "2026-10-17T03:31:30Z");
+    assert!(!is_complete(&peer.recover().await));
+    assert!(
+        peer.drain()
+            .iter()
+            .all(|event| matches!(event, ExecutionEvent::Account(_)))
+    );
+    assert_eq!(
+        peer.private.state.lock().unwrap().start,
+        peer.cached_order.ts_init()
+    );
+    assert_eq!(
+        barrier.lock().unwrap().requested(),
+        vec![(peer.instrument_id, Decimal::ZERO, ts)]
+    );
+    assert!(!publish_close(&data, close).unwrap());
+
+    peer.set_fill("0.50", "0.00", "0.50");
+    peer.books.lock().unwrap().orders["orders"][0]["status"] = "executed".into();
+    peer.push_fill("fill-a2", "0.20", "2026-10-17T03:31:35Z");
+    let outcome = peer.recover().await;
+    assert!(!is_complete(&outcome));
+    let events = peer.drain();
+    let [
+        ExecutionEvent::Order(a1 @ OrderEventAny::Filled(_)),
+        ExecutionEvent::Order(a2 @ OrderEventAny::Filled(_)),
+        ExecutionEvent::Report(ExecutionReport::Position(flat)),
+        ExecutionEvent::Account(cash),
+    ] = events.as_slice()
+    else {
+        panic!("unexpected recovery publication {events:?}")
+    };
+    assert_eq!(count_trade(&events, peer.trade_id), 1);
+    assert_eq!(count_trade(&events, TradeId::from("fill-a2")), 1);
+    assert_eq!((flat.signed_decimal_qty, flat.ts_last), (Decimal::ZERO, ts));
+    assert!(!publish_close(&data, close).unwrap());
+    owner.engine.borrow_mut().process(a1);
+    owner.engine.borrow_mut().process(a2);
+    stage_account(&owner.cache, cash);
+    peer.private
+        .state
+        .lock()
+        .unwrap()
+        .observe_cached(&owner.cache.borrow(), peer.account_id);
+    open_observed_replay(&mut peer, &outcome);
+    assert!(publish_close(&data, close).unwrap());
+    assert!(
+        matches!(closes.try_recv().unwrap(), DataEvent::Data(Data::InstrumentClose(actual)) if actual == close)
+    );
+    assert!(closes.try_recv().is_err());
+    let filled = owner
+        .cache
+        .borrow()
+        .order(&peer.client_id)
+        .unwrap()
+        .filled_qty();
+    assert_eq!(filled, Quantity::from("0.50"));
+    peer.shutdown().await;
+}
+
 async fn collect_block5a(
     peer: &ProofPeer,
     start: UnixNanos,
     owned: &[OrderAny],
-) -> Result<(KalshiExecutionSnapshot, OrderFillIndices), crate::http::error::KalshiHttpError> {
+) -> Result<super::super::snapshot::RecoveryRows, crate::http::error::KalshiHttpError> {
     let registry = Arc::clone(&peer.private.state.lock().unwrap().registry);
     collect_recovery_snapshot(
         &peer.private.http,
@@ -13158,7 +13334,7 @@ async fn complete_bulk_fills_need_no_targeted_reads() {
     }
     assert!(peer.cached_order.filled_qty().is_zero());
     let owned = std::slice::from_ref(&peer.cached_order);
-    let (snapshot, groups) = collect_block5a(&peer, 1.into(), owned).await.unwrap();
+    let (snapshot, groups, _) = collect_block5a(&peer, 1.into(), owned).await.unwrap();
     assert_eq!(snapshot.fills.len(), 2);
     assert_eq!(groups[VENUE_ORDER].len(), 2);
     assert_eq!(block5a_targets(&peer, "/portfolio/fills?"), 2);
@@ -13193,7 +13369,7 @@ async fn cached_and_bulk_execution_coverage_is_distinct() {
                 books.fills["fills"].as_array_mut().unwrap().remove(0);
             }
         }
-        let (snapshot, _) = collect_block5a(&peer, 1.into(), &[order]).await.unwrap();
+        let (snapshot, _, _) = collect_block5a(&peer, 1.into(), &[order]).await.unwrap();
         assert_eq!(snapshot.fills.len(), if overlap { 2 } else { 1 });
         let targeted_reads = block5a_targets(&peer, "order_id=order-a");
         assert_eq!(targeted_reads, usize::from(targeted));
@@ -13205,23 +13381,23 @@ async fn cached_and_bulk_execution_coverage_is_distinct() {
 #[tokio::test]
 async fn missing_parent_is_requested_once_per_pass() {
     let peer = ProofPeer::open().await;
-    split_block5a_fill(&peer);
-    {
-        let mut books = peer.books.lock().unwrap();
-        books.orders = serde_json::json!({"orders": [], "cursor": ""});
-        books
-            .overrides
-            .push(("/portfolio/orders/order-a", 404, serde_json::json!({})));
-    }
+    hide_block5a_parent(&peer);
     for pass in 1..=3 {
         if pass == 3 {
             peer.books.lock().unwrap().fills = serde_json::json!({"fills": [], "cursor": ""});
         }
-        let error = collect_block5a(&peer, 1.into(), std::slice::from_ref(&peer.cached_order))
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("MissingParent order-a"));
-        assert_eq!(error.to_string().contains("earliest fill None"), pass == 3);
+        let (snapshot, _, missing) =
+            collect_block5a(&peer, 1.into(), std::slice::from_ref(&peer.cached_order))
+                .await
+                .unwrap();
+        let [gap] = missing.as_slice() else {
+            panic!("{missing:?}")
+        };
+        assert_eq!(gap.venue_order_id.as_str(), VENUE_ORDER);
+        assert_eq!(gap.ticker, Some(peer.instrument_id.symbol.inner()));
+        let earliest = timestamp(&Field::Value("2026-10-17T03:31:30Z".parse().unwrap())).unwrap();
+        assert_eq!(gap.earliest, (pass < 3).then_some(earliest));
+        assert_eq!(snapshot.fills.len(), if pass == 3 { 0 } else { 2 });
         for path in [
             "/portfolio/orders/order-a",
             "/portfolio/orders?ticker=",
@@ -13232,6 +13408,53 @@ async fn missing_parent_is_requested_once_per_pass() {
     }
     assert!(rest_contains(&peer, TRADE));
     assert!(rest_contains(&peer, "fill-b"));
+    peer.shutdown().await;
+}
+
+fn hide_block5a_parent(peer: &ProofPeer) {
+    split_block5a_fill(peer);
+    let mut books = peer.books.lock().unwrap();
+    books.orders = serde_json::json!({"orders": [], "cursor": ""});
+    books
+        .overrides
+        .push(("/portfolio/orders/order-a", 404, serde_json::json!({})));
+}
+
+#[tokio::test]
+async fn bound_orphan_rejects_contrary_direction() {
+    let mut peer = ProofPeer::open().await;
+    hide_block5a_parent(&peer);
+    let (_, _, consistent) =
+        collect_block5a(&peer, 1.into(), std::slice::from_ref(&peer.cached_order))
+            .await
+            .unwrap();
+    {
+        let mut books = peer.books.lock().unwrap();
+        let contrary = &mut books.fills["fills"][1];
+        contrary["book_side"] = "ask".into();
+        contrary["outcome_side"] = "no".into();
+    }
+    let (_, _, unbound) = collect_block5a(&peer, 1.into(), &[]).await.unwrap();
+    for gaps in [consistent, unbound] {
+        assert_eq!(gaps.len(), 1);
+        assert_eq!(gaps[0].venue_order_id.as_str(), VENUE_ORDER);
+    }
+    let e = peer
+        .recover_result()
+        .await
+        .expect_err("bound Buy cannot have a Sell orphan");
+    assert!(format!("{e:#}").contains("orphan fill direction contradicts bound order"));
+    assert!(!peer.private.note_pass_error(&e));
+    for path in [
+        "/portfolio/orders/order-a",
+        "/portfolio/orders?ticker=",
+        "/historical/orders?ticker=",
+    ] {
+        assert_eq!(block5a_targets(&peer, path), 3, "{path}");
+    }
+    assert!(rest_contains(&peer, TRADE) && rest_contains(&peer, "fill-b"));
+    assert!(peer.drain().is_empty());
+    assert!(!peer.private.ready.load(Ordering::Acquire));
     peer.shutdown().await;
 }
 
@@ -13304,7 +13527,7 @@ async fn targeted_fill_collection_only_reads_shortfalls() {
         books.overrides.push((history, 200, page));
     }
     let start = T1_NANOS.into();
-    let (snapshot, index) = collect_block5a(&peer, start, &owned).await.unwrap();
+    let (snapshot, index, _) = collect_block5a(&peer, start, &owned).await.unwrap();
     assert_eq!(snapshot.fills.len(), 3);
     assert!(!index.contains_key("unrequested"));
     assert_eq!(block5a_targets(&peer, "order_id=order-a"), 0);

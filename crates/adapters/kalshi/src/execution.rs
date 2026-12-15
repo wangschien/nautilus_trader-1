@@ -1537,6 +1537,10 @@ impl ExecutionClient for KalshiExecutionClient {
             .is_some_and(|value| value == session)
     }
 
+    fn requires_authoritative_fills(&self) -> bool {
+        true
+    }
+
     fn client_id(&self) -> ClientId {
         self.core.client_id
     }
@@ -3570,6 +3574,110 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/integration/keys.rs"
         ));
+    }
+
+    #[rstest::rstest]
+    fn kalshi_requires_authoritative_fills() {
+        use nautilus_live::testing::ExecutionHarness;
+        use nautilus_model::{
+            accounts::AccountAny,
+            enums::{LiquiditySide, OrderStatus},
+            events::account::stubs::cash_account_state,
+            types::Money,
+        };
+
+        let mut instrument = nautilus_model::instruments::stubs::binary_option();
+        instrument.id = "TEST-MARKET.KALSHI".into();
+        let config = KalshiExecutionClientConfig {
+            api_key_id: Some("authoritative-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            ..Default::default()
+        };
+        let harness = ExecutionHarness::new(
+            "TEST-001".into(),
+            "KALSHI".into(),
+            config.account_id,
+            instrument.clone().into(),
+        );
+        let cache = harness.cache();
+        let account = harness.account_id();
+        let client_id = harness.client_id();
+        let trader = harness.trader_id();
+        let core = ExecutionClientCore::new(
+            trader,
+            client_id,
+            *KALSHI_VENUE,
+            OmsType::Netting,
+            account,
+            AccountType::Cash,
+            Some(Currency::USD()),
+            Rc::clone(cache),
+        );
+        let client = KalshiExecutionClient::new(core, config, Rc::clone(cache).into()).unwrap();
+        harness
+            .exec_engine()
+            .borrow_mut()
+            .register_client(Box::new(client))
+            .unwrap();
+
+        let ts = UnixNanos::from(10);
+        let usd = Currency::USD();
+        let mut cash = cash_account_state();
+        cash.account_id = account;
+        cache
+            .borrow_mut()
+            .add_account(AccountAny::from(cash))
+            .unwrap();
+        let id = ClientOrderId::from("recovered-order");
+        let venue = VenueOrderId::from("native-a");
+        let mut report = OrderStatusReport::new(
+            account,
+            instrument.id,
+            Some(id),
+            venue,
+            Some(OrderSide::Buy),
+            OrderType::Limit,
+            TimeInForce::Gtc,
+            OrderStatus::Filled,
+            Quantity::from("0.50"),
+            Quantity::from("0.50"),
+            ts,
+            ts,
+            ts,
+            None,
+        );
+        report.price = Some(Price::from("0.60"));
+        report.avg_px = Some(Decimal::new(60, 2));
+        let trade = TradeId::from("real-partial");
+        let fill = FillReport::new(
+            account,
+            instrument.id,
+            venue,
+            trade,
+            OrderSide::Buy,
+            Quantity::from("0.30"),
+            Price::from("0.60"),
+            Money::zero(usd),
+            LiquiditySide::Maker,
+            Some(id),
+            None,
+            ts,
+            ts,
+            None,
+        );
+        let mut engine = harness.exec_engine().borrow_mut();
+        engine.reconcile_order_with_fills(&report, &[fill]);
+        engine.reconcile_order_status_report(&report);
+
+        let cache = cache.borrow();
+        let order = cache
+            .order_ref(cache.client_order_id(&venue).unwrap())
+            .unwrap();
+        assert_eq!(order.venue_order_id(), Some(venue));
+        assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+        assert_eq!(order.trade_ids(), vec![&trade]);
+        assert_eq!(order.filled_qty(), Quantity::from("0.30"));
+        assert_eq!(order.leaves_qty(), Quantity::from("0.20"));
     }
 
     #[rstest::rstest]
