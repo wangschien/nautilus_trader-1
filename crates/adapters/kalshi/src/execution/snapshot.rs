@@ -44,8 +44,8 @@ use crate::{
         client::KalshiHttpClient,
         error::KalshiHttpError,
         models::{
-            Field, Fill, HistoricalCutoff, MarketPosition, Order, OrderStatus, PositionsResponse,
-            Settlement,
+            Field, Fill, HistoricalCutoff, Market, MarketPosition, Order, OrderStatus,
+            PositionsResponse, Settlement,
         },
         parse::Pagination,
         query::{
@@ -1215,6 +1215,14 @@ pub(super) async fn load_definition(
         "requested market identity mismatch"
     );
 
+    load_market_definition(http, &market, ts_init).await
+}
+
+pub(super) async fn load_market_definition(
+    http: &KalshiHttpClient,
+    market: &Market,
+    ts_init: UnixNanos,
+) -> anyhow::Result<BinaryOption> {
     let event = http
         .get_event(
             &market.event_ticker,
@@ -1227,7 +1235,7 @@ pub(super) async fn load_definition(
         .event;
 
     let series = http.get_series(&event.series_ticker).await?.series;
-    crate::providers::KalshiInstrumentProvider::parse(&market, &event, &series, ts_init)
+    crate::providers::KalshiInstrumentProvider::parse(market, &event, &series, ts_init)
 }
 
 pub(crate) fn validate_definition(

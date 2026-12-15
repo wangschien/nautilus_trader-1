@@ -49,7 +49,7 @@ use super::{
     },
     fill_registry::FillRegistry,
     load_definition, reports,
-    snapshot::{MissingParent, OrderFillIndices, collect_settlement},
+    snapshot::{MissingParent, OrderFillIndices, collect_settlement, load_market_definition},
     timestamp,
 };
 use crate::{
@@ -57,7 +57,7 @@ use crate::{
     config::KalshiExecutionClientConfig,
     http::{
         client::KalshiHttpClient,
-        models::{Field, Order as VenueOrder, OrderStatus as VenueStatus},
+        models::{Field, Market, Order as VenueOrder, OrderStatus as VenueStatus},
         query::AccountQuery,
     },
     websocket::{
@@ -374,8 +374,10 @@ impl PrivateStream {
 
         let mut gaps = Vec::new();
         let prepared = async {
-            let settlements = self.prepare_settlements(&snapshot).await?;
-            self.load_definitions(&snapshot, &settlements).await?;
+            let (settled, session) = self.prepare_settlements(&snapshot).await?;
+            self.load_definitions(&snapshot, &settled, &session, epoch)
+                .await?;
+            let settlements = settled.into_iter().map(|(row, _)| row).collect();
             // Plans hold cancellations against every notice received so far
             self.check_preparation(receiver, &mut notices).await?;
             let orders = self
@@ -718,14 +720,13 @@ impl PrivateStream {
 
         {
             let registry = registry_handle.lock().expect("fill registry");
-            for position in positions {
-                if dispatched.sources_installed(&registry, Some(position.instrument_id)) {
-                    state.apply_position(position, &self.emitter)?;
-                }
-            }
-            if dispatched.sources_installed(&registry, None) {
-                state.external_leaves = external_leaves;
-            }
+            dispatched.dispatch_positions(
+                &mut state,
+                &registry,
+                positions,
+                external_leaves,
+                &self.emitter,
+            )?;
         }
         if let Err(e) = coverage {
             state.clear_retained();
@@ -1353,32 +1354,25 @@ impl PrivateStream {
     async fn prepare_settlements(
         &self,
         snapshot: &KalshiExecutionSnapshot,
-    ) -> anyhow::Result<Vec<Settlement>> {
-        let mut settlement_targets: HashSet<_> = self
-            .state
-            .lock()
-            .expect("private state lock is not poisoned")
-            .positions
-            .keys()
-            .map(|id| id.symbol.to_string())
-            .collect();
-        settlement_targets.extend(
-            self.state
-                .lock()
-                .expect("private state lock is not poisoned")
-                .recovery_targets()
-                .iter()
-                .map(|id| id.symbol.to_string()),
-        );
-        settlement_targets.extend(snapshot.fills.iter().map(|fill| fill.ticker.clone()));
-        let settled: Vec<_> = snapshot
+    ) -> anyhow::Result<(Vec<(Settlement, Market)>, String)> {
+        let (targets, session, barrier) = {
+            let state = self.state.lock().expect("private state lock");
+            let targets: HashSet<_> = state
+                .positions
+                .keys()
+                .copied()
+                .chain(state.recovery_targets())
+                .map(|id| id.symbol.inner().as_str())
+                .chain(snapshot.fills.iter().map(|fill| fill.ticker.as_str()))
+                .collect();
+            (targets, state.session.clone(), Arc::clone(&state.barrier))
+        };
+        let mut settlements = Vec::new();
+        for position in snapshot
             .positions_settled
             .iter()
-            .filter(|position| settlement_targets.contains(&position.ticker))
-            .collect();
-        let mut settlements = Vec::new();
-
-        for position in &settled {
+            .filter(|row| targets.contains(row.ticker.as_str()))
+        {
             anyhow::ensure!(
                 !snapshot
                     .positions
@@ -1438,36 +1432,25 @@ impl PrivateStream {
                 net = Some(count);
             }
 
-            settlements.push(Settlement {
+            let settlement = Settlement {
                 instrument_id: id,
                 value: value.0,
                 ts_event: ts_settled,
                 net,
                 flat_only: false,
-            });
+            };
+            settlements.push((settlement, market));
         }
 
-        let requests = self
-            .state
-            .lock()
-            .expect("private state lock is not poisoned")
-            .barrier
-            .lock()
-            .expect("settlement barrier lock")
-            .requested();
+        let requests = barrier.lock().expect("settlement barrier lock").requested();
 
         for (id, value, ts_event) in requests {
-            if self
-                .state
-                .lock()
-                .expect("private state lock")
-                .observed_opening(id)
-            {
-                continue;
-            }
-            if settlements
-                .iter()
-                .any(|settlement| settlement.instrument_id == id)
+            if settlements.iter().any(|(row, _)| row.instrument_id == id)
+                || self
+                    .state
+                    .lock()
+                    .expect("private state lock")
+                    .observed_opening(id)
             {
                 continue;
             }
@@ -1485,34 +1468,37 @@ impl PrivateStream {
                     && timestamp(&market.settlement_ts)? == ts_event,
                 "final close lacks authoritative settlement metadata"
             );
-            settlements.push(Settlement {
+            let settlement = Settlement {
                 instrument_id: id,
                 value,
                 ts_event,
                 net: None,
                 flat_only: true,
-            });
+            };
+            settlements.push((settlement, market));
         }
 
-        Ok(settlements)
+        Ok((settlements, session))
     }
 
     async fn load_definitions(
         &self,
         snapshot: &KalshiExecutionSnapshot,
-        settlements: &[Settlement],
+        settled: &[(Settlement, Market)],
+        session: &str,
+        epoch: (u64, u64),
     ) -> anyhow::Result<()> {
-        let mut needed = HashSet::new();
-        for settlement in settlements {
-            needed.insert(settlement.instrument_id.symbol.to_string());
+        let mut needed = HashMap::new();
+        for pair in settled {
+            needed.insert(pair.0.instrument_id.symbol.as_str(), Some(pair));
         }
 
         for order in &snapshot.orders {
-            needed.insert(order.ticker.clone());
+            needed.entry(order.ticker.as_str()).or_insert(None);
         }
 
         for position in &snapshot.positions {
-            needed.insert(position.ticker.clone());
+            needed.entry(position.ticker.as_str()).or_insert(None);
         }
 
         {
@@ -1527,36 +1513,53 @@ impl PrivateStream {
                 .filter(|context| !context.order.is_closed())
             {
                 let order = &context.order;
-                needed.insert(order.instrument_id().symbol.to_string());
+                needed
+                    .entry(order.instrument_id().symbol.inner().as_str())
+                    .or_insert(None);
             }
         }
 
-        for ticker in needed {
-            let id = crate::common::parse::parse_instrument_id(&ticker)?;
-            if !self
+        for (ticker, settlement) in needed {
+            let id = parse_instrument_id(ticker)?;
+            if self
                 .definitions
                 .read()
                 .expect("instrument definitions lock is not poisoned")
                 .contains_key(&id)
             {
-                let definition = load_definition(&self.http, &ticker, snapshot.ts_init)
-                    .await
-                    .and_then(|definition| {
-                        super::validate_definition(&definition, self.config.exchange_index)?;
-                        Ok(definition)
-                    });
+                continue;
+            }
 
+            let definition = if let Some((_, market)) = settlement {
+                load_market_definition(&self.http, market, snapshot.ts_init).await
+            } else {
+                load_definition(&self.http, ticker, snapshot.ts_init).await
+            }
+            .and_then(|definition| {
+                super::validate_definition(&definition, self.config.exchange_index)?;
+                Ok(definition)
+            });
+
+            // Keep the observation and settlement signature guarded through publication
+            let state = self.state.lock().expect("private state lock");
+            self.ws_client.with_held_epoch(|sample| {
+                let mut barrier = state.barrier.lock().expect("settlement barrier lock");
                 let mut definitions = self
                     .definitions
                     .write()
                     .expect("instrument definitions lock is not poisoned");
+                if let Some((settlement, _)) = settlement {
+                    let current = state.session == session && sample() == Some(epoch);
+                    anyhow::ensure!(current, "settlement observation changed");
+                    barrier.check_signature(id, settlement.value, settlement.ts_event)?;
+                }
 
                 if definitions.get(&id).is_some_and(|current| {
                     definition
                         .as_ref()
                         .map_or(true, |loaded| current.ts_init >= loaded.ts_init)
                 }) {
-                    continue;
+                    return Ok(());
                 }
 
                 let definition = definition?;
@@ -1568,19 +1571,17 @@ impl PrivateStream {
                 }
 
                 definitions.insert(id, definition);
-            }
+                Ok::<_, anyhow::Error>(())
+            })?;
         }
 
-        for definition in self
-            .definitions
+        self.definitions
             .read()
             .expect("instrument definitions lock is not poisoned")
             .values()
-        {
-            super::validate_definition(definition, self.config.exchange_index)?;
-        }
-
-        Ok(())
+            .try_for_each(|definition| {
+                super::validate_definition(definition, self.config.exchange_index)
+            })
     }
 
     fn prepare_orders<'a>(
@@ -2904,15 +2905,15 @@ mod tests {
         server.await.unwrap();
 
         if final_market {
-            let settlements = result.unwrap();
+            let (settlements, _) = result.unwrap();
             assert_eq!(settlements.len(), 1);
-            assert_eq!(settlements[0].instrument_id, id);
-            assert_eq!(settlements[0].value, Decimal::ONE);
+            assert_eq!(settlements[0].0.instrument_id, id);
+            assert_eq!(settlements[0].0.value, Decimal::ONE);
             assert_eq!(
-                settlements[0].ts_event,
+                settlements[0].0.ts_event,
                 nautilus_core::datetime::try_datetime_to_unix_nanos(timestamp).unwrap()
             );
-            assert_eq!(settlements[0].net, None);
+            assert_eq!(settlements[0].0.net, None);
         } else {
             assert_eq!(
                 result.err().unwrap().to_string(),
@@ -3501,9 +3502,9 @@ mod tests {
                 error
             );
         } else {
-            let settlements = result.unwrap();
+            let (settlements, _) = result.unwrap();
             assert_eq!(settlements.len(), 1);
-            assert_eq!(settlements[0].net, Some(Decimal::new(-125, 2)));
+            assert_eq!(settlements[0].0.net, Some(Decimal::new(-125, 2)));
             expected.push(&last);
         }
 
@@ -3908,7 +3909,7 @@ mod tests {
 
             for _ in 0..3 {
                 barrier.lock().unwrap().invalidate("next session");
-                batches.push(stream.prepare_settlements(&snapshot).await.unwrap());
+                batches.push(stream.prepare_settlements(&snapshot).await.unwrap().0);
             }
 
             server.abort();

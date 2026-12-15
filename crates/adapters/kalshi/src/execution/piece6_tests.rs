@@ -6245,16 +6245,17 @@ fn piece6_assert_flat_book(peer: &ProofPeer, desk: &Piece6Desk, raw_each: usize,
 }
 
 async fn piece6_flat_fixture() -> (ProofPeer, Piece6Desk, Piece6Watches) {
-    let mut peer = ProofPeer::open_book("3.00", "2.00", "1.00").await;
+    piece6_bind_flat(ProofPeer::open_book("3.00", "2.00", "1.00").await, "3.00").await
+}
+
+async fn piece6_bind_flat(
+    mut peer: ProofPeer,
+    qty: &str,
+) -> (ProofPeer, Piece6Desk, Piece6Watches) {
     settle_socket(&mut peer).await;
     zero_position_economics(&peer);
-    let desk = Piece6Desk::new(&peer);
-    let client = Piece6Watches::new(&peer, Rc::clone(&desk.cache));
-    client.register_on(&desk.engine);
-    piece6_accept_through_engine(&desk, client.client_id(), &peer, "3.00", false);
-    client.install_fill_watch();
-    client.install_account_watch();
-    piece6_accept_sell(&desk, &client, &peer, "client-b", "order-b", "3.00");
+    let (desk, client) = piece6_route(&peer, qty);
+    piece6_accept_sell(&desk, &client, &peer, "client-b", "order-b", qty);
     {
         let mut books = peer.books.lock().expect("books");
         let mut sell_order = books.orders["orders"][0].clone();
@@ -10312,5 +10313,104 @@ async fn block6_owner_report_reuses_parent_evidence(#[case] contrary: bool) {
     drop(venue_client);
     drop(client);
     drop(desk);
+    peer.shutdown().await;
+}
+
+#[rstest]
+#[case::buy_receipt_first(false)]
+#[case::sell_receipt_first(true)]
+#[tokio::test]
+async fn block8_original_pending_close_releases_on_last_receipt(#[case] reverse: bool) {
+    use super::super::settlement::{Registration, publish_close};
+
+    let peer = ProofPeer::open_book_scoped("1.00", "1.00", "0.00", true, true, true).await;
+    let (mut peer, desk, client) = piece6_bind_flat(peer, "1.00").await;
+    let id = peer.instrument_id;
+
+    let settled = "2026-10-24T00:00:00Z";
+    let ts = piece6_ns(settled);
+    let expiry = InstrumentCloseType::ContractExpired;
+    let close = InstrumentClose::new(id, Price::from("0.000000"), expiry, ts, ts);
+    let barrier = Arc::clone(&peer.private.state.lock().unwrap().barrier);
+    let registry = piece6_registry(&peer);
+    let (sender, mut closes) = tokio::sync::mpsc::unbounded_channel();
+    let sender = EventSender::from(sender);
+    let _registration = Registration::new(sender.clone(), &barrier, &registry);
+    assert!(!publish_close(&sender, close).unwrap());
+
+    {
+        let mut books = peer.books.lock().unwrap();
+        books.market_reply["market"]["status"] = "determined".into();
+        books.market_reply["market"]["settlement_value_dollars"] = "0.000000".into();
+        books.market_reply["market"]["settlement_ts"] = settled.into();
+        books.orders["orders"][0]["status"] = "executed".into();
+        books.orders["orders"][1]["status"] = "executed".into();
+    }
+
+    peer.private.invalidate();
+    let requested = [(id, Decimal::ZERO, ts)];
+    assert_eq!(
+        peer.recover_result().await.unwrap_err().to_string(),
+        "final close lacks authoritative settlement metadata"
+    );
+    assert_eq!(barrier.lock().unwrap().requested(), requested);
+    peer.books.lock().unwrap().finalized_at = Some(settled.into());
+
+    send_socket_fill(&peer, fill_frame(&peer, TRADE, 1_792_207_890)).await;
+    let mut sell_notice: serde_json::Value =
+        serde_json::from_str(&fill_frame(&peer, "trade-b", 1_792_207_891)).unwrap();
+    sell_notice["msg"]["order_id"] = "order-b".into();
+    send_socket_fill(&peer, sell_notice.to_string()).await;
+    let position = serde_json::json!({
+        "type": "market_position",
+        "msg": {"market_ticker": id.symbol.as_str(), "volume_fp": "2.00", "position_fp": "0.00",
+            "realized_pnl_dollars": "0.00", "fees_paid_dollars": "0.00", "subaccount": 0}
+    });
+    send_socket_fill(&peer, position.to_string()).await;
+    let outcome = peer
+        .private
+        .recover(&mut peer.ws_events, &mut peer.requests, &peer.refresh_again)
+        .await
+        .unwrap();
+    assert!(!is_complete(&outcome));
+    let emitted = piece6_split(piece6_take(&mut peer));
+    for event in emitted.updates.iter().chain(&emitted.cancels) {
+        desk.process(event);
+    }
+    let reads = http_len(&peer);
+    assert!(!peer.private.state.lock().unwrap().owner_account_ready());
+    let cash = piece6_open_cash(&mut peer, &desk.portfolio, &emitted.account.unwrap(), reads);
+    assert!(!is_complete(&cash.outcome));
+    let [buy, sell] = emitted.fills.try_into().expect("two fills");
+    let (first, last) = if reverse { (sell, buy) } else { (buy, sell) };
+    desk.process(&first);
+    client.observe_settlement();
+    assert_eq!(desk.manager_total(), 1);
+    assert!(!publish_close(&sender, close).unwrap());
+    assert!(closes.is_empty());
+
+    desk.process(&last);
+    client.observe_settlement();
+    let finish = finish_socket(&mut peer);
+    assert_eq!(finish.continuation, PassContinuation::Settled);
+    assert_eq!(desk.manager_total(), 2);
+    {
+        let cache = desk.cache.borrow();
+        let open = cache.positions_open(None, Some(&id), None, None, None);
+        assert!(open.is_empty());
+        for (client, trade) in [
+            (peer.client_id, peer.trade_id),
+            ("client-b".into(), "trade-b".into()),
+        ] {
+            assert_eq!(cache.order_ref(&client).unwrap().trade_ids(), vec![&trade]);
+        }
+    }
+    assert_eq!(barrier.lock().unwrap().requested(), requested);
+    assert!(publish_close(&sender, close).unwrap());
+    assert!(
+        matches!(closes.try_recv().unwrap(), DataEvent::Data(Data::InstrumentClose(actual)) if actual == close)
+    );
+    assert!(closes.is_empty());
+    assert!(barrier.lock().unwrap().requested().is_empty());
     peer.shutdown().await;
 }

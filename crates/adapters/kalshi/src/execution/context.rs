@@ -228,7 +228,7 @@ use serde::Deserialize;
 use super::{
     KalshiExecutionSnapshot, ReportOmissions,
     account::{AccountLedger, BalanceAmounts, BalanceObservation},
-    fill_registry::{FillNotice, FillRegistry, FillTerms},
+    fill_registry::{FillNotice, FillRegistry, FillTerms, PositionCoverage},
     mutation::{Command, PendingMutation},
     reports,
     settlement::SettlementBarrier,
@@ -3365,35 +3365,75 @@ impl PrivateState {
         concurrent: &HashSet<InstrumentId>,
         cutoff: u64,
     ) -> anyhow::Result<()> {
-        if self.notices_positions.is_empty() {
+        let notices = self
+            .notices_positions
+            .iter()
+            .filter(|(_, notice)| notice.sequence <= cutoff);
+        let mut coverage: HashMap<_, _> = notices
+            .clone()
+            .map(|(&id, _)| {
+                (
+                    id,
+                    PositionCoverage {
+                        earliest_order: UnixNanos::max(),
+                        volume: Some(Decimal::ZERO),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect();
+        if coverage.is_empty() {
             return Ok(());
         }
 
-        let orders: HashMap<_, _> = self
-            .orders
-            .values()
-            .map(|context| (context.order.client_order_id(), &context.order))
-            .chain(
-                plans
-                    .iter()
-                    .map(|plan| (plan.result.client_order_id(), &plan.result)),
-            )
-            .collect();
-
-        for (id, notice) in self
-            .notices_positions
-            .iter()
-            .filter(|(_, notice)| notice.sequence <= cutoff)
+        let mut orders = HashMap::new();
+        for context in self.orders.values() {
+            let order = &context.order;
+            if let Some(position) = coverage.get_mut(&order.instrument_id()) {
+                position.earliest_order = position.earliest_order.min(order.ts_init());
+            }
+            orders.insert(order.client_order_id(), order);
+        }
+        for plan in plans {
+            let order = &plan.result;
+            if let Some(position) = coverage.get_mut(&order.instrument_id()) {
+                if plan_contributes(plan) {
+                    position.latest_execution = position.latest_execution.max(plan.source_ts);
+                }
+                for fill in &plan.fresh {
+                    position.latest_execution = position.latest_execution.max(fill.report.ts_event);
+                }
+            }
+            orders.insert(order.client_order_id(), order);
+        }
         {
+            let registry = self.registry.lock().expect("fill registry");
+            registry.add_position_coverage(&mut coverage, cutoff);
+            for order in orders.into_values() {
+                if let Some(position) = coverage.get_mut(&order.instrument_id()) {
+                    position.volume = position.volume.and_then(|total| {
+                        total
+                            .checked_add(order.filled_qty().as_decimal())?
+                            .checked_add(admitted_quantity(order, &registry).ok()?)
+                    });
+                }
+            }
+        }
+
+        let mut positions = HashMap::new();
+        for position in snapshot.positions.iter().chain(&snapshot.positions_settled) {
+            positions
+                .entry(position.ticker.as_str())
+                .or_insert(position);
+        }
+        for (id, notice) in notices {
+            let evidence = &coverage[id];
             let economics = notice
                 .economics
                 .as_ref()
                 .context("private position notification remains malformed")?;
-            let position = snapshot
-                .positions
-                .iter()
-                .chain(&snapshot.positions_settled)
-                .find(|position| position.ticker == id.symbol.as_str())
+            let position = positions
+                .get(id.symbol.as_str())
                 .context("REST recovery lacks a notified position")?;
             // WebSocket realized PnL includes fees; REST realized PnL excludes them
             let net_pnl = position
@@ -3408,72 +3448,17 @@ impl PrivateState {
                 "REST position does not yet cover notified economics"
             );
 
-            let registry = self.registry.lock().expect("fill registry");
-            let fills_notified = registry.fill_notice_pending(*id, cutoff);
-            let covered_at = registry.coverage_time(*id);
-            // A later contributing order source is remembered even when the
-            // summary was first seeded from an earlier REST fill time, and even
-            // when that order plan is absent from this read. The searchable
-            // fill floor is a different timestamp. Design:117.
-            let source_at = registry.position_source_time(*id);
-            drop(registry);
-
-            // Only retained coverage is bounded by newer execution evidence.
-            // A REST-covered notice no longer skips the volume check.
-            if !concurrent.contains(id) && (fills_notified || covered_at.is_some()) {
-                if fills_notified {
+            if !concurrent.contains(id) && (evidence.pending_fill || evidence.retained) {
+                if evidence.pending_fill
+                    || timestamp(&Field::Value(position.last_updated_ts))?
+                        <= evidence.latest_execution
+                {
                     continue;
                 }
-
-                let Some(covered_at) = covered_at else {
-                    continue;
-                };
-
-                let latest = Some(covered_at)
-                    .into_iter()
-                    .chain(source_at)
-                    .chain(
-                        plans
-                            .iter()
-                            .filter(|plan| plan.result.instrument_id() == *id)
-                            .flat_map(|plan| &plan.fresh)
-                            .map(|fill| fill.report.ts_event),
-                    )
-                    .chain(
-                        plans
-                            .iter()
-                            .filter(|plan| {
-                                plan.result.instrument_id() == *id && plan_contributes(plan)
-                            })
-                            .map(|plan| plan.source_ts),
-                    )
-                    .max();
-                let updated = timestamp(&Field::Value(position.last_updated_ts))?;
-
-                if latest.is_some_and(|latest| updated <= latest) {
-                    continue;
-                }
-
-                self.start = self
-                    .orders
-                    .values()
-                    .filter(|context| context.order.instrument_id() == *id)
-                    .fold(self.start, |start, context| {
-                        start.min(context.order.ts_init())
-                    });
+                self.start = self.start.min(evidence.earliest_order);
             }
 
-            let registry = self.registry.lock().expect("fill registry");
-            let volume = orders
-                .values()
-                .filter(|order| order.instrument_id() == *id)
-                .try_fold(Decimal::ZERO, |total, order| {
-                    total
-                        .checked_add(order.filled_qty().as_decimal())
-                        .and_then(|sum| sum.checked_add(admitted_quantity(order, &registry).ok()?))
-                        .context("private traded volume overflow")
-                })?;
-
+            let volume = evidence.volume.context("private traded volume overflow")?;
             anyhow::ensure!(
                 volume >= notice.volume,
                 "REST recovery does not yet cover notified traded volume"
@@ -5773,13 +5758,47 @@ impl DispatchedPlans {
         });
         !rejected
             && self
-                .fill_sources
-                .iter()
-                .chain(&self.previously_delivered)
-                .all(|(&(client, trade), &terms)| {
-                    instrument.is_some_and(|id| id != terms.instrument_id)
-                        || registry.delivery_covers(client, trade, terms, self.objection_cutoff)
-                })
+                .uninstalled_fills(registry, instrument)
+                .next()
+                .is_none()
+    }
+
+    fn uninstalled_fills(
+        &self,
+        registry: &FillRegistry,
+        instrument: Option<InstrumentId>,
+    ) -> impl Iterator<Item = InstrumentId> {
+        let cutoff = self.objection_cutoff;
+        self.fill_sources
+            .iter()
+            .chain(&self.previously_delivered)
+            .filter_map(move |(&(client, trade), &terms)| {
+                let id = terms.instrument_id;
+                (instrument.is_none_or(|selected| selected == id)
+                    && !registry.delivery_covers(client, trade, terms, cutoff))
+                .then_some(id)
+            })
+    }
+
+    pub(super) fn dispatch_positions(
+        &self,
+        state: &mut PrivateState,
+        registry: &FillRegistry,
+        positions: Vec<PositionStatusReport>,
+        external_leaves: HashMap<(InstrumentId, OrderSide), Decimal>,
+        emitter: &ExecutionEventEmitter,
+    ) -> anyhow::Result<()> {
+        let mut uninstalled = self.rejected_markets.clone();
+        uninstalled.extend(self.uninstalled_fills(registry, None));
+        for position in positions {
+            if !uninstalled.contains(&position.instrument_id) {
+                state.apply_position(position, emitter)?;
+            }
+        }
+        if uninstalled.is_empty() {
+            state.external_leaves = external_leaves;
+        }
+        Ok(())
     }
 }
 
@@ -8956,6 +8975,196 @@ mod tests {
                 .to_string(),
             "REST recovery does not yet cover notified traded volume"
         );
+    }
+
+    #[test]
+    fn block8_signed_fractional_reversal_counts_each_execution_once() {
+        let instrument = instrument();
+        let id = instrument.id;
+        let (emitter, mut output) = emitter();
+        let mut state = state(submitted(&instrument, OrderSide::Buy, "buy-a"), &instrument);
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut position: MarketPosition =
+            serde_json::from_value(fixtures["positions"]["market_positions"][0].clone()).unwrap();
+        position.ticker = id.symbol.to_string();
+        position.realized_pnl_dollars = FixedPoint(Decimal::ZERO);
+        position.fees_paid_dollars = FixedPoint(Decimal::ZERO);
+        let mut snapshot = KalshiExecutionSnapshot {
+            orders: vec![],
+            fills: vec![],
+            positions: vec![position],
+            positions_settled: vec![],
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+            lookback_start: None,
+            ts_init: UnixNanos::from(543),
+        };
+        let mut executions = Vec::new();
+        for (index, client, side, size, signed, gross) in [
+            (0, "buy-a", OrderSide::Buy, 75, 75, 75),
+            (1, "sell", OrderSide::Sell, 125, -50, 200),
+            (2, "buy-b", OrderSide::Buy, 50, 0, 250),
+        ] {
+            if index > 0 {
+                state.restore(submitted(&instrument, side, client));
+            }
+            let mut source = source(&instrument, side);
+            source.client_order_id = client.into();
+            source.order_id = format!("venue-{client}");
+            source.status = VenueStatus::Executed;
+            source.fill_count_fp = FixedPoint(Decimal::new(size, 2));
+            source.remaining_count_fp = FixedPoint(Decimal::ZERO);
+            let mut fill = report(&source, &instrument, emitter.account_id());
+            fill.trade_id = TradeId::from(client);
+            fill.ts_event = UnixNanos::from(fill.ts_event.as_u64() + index);
+            fill.commission = Money::from("0 USD");
+            executions.push((source, fill));
+            let plans: Vec<_> = executions
+                .iter()
+                .map(|(source, fill)| {
+                    state
+                        .plan_order(
+                            source,
+                            std::slice::from_ref(fill),
+                            &instrument,
+                            &emitter,
+                            snapshot.ts_init,
+                        )
+                        .unwrap()
+                        .unwrap()
+                })
+                .collect();
+
+            let net = Decimal::new(signed, 2);
+            let volume = Decimal::new(gross, 2);
+            snapshot.positions[0].position_fp = FixedPoint(net);
+            state.notices_positions.insert(
+                id,
+                PositionNotice {
+                    volume,
+                    economics: Some(PositionEconomics {
+                        position_fp: FixedPoint(net),
+                        realized_pnl_dollars: FixedPoint(Decimal::ZERO),
+                        fees_paid_dollars: FixedPoint(Decimal::ZERO),
+                    }),
+                    sequence: 1,
+                },
+            );
+            let concurrent = HashSet::from([id]);
+            state
+                .check_position_notices(&snapshot, &plans, &concurrent, 1)
+                .unwrap();
+            state.notices_positions.get_mut(&id).unwrap().volume += Decimal::new(1, 2);
+            let error = state
+                .check_position_notices(&snapshot, &plans, &concurrent, 1)
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "REST recovery does not yet cover notified traded volume"
+            );
+            state.notices_positions.get_mut(&id).unwrap().volume = volume;
+            state.apply_plans(plans, &emitter).unwrap();
+            observe_queued_test_fills(&mut state, &mut output);
+            assert_eq!(state.positions[&id], net);
+            state
+                .check_position_notices(&snapshot, &[], &concurrent, 1)
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn block8_position_dispatch_preserves_per_instrument_eligibility() {
+        let instrument = instrument();
+        let a = instrument.id;
+        let b = InstrumentId::from("SECOND.KALSHI");
+        let (emitter, mut output) = emitter();
+        let mut state = PrivateState::new();
+        let original_leaves = HashMap::from([((a, OrderSide::Buy), Decimal::ONE)]);
+        state.external_leaves.clone_from(&original_leaves);
+        let registry = Arc::clone(&state.registry);
+        let mut registry = registry.lock().unwrap();
+        let mut dispatched = DispatchedPlans::default();
+        let attempts = [UUID4::new(), UUID4::new()];
+
+        for ((id, client, trade, venue), attempt) in [
+            (a, "a", "trade-a", "venue-a"),
+            (b, "b", "trade-b", "venue-b"),
+        ]
+        .into_iter()
+        .zip(attempts)
+        {
+            let key = (ClientOrderId::from(client), TradeId::from(trade));
+            let terms = FillTerms {
+                side: OrderSide::Buy,
+                quantity: Quantity::from("0.75"),
+                price: Price::from("0.60"),
+                commission: Money::from("0 USD"),
+                venue_order_id: VenueOrderId::from(venue),
+                instrument_id: id,
+                ts_event: UnixNanos::from(100),
+            };
+            registry.observe_bound(
+                key.0,
+                key.1,
+                terms.ts_event,
+                true,
+                Some(terms.venue_order_id),
+                Some(id),
+            );
+            registry.observe_candidate(key.0, key.1, terms);
+            assert!(
+                registry
+                    .offer(key.0, key.1, attempt, None, || Ok(()))
+                    .unwrap()
+            );
+            if id == a {
+                dispatched.fill_sources.insert(key, terms);
+            } else {
+                dispatched.previously_delivered.insert(key, terms);
+            }
+        }
+        dispatched.objection_cutoff = registry.occurrence();
+        assert!(dispatched.sources_installed(&registry, None));
+        let (&(client, trade), &terms) = dispatched.previously_delivered.iter().next().unwrap();
+        assert!(registry.record_decline(
+            client,
+            trade,
+            attempts[1],
+            super::super::fill_registry::CacheLookup::Conflict,
+            terms.ts_event,
+            Some(terms.venue_order_id),
+            Some(b),
+        ));
+
+        let positions = [a, b].map(|id| {
+            PositionStatusReport::new(
+                emitter.account_id(),
+                id,
+                PositionSide::Long,
+                Quantity::from("0.75"),
+                UnixNanos::from(100),
+                UnixNanos::from(102),
+                None,
+                None,
+                None,
+            )
+        });
+        dispatched
+            .dispatch_positions(
+                &mut state,
+                &registry,
+                positions.to_vec(),
+                HashMap::from([((a, OrderSide::Buy), Decimal::TWO)]),
+                &emitter,
+            )
+            .unwrap();
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Report(ExecutionReport::Position(report))
+                if report.instrument_id == a && report.signed_decimal_qty == Decimal::new(75, 2)
+        ));
+        assert!(output.is_empty());
+        assert_eq!(state.external_leaves, original_leaves);
     }
 
     #[rstest]

@@ -131,6 +131,15 @@ impl FillTerms {
     }
 }
 
+#[derive(Default)]
+pub(super) struct PositionCoverage {
+    pub pending_fill: bool,
+    pub retained: bool,
+    pub latest_execution: UnixNanos,
+    pub earliest_order: UnixNanos,
+    pub volume: Option<Decimal>,
+}
+
 /// Retained WebSocket or pre-bind venue evidence. This is not an application state.
 ///
 /// Coverage is the validated `(trade, version)` pair. `sequence == 0` is the producer
@@ -1962,35 +1971,37 @@ impl FillRegistry {
             .unwrap_or((CacheLookup::Missing, declined.ts_event))
     }
 
-    pub(super) fn fill_notice_pending(&self, instrument: InstrumentId, cutoff: u64) -> bool {
-        self.notices.values().any(|notice| {
-            notice.sequence <= cutoff
-                && !notice.rest_covered
-                && notice.instrument == Some(instrument)
-        })
+    pub(super) fn add_position_coverage(
+        &self,
+        positions: &mut HashMap<InstrumentId, PositionCoverage>,
+        cutoff: u64,
+    ) {
+        for (id, position) in positions.iter_mut() {
+            if let Some(&covered_at) = self.coverage.get(id) {
+                position.retained = true;
+                let source = self.summary_source.get(id).copied().unwrap_or_default();
+                position.latest_execution = position.latest_execution.max(covered_at).max(source);
+            }
+        }
+        for notice in self.notices.values() {
+            if let Some(position) = notice.instrument.and_then(|id| positions.get_mut(&id)) {
+                position.pending_fill |= notice.sequence <= cutoff && !notice.rest_covered;
+                position.latest_execution = position
+                    .latest_execution
+                    .max(notice.contributed.unwrap_or_default());
+            }
+        }
     }
 
+    #[cfg(test)]
     pub(super) fn coverage_time(&self, instrument: InstrumentId) -> Option<UnixNanos> {
         self.coverage.get(&instrument).copied()
     }
 
-    /// Order source time still owned by a live notice or the live summary.
-    ///
-    /// A time with neither owner has expired. Callers must not treat a missing
-    /// value as an older timestamp that can skip the volume check. Design:117.
+    #[cfg(test)]
     pub(super) fn position_source_time(&self, instrument: InstrumentId) -> Option<UnixNanos> {
-        let summary = self
-            .coverage
-            .contains_key(&instrument)
-            .then(|| self.summary_source.get(&instrument).copied())
-            .flatten();
-        let notices = self.notice_contribution(instrument);
-        match (summary, notices) {
-            (Some(summary), Some(notices)) => Some(summary.max(notices)),
-            (Some(summary), None) => Some(summary),
-            (None, Some(notices)) => Some(notices),
-            (None, None) => None,
-        }
+        self.notice_contribution(instrument)
+            .max(self.summary_source.get(&instrument).copied())
     }
 
     fn notice_contribution(&self, instrument: InstrumentId) -> Option<UnixNanos> {

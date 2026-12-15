@@ -58,6 +58,7 @@ struct Books {
     orders: serde_json::Value,
     fills: serde_json::Value,
     positions: serde_json::Value,
+    market_reply: serde_json::Value,
     finalized_at: Option<String>,
     /// Archived `/historical/fills` body. Defaults to the empty fixture.
     historical_fills: serde_json::Value,
@@ -68,6 +69,7 @@ struct Books {
     live_fill_hits: u32,
     historical_fill_hits: u32,
     overrides: Vec<(&'static str, u16, serde_json::Value)>,
+    on_event_lookup: Option<Box<dyn FnOnce() + Send>>,
 }
 
 struct ProofPeer {
@@ -204,6 +206,7 @@ impl ProofPeer {
                 "event_positions": [],
                 "cursor": ""
             }),
+            market_reply: serde_json::json!({"market": market_json}),
             finalized_at: None,
             historical_fills: empty_fills.clone(),
             fail_live_fills_after: None,
@@ -211,6 +214,7 @@ impl ProofPeer {
             live_fill_hits: 0,
             historical_fill_hits: 0,
             overrides: Vec::new(),
+            on_event_lookup: None,
         }));
         let books_http = Arc::clone(&books);
         let balance = fixtures["balance"].clone();
@@ -219,7 +223,6 @@ impl ProofPeer {
         let cutoff = fixtures["cutoff"].clone();
         let empty_orders = fixtures["empty_orders"].clone();
         let empty_positions = fixtures["empty_positions"].clone();
-        let market_reply = serde_json::json!({"market": market_json});
         let event_reply = serde_json::json!({"event": event_json, "markets": []});
         let series_reply = definitions["series"].clone();
         let http_targets = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -265,7 +268,7 @@ impl ProofPeer {
                 }
                 "/portfolio/positions" | "/historical/positions" => books.positions.clone(),
                 _ if path.starts_with("/markets/") => {
-                    let mut market = market_reply.clone();
+                    let mut market = books.market_reply.clone();
                     if let Some(ts) = &books.finalized_at {
                         market["market"]["status"] = "finalized".into();
                         market["market"]["result"] = "no".into();
@@ -274,7 +277,12 @@ impl ProofPeer {
                     }
                     market
                 }
-                _ if path.starts_with("/events/") => event_reply.clone(),
+                _ if path.starts_with("/events/") => {
+                    if let Some(callback) = books.on_event_lookup.take() {
+                        callback();
+                    }
+                    event_reply.clone()
+                }
                 _ if path.starts_with("/series/") => series_reply.clone(),
                 _ => panic!("unexpected request {target}"),
             };
@@ -13019,8 +13027,8 @@ async fn maker_pending_close_survives_delayed_final_metadata(
         assert!(output.is_empty());
 
         market.lock().unwrap()["status"] = "finalized".into();
-        let settlements = worker.prepare_settlements(&snapshot).await.unwrap();
-        let [settlement] = settlements.as_slice() else {
+        let (settlements, _) = worker.prepare_settlements(&snapshot).await.unwrap();
+        let [(settlement, _)] = settlements.as_slice() else {
             panic!("expected one validated settlement");
         };
         assert_eq!(
@@ -13903,5 +13911,102 @@ async fn targeted_page_failure_keeps_earliest_evidence() {
     assert!(!super::super::settlement::publish_close(&sender, close).unwrap());
     assert!(output.try_recv().is_err());
     drop(owner);
+    peer.shutdown().await;
+}
+
+#[rstest]
+#[case::newer_definition(false, None)]
+#[case::pending_conflict(false, Some("settlement signature changed"))]
+#[case::invalidated(true, Some("settlement observation changed"))]
+#[tokio::test]
+async fn block8_selected_settlement_reuses_market_metadata(
+    #[case] invalidate: bool,
+    #[case] refusal: Option<&'static str>,
+) {
+    use super::super::settlement::{Registration, publish_close};
+
+    let mut peer = ProofPeer::open_book_scoped("1.00", "1.00", "0.00", false, true, true).await;
+    settle_socket(&mut peer).await;
+    let settled = "2026-10-24T00:00:00Z";
+    let ts = piece6_ns(settled);
+    let id = peer.instrument_id;
+    let definitions = Arc::clone(&peer.private.definitions);
+    let mut newer = definitions.write().unwrap().remove(&id).unwrap();
+    newer.ts_init = UnixNanos::max();
+    let info = newer.info.as_ref().unwrap();
+    let event = info.get("event").unwrap();
+    let series = event["series_ticker"].as_str().unwrap();
+    let expected = [
+        format!("/markets/{}", id.symbol),
+        format!("/events/{}", newer.event_id.unwrap()),
+        format!("/series/{series}"),
+    ];
+    let mut determined = info.get("market").unwrap().clone();
+
+    let (sender, output) = tokio::sync::mpsc::unbounded_channel();
+    let sender = EventSender::from(sender);
+    peer.private.data_sender = Some(sender.clone());
+    let _registration = {
+        let state = peer.private.state.lock().unwrap();
+        Registration::new(sender.clone(), &state.barrier, &state.registry)
+    };
+    {
+        let mut books = peer.books.lock().unwrap();
+        books.finalized_at = Some(settled.into());
+        books.orders["orders"][0]["status"] = "executed".into();
+        let definitions = Arc::clone(&definitions);
+        let state = Arc::clone(&peer.private.state);
+        books.on_event_lookup = Some(Box::new(move || {
+            if invalidate {
+                state.lock().unwrap().invalidate();
+            } else if refusal.is_some() {
+                let expiry = InstrumentCloseType::ContractExpired;
+                let close = InstrumentClose::new(id, Price::from("1.00"), expiry, ts, ts);
+                assert!(!publish_close(&sender, close).unwrap());
+            } else {
+                definitions.write().unwrap().insert(id, newer);
+            }
+        }));
+    }
+    peer.http_targets.lock().unwrap().clear();
+    let result = peer
+        .private
+        .prepare_pass(&mut peer.ws_events, &mut peer.requests, &peer.refresh_again)
+        .await;
+    assert!(output.is_empty());
+    if let Some(refusal) = refusal {
+        assert_eq!(result.err().unwrap().to_string(), refusal);
+        assert!(!definitions.read().unwrap().contains_key(&id));
+    } else {
+        let prepared = result.unwrap();
+        assert_eq!(prepared.settlements[0].instrument_id, id);
+        assert_eq!(prepared.settlements[0].ts_event, ts);
+        assert_eq!(definitions.read().unwrap()[&id].ts_init, UnixNanos::max());
+        {
+            let targets = peer.http_targets.lock().unwrap();
+            let metadata: Vec<_> = targets
+                .iter()
+                .map(|target| target.split('?').next().unwrap())
+                .filter(|path| {
+                    ["/markets/", "/events/", "/series/"]
+                        .iter()
+                        .any(|prefix| path.starts_with(prefix))
+                })
+                .collect();
+            assert_eq!(metadata, expected);
+        }
+        determined["status"] = "determined".into();
+        determined["settlement_value_dollars"] = "0.000000".into();
+        peer.books.lock().unwrap().overrides.push((
+            "/markets/",
+            200,
+            serde_json::json!({"market": determined}),
+        ));
+        peer.private.invalidate();
+        assert_eq!(
+            peer.recover_result().await.unwrap_err().to_string(),
+            "settlement market identity or shard mismatch"
+        );
+    }
     peer.shutdown().await;
 }
