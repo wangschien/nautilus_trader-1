@@ -41,7 +41,7 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 
 /// Design:42, Design:56, root 1. Armed only by a proof. The worker calls [`wait_send_fence`]
-/// while it holds the registry lock, after `begin_send` and before `try_send_order_event`.
+/// while it holds the registry lock, before `try_send_order_event`.
 #[cfg(test)]
 struct SendFence {
     armed: bool,
@@ -163,7 +163,7 @@ pub(super) fn arm_send_contention(registry: &Arc<Mutex<FillRegistry>>) {
 /// Owner holds the registry lock while the worker, already holding private state, blocks on it.
 ///
 /// Design:42, Design:56, root 1. The wait is before the registry lock. The failure and
-/// worker-first fences stay inside the lock, after `begin_send`.
+/// worker-first fences stay inside the lock.
 ///
 /// # Panics
 ///
@@ -228,7 +228,7 @@ use serde::Deserialize;
 use super::{
     KalshiExecutionSnapshot, ReportOmissions,
     account::{AccountLedger, BalanceAmounts, BalanceObservation},
-    fill_registry::{FillNotice, FillRegistry, FillTerms, RollbackCandidate},
+    fill_registry::{FillNotice, FillRegistry, FillTerms},
     mutation::{Command, PendingMutation},
     reports,
     settlement::SettlementBarrier,
@@ -316,11 +316,9 @@ struct AccountMark {
 pub(super) struct OrderEvidence {
     client: ClientOrderId,
     venue: Option<VenueOrderId>,
-    status: OrderStatus,
     quantity: Quantity,
     price: Option<Price>,
-    filled: Quantity,
-    ts_last: UnixNanos,
+    last_lifecycle: Option<OrderEventAny>,
 }
 
 impl OrderEvidence {
@@ -328,22 +326,28 @@ impl OrderEvidence {
         Self {
             client: order.client_order_id(),
             venue: order.venue_order_id(),
-            status: order.status(),
             quantity: order.quantity(),
             price: order.price(),
-            filled: order.filled_qty(),
-            ts_last: order.ts_last(),
+            last_lifecycle: order
+                .events_ref()
+                .iter()
+                .rev()
+                .find(|event| !matches!(event, OrderEventAny::Filled(_)))
+                .cloned(),
         }
     }
 
     fn matches(&self, order: &OrderAny) -> bool {
         self.client == order.client_order_id()
             && self.venue == order.venue_order_id()
-            && self.status == order.status()
             && self.quantity == order.quantity()
             && self.price == order.price()
-            && self.filled == order.filled_qty()
-            && self.ts_last == order.ts_last()
+            && self.last_lifecycle.as_ref()
+                == order
+                    .events_ref()
+                    .iter()
+                    .rev()
+                    .find(|event| !matches!(event, OrderEventAny::Filled(_)))
     }
 }
 
@@ -493,10 +497,6 @@ pub(super) struct TestGaps {
     /// After the transport epoch check and before `apply_collected` takes
     /// private state. Production builds have no field. Design:102.
     prepare: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
-    /// After rollback candidates are copied and before the replacement is installed.
-    /// The worker holds private state and does not hold the registry. Production
-    /// builds have no field.
-    rollback: Option<std::sync::Arc<dyn Fn(RollbackSelection) + Send + Sync>>,
     /// After one fill's order, net, reservation, and Pending UUID are committed.
     /// The hook receives a copy. It must not lock private state or the registry.
     fill_commit: Option<std::sync::Arc<dyn Fn(FillCommit) + Send + Sync>>,
@@ -504,13 +504,6 @@ pub(super) struct TestGaps {
     /// preliminary report or any other fallible send. The hook must not lock
     /// private state.
     original_reserved: Option<std::sync::Arc<dyn Fn(OriginalReservation) + Send + Sync>>,
-}
-
-/// Keys the worker has copied for removal and has not installed yet.
-#[cfg(test)]
-#[derive(Clone, Debug)]
-pub(super) struct RollbackSelection {
-    pub keys: Vec<(ClientOrderId, TradeId)>,
 }
 
 /// Private economics at one fill's guarded commit, copied under the locks already held.
@@ -524,8 +517,6 @@ pub(super) struct FillCommit {
     pub leaves: Decimal,
     pub net: Decimal,
     pub locked: Decimal,
-    pub order_included: bool,
-    pub net_included: bool,
     pub attempt: Option<UUID4>,
     pub reserved: Option<Decimal>,
 }
@@ -542,19 +533,6 @@ pub(super) struct OriginalReservation {
     pub locked: Decimal,
 }
 
-/// Private economics at rollback commit, before planning or a balance refresh.
-#[cfg(test)]
-#[derive(Clone, Debug)]
-pub(super) struct RollbackCommit {
-    pub filled: Vec<(ClientOrderId, Decimal)>,
-    pub leaves: Vec<(ClientOrderId, Decimal)>,
-    pub nets: Vec<(InstrumentId, Decimal)>,
-    pub holds: Vec<(ClientOrderId, Decimal)>,
-    pub locked: Option<Decimal>,
-    pub inclusions: Vec<(ClientOrderId, TradeId, bool, bool)>,
-    pub installed: bool,
-}
-
 #[cfg(test)]
 impl std::fmt::Debug for TestGaps {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -563,7 +541,6 @@ impl std::fmt::Debug for TestGaps {
             .field("commit", &self.commit.is_some())
             .field("notice", &self.notice.is_some())
             .field("prepare", &self.prepare.is_some())
-            .field("rollback", &self.rollback.is_some())
             .field("fill_commit", &self.fill_commit.is_some())
             .field("original_reserved", &self.original_reserved.is_some())
             .finish()
@@ -763,9 +740,6 @@ pub struct PrivateState {
     /// Taken after `retain_pass` or after notice validation. Absent in production.
     #[cfg(test)]
     test_gaps: TestGaps,
-    /// Commit-time projection from the last rollback. Absent in production.
-    #[cfg(test)]
-    last_rollback: Option<RollbackCommit>,
     /// Mapped children the last dispatch admitted. An empty plan set is empty here.
     #[cfg(test)]
     last_mapped_clients: Vec<ClientOrderId>,
@@ -914,8 +888,6 @@ impl PrivateState {
             #[cfg(test)]
             test_gaps: TestGaps::default(),
             #[cfg(test)]
-            last_rollback: None,
-            #[cfg(test)]
             last_mapped_clients: Vec::new(),
             #[cfg(test)]
             last_retry_offers: 0,
@@ -959,18 +931,6 @@ impl PrivateState {
         self.test_gaps.prepare.take()
     }
 
-    /// Pause after the rollback copy exists and before it can replace the base.
-    ///
-    /// The hook runs on the worker while private state is held and the registry
-    /// is free. It must not lock private state.
-    #[cfg(test)]
-    pub(super) fn set_rollback_gap(
-        &mut self,
-        hook: Option<std::sync::Arc<dyn Fn(RollbackSelection) + Send + Sync>>,
-    ) {
-        self.test_gaps.rollback = hook;
-    }
-
     /// Record each guarded fill commit. The hook must not lock private state.
     #[cfg(test)]
     #[allow(dead_code)]
@@ -990,12 +950,6 @@ impl PrivateState {
         hook: Option<std::sync::Arc<dyn Fn(OriginalReservation) + Send + Sync>>,
     ) {
         self.test_gaps.original_reserved = hook;
-    }
-
-    /// Projection recorded at the rollback commit, before planning or refresh.
-    #[cfg(test)]
-    pub(super) fn last_rollback(&self) -> Option<RollbackCommit> {
-        self.last_rollback.clone()
     }
 
     /// Mapped children and admitted retries observed at the last dispatch.
@@ -1295,12 +1249,11 @@ impl PrivateState {
                 let evidence = row.post_dispatch.as_ref()?;
                 let order = self.orders.get(&client)?;
                 let terms = row.terms?;
-                let fill = registry.evaluate(client, row.trade, Some(terms));
                 let current = registry.notices().get(&row.trade)?.version == row.version;
                 (current
                     && evidence.matches(&order.order)
-                    && fill.installed()
-                    && (fill.credits() || clear.contains(&(client, row.trade))))
+                    && (registry.notice_covered(client, row.trade, terms)
+                        || clear.contains(&(client, row.trade))))
                 .then_some((client, row.trade, row.version, row.rest_ts))
             })
             .collect()
@@ -1416,15 +1369,30 @@ impl PrivateState {
         let registry_handle = Arc::clone(&self.registry);
         let barrier = barrier_handle.lock().expect("settlement barrier lock");
         let mut registry = registry_handle.lock().expect("fill registry");
-        // A decline or an unverified receipt is venue work. A pending send is not.
-        // A notice recorded after this pass was frozen is venue work too.
-        // The saved check result cannot reopen admission: claims are re-read here.
         let revision_moved = self.mutation_revision != pass.mutation_revision;
         let claims_block = self.mutations_block(&pass);
-        // Candidate objections discharge only with this pass's exact sources,
-        // and only when the cutoff still covers the latest objection. The flags
-        // stay set until the success arm below. A needs-venue or waiting result
-        // leaves them in place.
+        let mut receipts: Vec<_> = pass
+            .fill_sources
+            .iter()
+            .filter(|&(&(client, trade), &terms)| {
+                !registry.followed_decline(client, trade)
+                    || registry.source_current(client, trade, terms, pass.objection_cutoff)
+            })
+            .filter_map(|(&(client, trade), _)| registry.accepted_receipt(client, trade).cloned())
+            .collect();
+        for &client in &pass.mapped_children {
+            receipts.extend(
+                registry
+                    .receipts_for_refresh(client)
+                    .filter(|fill| !pass.fill_sources.contains_key(&(client, fill.trade_id)))
+                    .cloned(),
+            );
+        }
+        if let Err(error) = self.sync_receipts(&mut registry, &barrier, receipts) {
+            log::warn!(
+                "Kalshi retained order could not refresh from its canonical receipt: {error:#}"
+            );
+        }
         let clear: HashSet<(ClientOrderId, TradeId)> = if pass.mapped
             && !pass.order_evidence_rejected
             && !pass.invalidated
@@ -1446,7 +1414,7 @@ impl PrivateState {
                     let (reported, installed) =
                         self.opening_pair(&registry, &pass, &barrier, client, trade);
                     registry
-                        .can_discharge(
+                        .resolves_disagreement(
                             client,
                             trade,
                             terms,
@@ -1529,18 +1497,7 @@ impl PrivateState {
         if let Some(stale) = self.refuse_retired_installation(&pass, &mut registry, ready) {
             return stale;
         }
-        for (client, trade) in &clear {
-            let (reported, installed) =
-                self.opening_pair(&registry, &pass, &barrier, *client, *trade);
-            registry.discharge_candidate(
-                *client,
-                *trade,
-                pass.fill_sources[&(*client, *trade)],
-                pass.objection_cutoff,
-                reported,
-                installed,
-            );
-        }
+        registry.resolve_disagreements(&clear);
         registry.retire_bound(&authorized);
         debug_assert!(!registry.has_unresolved_owned());
         self.advance_recovery_held(pass.started_at, &registry, &barrier);
@@ -1652,21 +1609,22 @@ impl PrivateState {
         }
     }
 
-    /// Settlement observation using registry fill debt instead of `SettlementBarrier.reports`.
-    ///
-    /// An exact fill already on the Cache order is canonical consumption. It records
-    /// `Accepted` before the barrier reads open debt, so the window can advance.
-    /// Design:45-46, Design:57, Design:592, root 6.
+    /// Observes scoped Cache receipts before evaluating settlement debt.
     pub(super) fn observe_cached(&self, cache: &Cache, account: AccountId) {
         // Barrier then registry, matching `finish`.
         let mut barrier = self.barrier.lock().expect("settlement barrier lock");
         let mut registry = self.registry.lock().expect("fill registry");
         for client in registry.receipt_clients(cache) {
-            if cache.client_id(&client).is_some_and(|id| *id != self.client_id) {
+            if cache
+                .client_id(&client)
+                .is_some_and(|id| *id != self.client_id)
+            {
                 continue;
             }
             let order = cache.order_ref(&client);
-            if order.as_ref().is_none_or(|order| order.account_id().is_none_or(|id| id == account))
+            if order
+                .as_ref()
+                .is_none_or(|order| order.account_id().is_none_or(|id| id == account))
             {
                 registry.observe_order(client, order.as_deref(), account);
             }
@@ -1871,11 +1829,18 @@ impl PrivateState {
         if order.filled_qty().as_decimal() > order.quantity().as_decimal() {
             return false;
         }
-        // Exact cumulative execution. A lower venue fill count is not coverage.
-        // Finding 4.
-        if order.filled_qty().as_decimal() != venue.fill_count_fp.0 || !applied_fills_match(order) {
+        let Ok(admitted) = admitted_quantity(order, registry) else {
+            return false;
+        };
+        let Some(filled) = order.filled_qty().as_decimal().checked_add(admitted) else {
+            return false;
+        };
+        if filled != venue.fill_count_fp.0 || !applied_fills_match(order) {
             return false;
         }
+        let Some(leaves) = order.quantity().as_decimal().checked_sub(filled) else {
+            return false;
+        };
         if !fills_belong_to_child(venue, fills) {
             return false;
         }
@@ -1900,24 +1865,23 @@ impl PrivateState {
         let installed = self.ledger.holds_client(child);
         match venue.status {
             VenueStatus::Resting => {
-                if order.is_closed()
-                    || order.leaves_qty().as_decimal() != venue.remaining_count_fp.0
-                {
+                if order.is_closed() || leaves != venue.remaining_count_fp.0 {
                     return false;
                 }
-                let Ok(expected) = super::account::hold(
-                    order.order_side(),
-                    order.leaves_qty().as_decimal(),
-                    price.as_decimal(),
-                ) else {
+                let Ok(expected) =
+                    super::account::hold(order.order_side(), leaves, price.as_decimal())
+                else {
                     return false;
                 };
                 holds.get(&reserved) == Some(&expected)
                     && installed
                     && self.ledger.client_reservation(child) == Some(expected)
             }
-            VenueStatus::Canceled | VenueStatus::Executed => {
+            VenueStatus::Canceled => {
                 order.is_closed() && !holds.contains_key(&reserved) && !installed
+            }
+            VenueStatus::Executed => {
+                leaves.is_zero() && !holds.contains_key(&reserved) && !installed
             }
             VenueStatus::Unknown => false,
         }
@@ -1952,11 +1916,10 @@ impl PrivateState {
             ) else {
                 return false;
             };
-            let reading = registry.evaluate(child, trade, Some(terms));
             if !present.insert(trade)
-                || !reading.corroborates(objection_cutoff)
+                || !registry.delivery_covers(child, trade, terms, objection_cutoff)
                 || (registry.is_accepted(child, trade)
-                    && !reading.credits()
+                    && !registry.application_proved(child, trade)
                     && !clear.contains(&(child, trade)))
             {
                 return false;
@@ -2232,84 +2195,125 @@ impl PrivateState {
         Ok(())
     }
 
-    /// Replace seed provenance only after a seed succeeds, then requalify seeded nets.
     pub(super) fn remember_seed(&mut self, records: Vec<SeedPositionRecord>) {
         self.seed_records = records;
-        self.registry
-            .lock()
-            .expect("fill registry")
-            .replace_net_base();
-        let orders: Vec<OrderAny> = self
-            .orders
-            .values()
-            .map(|context| context.order.clone())
-            .collect();
-        for order in orders {
-            self.project_seeded_order(&order, None);
-        }
     }
 
-    /// `Some(false)` is a direct seed trade. `Some(true)` is a later covering correction.
-    fn coverage_flag(&self, account: Option<AccountId>, fill: &OrderFilled) -> Option<bool> {
-        let account = account?;
-        for record in &self.seed_records {
-            if record.account != account || record.instrument != fill.instrument_id {
-                continue;
-            }
-            if let Some(direct) = record.trades.get(&fill.trade_id) {
-                if direct.is_some_and(|(client, terms)| {
-                    client == fill.client_order_id && Some(terms) == FillTerms::from_event(fill)
-                }) {
-                    return Some(false);
+    fn seed_covers(
+        &self,
+        account: AccountId,
+        client: ClientOrderId,
+        trade: TradeId,
+        terms: FillTerms,
+    ) -> bool {
+        self.seed_records.iter().any(|record| {
+            record.account == account
+                && record.instrument == terms.instrument_id
+                && match record.trades.get(&trade) {
+                    Some(direct) => *direct == Some((client, terms)),
+                    None => record.corrections.iter().any(|ts| terms.ts_event < *ts),
                 }
-                continue;
-            }
-            if record
-                .corrections
-                .iter()
-                .any(|correction| fill.ts_event < *correction)
-            {
-                return Some(true);
-            }
-        }
-        None
+        })
     }
 
-    /// Record the order event that is actually on this order, and seed net only when proved.
-    fn project_seeded_order(&mut self, order: &OrderAny, cash_account: Option<AccountId>) {
-        use super::fill_registry::NetEffect;
-
-        let client = order.client_order_id();
-        let mut installs = Vec::new();
-        for event in order.events() {
-            let OrderEventAny::Filled(fill) = event else {
-                continue;
-            };
-            let Some(terms) = FillTerms::from_event(fill) else {
-                continue;
-            };
-            let covering = self.coverage_flag(order.account_id(), fill);
-            let reserve_cash = cash_account == Some(fill.account_id)
-                && fill.instrument_id == order.instrument_id();
-            installs.push((fill.trade_id, terms, covering, reserve_cash));
-        }
-        let mut registry = self.registry.lock().expect("fill registry");
-        for (trade, terms, covering, reserve_cash) in installs {
-            if reserve_cash
-                && registry
-                    .evaluate(client, trade, Some(terms))
-                    .source_eligible()
+    fn reserve_cached_fills(&mut self, order: &OrderAny, account: AccountId) {
+        let registry = self.registry.lock().expect("fill registry");
+        for event in order.events_ref() {
+            if let OrderEventAny::Filled(fill) = event
+                && fill.account_id == account
+                && fill.instrument_id == order.instrument_id()
+                && let Some(terms) = FillTerms::from_event(fill)
+                && registry.source_agrees(fill.client_order_id, fill.trade_id, terms)
             {
-                match self.ledger.prepare_fill(trade, terms) {
-                    Ok(charge) => self.ledger.install_fill(trade, charge),
+                match self.ledger.prepare_fill(fill.trade_id, terms) {
+                    Ok(charge) => self.ledger.install_fill(fill.trade_id, charge),
                     Err(e) => log::warn!("Kalshi cached fill reservation failed: {e:#}"),
                 }
             }
-            registry.install_order_effect(client, trade, terms);
-            if let Some(covering) = covering {
-                registry.install_net_effect(client, trade, NetEffect::Seeded { terms, covering });
-            }
         }
+    }
+
+    pub(super) fn refresh_order_receipts(&mut self, client: ClientOrderId) -> anyhow::Result<()> {
+        let barrier = Arc::clone(&self.barrier);
+        let registry = Arc::clone(&self.registry);
+        let barrier = barrier.lock().expect("settlement barrier lock");
+        let mut registry = registry.lock().expect("fill registry");
+        let receipts = registry.receipts_for_refresh(client).cloned().collect();
+        self.sync_receipts(&mut registry, &barrier, receipts)
+    }
+
+    /// Updates retained context from canonical applications, independently of recovery admission.
+    fn sync_receipts(
+        &mut self,
+        registry: &mut FillRegistry,
+        barrier: &SettlementBarrier,
+        mut receipts: Vec<OrderFilled>,
+    ) -> anyhow::Result<()> {
+        receipts.sort_unstable_by(|left, right| {
+            left.ts_event
+                .cmp(&right.ts_event)
+                .then_with(|| left.trade_id.cmp(&right.trade_id))
+        });
+        for mut fill in receipts {
+            let client = fill.client_order_id;
+            let Some(context) = self.orders.get(&client) else {
+                continue;
+            };
+            let Some(terms) = registry.expectation(client, fill.trade_id) else {
+                continue;
+            };
+            let instrument = fill.instrument_id;
+            if !registry.source_agrees(client, fill.trade_id, terms)
+                || context.order.instrument_id() != instrument
+                || context.order.order_side() != terms.side
+                || context
+                    .order
+                    .venue_order_id()
+                    .is_some_and(|id| id != terms.venue_order_id)
+                || context
+                    .order
+                    .account_id()
+                    .is_some_and(|id| id != fill.account_id)
+            {
+                continue;
+            }
+            let sealed = barrier.sealed(instrument);
+            let covered = self.seed_covers(fill.account_id, client, fill.trade_id, terms);
+            if !sealed && !covered && !self.positions.contains_key(&instrument) {
+                continue;
+            }
+
+            let mut order = context.order.clone();
+            if !order.trade_ids().contains(&&fill.trade_id) {
+                // The framework may claim an external order after the report was sent
+                fill.strategy_id = order.strategy_id();
+                order.apply(OrderEventAny::Filled(fill.clone()))?;
+            }
+            if !sealed && !covered {
+                let net = self
+                    .positions
+                    .get_mut(&instrument)
+                    .expect("opening position");
+                let quantity = fill.last_qty.as_decimal();
+                let signed = if fill.order_side == OrderSide::Buy {
+                    quantity
+                } else {
+                    -quantity
+                };
+                *net = net
+                    .checked_add(signed)
+                    .context("private position overflow")?;
+                self.positions_ts
+                    .entry(instrument)
+                    .and_modify(|ts| *ts = (*ts).max(fill.ts_event))
+                    .or_insert(fill.ts_event);
+            }
+            let context = self.orders.get_mut(&client).expect("recovery context");
+            context.order = order;
+            context.source_ts = context.source_ts.max(fill.ts_event);
+            registry.consume_receipt(&fill);
+        }
+        Ok(())
     }
 
     /// Inserts or replaces one cached order when the incoming record is not older.
@@ -2339,7 +2343,10 @@ impl PrivateState {
                     .into_iter()
                     .any(|id| !cached_trades.contains(id))
         }) {
-            self.registry.lock().expect("fill registry").attribute_order(&order, false);
+            self.registry
+                .lock()
+                .expect("fill registry")
+                .attribute_order(&order, false);
             return;
         }
 
@@ -2347,17 +2354,13 @@ impl PrivateState {
             prior.source_ts.max(order.ts_last())
         });
         let keep_start = prior.is_none() || !order.is_closed();
-        // A restarted ledger has not projected these fills, but the cached order and the
-        // seeded canonical position already contain them. Inclusion is that projection
-        // fact. It is not application: hydrate records Accepted from the cached events.
-        // Nautilus structure §§3 and 6: Cache order events and positions are the baseline.
-        // KNOWLEDGE §4: the registry only remembers what the framework does not, which is
-        // whether this baseline already counted the fill.
-        {
-            let mut registry = self.registry.lock().expect("fill registry");
-            registry.hydrate_order(&order);
+        self.registry
+            .lock()
+            .expect("fill registry")
+            .hydrate_order(&order);
+        if let Some(account) = cash_account {
+            self.reserve_cached_fills(&order, account);
         }
-        self.project_seeded_order(&order, cash_account);
 
         self.barrier
             .lock()
@@ -2699,6 +2702,7 @@ impl PrivateState {
             return Ok(());
         }
 
+        self.refresh_order_receipts(id)?;
         let Some(context) = self.orders.get_mut(&id) else {
             self.mutations.remove(&id);
             return Ok(());
@@ -2708,7 +2712,13 @@ impl PrivateState {
             let claimed = context.order.strategy_id().is_external()
                 && context.order.strategy_id() != order.strategy_id();
             let event = if claimed {
-                command.outcome_at(order, context.order.ts_last(), reason, denied, emitter)
+                command.outcome_at(
+                    order,
+                    context.order.ts_last().max(order.ts_last()),
+                    reason,
+                    denied,
+                    emitter,
+                )
             } else {
                 command.outcome(&context.order, reason, denied, emitter)
             };
@@ -3141,6 +3151,30 @@ impl PrivateState {
                 .is_some_and(|context| context.order.strategy_id().is_external())
     }
 
+    /// A verified decline keeps its venue charge and restores the conservative working hold.
+    pub(super) fn reserve_declined(&mut self) -> anyhow::Result<()> {
+        let registry = self.registry.lock().expect("fill registry");
+        let clients: HashSet<_> = self
+            .retry_frozen
+            .iter()
+            .flatten()
+            .map(|&(client, _, _)| client)
+            .collect();
+        let holds: Vec<_> = clients
+            .into_iter()
+            .filter_map(|client| {
+                self.orders.get(&client).map(|context| {
+                    delivery_reservation(&context.order, &registry).map(|hold| (client, hold))
+                })
+            })
+            .collect::<anyhow::Result<_>>()?;
+        drop(registry);
+        for (client, hold) in holds {
+            self.commit_reservation(client, hold);
+        }
+        Ok(())
+    }
+
     // REST reads that follow the cutoff must cover every notice up to it
     pub(super) fn begin_recovery(&mut self) -> u64 {
         // reports_admitted is cleared at the start of the pass, before any await.
@@ -3152,204 +3186,6 @@ impl PrivateState {
         // the read is in flight is absent, so this pass cannot offer its retry.
         self.retry_frozen = Some(registry.retry_predecessor_ids());
         self.notices_sequence
-    }
-
-    /// Remove declined fills' provisional order, net, and hold together.
-    ///
-    /// Scratch is computed from the untouched base. The registry is held through
-    /// revalidation, installation, and the flag change. A positive that won the
-    /// key is left in the base. A failed rebuild installs nothing. Design:108, root 2.
-    pub(super) fn rollback_declined_projections(&mut self) -> anyhow::Result<()> {
-        let mut selected = self
-            .registry
-            .lock()
-            .expect("fill registry")
-            .rollback_candidates();
-        if selected.is_empty() {
-            return Ok(());
-        }
-
-        let mut scratch = self.rebuild_without(&selected)?;
-
-        // The previous pass's evidence is the projection this rollback is
-        // reconsidering. A positive that wins before the swap must not let that
-        // pass grant while this collection is still reading. The pass retained
-        // after the read is the one that can open.
-        if let Some(pass) = self.retained.as_mut() {
-            pass.invalidated = true;
-        }
-
-        // The hook runs before the registry lock. The owner can record a positive
-        // on the copied key. It must not lock private state: this call holds it.
-        #[cfg(test)]
-        if let Some(hook) = self.test_gaps.rollback.take() {
-            let keys = selected
-                .iter()
-                .map(|candidate| (candidate.client, candidate.trade))
-                .collect();
-            hook(RollbackSelection { keys });
-        }
-
-        #[cfg(test)]
-        let mut installed = false;
-        loop {
-            let registry = Arc::clone(&self.registry);
-            let mut registry = registry.lock().expect("fill registry");
-            let still: Vec<RollbackCandidate> = selected
-                .iter()
-                .copied()
-                .filter(|candidate| registry.candidate_still_current(candidate))
-                .collect();
-            if still.len() == selected.len() {
-                if !still.is_empty() {
-                    let (orders, positions, ledger) = scratch;
-                    self.orders = orders;
-                    self.positions = positions;
-                    self.ledger = ledger;
-                    for candidate in &still {
-                        registry.commit_rollback(candidate.client, candidate.trade);
-                    }
-                    #[cfg(test)]
-                    {
-                        installed = true;
-                    }
-                }
-                break;
-            }
-            drop(registry);
-            // The copy is stale. Rebuild only the original keys that are still
-            // declined. Do not adopt a row that declined after the selection.
-            selected = still;
-            if selected.is_empty() {
-                break;
-            }
-            scratch = self.rebuild_without(&selected)?;
-        }
-
-        #[cfg(test)]
-        {
-            self.last_rollback = Some(self.rollback_commit_snapshot(installed));
-        }
-        Ok(())
-    }
-
-    /// Project `selected` off a clone of the current base. Does not install.
-    fn rebuild_without(
-        &self,
-        selected: &[RollbackCandidate],
-    ) -> anyhow::Result<(
-        HashMap<ClientOrderId, PrivateOrder>,
-        HashMap<InstrumentId, Decimal>,
-        AccountLedger,
-    )> {
-        let mut orders = self.orders.clone();
-        let mut positions = self.positions.clone();
-        let mut ledger = self.ledger.clone();
-
-        for candidate in selected {
-            if candidate.net_installed && candidate.terms.is_none() {
-                anyhow::bail!("declined fill lacks economics for rollback");
-            }
-
-            if let Some(context) = orders.get_mut(&candidate.client) {
-                if candidate.order_installed {
-                    // Order::events returns references. Replay needs owned events. Design:108, root 2.
-                    let events = context
-                        .order
-                        .events()
-                        .into_iter()
-                        .filter(|event| {
-                            !matches!(
-                                event,
-                                OrderEventAny::Filled(fill) if fill.trade_id == candidate.trade
-                            )
-                        })
-                        .cloned()
-                        .collect();
-                    context.order =
-                        OrderAny::from_events(events).context("declined fill rebuild failed")?;
-                }
-                if !context.order.is_closed() {
-                    let price = context
-                        .order
-                        .price()
-                        .context("open order lacks a price for hold refresh")?;
-                    let amount = super::account::hold(
-                        context.order.order_side(),
-                        context.order.leaves_qty().as_decimal(),
-                        price.as_decimal(),
-                    )?;
-                    ledger.release(candidate.client);
-                    ledger.reserve(candidate.client, amount)?;
-                } else {
-                    ledger.release(candidate.client);
-                }
-            }
-
-            if candidate.net_installed {
-                let terms = candidate.terms.expect("economics checked above");
-                let net = positions
-                    .get(&terms.instrument_id)
-                    .copied()
-                    .unwrap_or(Decimal::ZERO);
-                let signed = if terms.side == OrderSide::Buy {
-                    terms.quantity.as_decimal()
-                } else {
-                    -terms.quantity.as_decimal()
-                };
-                let next = net
-                    .checked_sub(signed)
-                    .context("declined fill net rollback overflow")?;
-                positions.insert(terms.instrument_id, next);
-            }
-        }
-
-        Ok((orders, positions, ledger))
-    }
-
-    /// Read the private projection at rollback commit, before a later refresh.
-    #[cfg(test)]
-    fn rollback_commit_snapshot(&self, installed: bool) -> RollbackCommit {
-        let mut filled = Vec::new();
-        let mut leaves = Vec::new();
-        let mut holds = Vec::new();
-        for (id, context) in &self.orders {
-            filled.push((*id, context.order.filled_qty().as_decimal()));
-            leaves.push((*id, context.order.leaves_qty().as_decimal()));
-            if let Some(price) = context.order.price()
-                && let Ok(amount) = super::account::hold(
-                    context.order.order_side(),
-                    context.order.leaves_qty().as_decimal(),
-                    price.as_decimal(),
-                )
-            {
-                holds.push((*id, amount));
-            }
-        }
-        filled.sort_by(|left, right| left.0.to_string().cmp(&right.0.to_string()));
-        leaves.sort_by(|left, right| left.0.to_string().cmp(&right.0.to_string()));
-        holds.sort_by(|left, right| left.0.to_string().cmp(&right.0.to_string()));
-        let mut nets: Vec<_> = self.positions.iter().map(|(id, net)| (*id, *net)).collect();
-        nets.sort_by(|left, right| left.0.to_string().cmp(&right.0.to_string()));
-        let inclusions = self
-            .registry
-            .lock()
-            .expect("fill registry")
-            .inclusion_flags();
-        let locked = self
-            .ledger
-            .balance()
-            .ok()
-            .map(|balance| balance.locked.as_decimal());
-        RollbackCommit {
-            filled,
-            leaves,
-            nets,
-            holds,
-            locked,
-            inclusions,
-            installed,
-        }
     }
 
     /// Bind snapshot fills that already name an owned order. Unbound rows stay in intake.
@@ -3627,12 +3463,14 @@ impl PrivateState {
                     });
             }
 
+            let registry = self.registry.lock().expect("fill registry");
             let volume = orders
                 .values()
                 .filter(|order| order.instrument_id() == *id)
                 .try_fold(Decimal::ZERO, |total, order| {
                     total
                         .checked_add(order.filled_qty().as_decimal())
+                        .and_then(|sum| sum.checked_add(admitted_quantity(order, &registry).ok()?))
                         .context("private traded volume overflow")
                 })?;
 
@@ -3664,17 +3502,16 @@ impl PrivateState {
             // even when an earlier partial is already on the order.
             let rejected_source = plan.fresh.iter().any(|fill| {
                 let terms = terms_of(&fill.report);
-                let evidence = registry.evaluate(client, fill.report.trade_id, Some(terms));
-                !evidence.source_eligible()
+                !registry.source_agrees(client, fill.report.trade_id, terms)
             });
             if rejected_source {
                 continue;
             }
             let unproved = plan.fresh.iter().any(|fill| {
                 let terms = terms_of(&fill.report);
-                let evidence = registry.evaluate(client, fill.report.trade_id, Some(terms));
                 registry.is_accepted(client, fill.report.trade_id)
-                    && (!plan.mapped || !evidence.source_eligible())
+                    && (!plan.mapped
+                        || !registry.source_agrees(client, fill.report.trade_id, terms))
             });
             if unproved && plan.original.filled_qty().as_decimal() <= Decimal::ZERO {
                 continue;
@@ -3810,9 +3647,7 @@ impl PrivateState {
                     && row.version != 0
                     && notice.version == row.version
                     && row.client.zip(row.terms).is_none_or(|(client, terms)| {
-                        registry
-                            .evaluate(client, row.trade, Some(terms))
-                            .installed()
+                        registry.delivery_covers(client, row.trade, terms, u64::MAX)
                     })
             });
             !staged
@@ -4041,10 +3876,15 @@ impl PrivateState {
             && self.order_awaits_fills(venue_id, source, fills);
         self.check_settled_order(source, fills, &order, instrument.id)?;
 
+        let sealed = self
+            .barrier
+            .lock()
+            .expect("settlement barrier lock")
+            .sealed(instrument.id);
         let original = order.clone();
         let mut before = Vec::new();
         let mut fresh = Vec::new();
-        let mut after = Vec::new();
+        let mut cancellation = None;
 
         if !order.is_closed() && order.venue_order_id().is_none() {
             let accepted = OrderAccepted::new(
@@ -4094,59 +3934,88 @@ impl PrivateState {
         let before_status = order.status();
         let before_filled = order.filled_qty();
         let mut withheld = false;
-        let mut sources = Vec::with_capacity(fills.len());
-
-        for fill in fills {
-            // Order inclusion and signed-net inclusion are separate. Design:106, root 2.
-            // Capture the validated row before a skip, an opening failure, or the next fill.
-            // An exact included fill still passes through the evaluator so a candidate
-            // objection can clear. A rejected candidate is not applied to this plan.
+        let sources = fills
+            .iter()
+            .map(|fill| (fill.trade_id, terms_of(fill)))
+            .collect();
+        // Previously delivered fills can be outside this REST page. Use their scoped
+        // economics for scratch coverage only.
+        let registry = self.registry.lock().expect("fill registry");
+        let installed_trades = order.trade_ids();
+        let omitted: Vec<_> = registry
+            .admitted_terms(id)
+            .filter(|(trade, terms)| {
+                terms.venue_order_id == venue_id
+                    && terms.instrument_id == instrument.id
+                    && terms.side == order.order_side()
+                    && terms.ts_event >= ts_accepted
+                    && terms.ts_event <= ts_last
+                    && !installed_trades.contains(&trade)
+                    && !registry.followed_decline(id, *trade)
+                    && fills.iter().all(|fill| fill.trade_id != *trade)
+            })
+            .map(|(trade, terms)| {
+                FillReport::new(
+                    emitter.account_id(),
+                    instrument.id,
+                    venue_id,
+                    trade,
+                    terms.side,
+                    terms.quantity,
+                    terms.price,
+                    terms.commission,
+                    nautilus_model::enums::LiquiditySide::NoLiquiditySide,
+                    Some(id),
+                    None,
+                    terms.ts_event,
+                    ts_init,
+                    None,
+                )
+            })
+            .collect();
+        drop(registry);
+        let mut covered: Vec<_> = fills
+            .iter()
+            .map(|fill| (fill, true))
+            .chain(omitted.iter().map(|fill| (fill, false)))
+            .collect();
+        covered.sort_unstable_by_key(|(fill, _)| (fill.ts_event, fill.trade_id));
+        for (fill, from_venue) in covered {
             let terms = terms_of(fill);
-            sources.push((fill.trade_id, terms));
-            let (order_included, net_included, proved, retry) = {
+            let (usable, pending, accepted, registry_receipt, declined, retry) = {
                 let registry = self.registry.lock().expect("fill registry");
-                let evidence = registry.evaluate(id, fill.trade_id, Some(terms));
-                let accepted = registry.is_accepted(id, fill.trade_id);
-                // An exact source may repair a candidate objection without clearing it.
-                // A contrary source cannot authorize a cancel. Dispatch installs only
-                // a usable source. Clearance waits for the successful finish.
-                let usable = evidence.source_eligible();
-                if !usable {
-                    withheld = true;
-                }
-                // Both effects are already on this base. Another plan would double count.
-                if evidence.order_present() && evidence.net_present() {
-                    continue;
-                }
-                // A row that is not Accepted still reaches the opening check or the
-                // send fence. Leaving it out makes the cumulative check fail first.
-                // An Accepted repair needs a mapped source the established facts accept.
-                // A candidate objection does not block that repair.
-                let may_project = !accepted || (usable && mapped);
-                if !may_project {
-                    withheld = true;
-                    continue;
-                }
-                let retry =
+                (
+                    registry.source_agrees(id, fill.trade_id, terms),
+                    registry.is_pending(id, fill.trade_id),
+                    registry.is_accepted(id, fill.trade_id),
+                    registry.accepted_receipt(id, fill.trade_id).is_some(),
+                    registry.followed_decline(id, fill.trade_id),
                     registry
                         .declined_attempt(id, fill.trade_id)
                         .map(|attempt| RetryPredecessor {
                             attempt,
                             session: self.session.clone(),
                             admitted: false,
-                        });
-                (
-                    evidence.order_present(),
-                    evidence.net_present(),
-                    accepted,
-                    retry,
+                        }),
                 )
             };
-
+            withheld |= !usable;
             let already_on_order = order.trade_ids().contains(&&fill.trade_id);
-            let net = !net_included;
-            if !order_included && !already_on_order {
-                let filled = OrderFilled::new(
+            if !from_venue && !accepted && !pending {
+                withheld = true;
+                continue;
+            }
+            if accepted
+                && !already_on_order
+                && (!usable || declined && !mapped && !self.allows_unmapped_fill_replay(id))
+            {
+                withheld = true;
+                continue;
+            }
+            let event = if already_on_order {
+                None
+            } else {
+                let event = OrderEventAny::Filled(OrderFilled::new(
                     order.trader_id(),
                     order.strategy_id(),
                     instrument.id,
@@ -4167,30 +4036,27 @@ impl PrivateState {
                     None,
                     Some(fill.commission),
                     None,
-                );
-
-                let event = OrderEventAny::Filled(filled);
+                ));
                 order.apply(event.clone())?;
-                // A proof already on the key suppresses the copy. Design:42, root 1.
-                let send = !proved;
-                fresh.push(PlannedFill {
-                    event: Some(event),
-                    report: fill.clone(),
-                    send,
-                    net,
-                    // Only a Declined resend carries retry authority. An initial
-                    // Noticed send and a pure projection do not.
-                    retry: send.then_some(retry).flatten(),
-                });
-            } else {
-                fresh.push(PlannedFill {
-                    event: None,
-                    report: fill.clone(),
-                    send: false,
-                    net,
-                    retry: None,
-                });
-            }
+                Some(event)
+            };
+            fresh.push(PlannedFill {
+                event: if from_venue && !pending { event } else { None },
+                report: fill.clone(),
+                net: !sealed
+                    && !(usable
+                        && self.seed_covers(emitter.account_id(), id, fill.trade_id, terms))
+                    && (usable || !original.events_ref().iter().any(|event| matches!(event,
+                        OrderEventAny::Filled(prior) if prior.trade_id == fill.trade_id
+                            && prior.account_id == fill.account_id && prior.order_side == terms.side
+                            && prior.venue_order_id == venue_id && prior.instrument_id == instrument.id
+                            && FillTerms::from_event(prior).is_some_and(|terms|
+                                self.seed_covers(prior.account_id, id, prior.trade_id, terms)))))
+                    && (!accepted || registry_receipt),
+                admitted: pending || accepted,
+                venue_reported: from_venue,
+                retry,
+            });
         }
 
         let available = order.filled_qty().as_decimal();
@@ -4198,7 +4064,7 @@ impl PrivateState {
             let registry = self.registry.lock().expect("fill registry");
             let has_omission = |trade| {
                 registry.is_accepted(id, trade)
-                    && !registry.evaluate(id, trade, None).credits()
+                    && !registry.application_proved(id, trade)
                     && !fills.iter().any(|fill| fill.trade_id == trade)
             };
             anyhow::ensure!(
@@ -4250,7 +4116,7 @@ impl PrivateState {
 
             let event = OrderEventAny::Canceled(canceled);
             order.apply(event.clone())?;
-            after.push(event);
+            cancellation = Some(event);
         }
 
         let external = if order.strategy_id().is_external() {
@@ -4291,12 +4157,13 @@ impl PrivateState {
             venue_id,
             before,
             fresh,
-            after,
+            cancellation,
             external,
             external_before,
             sources,
             source_ts: ts_last,
             mapped,
+            withheld,
         }))
     }
 
@@ -4441,21 +4308,23 @@ impl PrivateState {
     ) -> anyhow::Result<()> {
         let id = order.client_order_id();
 
-        if self
-            .barrier
-            .lock()
-            .expect("settlement barrier lock")
-            .sealed(instrument_id)
-            && (source.fill_count_fp.0 > order.filled_qty().as_decimal()
-                || fills
-                    .iter()
-                    .any(|fill| !self.order_effect_matches(id, fill)))
-        {
-            self.barrier
-                .lock()
-                .expect("settlement barrier lock")
-                .block();
-            anyhow::bail!("unapplied execution evidence after settlement");
+        let mut barrier = self.barrier.lock().expect("settlement barrier lock");
+        if barrier.sealed(instrument_id) {
+            let registry = self.registry.lock().expect("fill registry");
+            let covered = admitted_quantity(order, &registry)?;
+            let filled = order
+                .filled_qty()
+                .as_decimal()
+                .checked_add(covered)
+                .context("Kalshi execution quantity overflow")?;
+            if source.fill_count_fp.0 > filled
+                || fills.iter().any(|fill| {
+                    !registry.delivery_covers(id, fill.trade_id, terms_of(fill), u64::MAX)
+                })
+            {
+                barrier.block();
+                anyhow::bail!("unapplied execution evidence after settlement");
+            }
         }
 
         Ok(())
@@ -4581,11 +4450,7 @@ impl PrivateState {
                             (notice_matches && intake_matches).then_some(*id)
                         }
                     };
-                if client.is_some_and(|id| {
-                    registry
-                        .evaluate(id, report.trade_id, Some(terms))
-                        .source_eligible()
-                }) {
+                if client.is_some_and(|id| registry.source_agrees(id, report.trade_id, terms)) {
                     let charge = self.ledger.prepare_fill(report.trade_id, terms)?;
                     self.ledger.install_fill(report.trade_id, charge);
                 }
@@ -4649,7 +4514,7 @@ impl PrivateState {
             .client_order_id
             .or_else(|| cache.client_order_id(&report.venue_order_id).copied());
         let received = id.is_some_and(|id| super::has_trade(cache, active, id, report.trade_id));
-        let covered = id.is_some_and(|id| self.order_effect_matches(id, report));
+        let covered = id.is_some_and(|id| self.canonical_fill_matches(id, report));
 
         if !received
             && (cache.instrument_close(&report.instrument_id).is_some()
@@ -4663,6 +4528,12 @@ impl PrivateState {
     }
 
     /// Captures a validated row before another row or a stale plan can discard it.
+    fn allows_unmapped_fill_replay(&self, client: ClientOrderId) -> bool {
+        self.mutations
+            .get(&client)
+            .is_some_and(|pending| pending.dispatched && pending.terms.is_none())
+    }
+
     pub(super) fn observe_recovery_fill(
         &self,
         source: &VenueOrder,
@@ -4693,6 +4564,12 @@ impl PrivateState {
             Some(fill.instrument_id),
         );
         registry.observe_candidate(client, fill.trade_id, terms_of(fill));
+        if (source.order_type != VenueOrderType::Limit || source.status == VenueStatus::Unknown)
+            && !self.allows_unmapped_fill_replay(client)
+            && registry.followed_decline(client, fill.trade_id)
+        {
+            registry.note_recovery_disagreement(client, fill.trade_id, true);
+        }
         Ok(())
     }
 
@@ -4714,15 +4591,21 @@ impl PrivateState {
         };
 
         let source_ts = context.source_ts.max(order.ts_last());
-
-        ts_last < source_ts && source.fill_count_fp.0 <= order.filled_qty().as_decimal() && {
-            let registry = self.registry.lock().expect("fill registry");
-            fills.iter().all(|fill| {
-                registry
-                    .evaluate(id, fill.trade_id, Some(terms_of(fill)))
-                    .order_present()
-            })
+        if ts_last >= source_ts {
+            return false;
         }
+        let registry = self.registry.lock().expect("fill registry");
+        covered_quantity(order, &registry, |trade| {
+            registry.application_proved(id, trade)
+        })
+        .ok()
+        .and_then(|quantity| order.filled_qty().as_decimal().checked_add(quantity))
+        .is_some_and(|quantity| source.fill_count_fp.0 <= quantity)
+            && fills.iter().all(|fill| {
+                order.trade_ids().contains(&&fill.trade_id)
+                    || registry.application_proved(id, fill.trade_id)
+                        && registry.source_agrees(id, fill.trade_id, terms_of(fill))
+            })
     }
 
     // A canceled order stays open until REST shows the fills notified for it
@@ -4747,11 +4630,7 @@ impl PrivateState {
     }
 
     fn cancel_awaits_fills(&self, plan: &OrderPlan, registry: &FillRegistry) -> bool {
-        if !plan
-            .after
-            .iter()
-            .any(|event| matches!(event, OrderEventAny::Canceled(_)))
-        {
+        if plan.cancellation.is_none() {
             return false;
         }
 
@@ -4800,11 +4679,11 @@ impl PrivateState {
         !order.is_closed() && (ts_last >= source_ts || terminal_progress(order, source))
     }
 
-    /// Checks a source against the event on the installed private order.
-    fn order_effect_matches(&self, id: ClientOrderId, fill: &FillReport) -> bool {
+    /// Checks a source against the canonical execution receipt.
+    fn canonical_fill_matches(&self, id: ClientOrderId, fill: &FillReport) -> bool {
         let registry = self.registry.lock().expect("fill registry");
-        let evidence = registry.evaluate(id, fill.trade_id, Some(terms_of(fill)));
-        evidence.source_eligible() && evidence.order_present()
+        registry.is_accepted(id, fill.trade_id)
+            && registry.source_agrees(id, fill.trade_id, terms_of(fill))
     }
 
     /// Opening nets from contributions still missing on this base. Design:106, root 2.
@@ -4912,7 +4791,13 @@ impl PrivateState {
             return Err(e);
         }
         anyhow::ensure!(
-            deltas.keys().all(|id| self.observed_opening(*id)),
+            plans
+                .iter()
+                .flat_map(|plan| &plan.fresh)
+                .all(|fill| !fill.net
+                    || fill.admitted
+                    || !deltas.contains_key(&fill.report.instrument_id)
+                    || self.observed_opening(fill.report.instrument_id)),
             "fills lack explicit position coverage"
         );
         anyhow::ensure!(
@@ -5026,12 +4911,17 @@ impl PrivateState {
             instrument_id: id,
             value,
             ts_event: timestamp,
+            flat_only,
             ..
         } in settlements
         {
             anyhow::ensure!(
                 timestamps.get(id).is_none_or(|last| *last <= *timestamp),
                 "settlement precedes collected execution evidence"
+            );
+            anyhow::ensure!(
+                !flat_only || positions.get(id).is_some_and(Decimal::is_zero),
+                "final close lacks authoritative flat exposure"
             );
             apply_settlement(&mut positions, *id, *value)?;
         }
@@ -5066,7 +4956,7 @@ impl PrivateState {
         }
     }
 
-    /// Emits planned order events and applies their fills to private position state.
+    /// Emits planned order events and records Cash obligations.
     ///
     /// # Errors
     ///
@@ -5097,19 +4987,17 @@ impl PrivateState {
         let fills = ordered_fills(&plans);
         let mut rejected: HashSet<ClientOrderId> = HashSet::new();
 
-        // Prevalidate every fallible scratch change before any send. Design:42, root 1.
-        let mut preview_positions = self.positions.clone();
-        for (_, planned) in &fills {
-            if !planned.net {
-                continue;
-            }
-            apply_fill(
-                &mut preview_positions,
-                planned.report.instrument_id,
-                &planned.report,
-            )?;
+        // Check the projected position range before any delivery can commit Cash
+        let mut projected = self.positions.clone();
+        for (_, fill) in fills.iter().filter(|(_, fill)| fill.net) {
+            apply_fill(&mut projected, fill.report.instrument_id, &fill.report)?;
         }
 
+        let mut dispatched = DispatchedPlans {
+            exposure: self.positions.clone(),
+            objection_cutoff,
+            ..DispatchedPlans::default()
+        };
         for plan in &plans {
             self.begin_plan(plan, emitter)?;
         }
@@ -5119,27 +5007,10 @@ impl PrivateState {
             let id = plan.original.client_order_id();
             let report = &planned.report;
             let owned = !plan.original.strategy_id().is_external();
-            // Price the scratch before the offer. The commit below only inserts this amount.
-            let projected_hold = if let Some(event) = &planned.event {
-                let mut scratch = self
-                    .orders
-                    .get(&id)
-                    .expect("plan owns context")
-                    .order
-                    .clone();
-                scratch
-                    .apply(event.clone())
-                    .map_err(|error| anyhow::anyhow!(error))?;
-                Some(reservation_amount(&scratch)?)
-            } else {
-                None
-            };
-
-            // Reserve, send, and commit under one registry lock. Design:42, Design:56, root 1.
-            // try_send_order_event only offers the channel. It does not borrow Cache or run the engine.
-            // Owner-first: private state is already held. Wait so the owner can take the registry
-            // lock, then block in `registry.lock` below. Design:42, Design:56, root 1.
-            // Other peers send in parallel. Only the armed registry waits. Design:42, root 1.
+            if rejected.contains(&id) {
+                continue;
+            }
+            // The owner-first fence runs before the registry guard.
             #[cfg(test)]
             let owner_first = OWNER_FIRST.load(std::sync::atomic::Ordering::SeqCst)
                 && send_fence_targets(&self.registry);
@@ -5148,184 +5019,121 @@ impl PrivateState {
                 wait_send_fence();
                 REGISTRY_WAIT.store(true, std::sync::atomic::Ordering::SeqCst);
             }
-            let mut registry = self.registry.lock().expect("fill registry");
+            let registry_handle = Arc::clone(&self.registry);
+            let mut registry = registry_handle.lock().expect("fill registry");
             #[cfg(test)]
             if owner_first {
                 REGISTRY_WAIT.store(false, std::sync::atomic::Ordering::SeqCst);
                 OWNER_FIRST.store(false, std::sync::atomic::Ordering::SeqCst);
             }
             let terms = terms_of(report);
-            let accepted_now = registry.is_accepted(id, report.trade_id);
-            let retry_ready = planned.retry.as_ref().is_some_and(|retry| {
-                retry.admitted
-                    && registry.declined_retry_ready(id, report.trade_id, retry.attempt, terms)
-            });
-            // Authority is gone and no positive won. Do not enqueue or install.
-            if planned.retry.is_some() && !accepted_now && !retry_ready {
-                drop(registry);
-                if self.retry_collector_current(self.spawned_generation) {
-                    return Err(RetryRefused.into());
-                }
-                continue;
-            }
-
+            let trade = report.trade_id;
+            let accepted = registry.is_accepted(id, trade);
+            let retry = planned.retry.as_ref().filter(|retry| retry.admitted);
             registry.observe_bound(
                 id,
-                report.trade_id,
+                trade,
                 report.ts_event,
                 owned,
                 Some(report.venue_order_id),
                 Some(report.instrument_id),
             );
-            // Re-evaluate under this guard. A positive that wins before reservation
-            // suppresses the offer. An Accepted effect still needs a mapped source
-            // the established facts accept. An unmapped or contrary source installs
-            // nothing. An exact mapped candidate clears only its own objection.
-            let evidence = registry.evaluate(id, report.trade_id, Some(terms));
-            // A candidate objection stays set. An exact eligible source may still
-            // install the missing effect. A contrary source installs nothing and
-            // does not authorize this plan's cancel, time, or mutation.
-            let projects = retry_ready
-                || evidence.supports_repair(objection_cutoff) && (!accepted_now || plan.mapped);
-            if !projects {
-                drop(registry);
-                rejected.insert(id);
-                if let Some(context) = self.orders.get(&id) {
-                    self.barrier
-                        .lock()
-                        .expect("settlement barrier lock")
-                        .receipt(&context.order);
-                }
-                continue;
-            }
-            let charge = self.ledger.prepare_fill(report.trade_id, terms)?;
-            let order_included = evidence.order_present();
-            let net_included = evidence.net_present();
-            let event_id = planned.event.as_ref().map(|event| match event {
-                OrderEventAny::Filled(filled) => filled.event_id,
-                _ => UUID4::new(),
-            });
-            // A winning positive suppresses only the send. Missing projection stays.
-            let sending = !accepted_now
-                && planned.send
-                && planned.event.is_some()
-                && event_id
-                    .is_some_and(|event_id| registry.begin_send(id, report.trade_id, event_id));
-            if planned.retry.is_some() && !accepted_now && !sending {
-                drop(registry);
+            let current = registry.source_current(id, trade, terms, objection_cutoff);
+            if !accepted
+                && planned.retry.is_some()
+                && (!current
+                    || retry.is_none_or(|retry| {
+                        registry.declined_attempt(id, trade) != Some(retry.attempt)
+                    }))
+            {
                 if self.retry_collector_current(self.spawned_generation) {
+                    registry.note_recovery_disagreement(id, trade, false);
                     return Err(RetryRefused.into());
                 }
                 continue;
             }
-            if sending {
-                // Design:42, Design:56, root 1. The registry lock is held. A proof can close the
-                // sender or observe the owner racing this reservation before try_send.
-                // A fence armed for a different peer must not close this sender.
-                #[cfg(test)]
-                if send_fence_targets(&self.registry) {
-                    wait_send_fence();
+            let unmapped_replay = accepted && !plan.mapped && registry.followed_decline(id, trade);
+            if !current || unmapped_replay && !self.allows_unmapped_fill_replay(id) {
+                if unmapped_replay {
+                    registry.note_recovery_disagreement(id, trade, true);
                 }
-                // The cutoff is this read: after the fence, immediately before the offer.
-                // A loss observed earlier still refuses. A loss after this read does not.
-                if planned.retry.is_some()
-                    && let Some(check) = transport.as_ref()
-                {
-                    let fresh = (check.sample)();
-                    if fresh != Some(check.epoch) {
-                        registry.abort_send(id, report.trade_id);
-                        drop(registry);
-                        if self.retry_collector_current(self.spawned_generation) {
+                rejected.insert(id);
+                continue;
+            }
+            let charge = self.ledger.prepare_fill(trade, terms)?;
+            let order = &self.orders[&id].order;
+            let pending = registry.is_pending(id, trade);
+            let admitted = covered_quantity(order, &registry, |trade| {
+                !registry.followed_decline(id, trade)
+                    || plan.sources.iter().any(|&(source, terms)| {
+                        source == trade
+                            && registry.source_current(id, trade, terms, objection_cutoff)
+                    })
+            })?;
+            let additional = if !accepted && !pending && planned.event.is_some() {
+                terms.quantity.as_decimal()
+            } else {
+                Decimal::ZERO
+            };
+            let hold = reservation_after_delivery(
+                order,
+                admitted
+                    .checked_add(additional)
+                    .context("Kalshi execution quantity overflow")?,
+            )?;
+            let exposure = planned
+                .net
+                .then(|| position_after_fill(&dispatched.exposure, report.instrument_id, report))
+                .transpose()?;
+            if let Some(event @ OrderEventAny::Filled(fill)) = &planned.event
+                && !accepted
+            {
+                let delivery_id = if plan.external.is_some() {
+                    report.report_id
+                } else {
+                    fill.event_id
+                };
+                let offered =
+                    registry.offer(id, trade, delivery_id, retry.map(|r| r.attempt), || {
+                        #[cfg(test)]
+                        if send_fence_targets(&self.registry) {
+                            wait_send_fence();
+                        }
+                        if retry.is_some()
+                            && let Some(check) = transport.as_ref()
+                            && (check.sample)() != Some(check.epoch)
+                        {
                             return Err(RetryRefused.into());
                         }
+                        if plan.external.is_some() {
+                            emitter.try_send_execution_report(ExecutionReport::Fill(Box::new(
+                                report.clone(),
+                            )))
+                        } else {
+                            emitter.try_send_order_event(event.clone())
+                        }
+                    });
+                if offered.as_ref().is_err_and(|e| e.is::<RetryRefused>()) {
+                    if !self.retry_collector_current(self.spawned_generation) {
                         continue;
                     }
+                    registry.note_recovery_disagreement(id, trade, false);
                 }
-                let sent = if plan.external.is_some() {
-                    emitter
-                        .try_send_execution_report(ExecutionReport::Fill(Box::new(report.clone())))
-                } else {
-                    emitter.try_send_order_event(
-                        planned
-                            .event
-                            .clone()
-                            .expect("sending requires the planned event"),
-                    )
-                };
-                if let Err(error) = sent {
-                    // Design:42, root 1. Channel failure restores the predecessor and installs nothing.
-                    registry.abort_send(id, report.trade_id);
-                    drop(registry);
-                    return Err(error);
-                }
+                offered?;
             }
 
-            self.ledger.install_fill(report.trade_id, charge);
-            if !order_included {
-                if let Some(event) = planned.event.clone() {
-                    if let Err(error) = self
-                        .orders
-                        .get_mut(&id)
-                        .expect("plan owns context")
-                        .order
-                        .apply(event)
-                    {
-                        if sending {
-                            registry.abort_send(id, report.trade_id);
-                        }
-                        drop(registry);
-                        return Err(error.into());
-                    }
-                    registry.install_order_effect(id, report.trade_id, terms);
-                    // Field assignment keeps the registry guard. A method on `self`
-                    // would borrow the registry lock's owner again.
-                    if let Some(amount) = projected_hold {
-                        self.ledger.release(id);
-                        if let Some(amount) = amount {
-                            self.ledger
-                                .reserve(id, amount)
-                                .expect("released client reservation can be replaced");
-                        }
-                    }
-                } else if let Some(installed) = self.orders.get(&id).and_then(|context| {
-                    context
-                        .order
-                        .events()
-                        .into_iter()
-                        .find_map(|event| match event {
-                            OrderEventAny::Filled(fill) if fill.trade_id == report.trade_id => {
-                                FillTerms::from_event(fill)
-                            }
-                            _ => None,
-                        })
-                }) {
-                    registry.install_order_effect(id, report.trade_id, installed);
-                }
+            if !accepted && !registry.is_pending(id, trade) {
+                rejected.insert(id);
+                continue;
             }
-
-            if planned.net && !net_included {
-                if let Err(error) = apply_fill(&mut self.positions, report.instrument_id, report) {
-                    if sending {
-                        registry.abort_send(id, report.trade_id);
-                    }
-                    drop(registry);
-                    return Err(error);
-                }
-                registry.install_net_effect(
-                    id,
-                    report.trade_id,
-                    super::fill_registry::NetEffect::Committed(terms),
-                );
-                self.positions_ts
-                    .entry(report.instrument_id)
-                    .and_modify(|ts| *ts = (*ts).max(report.ts_event))
-                    .or_insert(report.ts_event);
+            self.ledger.install_fill(trade, charge);
+            self.commit_reservation(id, hold);
+            if !planned.venue_reported {
+                dispatched.previously_delivered.insert((id, trade), terms);
             }
-
-            if sending {
-                registry.commit_send(id, report.trade_id);
+            if let Some(exposure) = exposure {
+                dispatched.exposure.insert(report.instrument_id, exposure);
             }
-            // Order, net, inclusion, reservation, and Pending UUID share this guard.
             #[cfg(test)]
             let fill_commit = self.test_gaps.fill_commit.clone();
             #[cfg(test)]
@@ -5353,8 +5161,6 @@ impl PrivateState {
                     .ok()
                     .map(|balance| balance.locked.as_decimal())
                     .unwrap_or_default(),
-                order_included: registry.is_order_included(id, report.trade_id),
-                net_included: registry.is_net_included(id, report.trade_id),
                 attempt: registry.attempt_id(id, report.trade_id),
                 reserved: self.ledger.client_reservation(id),
             };
@@ -5367,30 +5173,15 @@ impl PrivateState {
 
         let registry_handle = Arc::clone(&self.registry);
         let barrier_handle = Arc::clone(&self.barrier);
-        let mut dispatched = DispatchedPlans {
-            objection_cutoff,
-            ..DispatchedPlans::default()
-        };
         for plan in plans {
             let id = plan.original.client_order_id();
             let instrument = plan.original.instrument_id();
             let mut barrier = barrier_handle.lock().expect("settlement barrier lock");
             let mut registry = registry_handle.lock().expect("fill registry");
-            for &(trade, terms) in &plan.sources {
-                let evidence = registry.evaluate(id, trade, Some(terms));
-                if (evidence.order_present() || registry.is_accepted(id, trade))
-                    && evidence.supports_repair(objection_cutoff)
-                {
-                    let charge = self.ledger.prepare_fill(trade, terms)?;
-                    self.ledger.install_fill(trade, charge);
-                }
-            }
             if rejected.contains(&id)
                 || self.cancel_awaits_fills(&plan, &registry)
                 || plan.sources.iter().any(|&(trade, terms)| {
-                    !registry
-                        .evaluate(id, trade, Some(terms))
-                        .corroborates(objection_cutoff)
+                    !registry.delivery_covers(id, trade, terms, objection_cutoff)
                 })
             {
                 dispatched.rejected_markets.insert(instrument);
@@ -5401,13 +5192,16 @@ impl PrivateState {
             let source_ts = plan.source_ts;
             let has_events = plan.has_events();
             if let Some(client) = plan.covered_client() {
+                if plan.result.is_closed() && !plan.withheld {
+                    dispatched.terminal.insert(client);
+                }
                 dispatched.mapped_children.insert(client);
-                dispatched.fill_sources.extend(plan.fill_sources());
+            }
+            dispatched.fill_sources.extend(plan.fill_sources());
+            if has_events {
+                barrier.receipt(&plan.result);
             }
             self.finish_plan(plan, emitter)?;
-            if has_events {
-                barrier.receipt(&self.orders.get(&id).expect("plan owns context").order);
-            }
             if records_execution {
                 registry.note_execution_time(instrument, source_ts);
             }
@@ -5424,15 +5218,16 @@ impl PrivateState {
         let id = plan.original.client_order_id();
         // Price the original and every preliminary event before insertion.
         // A failed scratch changes no client binding, order, or reservation.
-        let original_hold = reservation_amount(&plan.original)?;
+        let registry_handle = Arc::clone(&self.registry);
+        let registry = registry_handle.lock().expect("fill registry");
+        let original_hold = delivery_reservation(&plan.original, &registry)?;
         let mut staged = plan.original.clone();
         let mut staged_holds = Vec::with_capacity(plan.before.len());
         for event in &plan.before {
-            staged
-                .apply(event.clone())
-                .map_err(|error| anyhow::anyhow!(error))?;
-            staged_holds.push(reservation_amount(&staged)?);
+            staged.apply(event.clone())?;
+            staged_holds.push(delivery_reservation(&staged, &registry)?);
         }
+        drop(registry);
 
         self.bindings.install(plan.venue_id, &plan.original, None);
         let source_ts = self
@@ -5517,54 +5312,31 @@ impl PrivateState {
             self.mutations.remove(&id);
         }
 
-        let mut staged = self
-            .orders
-            .get(&id)
-            .expect("plan owns context")
-            .order
-            .clone();
-        let mut staged_holds = Vec::with_capacity(plan.after.len());
-        for event in &plan.after {
-            staged
-                .apply(event.clone())
-                .map_err(|error| anyhow::anyhow!(error))?;
-            staged_holds.push(reservation_amount(&staged)?);
-        }
-
+        let canceled = if let Some(event) = &plan.cancellation {
+            let mut order = self.orders[&id].order.clone();
+            order.apply(event.clone())?;
+            Some(order)
+        } else {
+            None
+        };
         if let Some(report) = plan.external {
             emitter.try_send_execution_report(ExecutionReport::OrderWithFills(
                 Box::new(report),
                 Vec::new(),
             ))?;
-
-            for (event, amount) in plan.after.into_iter().zip(staged_holds) {
-                self.orders
-                    .get_mut(&id)
-                    .expect("plan owns context")
-                    .order
-                    .apply(event)?;
-                self.commit_reservation(id, amount);
-            }
             if plan.mapped {
                 self.ledger.release_external(plan.venue_id);
             }
-        } else {
-            for (event, amount) in plan.after.into_iter().zip(staged_holds) {
-                emitter.try_send_order_event(event.clone())?;
-                self.orders
-                    .get_mut(&id)
-                    .expect("plan owns context")
-                    .order
-                    .apply(event)?;
-                self.commit_reservation(id, amount);
-            }
+        } else if let Some(event) = plan.cancellation {
+            emitter.try_send_order_event(event)?;
         }
-
-        {
-            let context = self.orders.get_mut(&id).expect("plan owns context");
-            if plan.mapped {
-                context.source_ts = context.source_ts.max(plan.source_ts);
-            }
+        let context = self.orders.get_mut(&id).expect("plan owns context");
+        if let Some(order) = canceled {
+            context.order = order;
+            self.ledger.release(id);
+        }
+        if plan.mapped {
+            context.source_ts = context.source_ts.max(plan.source_ts);
         }
 
         Ok(())
@@ -5619,16 +5391,20 @@ impl PrivateState {
         );
         anyhow::ensure!(
             self.orders.values().all(|context| context.order.is_closed()
-                || context.order.instrument_id() != instrument.id),
+                || context.order.instrument_id() != instrument.id
+                || collection.is_some_and(|plans| plans
+                    .terminal
+                    .contains(&context.order.client_order_id()))),
             "settlement has unresolved orders"
         );
-        let exposure = self
-            .positions
+        let exposure = collection
+            .map_or(&self.positions, |plans| &plans.exposure)
             .get(&instrument.id)
             .copied()
-            .unwrap_or(Decimal::ZERO);
+            .unwrap_or_default();
         barrier.prepare(instrument.id, value, ts_event, exposure)?;
         let mut positions = self.positions.clone();
+        positions.insert(instrument.id, exposure);
         if apply_settlement(&mut positions, instrument.id, value)? {
             let report = PositionStatusReport::new(
                 emitter.account_id(),
@@ -5643,9 +5419,9 @@ impl PrivateState {
             );
 
             emitter.try_send_execution_report(ExecutionReport::Position(Box::new(report)))?;
-            self.positions = positions;
-            self.positions_ts.insert(instrument.id, ts_event);
         }
+        self.positions = positions;
+        self.positions_ts.insert(instrument.id, ts_event);
         if let Some(observations) = &mut self.opening_observations {
             observations.remove(&instrument.id);
         }
@@ -5920,6 +5696,7 @@ pub(super) struct Settlement {
     pub(super) value: Decimal,
     pub(super) ts_event: UnixNanos,
     pub(super) net: Option<Decimal>,
+    pub(super) flat_only: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -5946,15 +5723,11 @@ pub(super) struct TransportSample<'a> {
     pub sample: &'a dyn Fn() -> Option<(u64, u64)>,
 }
 
-/// One planned fill. `send` enqueues the engine event. `net` applies the signed quantity.
-///
-/// Design:106, root 2. Order inclusion and signed-net inclusion stay separate.
-///
 /// Declined predecessor captured while the fill was planned.
 ///
 /// `admitted` is stamped at dispatch from the collecting worker, the planning
 /// session, the active epoch, and this plan's mapped source. It is not authority
-/// by itself: reservation re-reads the live row.
+/// by itself: delivery rechecks the live row.
 #[derive(Clone, Debug)]
 pub(super) struct RetryPredecessor {
     pub attempt: UUID4,
@@ -5966,15 +5739,13 @@ pub(super) struct RetryPredecessor {
 pub(super) struct PlannedFill {
     pub event: Option<OrderEventAny>,
     pub report: FillReport,
-    pub send: bool,
     pub net: bool,
+    admitted: bool,
+    venue_reported: bool,
     pub retry: Option<RetryPredecessor>,
 }
 
-/// A plan contributes a position source time only with traded quantity or a fresh fill.
-///
-/// A zero-fill cancellation supplies neither. The same predicate feeds the current
-/// maximum and `record_execution`.
+/// A position source time needs traded quantity or a fresh fill.
 fn plan_contributes(plan: &OrderPlan) -> bool {
     plan.result.filled_qty().as_decimal() > Decimal::ZERO || !plan.fresh.is_empty()
 }
@@ -5984,7 +5755,10 @@ fn plan_contributes(plan: &OrderPlan) -> bool {
 pub(super) struct DispatchedPlans {
     pub mapped_children: HashSet<ClientOrderId>,
     pub fill_sources: HashMap<(ClientOrderId, TradeId), FillTerms>,
+    previously_delivered: HashMap<(ClientOrderId, TradeId), FillTerms>,
     pub rejected_markets: HashSet<InstrumentId>,
+    pub exposure: HashMap<InstrumentId, Decimal>,
+    terminal: HashSet<ClientOrderId>,
     objection_cutoff: u64,
 }
 
@@ -5998,12 +5772,14 @@ impl DispatchedPlans {
             self.rejected_markets.contains(&id)
         });
         !rejected
-            && self.fill_sources.iter().all(|(&(client, trade), &terms)| {
-                instrument.is_some_and(|id| id != terms.instrument_id)
-                    || registry
-                        .evaluate(client, trade, Some(terms))
-                        .corroborates(self.objection_cutoff)
-            })
+            && self
+                .fill_sources
+                .iter()
+                .chain(&self.previously_delivered)
+                .all(|(&(client, trade), &terms)| {
+                    instrument.is_some_and(|id| id != terms.instrument_id)
+                        || registry.delivery_covers(client, trade, terms, self.objection_cutoff)
+                })
     }
 }
 
@@ -6027,12 +5803,13 @@ pub struct OrderPlan {
     venue_id: VenueOrderId,
     before: Vec<OrderEventAny>,
     fresh: Vec<PlannedFill>,
-    after: Vec<OrderEventAny>,
+    cancellation: Option<OrderEventAny>,
     external: Option<OrderStatusReport>,
     external_before: Option<OrderStatusReport>,
     sources: Vec<(TradeId, FillTerms)>,
     source_ts: UnixNanos,
     pub(super) mapped: bool,
+    withheld: bool,
 }
 
 impl OrderPlan {
@@ -6060,7 +5837,9 @@ impl OrderPlan {
     }
 
     pub(super) fn has_events(&self) -> bool {
-        !self.before.is_empty() || !self.fresh.is_empty() || !self.after.is_empty()
+        !self.before.is_empty()
+            || self.fresh.iter().any(|fill| fill.event.is_some())
+            || self.cancellation.is_some()
     }
 
     /// Admitted retry fills on this plan after `admit_retries`.
@@ -6106,19 +5885,70 @@ impl OrderPlan {
     }
 }
 
-/// Reservation of an order that is already installed. A closed order has none.
-fn reservation_amount(order: &OrderAny) -> anyhow::Result<Option<Decimal>> {
+pub(super) fn delivery_reservation(
+    order: &OrderAny,
+    registry: &FillRegistry,
+) -> anyhow::Result<Option<Decimal>> {
+    let admitted = covered_quantity(order, registry, |trade| {
+        !registry.followed_decline(order.client_order_id(), trade)
+    })?;
+    reservation_after_delivery(order, admitted)
+}
+
+fn reservation_after_delivery(
+    order: &OrderAny,
+    admitted: Decimal,
+) -> anyhow::Result<Option<Decimal>> {
     if order.is_closed() {
         return Ok(None);
     }
-    let price = order
-        .price()
-        .context("open order lacks a price for its reservation")?;
-    Ok(Some(super::account::hold(
+    let remaining = order
+        .leaves_qty()
+        .as_decimal()
+        .checked_sub(admitted)
+        .context("Kalshi leaves overflow")?;
+    anyhow::ensure!(
+        remaining >= Decimal::ZERO,
+        "pending executions exceed order leaves"
+    );
+    if remaining.is_zero() {
+        return Ok(None);
+    }
+    super::account::hold(
         order.order_side(),
-        order.leaves_qty().as_decimal(),
-        price.as_decimal(),
-    )?))
+        remaining,
+        order
+            .price()
+            .context("open order lacks price")?
+            .as_decimal(),
+    )
+    .map(Some)
+}
+
+fn admitted_quantity(order: &OrderAny, registry: &FillRegistry) -> anyhow::Result<Decimal> {
+    covered_quantity(order, registry, |_| true)
+}
+
+fn covered_quantity(
+    order: &OrderAny,
+    registry: &FillRegistry,
+    includes: impl Fn(TradeId) -> bool,
+) -> anyhow::Result<Decimal> {
+    let trades = order.trade_ids();
+    registry
+        .admitted_terms(order.client_order_id())
+        .filter(|(trade, terms)| {
+            order.venue_order_id() == Some(terms.venue_order_id)
+                && order.instrument_id() == terms.instrument_id
+                && order.order_side() == terms.side
+                && !trades.contains(&trade)
+                && includes(*trade)
+        })
+        .try_fold(Decimal::ZERO, |total, (_, fill)| {
+            total
+                .checked_add(fill.quantity.as_decimal())
+                .context("Kalshi execution quantity overflow")
+        })
 }
 
 fn ordered_fills(plans: &[OrderPlan]) -> Vec<(usize, PlannedFill)> {
@@ -6254,6 +6084,16 @@ fn apply_fill(
     instrument_id: InstrumentId,
     fill: &FillReport,
 ) -> anyhow::Result<()> {
+    let next = position_after_fill(positions, instrument_id, fill)?;
+    positions.insert(instrument_id, next);
+    Ok(())
+}
+
+fn position_after_fill(
+    positions: &HashMap<InstrumentId, Decimal>,
+    instrument_id: InstrumentId,
+    fill: &FillReport,
+) -> anyhow::Result<Decimal> {
     let net = positions
         .get(&instrument_id)
         .copied()
@@ -6265,11 +6105,7 @@ fn apply_fill(
         -fill.last_qty.as_decimal()
     };
 
-    let next = net
-        .checked_add(signed)
-        .context("private position overflow")?;
-    positions.insert(instrument_id, next);
-    Ok(())
+    net.checked_add(signed).context("private position overflow")
 }
 
 #[cfg(test)]
@@ -6583,6 +6419,124 @@ mod tests {
         )
         .unwrap();
         state
+    }
+
+    fn restore_from_engine(
+        state: &mut PrivateState,
+        instrument: &BinaryOption,
+        emitter: &ExecutionEventEmitter,
+        plan: &OrderPlan,
+    ) {
+        let account = emitter.account_id();
+        let client = plan.original.client_order_id();
+        let harness = nautilus_live::testing::ExecutionHarness::new(
+            emitter.trader_id(),
+            "KALSHI".into(),
+            account,
+            instrument.clone().into(),
+        );
+        harness
+            .cache()
+            .borrow_mut()
+            .add_order(
+                plan.original.clone(),
+                None,
+                Some(harness.client_id()),
+                false,
+            )
+            .unwrap();
+        let engine = harness.exec_engine();
+        for event in plan
+            .before
+            .iter()
+            .chain(plan.fresh.iter().filter_map(|fill| fill.event.as_ref()))
+            .chain(&plan.cancellation)
+        {
+            engine.borrow_mut().process(event);
+        }
+        let cache = harness.cache().borrow();
+        state.restore(cache.order(&client).unwrap().clone());
+        let positions =
+            cache.positions_open(None, Some(&instrument.id), None, Some(&account), None);
+        state
+            .seed_positions(positions.iter().map(|position| {
+                (
+                    position.instrument_id,
+                    position.signed_decimal_qty(),
+                    position.ts_last,
+                )
+            }))
+            .unwrap();
+        state.remember_seed(
+            positions
+                .iter()
+                .map(|position| SeedPositionRecord {
+                    account,
+                    instrument: position.instrument_id,
+                    trades: position
+                        .events
+                        .iter()
+                        .map(|fill| {
+                            (
+                                fill.trade_id,
+                                FillTerms::from_event(fill)
+                                    .map(|terms| (fill.client_order_id, terms)),
+                            )
+                        })
+                        .collect(),
+                    corrections: Vec::new(),
+                })
+                .collect(),
+        );
+        sync_test_receipts(state);
+    }
+
+    fn sync_test_receipts(state: &mut PrivateState) {
+        let registry = Arc::clone(&state.registry);
+        let barrier = Arc::clone(&state.barrier);
+        let barrier = barrier.lock().unwrap();
+        let mut registry = registry.lock().unwrap();
+        let receipts = state
+            .orders
+            .keys()
+            .flat_map(|&client| {
+                registry
+                    .accepted_trades(client)
+                    .into_iter()
+                    .filter_map(|trade| registry.accepted_receipt(client, trade).cloned())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        state
+            .sync_receipts(&mut registry, &barrier, receipts)
+            .unwrap();
+    }
+
+    fn observe_test_fill(state: &mut PrivateState, fill: OrderFilled) {
+        let account = fill.account_id;
+        let mut cache = Cache::default();
+        cache
+            .add_order(
+                state.orders[&fill.client_order_id].order.clone(),
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        cache.update_order(&OrderEventAny::Filled(fill)).unwrap();
+        state.observe_cached(&cache, account);
+        sync_test_receipts(state);
+    }
+
+    fn observe_queued_test_fills(
+        state: &mut PrivateState,
+        output: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    ) {
+        while let Ok(event) = output.try_recv() {
+            if let ExecutionEvent::Order(OrderEventAny::Filled(fill)) = event {
+                observe_test_fill(state, fill);
+            }
+        }
     }
 
     fn emitter() -> (
@@ -6927,6 +6881,15 @@ mod tests {
                 None
             )
         );
+        assert_eq!(state.positions[&instrument.id], Decimal::ZERO);
+        assert_eq!(
+            state.orders[&order.client_order_id()]
+                .order
+                .filled_qty()
+                .as_decimal(),
+            Decimal::ZERO
+        );
+        observe_test_fill(&mut state, filled);
         let plan = state
             .plan_order(
                 &source,
@@ -6983,7 +6946,7 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        state.restore(plan.result);
+        restore_from_engine(&mut state, &instrument, &emitter, &plan);
         let plan = state
             .plan_order(
                 &source,
@@ -7160,8 +7123,7 @@ mod tests {
                 .registry
                 .lock()
                 .expect("fill registry")
-                .evaluate(valid.client_order_id.unwrap(), valid.trade_id, None)
-                .order_present()
+                .is_accepted(valid.client_order_id.unwrap(), valid.trade_id)
         );
         drop(output);
         let plan = state
@@ -7184,8 +7146,7 @@ mod tests {
                 .registry
                 .lock()
                 .expect("fill registry")
-                .evaluate(valid.client_order_id.unwrap(), valid.trade_id, None)
-                .order_present()
+                .is_accepted(valid.client_order_id.unwrap(), valid.trade_id)
         );
         let (emitter, mut output) = self::emitter();
         let plan = state
@@ -7201,13 +7162,17 @@ mod tests {
         state.apply_plans(vec![plan], &emitter).unwrap();
         assert_eq!(output.len(), 3);
         assert!(output.try_recv().is_ok());
-        assert!(
-            state
-                .registry
-                .lock()
-                .expect("fill registry")
-                .evaluate(valid.client_order_id.unwrap(), valid.trade_id, None)
-                .order_present()
+        let registry = state.registry.lock().unwrap();
+        assert_eq!(
+            registry.state(valid.client_order_id.unwrap(), valid.trade_id),
+            Some(super::super::fill_registry::ApplicationState::Pending)
+        );
+        assert_eq!(
+            state.orders[&valid.client_order_id.unwrap()]
+                .order
+                .filled_qty()
+                .as_decimal(),
+            Decimal::ZERO
         );
     }
 
@@ -7319,7 +7284,8 @@ mod tests {
                             instrument_id: instrument.id,
                             value: Decimal::ONE,
                             ts_event: UnixNanos::from(544),
-                            net: None
+                            net: None,
+                            flat_only: false,
                         }]
                     )
                     .unwrap_err()
@@ -7338,10 +7304,9 @@ mod tests {
                 position.parse::<Decimal>().unwrap()
             );
             state.apply_plans(vec![plan], &emitter).unwrap();
-            assert_eq!(
-                state.positions[&instrument.id],
-                position.parse::<Decimal>().unwrap()
-            );
+            if replay == 0 {
+                assert_eq!(state.orders[&id].order.filled_qty(), Quantity::from("0.00"));
+            }
             assert_eq!(state.mutations[&id].command_id, command_id);
             assert_eq!(
                 output.len(),
@@ -7352,7 +7317,11 @@ mod tests {
                 }
             );
 
-            while output.try_recv().is_ok() {}
+            observe_queued_test_fills(&mut state, &mut output);
+            assert_eq!(
+                state.positions[&instrument.id],
+                position.parse::<Decimal>().unwrap()
+            );
         }
     }
 
@@ -7569,6 +7538,9 @@ mod tests {
             .unwrap()
             .unwrap();
         state.apply_plans(vec![plan], &emitter).unwrap();
+        assert_eq!(output.len(), if restored { 2 } else { 3 });
+        assert_eq!(state.orders[&id].order.filled_qty(), Quantity::from("0.00"));
+        observe_queued_test_fills(&mut state, &mut output);
         let current = &state.orders[&id].order;
         assert_eq!(current.quantity(), Quantity::from("3.00"));
         assert_eq!(current.filled_qty(), Quantity::from("2.00"));
@@ -7582,7 +7554,7 @@ mod tests {
             assert_eq!(state.mutations[&id].command_id, command_id);
         }
 
-        assert_eq!(output.len(), if restored { 2 } else { 3 });
+        assert!(output.is_empty());
     }
 
     #[rstest]
@@ -7724,7 +7696,7 @@ mod tests {
         state.apply_plans(vec![plan], &emitter).unwrap();
         assert_eq!(output.len(), 3);
 
-        while output.try_recv().is_ok() {}
+        observe_queued_test_fills(&mut state, &mut output);
         let mut stale = source.clone();
         stale.status = VenueStatus::Canceled;
         stale.fill_count_fp = FixedPoint(Decimal::ZERO);
@@ -7982,6 +7954,29 @@ mod tests {
         assert_eq!(order.price, Some(fill.last_px));
         assert_eq!(fills, Vec::new());
         assert!(output.try_recv().is_err());
+        assert_eq!(state.positions[&instrument.id], Decimal::ZERO);
+        let harness = nautilus_live::testing::ExecutionHarness::new(
+            emitter.trader_id(),
+            "KALSHI".into(),
+            emitter.account_id(),
+            instrument.clone().into(),
+        );
+        harness
+            .cache()
+            .borrow_mut()
+            .add_order(
+                state.orders[&fill.client_order_id.unwrap()].order.clone(),
+                None,
+                None,
+                false,
+            )
+            .unwrap();
+        harness
+            .exec_engine()
+            .borrow_mut()
+            .reconcile_fill_report(&actual);
+        state.observe_cached(&harness.cache().borrow(), emitter.account_id());
+        sync_test_receipts(&mut state);
         let plan = state
             .plan_order(
                 &source,
@@ -8075,7 +8070,13 @@ mod tests {
         owned_source.order_id = "owned-venue-order".into();
         assert_eq!(
             state
-                .recovery_order(&owned_source, &instrument, &emitter, UnixNanos::from(543), true)
+                .recovery_order(
+                    &owned_source,
+                    &instrument,
+                    &emitter,
+                    UnixNanos::from(543),
+                    true
+                )
                 .unwrap(),
             Some(owned.clone())
         );
@@ -8124,6 +8125,8 @@ mod tests {
                     .reconcile_execution_report(&report);
             }
 
+            state.observe_cached(&harness.cache().borrow(), emitter.account_id());
+            sync_test_receipts(&mut state);
             assert_eq!(fill_reports, usize::from(iteration == 0));
         }
 
@@ -8251,9 +8254,10 @@ mod tests {
         assert_eq!(lagging.ts_last(), progressed.ts_last());
 
         if cached_ahead {
-            state.restore(progressed.clone());
+            restore_from_engine(&mut state, &instrument, &emitter, &plan);
         } else {
             state.apply_plans(vec![plan], &emitter).unwrap();
+            observe_queued_test_fills(&mut state, &mut output);
             state.restore(lagging);
         }
 
@@ -8299,7 +8303,7 @@ mod tests {
         let cached = plan.result.clone();
         state.apply_plans(vec![plan], &emitter).unwrap();
 
-        while output.try_recv().is_ok() {}
+        observe_queued_test_fills(&mut state, &mut output);
         super::super::account::fixtures::seed_total(
             &mut state.ledger,
             "98.799899".parse().unwrap(),
@@ -8370,6 +8374,7 @@ mod tests {
             value: Decimal::ONE,
             ts_event: UnixNanos::from(ts_event),
             net: None,
+            flat_only: false,
         };
 
         let settlements = [settlement(124)];
@@ -8414,7 +8419,7 @@ mod tests {
             .unwrap();
         state.apply_plans(vec![plan], &emitter).unwrap();
 
-        while output.try_recv().is_ok() {}
+        observe_queued_test_fills(&mut state, &mut output);
         let stale = source.clone();
         source.status = VenueStatus::Executed;
         source.fill_count_fp = FixedPoint(Decimal::from(2));
@@ -8434,9 +8439,19 @@ mod tests {
             .unwrap()
             .unwrap();
         state.apply_plans(vec![plan], &emitter).unwrap();
-        assert!(
-            matches!(output.try_recv().unwrap(), ExecutionEvent::Order(OrderEventAny::Filled(event)) if event.trade_id == late.trade_id && event.last_qty == late.last_qty && event.client_order_id == ClientOrderId::from("client-a"))
+        let ExecutionEvent::Order(OrderEventAny::Filled(event)) = output.try_recv().unwrap() else {
+            panic!("expected late execution on the retained order");
+        };
+        assert_eq!(
+            (event.trade_id, event.last_qty, event.client_order_id),
+            (
+                late.trade_id,
+                late.last_qty,
+                ClientOrderId::from("client-a")
+            )
         );
+        assert_eq!(state.positions[&instrument.id], Decimal::new(75, 2));
+        observe_test_fill(&mut state, event);
         assert_eq!(output.len(), 0);
         assert_eq!(
             state
@@ -8517,15 +8532,15 @@ mod tests {
         let covered = plan(&complete, &[first.clone(), second.clone()]);
 
         assert_eq!(trades(&held), [first.trade_id]);
-        assert!(held.after.is_empty());
+        assert!(held.cancellation.is_none());
         assert_eq!(held.result.status(), OrderStatus::PartiallyFilled);
         assert!(matches!(
-            unrelated.after.as_slice(),
+            unrelated.cancellation.as_slice(),
             [OrderEventAny::Canceled(_)]
         ));
         assert_eq!(trades(&covered), [first.trade_id, second.trade_id]);
         assert!(matches!(
-            covered.after.as_slice(),
+            covered.cancellation.as_slice(),
             [OrderEventAny::Canceled(_)]
         ));
     }
@@ -8716,7 +8731,8 @@ mod tests {
                         instrument_id: instrument.id,
                         value: Decimal::ONE,
                         ts_event: UnixNanos::from(150),
-                        net: None
+                        net: None,
+                        flat_only: false,
                     }],
                 )
                 .unwrap_err()
@@ -8763,7 +8779,7 @@ mod tests {
             .unwrap();
         state.apply_plans(vec![plan], &emitter).unwrap();
 
-        while output.try_recv().is_ok() {}
+        observe_queued_test_fills(&mut state, &mut output);
         let id = ClientOrderId::from("client-a");
         let total: Decimal = "99.550024".parse().unwrap();
         state
@@ -9873,11 +9889,12 @@ mod tests {
             venue_id: VenueOrderId::from("order-b"),
             before: Vec::new(),
             fresh,
-            after: Vec::new(),
+            cancellation: None,
             external: None,
             external_before: None,
             source_ts,
             mapped: true,
+            withheld: false,
         }
     }
 
@@ -9907,8 +9924,9 @@ mod tests {
             vec![PlannedFill {
                 event: None,
                 report: fill_report,
-                send: false,
                 net: false,
+                admitted: false,
+                venue_reported: true,
                 retry: None,
             }],
         )]);
@@ -9948,8 +9966,9 @@ mod tests {
             vec![PlannedFill {
                 event: None,
                 report: fill_report,
-                send: false,
                 net: false,
+                admitted: false,
+                venue_reported: true,
                 retry: None,
             }],
         )]);
@@ -10084,17 +10103,12 @@ mod tests {
         let t1 = TradeId::from("t1");
         let t2 = TradeId::from("t2");
         let version = {
-            let mut registry = state.registry.lock().expect("fill registry");
+            let registry = state.registry.lock().expect("fill registry");
             assert!(
                 registry.is_accepted(client, t1),
                 "the order's fill seeded the receipt"
             );
-            assert!(registry.evaluate(client, t1, Some(terms)).order_present());
-            registry.install_net_effect(
-                client,
-                t1,
-                super::super::fill_registry::NetEffect::Committed(terms),
-            );
+            assert!(registry.source_agrees(client, t1, terms));
             registry.notices()[&t1].version
         };
         state
@@ -10143,8 +10157,8 @@ mod tests {
                 .post_dispatch
                 .as_mut()
                 .expect("post-dispatch evidence");
-            assert_ne!(evidence.ts_last, UnixNanos::from(99));
-            evidence.ts_last = UnixNanos::from(99);
+            assert!(evidence.last_lifecycle.is_some());
+            evidence.last_lifecycle = None;
         }
         let moved_finish = retain_and_finish(&mut moved, HashSet::from([client]));
         assert!(matches!(
@@ -10514,6 +10528,8 @@ mod tests {
             cache.update_order(&event).unwrap();
         }
 
+        state.observe_cached(&cache, emitter.account_id());
+        sync_test_receipts(&mut state);
         let timestamp = UnixNanos::from(u64::MAX - 1000);
         state
             .settle(
@@ -10548,14 +10564,14 @@ mod tests {
                 .registry
                 .lock()
                 .unwrap()
-                .is_order_included(ClientOrderId::from("client-a"), fill.trade_id)
+                .is_accepted(ClientOrderId::from("client-a"), fill.trade_id)
         );
         assert!(
             state
                 .registry
                 .lock()
                 .unwrap()
-                .is_order_included(ClientOrderId::from("client-a"), prior_trade)
+                .is_accepted(ClientOrderId::from("client-a"), prior_trade)
         );
         assert_eq!(state.positions[&instrument.id], Decimal::ZERO);
         assert!(
@@ -10626,6 +10642,7 @@ mod tests {
             value: Decimal::ONE,
             ts_event: UnixNanos::from(u64::MAX - 1000),
             net: None,
+            flat_only: false,
         };
 
         assert_eq!(
@@ -10672,7 +10689,7 @@ mod tests {
                 .registry
                 .lock()
                 .unwrap()
-                .is_order_included(ClientOrderId::from("client-a"), fill.trade_id)
+                .is_accepted(ClientOrderId::from("client-a"), fill.trade_id)
         );
 
         if cached_close {
@@ -10723,7 +10740,7 @@ mod tests {
                 .registry
                 .lock()
                 .unwrap()
-                .is_order_included(ClientOrderId::from("client-a"), fill.trade_id)
+                .is_accepted(ClientOrderId::from("client-a"), fill.trade_id)
         );
         assert!(state.barrier.lock().unwrap().is_blocked());
     }
@@ -10739,7 +10756,7 @@ mod tests {
             UnixNanos::default(),
         )
         .unwrap();
-        let (emitter, _output) = emitter();
+        let (emitter, mut output) = emitter();
         let original = submitted(&instrument, OrderSide::Buy, "client-a");
         let mut first = source(&instrument, OrderSide::Buy);
         first.status = VenueStatus::Executed;
@@ -10779,6 +10796,20 @@ mod tests {
         }
 
         state.restore(original);
+        assert_eq!(state.positions[&instrument.id], Decimal::ZERO);
+        let mut cache = Cache::default();
+        for context in state.orders.values() {
+            cache
+                .add_order(context.order.clone(), None, None, false)
+                .unwrap();
+        }
+        while let Ok(event) = output.try_recv() {
+            if let ExecutionEvent::Order(event @ OrderEventAny::Filled(_)) = event {
+                cache.update_order(&event).unwrap();
+            }
+        }
+        state.observe_cached(&cache, emitter.account_id());
+        sync_test_receipts(&mut state);
         let retained = state.source_order(&first).unwrap().unwrap();
         assert_eq!(retained.client_order_id(), ClientOrderId::from("client-a"));
         assert_eq!(retained.status(), OrderStatus::Filled);
@@ -10831,6 +10862,7 @@ mod tests {
         }
 
         state.observe_cached(&cache, emitter.account_id());
+        sync_test_receipts(&mut state);
         state.advance_recovery(next);
         assert_eq!(
             state.start, next,
@@ -11164,7 +11196,7 @@ mod tests {
                 .registry
                 .lock()
                 .unwrap()
-                .is_order_included(original.client_order_id(), fill.trade_id)
+                .is_accepted(original.client_order_id(), fill.trade_id)
         );
         assert_eq!(state.positions[&instrument.id], Decimal::ZERO);
         state.advance_recovery(next);
@@ -11193,6 +11225,7 @@ mod tests {
         }
 
         state.observe_cached(&cache, emitter.account_id());
+        sync_test_receipts(&mut state);
         state.advance_recovery(next);
         assert_eq!(state.start, next);
         assert_eq!(state.positions[&instrument.id], Decimal::new(75, 2));
@@ -11201,7 +11234,7 @@ mod tests {
                 .registry
                 .lock()
                 .unwrap()
-                .is_order_included(original.client_order_id(), fill.trade_id)
+                .is_accepted(original.client_order_id(), fill.trade_id)
         );
     }
 
@@ -12310,7 +12343,7 @@ mod tests {
     fn faultgate2_omitted_opening_keeps_the_two_child_guard() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        use super::super::fill_registry::{NetEffect, ProofSource};
+        use super::super::fill_registry::ProofSource;
 
         let instrument = instrument();
         let child_a = ClientOrderId::from("chunk-a");
@@ -12371,12 +12404,10 @@ mod tests {
                 terms.ts_event,
                 true,
             );
-            registry.install_order_effect(child_a, trade, terms);
-            registry.install_net_effect(child_a, trade, NetEffect::Committed(terms));
             registry.observe_candidate(child_a, trade, later);
             registry.observe_candidate(child_a, trade, terms);
             assert!(registry.verification_is_due(child_a, trade));
-            assert!(!registry.credits_installed(child_a, trade));
+            assert!(!registry.application_proved(child_a, trade));
         }
         let command = UUID4::new();
         state.insert_batch_guard(command, 0, vec![child_a, child_b]);
@@ -12491,7 +12522,7 @@ mod tests {
                 .registry
                 .lock()
                 .unwrap()
-                .credits_installed(child_a, trade)
+                .application_proved(child_a, trade)
         );
     }
 }

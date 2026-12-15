@@ -430,40 +430,9 @@ impl KalshiExecutionClient {
                     return;
                 }
             }
-            // Owner publication records the proof. It does not wait. Design:45, root 6.
-            // The false store stays inside this guard. `record_positive` wakes the worker
-            // before returning; dropping the guard first lets that wake publish Complete
-            // and then this store overwrite it.
-            {
-                let mut registry = filled_registry.lock().expect("fill registry");
-                // Available event terms stay with the proof. A missing commission
-                // is not filled in. This is not REST coverage or a private grant.
-                let bare = self::fill_registry::PartialFill::new(
-                    fill.order_side,
-                    fill.last_qty,
-                    fill.last_px,
-                    fill.venue_order_id,
-                    fill.instrument_id,
-                    fill.ts_event,
-                );
-                let terms = self::fill_registry::FillTerms::from_event(fill);
-                registry.merge_publication(
-                    fill.client_order_id,
-                    fill.trade_id,
-                    terms,
-                    bare,
-                    !fill.strategy_id.is_external(),
-                );
-                let close = registry.record_positive(
-                    fill.client_order_id,
-                    fill.trade_id,
-                    self::fill_registry::ProofSource::Publication,
-                    fill.ts_event,
-                    !fill.strategy_id.is_external(),
-                );
-                if close {
-                    filled_ready.store(false, Ordering::Release);
-                }
+            let mut registry = filled_registry.lock().expect("fill registry");
+            if registry.record_publication(fill) {
+                filled_ready.store(false, Ordering::Release);
             }
         });
 
@@ -2782,7 +2751,7 @@ impl KalshiExecutionClient {
             );
             let terms = orphan_terms.context("invalid orphan fill terms")?;
             anyhow::ensure!(
-                registry.evaluate(id, trade, Some(terms)).source_eligible(),
+                registry.source_agrees(id, trade, terms),
                 "orphan fill contradicts bound execution"
             );
             let receipt = cached.is_some_and(|order| {
@@ -5900,7 +5869,7 @@ mod tests {
             // Drain the copy and leave it undelivered. Apply the owner receipt only after
             // recover has released the send locks, and before the first getter read.
             // Reservation and try_send stay under one lock (Design:42). Unlocking after
-            // begin_send is rejected (R2:29-31, Split:79). The receipt-before-reservation
+            // The checked offer is suppressed (R2:29-31, Split:79). The receipt-before-delivery
             // schedule is piece 9 (Design:159, Design:167, R2:152, R5:42, Split:233).
             // Design:56, Design:97, R2:95, R5:30, Split:39.
             let mut stash = Vec::new();
@@ -5968,7 +5937,7 @@ mod tests {
                 floor: Option<u64>,
                 window: u64,
                 ready: bool,
-                included: (bool, bool),
+                retained_filled: Option<Quantity>,
                 manager: u64,
                 fill_a_topic: u64,
                 snapshot_topic: u64,
@@ -5999,10 +5968,7 @@ mod tests {
                     floor: registry.obligation_floor().map(|ts| ts.as_u64()),
                     window: state.start.as_u64(),
                     ready: client.ready.load(Ordering::Acquire),
-                    included: (
-                        registry.is_order_included(client_order_id, trade_id),
-                        registry.is_net_included(client_order_id, trade_id),
-                    ),
+                    retained_filled: state.orders.get(&client_order_id).map(|order| order.order.filled_qty()),
                     manager: manager_fills.load(Ordering::SeqCst),
                     fill_a_topic: fill_a_positives.load(Ordering::SeqCst),
                     snapshot_topic: snapshot_positives.load(Ordering::SeqCst),
@@ -6051,7 +6017,7 @@ mod tests {
             assert_eq!(stopped.floor, before.floor);
             assert_eq!(stopped.window, before.window);
             assert_eq!(stopped.ready, before.ready);
-            assert_eq!(stopped.included, before.included);
+            assert_eq!(stopped.retained_filled, before.retained_filled);
             assert_eq!(stopped.manager, before.manager);
             assert_eq!(stopped.fill_a_topic, before.fill_a_topic);
             assert_eq!(stopped.snapshot_topic, before.snapshot_topic);
@@ -6108,7 +6074,7 @@ mod tests {
             assert_eq!(connected.floor, armed.floor);
             assert_eq!(connected.window, armed.window);
             assert_eq!(connected.ready, armed.ready);
-            assert_eq!(connected.included, armed.included);
+            assert_eq!(connected.retained_filled, armed.retained_filled);
             assert_eq!(connected.manager, armed.manager);
             assert_eq!(connected.fill_a_topic, 0);
             assert_eq!(connected.snapshot_topic, armed.snapshot_topic);
@@ -6712,7 +6678,7 @@ mod tests {
             // Drain the copy and leave it undelivered. Apply the owner receipt only after
             // recover has released the send locks, and before the first getter read.
             // Reservation and try_send stay under one lock (Design:42). Unlocking after
-            // begin_send is rejected (R2:29-31, Split:79). The receipt-before-reservation
+            // The checked offer is suppressed (R2:29-31, Split:79). The receipt-before-delivery
             // schedule is piece 9 (Design:159, Design:167, R2:152, R5:42, Split:233).
             // Design:56, Design:97, R2:95, R5:30, Split:39.
             let mut stash = Vec::new();

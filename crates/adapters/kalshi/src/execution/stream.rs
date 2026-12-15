@@ -674,7 +674,7 @@ impl PrivateStream {
         // Opening facts are frozen with this collection. A later settle flattens
         // the live net, so the pre-settlement exposure is the installed side of
         // a validated count. A current row that does not parse is not a witness.
-        let exposure_before_settlement = state.positions.clone();
+        let exposure_before_settlement = dispatched.exposure.clone();
         let mut current_openings = HashMap::new();
         for position in &snapshot.positions {
             let Ok(id) = crate::common::parse::parse_instrument_id(&position.ticker) else {
@@ -693,10 +693,14 @@ impl PrivateStream {
             instrument_id: id,
             value,
             ts_event: ts_settled,
+            flat_only,
             ..
         } in settlements
         {
-            if dispatched.rejected_markets.contains(&id) || state.has_market_notice(id) {
+            if dispatched.rejected_markets.contains(&id)
+                || state.has_market_notice(id)
+                || flat_only && !dispatched.exposure.get(&id).is_some_and(Decimal::is_zero)
+            {
                 continue;
             }
             let definition = self
@@ -1258,11 +1262,8 @@ impl PrivateStream {
                     .state
                     .lock()
                     .expect("private state lock is not poisoned");
-                // Roll back eligible declines before the reads that can justify a retry.
-                // `begin_recovery` then freezes those predecessors. A decline that
-                // arrives while the read is in flight is not in that set.
-                state.rollback_declined_projections()?;
                 let cutoff = state.begin_recovery();
+                state.reserve_declined()?;
                 // Lower only the effective start. Keep the original notice cutoff.
                 let floor = state
                     .registry
@@ -1442,6 +1443,7 @@ impl PrivateStream {
                 value: value.0,
                 ts_event: ts_settled,
                 net,
+                flat_only: false,
             });
         }
 
@@ -1483,19 +1485,12 @@ impl PrivateStream {
                     && timestamp(&market.settlement_ts)? == ts_event,
                 "final close lacks authoritative settlement metadata"
             );
-            let state = self
-                .state
-                .lock()
-                .expect("private state lock is not poisoned");
-            anyhow::ensure!(
-                state.positions.get(&id).is_some_and(Decimal::is_zero),
-                "final close lacks authoritative flat exposure"
-            );
             settlements.push(Settlement {
                 instrument_id: id,
                 value,
                 ts_event,
                 net: None,
+                flat_only: true,
             });
         }
 
@@ -1598,13 +1593,6 @@ impl PrivateStream {
         let mut plans = Vec::new();
         let mut missing = Vec::new();
 
-        // Rebuild declined projections before any order is cloned into a plan. Design:108, root 2.
-        self.state
-            .lock()
-            .expect("private state lock is not poisoned")
-            .rollback_declined_projections()
-            .map_err(|e| (e, Vec::new()))?;
-
         let results = snapshot.orders.iter().map(|source| {
             let id = crate::common::parse::parse_instrument_id(&source.ticker)?;
             let definition = self
@@ -1692,7 +1680,15 @@ impl PrivateStream {
                     context,
                 );
             let plan = match result {
-                Ok(plan) => plan,
+                Ok(plan) => {
+                    if plan.is_none() {
+                        self.state
+                            .lock()
+                            .expect("private state lock")
+                            .refresh_order_receipts(client)?;
+                    }
+                    plan
+                }
                 Err(e) => {
                     missing.push((source, e.downcast::<MissingFillDetail>()?));
                     return Ok(());
@@ -1818,19 +1814,9 @@ fn installed_reservations(
         }
     }
     for (id, context) in &state.orders {
-        if context.order.is_closed() {
-            continue;
+        if let Some(amount) = super::context::delivery_reservation(&context.order, registry)? {
+            installed.insert(ReservationId::Client(*id), amount);
         }
-        let price = context
-            .order
-            .price()
-            .context("open order lacks a price for its reservation")?;
-        let amount = super::account::hold(
-            context.order.order_side(),
-            context.order.leaves_qty().as_decimal(),
-            price.as_decimal(),
-        )?;
-        installed.insert(ReservationId::Client(*id), amount);
     }
     Ok(installed)
 }

@@ -711,11 +711,8 @@ impl FillIndex {
                     && self.selected(fill.trade_id.as_str()).is_none()
                     && !inferred.contains(&fill.trade_id)
                     && registry.is_accepted(client, fill.trade_id)
-                    && FillTerms::from_event(fill).is_some_and(|terms| {
-                        registry
-                            .evaluate(client, fill.trade_id, Some(terms))
-                            .source_eligible()
-                    })
+                    && FillTerms::from_event(fill)
+                        .is_some_and(|terms| registry.source_agrees(client, fill.trade_id, terms))
                     && active.remove(&fill.trade_id)
                 {
                     covered = add(covered, fill.last_qty.as_decimal())?;

@@ -43,8 +43,6 @@ struct Reading {
     rest_debt: bool,
     notice: bool,
     lookback: Option<UnixNanos>,
-    order_included: bool,
-    net_included: bool,
     manager: u64,
     adapter_fills: u64,
     positives: u64,
@@ -760,21 +758,18 @@ impl Owner {
         let ready = Arc::clone(&peer.private.ready);
         let positive_count = Arc::clone(&counts.positives);
         let positive_registry = Arc::clone(&registry);
+        let account = peer.account_id;
+        let venue = peer.instrument_id.venue;
         let filled = TypedHandler::from(move |event: &OrderEventAny| {
             let OrderEventAny::Filled(fill) = event else {
                 return;
             };
+            if fill.account_id != account || fill.instrument_id.venue != venue {
+                return;
+            }
             positive_count.fetch_add(1, Ordering::SeqCst);
-            // Acceptance only. The production fill watch is the writer of applied terms.
             let mut registry = positive_registry.lock().expect("registry");
-            let close = registry.record_positive(
-                fill.client_order_id,
-                fill.trade_id,
-                ProofSource::Publication,
-                fill.ts_event,
-                !fill.strategy_id.is_external(),
-            );
-            if close {
+            if registry.record_publication(fill) {
                 ready.store(false, Ordering::Release);
             }
         });
@@ -866,8 +861,6 @@ impl Owner {
             rest_debt: registry.rest_rows().contains_key(&trade),
             notice: registry.notices().contains_key(&trade),
             lookback: registry.lookback_of(peer.client_id, trade),
-            order_included: registry.is_order_included(peer.client_id, trade),
-            net_included: registry.is_net_included(peer.client_id, trade),
             manager: counts.manager.load(Ordering::SeqCst),
             adapter_fills: counts.adapter,
             positives: counts.positives.load(Ordering::SeqCst),
@@ -971,7 +964,6 @@ fn assert_closed_pending(pre: &Reading) {
     );
     assert!(!pre.notice, "REST-only debt is not a websocket notice");
     assert!(pre.lookback.is_some(), "REST-only lookback is pinned");
-    assert!(pre.order_included && pre.net_included);
     assert_eq!(pre.manager, 0);
     assert_eq!(pre.adapter_fills, 1);
     assert_eq!(pre.positives, 0);
@@ -1112,7 +1104,7 @@ async fn proof_case_06_first_decline_three_readings() {
     assert_eq!(mid.manager, 0);
     assert_eq!(mid.cache_trades, 0);
     assert_eq!(mid.position, Decimal::ZERO);
-    assert!(mid.order_included || mid.net_included);
+    assert_eq!(mid.filled, Decimal::ZERO);
     let finish = peer.private.finish_retained(&mut peer.receiver);
     assert!(
         !is_complete(&finish.outcome),
@@ -1572,14 +1564,14 @@ async fn stale_amend(mode: &str) {
 /// Design:108, Design:144, root 2.
 #[tokio::test]
 async fn proof_case_07_later_positive_three_readings() {
-    later_positive_before_rollback().await;
-    later_positive_after_rollback(false).await;
+    later_positive_before_decline().await;
+    later_positive_after_decline(false).await;
     later_positive_after_retry_enqueued().await;
 }
 
 /// The overfill declines. OrderUpdated then lets that same fill apply once.
 /// Design:108, root 2.
-async fn later_positive_after_rollback(verify_cash_retry: bool) {
+async fn later_positive_after_decline(verify_cash_retry: bool) {
     let mut peer = ProofPeer::open_book("4.00", "1.00", "3.00").await;
     peer.resize_cached("2.00");
     let outcome = peer.recover().await;
@@ -1687,12 +1679,6 @@ async fn later_positive_after_rollback(verify_cash_retry: bool) {
         "the update raises the old size before the same fill is applied"
     );
     if verify_cash_retry {
-        peer.private
-            .state
-            .lock()
-            .unwrap()
-            .rollback_declined_projections()
-            .unwrap();
         assert_eq!(unsettled(), reserved);
         let _ = peer.recover().await;
         let events = peer.drain();
@@ -1849,6 +1835,10 @@ fn snapshot_cover(owner: &Owner, peer: &ProofPeer, held: &OrderEventAny) -> Deci
 #[tokio::test]
 async fn proof_case_08_exact_receipt_beats_duplicate_decline_three_readings() {
     positive_before_reservation_emits_nothing().await;
+    snapshot_covered_copy_applies_once().await;
+}
+
+async fn snapshot_covered_copy_applies_once() {
     let mut peer = ProofPeer::open().await;
     let outcome = peer.recover().await;
     let events = peer.drain();
@@ -1895,6 +1885,26 @@ async fn proof_case_08_exact_receipt_beats_duplicate_decline_three_readings() {
     assert_eq!(mid.declines, 1);
     assert_eq!(mid.cache_trades, 1);
     assert_eq!(mid.filled, Decimal::ONE);
+    {
+        let OrderEventAny::Filled(delivered) = &held else {
+            unreachable!()
+        };
+        let cache = owner.cache.borrow();
+        let order = cache.order(&peer.client_id).unwrap();
+        let receipt = order
+            .events_ref()
+            .iter()
+            .find_map(|event| match event {
+                OrderEventAny::Filled(fill) if fill.trade_id == peer.trade_id => Some(fill),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(receipt.commission, delivered.commission);
+        assert_eq!(receipt.ts_event, delivered.ts_event);
+        assert_eq!(mid.position, covered_net);
+    }
+    let registry = piece6_registry(&peer);
+    assert!(registry.lock().unwrap().hard_trade_fault().is_none());
     let finish = peer.private.finish_retained(&mut peer.receiver);
     let post = owner.read(&peer, peer.trade_id, is_complete(&finish.outcome), &counts);
     assert!(post.complete && post.ready, "{finish:?}");
@@ -2067,14 +2077,10 @@ async fn proof_case_11_unrelated_decline_three_readings() {
     assert_eq!(still.state, Some(ApplicationState::Accepted));
     let finish = peer.private.finish_retained(&mut peer.receiver);
     let post = owner.read(&peer, peer.trade_id, is_complete(&finish.outcome), &counts);
-    // A's publication did not undo the effects this pass already installed.
-    // B was accepted from the engine after that pass and has neither inclusion,
-    // so the same finish cannot grant. Acceptance is not a projection.
+    // B's publication arrived after this collection.
+    // The retained pass still needs venue evidence for B.
     assert_eq!(post.state, Some(ApplicationState::Accepted));
-    assert!(
-        post.order_included && post.net_included,
-        "A's installed effects stay included"
-    );
+
     assert_eq!(
         post.manager, 2,
         "the extra B fill is not another A delivery"
@@ -2086,10 +2092,6 @@ async fn proof_case_11_unrelated_decline_three_readings() {
         assert_eq!(
             registry.state(client_b, u),
             Some(ApplicationState::Accepted)
-        );
-        assert!(
-            !registry.is_order_included(client_b, u) && !registry.is_net_included(client_b, u),
-            "B has no private projection"
         );
     }
     assert_eq!(finish.continuation, PassContinuation::NeedsVenue);
@@ -2419,7 +2421,7 @@ async fn b_covered_while_a_is_missing() {
 
 /// OrderUpdated lands before the overfill is processed, so there is no decline.
 /// Design:108, Design:144, root 2.
-async fn later_positive_before_rollback() {
+async fn later_positive_before_decline() {
     let mut peer = ProofPeer::open_book("4.00", "1.00", "3.00").await;
     peer.resize_cached("2.00");
     let outcome = peer.recover().await;
@@ -2559,7 +2561,8 @@ async fn positive_before_reservation_emits_nothing() {
     let counts = Counts::new();
     let owner = Owner::new(&peer, &counts, true);
     let order = owner.cache.borrow().order(&peer.client_id).unwrap().clone();
-    let ts = UnixNanos::from(order.ts_last().as_u64().saturating_add(1_000_000));
+    let ts = piece6_ns("2026-10-17T03:31:30Z");
+    let fee = piece6_money("0.0001");
     let fill = nautilus_model::events::OrderFilled::new(
         order.trader_id(),
         order.strategy_id(),
@@ -2579,7 +2582,7 @@ async fn positive_before_reservation_emits_nothing() {
         ts,
         false,
         None,
-        Some(Money::zero(Currency::USD())),
+        Some(fee),
         None,
     );
     owner
@@ -2601,6 +2604,28 @@ async fn positive_before_reservation_emits_nothing() {
     assert_eq!(post.manager, 1);
     assert_eq!(post.state, Some(ApplicationState::Accepted));
     assert_eq!(post.adapter_fills, 0);
+    assert_eq!(post.proof, Some(ProofSource::Publication));
+    assert_eq!(post.accepted, vec![peer.trade_id]);
+    assert_eq!(post.positives, 1);
+    assert_eq!(post.declines, 0);
+    assert_eq!(post.cache_trades, 1);
+    assert_eq!(post.filled, Decimal::ONE);
+    assert_eq!(post.position, Decimal::ONE);
+    let receipt = piece6_cache(
+        &owner.cache,
+        &peer.client_id,
+        peer.trade_id,
+        &peer.instrument_id,
+    );
+    assert_eq!(receipt.fee, fee.as_decimal());
+    assert_eq!(receipt.ts_event, Some(ts));
+    assert!(
+        piece6_registry(&peer)
+            .lock()
+            .expect("registry")
+            .hard_trade_fault()
+            .is_none()
+    );
     drop(owner);
     peer.shutdown().await;
 }
@@ -3047,7 +3072,7 @@ async fn proof_send_channel_failure_restores_noticed_three_readings() {
     let before_fail = owner.read(&peer, peer.trade_id, is_complete(&first), &counts);
     assert_eq!(before_fail.state, Some(ApplicationState::Pending));
     assert_eq!(before_fail.manager, 0);
-    let preserved_attempt = before_fail
+    let first_partial_attempt = before_fail
         .attempt
         .expect("earlier send keeps its event id");
     let preserved_lookback = before_fail.lookback;
@@ -3090,10 +3115,7 @@ async fn proof_send_channel_failure_restores_noticed_three_readings() {
         "channel failure restores Noticed"
     );
     assert!(pre.lookback.is_some(), "lookback survives the failed send");
-    assert!(
-        !pre.order_included && !pre.net_included,
-        "the failed send installs no private effect"
-    );
+
     assert_eq!(pre.manager, 0);
     assert!(!pre.ready);
     assert!(
@@ -3102,7 +3124,7 @@ async fn proof_send_channel_failure_restores_noticed_three_readings() {
     );
     let preserved = owner.read(&peer, peer.trade_id, false, &counts);
     assert_eq!(preserved.state, Some(ApplicationState::Pending));
-    assert_eq!(preserved.attempt, Some(preserved_attempt));
+    assert_eq!(preserved.attempt, Some(first_partial_attempt));
     assert_eq!(preserved.lookback, preserved_lookback);
     let finish = peer.private.finish_retained(&mut peer.receiver);
     assert!(!is_complete(&finish.outcome), "{finish:?}");
@@ -3142,7 +3164,7 @@ async fn proof_send_channel_failure_restores_noticed_three_readings() {
         OrderEventAny::Filled(fill) => fill.event_id,
         _ => panic!("retry is a fill"),
     };
-    assert_ne!(retry_id, preserved_attempt);
+    assert_ne!(retry_id, first_partial_attempt);
     let retry_pre = owner.read(&peer, fill_b, is_complete(&retried), &counts);
     assert_eq!(retry_pre.state, Some(ApplicationState::Pending));
     assert!(!retry_pre.complete && !retry_pre.ready);
@@ -5757,7 +5779,7 @@ async fn ws_close_waits_for_recorded_fill_before_dequeue() {
         let pending = owner.read(&peer, second, false, &counts);
         assert_eq!(pending.state, Some(ApplicationState::Pending));
         assert!(!pending.ready);
-        assert!(pending.order_included && pending.net_included);
+
         assert_eq!((pending.manager, pending.cache_trades), (1, 1));
         assert_held();
         let economics = || registry.lock().unwrap().bound_economics(client_id, second);
@@ -5788,7 +5810,7 @@ async fn ws_close_waits_for_recorded_fill_before_dequeue() {
         let check_two = |peer: &ProofPeer, ready| {
             let reading = owner.read(peer, second, false, &counts);
             assert_eq!(reading.ready, ready);
-            assert!(reading.order_included && reading.net_included);
+
             assert_eq!(reading.notice, !retired);
             assert_eq!(economics(), Some(original));
             let cache = cache.borrow();
@@ -11219,6 +11241,8 @@ enum CashDelivery {
     WithStaleAmendment,
     WithSecondFill,
     WithFinalClose,
+    PendingPartials,
+    ReceiptBeforeDelivery,
 }
 
 #[rstest]
@@ -11242,6 +11266,17 @@ async fn real_cash_and_fill_complete_while_recovery_is_parked(#[case] delivery: 
 #[tokio::test]
 async fn direct_manager_invocations_during_cash_recovery(#[case] delivery: CashDelivery) {
     cash_and_fill_recovery(delivery, true).await;
+}
+
+#[tokio::test]
+async fn block7_pending_maker_partials_have_no_speculative_execution() {
+    cash_and_fill_recovery(CashDelivery::PendingPartials, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn block7_maker_receipt_precedes_worker_delivery() {
+    cash_and_fill_recovery(CashDelivery::ReceiptBeforeDelivery, false).await;
+    snapshot_covered_copy_applies_once().await;
 }
 
 async fn cash_and_fill_recovery(delivery: CashDelivery, direct_manager: bool) {
@@ -11541,7 +11576,7 @@ async fn cash_and_fill_recovery(delivery: CashDelivery, direct_manager: bool) {
 
         let another_fill = matches!(
             delivery,
-            CashDelivery::WithSecondFill | CashDelivery::WithFinalClose
+            CashDelivery::WithSecondFill | CashDelivery::WithFinalClose | CashDelivery::PendingPartials
         );
         let first_qty = if another_fill {
             Decimal::new(30, 2)
@@ -11549,6 +11584,82 @@ async fn cash_and_fill_recovery(delivery: CashDelivery, direct_manager: bool) {
             Decimal::ONE
         };
         venue.maker_partial_quantity(&order, first_qty);
+        if delivery == CashDelivery::ReceiptBeforeDelivery {
+            let report = {
+                let books = venue.books.lock().unwrap();
+                let mut report = crate::execution::reports::fill(
+                    &serde_json::from_value(books["fills"]["fills"][0].clone()).unwrap(),
+                    &venue.instrument,
+                    account_id,
+                    &serde_json::from_value(books["orders"]["orders"][0].clone()).unwrap(),
+                    get_atomic_clock_realtime().get_time_ns(),
+                ).unwrap();
+                report.client_order_id = Some(id);
+                report
+            };
+            let (prepared, wait_prepared) = tokio::sync::oneshot::channel();
+            let (resume, wait_resume) = std::sync::mpsc::channel();
+            let prepared = Mutex::new(Some(prepared));
+            let wait_resume = Mutex::new(wait_resume);
+            client.private.lock().unwrap().set_prepare_gap(Some(Arc::new(move || {
+                prepared.lock().unwrap().take().unwrap().send(()).unwrap();
+                wait_resume.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+            })));
+            submission.release();
+            wait_prepared.await.unwrap();
+            {
+                let state = client.private.lock().unwrap();
+                let registry = state.registry.lock().unwrap();
+                assert_eq!(registry.expectation(id, trade),
+                    Some(super::super::context::terms_of(&report)));
+                assert_eq!(registry.state(id, trade), Some(ApplicationState::Noticed));
+            }
+            engine.reconcile_fill_report(&report);
+            assert_eq!(fills.lock().unwrap().len(), 1);
+            resume.send(()).unwrap();
+            let cash = loop {
+                match output.recv().await.unwrap() {
+                    ExecutionEvent::Account(cash) => break cash,
+                    ExecutionEvent::Report(report) => engine.reconcile_execution_report(&report),
+                    event => panic!("receipt already applied, unexpected {event:?}"),
+                }
+            };
+            deliver_cash(submission_collection, &cash);
+            while !client.is_connected() {
+                tokio::task::yield_now().await;
+            }
+            refresh();
+            cutoffs.next(&venue).await.release();
+            loop {
+                match output.recv().await.unwrap() {
+                    ExecutionEvent::Account(cash) => {
+                        portfolio.borrow_mut().update_account(&cash);
+                        break;
+                    }
+                    ExecutionEvent::Report(report) => engine.reconcile_execution_report(&report),
+                    event => panic!("identical replay emitted {event:?}"),
+                }
+            }
+            while !client.is_connected() {
+                tokio::task::yield_now().await;
+            }
+            {
+                let cache = cache.borrow();
+                let order = cache.order(&id).unwrap();
+                assert_eq!(order.trade_ids(), [&trade]);
+                let OrderEventAny::Filled(receipt) = order.last_event() else { unreachable!() };
+                assert_eq!(receipt.commission, Some(report.commission));
+                assert_eq!(receipt.ts_event, report.ts_event);
+                assert_eq!(receipt.liquidity_side, report.liquidity_side);
+                assert_eq!(cache.position_for_order(&id).unwrap().signed_decimal_qty(), Decimal::ONE);
+            }
+            assert_eq!(fills.lock().unwrap().len(), 1);
+            client.disconnect().await.unwrap();
+            client.dispose().unwrap();
+            msgbus::unsubscribe_order_events(topic.as_str().into(), &handler);
+            return;
+        }
+
         submission.release();
 
         let mut held = None;
@@ -11738,6 +11849,96 @@ async fn cash_and_fill_recovery(delivery: CashDelivery, direct_manager: bool) {
             deliver_cash(mixed_collection, &cash);
             while !client.is_connected() {
                 tokio::task::yield_now().await;
+            }
+            client.disconnect().await.unwrap();
+            client.dispose().unwrap();
+            msgbus::unsubscribe_order_events(topic.as_str().into(), &handler);
+            return;
+        }
+
+        if delivery == CashDelivery::PendingPartials {
+            deliver_cash(submission_collection, &due);
+            observe_decision(1, PassContinuation::Waiting, ApplicationState::Pending, Decimal::ZERO, 0).await;
+            {
+                let state = client.private.lock().unwrap();
+                assert!(state.orders[&id].order.trade_ids().is_empty());
+                assert_eq!(state.positions[&instrument], Decimal::ZERO);
+            }
+            let balance_reads = || venue.targets.lock().unwrap().iter()
+                .filter(|target| target.starts_with("/portfolio/balance?")).count();
+            let initial_balance_reads = balance_reads();
+            let second_trade = TradeId::from("scoped-maker-partial-two");
+            venue.second_partial(second_trade, jiff::Timestamp::now());
+            let second_collection = parked_cutoff.collection;
+            parked_cutoff.release();
+            let mut second = None;
+            let cash = loop {
+                match output.recv().await.unwrap() {
+                    ExecutionEvent::Order(event @ OrderEventAny::Filled(_)) => {
+                        assert!(second.replace(event).is_none(), "one new offer");
+                    }
+                    ExecutionEvent::Report(report) => engine.reconcile_execution_report(&report),
+                    ExecutionEvent::Account(cash) => break cash,
+                    event => panic!("unexpected second partial event {event:?}"),
+                }
+            };
+            let second = second.expect("second partial was offered while the first was pending");
+            let OrderEventAny::Filled(second_fill) = &second else { unreachable!() };
+            assert_eq!(second_fill.trade_id, second_trade);
+            assert_eq!(second_fill.last_qty, Quantity::from("0.20"));
+            deliver_cash(second_collection, &cash);
+            {
+                let state = client.private.lock().unwrap();
+                assert!(state.orders[&id].order.trade_ids().is_empty());
+                assert_eq!(state.positions[&instrument], Decimal::ZERO);
+                assert_eq!(state.ledger.working_amount().unwrap(), Decimal::new(9000, 4));
+                assert_eq!(state.ledger.unsettled_amount().unwrap(), Decimal::new(3000, 4));
+            }
+            assert!(fills.lock().unwrap().is_empty());
+            engine.process(&fill);
+            assert_eq!(cache.borrow().order(&id).unwrap().trade_ids(), [&trade]);
+            assert_eq!(fills.lock().unwrap().len(), 1);
+            assert!(!client.is_connected());
+            assert_eq!(
+                client.private.lock().unwrap().registry.lock().unwrap().state(id, second_trade),
+                Some(ApplicationState::Pending)
+            );
+            engine.process(&second);
+            while !client.is_connected() {
+                tokio::task::yield_now().await;
+            }
+            {
+                let state = client.private.lock().unwrap();
+                assert_eq!(state.ledger.working_amount().unwrap(), Decimal::new(9000, 4));
+                assert_eq!(state.ledger.unsettled_amount().unwrap(), Decimal::new(3000, 4));
+            }
+            refresh();
+            cutoffs.next(&venue).await.release();
+            loop {
+                match output.recv().await.unwrap() {
+                    ExecutionEvent::Account(cash) => {
+                        portfolio.borrow_mut().update_account(&cash);
+                        break;
+                    }
+                    ExecutionEvent::Report(report) => engine.reconcile_execution_report(&report),
+                    event => panic!("replay produced another event {event:?}"),
+                }
+            }
+            while !client.is_connected() {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(balance_reads(), initial_balance_reads);
+            assert_eq!(fills.lock().unwrap().iter().map(|fill| fill.trade).collect::<Vec<_>>(), [trade, second_trade]);
+            {
+                let cache = cache.borrow();
+                let order = cache.order(&id).unwrap();
+                assert_eq!(order.trade_ids(), [&trade, &second_trade]);
+                assert_eq!(order.filled_qty(), Quantity::from("0.50"));
+                assert_eq!(order.leaves_qty(), Quantity::from("1.50"));
+                assert_eq!(cache.position_for_order(&id).unwrap().signed_decimal_qty(), Decimal::new(50, 2));
+                let state = client.private.lock().unwrap();
+                assert_eq!(state.ledger.working_amount().unwrap(), Decimal::new(9000, 4));
+                assert_eq!(state.ledger.unsettled_amount().unwrap(), Decimal::new(3000, 4));
             }
             client.disconnect().await.unwrap();
             client.dispose().unwrap();
@@ -12932,7 +13133,7 @@ async fn cash_callback_returns_before_worker_decides() {
 
 #[tokio::test]
 async fn validated_fill_replay_survives_decline_and_balance_release() {
-    later_positive_after_rollback(true).await;
+    later_positive_after_decline(true).await;
 }
 
 #[tokio::test]

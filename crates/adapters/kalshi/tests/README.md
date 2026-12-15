@@ -161,6 +161,12 @@ The full suites expect 890 library, 403 execution-stream, 13 typed-balance, and 
 report cases. This includes the 57 Block 1 selectors above. The six Block 6 cases cover individual
 command isolation, unresolved receipts on the owner timer, and partial fills sharing one report parent.
 
+## Block 7 acceptance
+
+Expect 892 library, 403 execution-stream, 13 typed-balance, and 141 execution report cases.
+The two new maker cases cover pending partials with venue-backed Cash and canonical receipts
+that arrive before worker delivery. Both check exactly-once execution through the engine.
+
 ## Execution cases
 
 | Case                                                       | Result         | Evidence                                                                                                                            |
