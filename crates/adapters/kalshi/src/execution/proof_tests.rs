@@ -69,6 +69,7 @@ struct Books {
     fail_historical_fills_after: Option<u32>,
     live_fill_hits: u32,
     historical_fill_hits: u32,
+    overrides: Vec<(&'static str, u16, serde_json::Value)>,
 }
 
 struct ProofPeer {
@@ -211,6 +212,7 @@ impl ProofPeer {
             fail_historical_fills_after: None,
             live_fill_hits: 0,
             historical_fill_hits: 0,
+            overrides: Vec::new(),
         }));
         let books_http = Arc::clone(&books);
         let balance = fixtures["balance"].clone();
@@ -227,6 +229,13 @@ impl ProofPeer {
         let server = serve_recovery(listener, observed, move |target| {
             let path = target.split('?').next().unwrap();
             let mut books = books_http.lock().expect("books");
+            if let Some((_, status, body)) = books
+                .overrides
+                .iter()
+                .find(|entry| target.contains(entry.0))
+            {
+                return (*status, body.clone());
+            }
             if path == "/portfolio/fills" {
                 let limit = books.fail_live_fills_after;
                 books.live_fill_hits = books.live_fill_hits.saturating_add(1);
@@ -13100,4 +13109,240 @@ async fn settlement_credit_cannot_discharge_unresolved_execution() {
         "a flat close needs no newer balance"
     );
     flat.shutdown().await;
+}
+
+async fn collect_block5a(
+    peer: &ProofPeer,
+    start: UnixNanos,
+    owned: &[OrderAny],
+) -> Result<(KalshiExecutionSnapshot, OrderFillIndices), crate::http::error::KalshiHttpError> {
+    let registry = Arc::clone(&peer.private.state.lock().unwrap().registry);
+    collect_recovery_snapshot(
+        &peer.private.http,
+        &peer.private.config.account_query(),
+        start,
+        &[],
+        owned,
+        &HashMap::new(),
+        Some(&registry),
+        &[],
+    )
+    .await
+}
+
+fn block5a_targets(peer: &ProofPeer, key: &str) -> usize {
+    let targets = peer.http_targets.lock().unwrap();
+    targets.iter().filter(|path| path.contains(key)).count()
+}
+
+fn split_block5a_fill(peer: &ProofPeer) {
+    peer.set_fill("0.50", "1.50", "0.50");
+    peer.push_fill(TRADE, "0.30", "2026-10-17T03:31:30Z");
+    peer.push_fill("fill-b", "0.20", "2026-10-17T03:31:35Z");
+}
+
+#[tokio::test]
+async fn complete_bulk_fills_need_no_targeted_reads() {
+    let peer = ProofPeer::open().await;
+    split_block5a_fill(&peer);
+    {
+        let mut books = peer.books.lock().unwrap();
+        let a = books.fills["fills"][0].clone();
+        let b = books.fills["fills"][1].clone();
+        let page = |fill, cursor| serde_json::json!({"fills": [fill], "cursor": cursor});
+        books.overrides.extend([
+            ("cursor=next", 200, page(b, "")),
+            ("/portfolio/fills?", 200, page(a.clone(), "next")),
+            ("/historical/fills?", 200, page(a, "")),
+        ]);
+    }
+    assert!(peer.cached_order.filled_qty().is_zero());
+    let owned = std::slice::from_ref(&peer.cached_order);
+    let (snapshot, groups) = collect_block5a(&peer, 1.into(), owned).await.unwrap();
+    assert_eq!(snapshot.fills.len(), 2);
+    assert_eq!(groups[VENUE_ORDER].len(), 2);
+    assert_eq!(block5a_targets(&peer, "/portfolio/fills?"), 2);
+    assert_eq!(block5a_targets(&peer, "/historical/fills?"), 1);
+    assert_eq!(block5a_targets(&peer, "order_id="), 0);
+    assert_eq!(block5a_targets(&peer, "/portfolio/orders/"), 0);
+    peer.shutdown().await;
+}
+
+#[tokio::test]
+async fn cached_and_bulk_execution_coverage_is_distinct() {
+    for (overlap, cumulative, targeted) in [
+        (true, "0.50", false),
+        (false, "0.50", false),
+        (true, "0.60", true),
+    ] {
+        let mut peer = ProofPeer::open_book("2.00", "0.30", "1.70").await;
+        let _ = peer.recover().await;
+        let (_, execution) = split_held(peer.drain(), peer.trade_id);
+        let owner = Owner::new(&peer, &Counts::new(), true);
+        owner
+            .engine
+            .borrow_mut()
+            .process(&execution.expect("first execution"));
+        let order = owner.cache.borrow().order(&peer.client_id).unwrap().clone();
+        assert_eq!(order.filled_qty().as_decimal(), Decimal::new(30, 2));
+        split_block5a_fill(&peer);
+        {
+            let mut books = peer.books.lock().unwrap();
+            books.orders["orders"][0]["fill_count_fp"] = cumulative.into();
+            if !overlap {
+                books.fills["fills"].as_array_mut().unwrap().remove(0);
+            }
+        }
+        let (snapshot, _) = collect_block5a(&peer, 1.into(), &[order]).await.unwrap();
+        assert_eq!(snapshot.fills.len(), if overlap { 2 } else { 1 });
+        let targeted_reads = block5a_targets(&peer, "order_id=order-a");
+        assert_eq!(targeted_reads, usize::from(targeted));
+        drop(owner);
+        peer.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn missing_parent_is_requested_once_per_pass() {
+    let peer = ProofPeer::open().await;
+    split_block5a_fill(&peer);
+    {
+        let mut books = peer.books.lock().unwrap();
+        books.orders = serde_json::json!({"orders": [], "cursor": ""});
+        books
+            .overrides
+            .push(("/portfolio/orders/order-a", 404, serde_json::json!({})));
+    }
+    for pass in 1..=3 {
+        if pass == 3 {
+            peer.books.lock().unwrap().fills = serde_json::json!({"fills": [], "cursor": ""});
+        }
+        let error = collect_block5a(&peer, 1.into(), std::slice::from_ref(&peer.cached_order))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("MissingParent order-a"));
+        assert_eq!(error.to_string().contains("earliest fill None"), pass == 3);
+        for path in [
+            "/portfolio/orders/order-a",
+            "/portfolio/orders?ticker=",
+            "/historical/orders?ticker=",
+        ] {
+            assert_eq!(block5a_targets(&peer, path), pass, "{path}");
+        }
+    }
+    assert!(rest_contains(&peer, TRADE));
+    assert!(rest_contains(&peer, "fill-b"));
+    peer.shutdown().await;
+}
+
+#[tokio::test]
+async fn conflicting_order_fallback_is_rejected_in_both_lookup_orders() {
+    for (sibling, lookup, direct_hits) in [
+        ("order-b", "/portfolio/orders/order-b", 0),
+        ("order-0", "/portfolio/orders/order-0", 1),
+    ] {
+        let peer = ProofPeer::open().await;
+        split_block5a_fill(&peer);
+        {
+            let mut books = peer.books.lock().unwrap();
+            let empty = serde_json::json!({"orders": [], "cursor": ""});
+            let mut fallback = std::mem::replace(&mut books.orders, empty);
+            let mut order = fallback["orders"][0].clone();
+            order["order_id"] = sibling.into();
+            order["client_order_id"] = sibling.into();
+            let direct = serde_json::json!({"order": order});
+            order["ticker"] = "OTHER-MARKET".into();
+            fallback["orders"].as_array_mut().unwrap().push(order);
+            books.fills["fills"][1]["order_id"] = sibling.into();
+            books.overrides.extend([
+                ("/portfolio/orders/order-a", 404, serde_json::json!({})),
+                (lookup, 200, direct),
+                ("/portfolio/orders?ticker=", 200, fallback),
+            ]);
+        }
+        let error = collect_block5a(&peer, 1.into(), &[]).await.unwrap_err();
+        let expected = "parse error: order lookup identity mismatch";
+        assert_eq!(error.to_string(), expected);
+        assert_eq!(block5a_targets(&peer, lookup), direct_hits);
+        peer.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn targeted_fill_collection_only_reads_shortfalls() {
+    let peer = ProofPeer::open().await;
+    let history = "/historical/fills?ticker=";
+    let mut owned = vec![peer.cached_order.clone()];
+    {
+        let mut books = peer.books.lock().unwrap();
+        let base = books.orders["orders"][0].clone();
+        let mut historical = Vec::new();
+        for (id, fill_id) in [
+            ("order-b", "fill-b"),
+            ("order-c", "fill-c"),
+            ("unrequested", "fill-u"),
+        ] {
+            let mut fill = books.fills["fills"][0].clone();
+            fill["order_id"] = id.into();
+            fill["fill_id"] = fill_id.into();
+            fill["trade_id"] = fill_id.into();
+            fill["created_time"] = "2026-10-17T03:30:00Z".into();
+            historical.push(fill);
+            if id == "unrequested" {
+                continue;
+            }
+            let client = restore_sibling(&peer, id, id, "2.00");
+            let state = peer.private.state.lock().unwrap();
+            owned.push(state.orders[&client].order.clone());
+            let mut source = base.clone();
+            source["order_id"] = id.into();
+            source["client_order_id"] = id.into();
+            source["created_time"] = "2026-10-17T03:29:00Z".into();
+            books.orders["orders"].as_array_mut().unwrap().push(source);
+        }
+        let page = serde_json::json!({"fills": historical, "cursor": ""});
+        books.overrides.push((history, 200, page));
+    }
+    let start = T1_NANOS.into();
+    let (snapshot, index) = collect_block5a(&peer, start, &owned).await.unwrap();
+    assert_eq!(snapshot.fills.len(), 3);
+    assert!(!index.contains_key("unrequested"));
+    assert_eq!(block5a_targets(&peer, "order_id=order-a"), 0);
+    assert_eq!(block5a_targets(&peer, "order_id=order-b"), 1);
+    assert_eq!(block5a_targets(&peer, "order_id=order-c"), 1);
+    assert_eq!(block5a_targets(&peer, history), 1);
+    peer.shutdown().await;
+}
+
+#[tokio::test]
+async fn targeted_page_failure_keeps_earliest_evidence() {
+    let mut peer = ProofPeer::open().await;
+    let original = grant_without_local_fill(&mut peer).await;
+    let owner = Owner::new(&peer, &Counts::new(), true);
+    let (sender, _registration, close, mut output) = arm_close(&peer, &owner);
+    peer.set_fill("1.00", "1.00", "1.00");
+    let failed = serde_json::json!({"error": "targeted page failed"});
+    let first = serde_json::json!({"fills": [original], "cursor": "next"});
+    peer.books.lock().unwrap().overrides.extend([
+        ("cursor=next", 500, failed),
+        ("order_id=order-a", 200, first),
+    ]);
+    let error = peer
+        .private
+        .recover(&mut peer.receiver, &mut peer.requests, &peer.refresh_again)
+        .await
+        .expect_err("the targeted continuation fails");
+    assert!(format!("{error:#}").contains("500"), "{error:#}");
+    assert!(!peer.private.note_pass_error(&error));
+    assert!(rest_contains(&peer, TRADE));
+    assert_eq!(obligation_floor(&peer), Some(T1_NANOS.into()));
+    assert!(!peer.private.ready.load(Ordering::Acquire));
+    assert!(
+        peer.requests.len() <= 1,
+        "the next-page failure requested duplicate recovery"
+    );
+    assert!(!super::super::settlement::publish_close(&sender, close).unwrap());
+    assert!(output.try_recv().is_err());
+    drop(owner);
+    peer.shutdown().await;
 }

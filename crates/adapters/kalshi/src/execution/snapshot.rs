@@ -16,7 +16,7 @@
 //! Collects scoped REST execution snapshots and recovery evidence.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     future::Future,
     sync::Mutex,
 };
@@ -26,9 +26,16 @@ use nautilus_core::{
     datetime::{NANOSECONDS_IN_SECOND, try_datetime_to_unix_nanos},
     time::get_atomic_clock_realtime,
 };
-use nautilus_model::{identifiers::InstrumentId, instruments::BinaryOption, orders::OrderAny};
+use nautilus_execution::reconciliation::inferred_reconciliation_trade_ids;
+use nautilus_model::{
+    events::OrderEventAny,
+    identifiers::{InstrumentId, TradeId, VenueOrderId},
+    instruments::BinaryOption,
+    orders::{Order as _, OrderAny},
+};
+use rust_decimal::Decimal;
 
-use super::fill_registry::FillRegistry;
+use super::fill_registry::{FillRegistry, FillTerms};
 use crate::{
     common::enums::{OrderStatusFilter, PositionSettlementStatus},
     config::position_excluded,
@@ -91,15 +98,7 @@ pub async fn collect_snapshot(
     max_pages: u32,
 ) -> Result<KalshiExecutionSnapshot, KalshiHttpError> {
     let ts_init = get_atomic_clock_realtime().get_time_ns();
-    collect_snapshot_at(
-        http,
-        account,
-        lookback_start,
-        max_pages,
-        ts_init,
-        |_, page| page.for_each(|_, _| {}),
-    )
-    .await
+    collect_snapshot_at(http, account, lookback_start, max_pages, ts_init, |_, _| {}).await
 }
 
 pub(super) async fn collect_snapshot_at(
@@ -108,7 +107,7 @@ pub(super) async fn collect_snapshot_at(
     lookback_start: Option<UnixNanos>,
     max_pages: u32,
     ts_init: UnixNanos,
-    mut on_page: impl FnMut(&HashMap<String, Order>, FillPage<'_>) -> Result<(), KalshiHttpError>,
+    mut on_page: impl FnMut(&HashMap<String, Order>, FillPage<'_>),
 ) -> Result<KalshiExecutionSnapshot, KalshiHttpError> {
     if max_pages == 0 || lookback_start.is_some_and(|start| start > ts_init) {
         return Err(KalshiHttpError::Validation(
@@ -140,9 +139,10 @@ pub(super) async fn collect_snapshot_at(
         None,
         |page| on_page(&orders, page),
     )
-    .await?;
+    .await?
+    .into_sorted();
 
-    let retained_orders = retain_orders(orders, &retained_fills, lookback_start, &[])?;
+    let retained_orders = retain_orders(orders, &retained_fills, lookback_start, &BTreeMap::new())?;
 
     let (positions, positions_settled) = collect_positions(http, account, None, max_pages).await?;
     Ok(KalshiExecutionSnapshot {
@@ -160,15 +160,9 @@ fn retain_orders(
     orders: HashMap<String, Order>,
     fills: &[Fill],
     lookback_start: Option<UnixNanos>,
-    owned: &[OrderAny],
+    required: &ParentRequirements,
 ) -> Result<Vec<Order>, KalshiHttpError> {
-    use nautilus_model::orders::Order as _;
-
-    let venue_ids: Vec<_> = owned
-        .iter()
-        .filter_map(|order| order.venue_order_id())
-        .collect();
-    let mut required_orders: HashSet<_> = venue_ids.iter().map(|id| id.as_str()).collect();
+    let mut required_orders: HashSet<_> = required.keys().map(VenueOrderId::as_str).collect();
 
     for fill in fills {
         let Some(order) = orders.get(&fill.order_id) else {
@@ -206,26 +200,25 @@ fn retain_orders(
     Ok(retained_orders)
 }
 
+pub(super) type OrderFillIndices = HashMap<String, Vec<usize>>;
+
 pub(super) async fn collect_recovery_snapshot(
     http: &KalshiHttpClient,
     account: &AccountQuery,
     start: UnixNanos,
     tracked: &[InstrumentId],
     owned: &[OrderAny],
+    external: &HashMap<VenueOrderId, Option<InstrumentId>>,
     intake: Option<&Mutex<FillRegistry>>,
     instrument_ids: &[InstrumentId],
-) -> Result<KalshiExecutionSnapshot, KalshiHttpError> {
-    use nautilus_model::orders::Order as _;
-
+) -> Result<(KalshiExecutionSnapshot, OrderFillIndices), KalshiHttpError> {
     let max_pages = RECOVERY_MAX_PAGES;
     let cutoff = http.get_historical_cutoff().await?;
-
     if !matches!(cutoff.market_positions_last_updated_ts, Field::Value(_)) {
         return Err(KalshiHttpError::Parse(
             "missing position history coverage".into(),
         ));
     }
-
     let mut orders = collect_orders_window(http, account, None, Some(start), max_pages).await?;
 
     let resting = collect_orders_live(
@@ -244,55 +237,160 @@ pub(super) async fn collect_recovery_snapshot(
         merge(&mut orders, order.order_id.clone(), order)?;
     }
 
-    let mut fills = collect_fills_with(
+    let mut query = FillsQuery {
+        exchange_index: account.exchange_index,
+        subaccount: account.subaccount,
+        ..Default::default()
+    };
+    let mut reader = collect_fills_with(
         http,
-        &FillsQuery {
-            exchange_index: account.exchange_index,
-            subaccount: account.subaccount,
-            ..Default::default()
-        },
+        &query,
         Some(start),
         get_atomic_clock_realtime().get_time_ns(),
         &cutoff,
         max_pages,
         None,
-        |page| page.retain(intake),
+        |page| {
+            if let Some(intake) = intake {
+                let mut registry = intake.lock().expect("fill registry");
+                for (fill, ts) in page {
+                    registry.retain_rest(
+                        &fill.fill_id,
+                        &fill.trade_id,
+                        &fill.ticker,
+                        &fill.order_id,
+                        *ts,
+                        None,
+                    );
+                }
+            }
+        },
     )
     .await?;
-
-    for context in owned {
-        if let Some(id) = context.venue_order_id() {
-            recover_order(
-                http,
-                account,
-                id.as_str(),
-                context.instrument_id().symbol.as_str(),
-                max_pages,
-                &mut orders,
-            )
-            .await?;
-        }
-    }
-
-    for fill in &fills {
-        recover_order(
-            http,
-            account,
-            &fill.order_id,
-            &fill.ticker,
-            max_pages,
-            &mut orders,
-        )
-        .await?;
-    }
-
-    // Targeted pages record before the next await. Design:33, root 3.
-    recover_order_fills(http, account, &orders, owned, &cutoff, &mut fills, intake).await?;
-    let orders = retain_orders(orders, &fills, Some(start), owned)?;
+    let parents = parent_requirements(owned, external, &reader.index)?;
+    let identity_mismatch = || KalshiHttpError::Parse("order lookup identity mismatch".into());
+    let mut fallbacks = HashSet::new();
     let ticker = match instrument_ids {
         [id] => Some(id.symbol.as_str()),
         _ => None,
     };
+    for (id, (expected, _)) in &parents {
+        if orders.contains_key(id.as_str()) {
+            continue;
+        }
+        match http.get_order(id.as_str()).await {
+            Ok(response) => {
+                validate_order_scope(&response.order, account, false)?;
+                if response.order.order_id != id.as_str()
+                    || expected.is_some_and(|ticker| ticker.as_str() != response.order.ticker)
+                {
+                    return Err(identity_mismatch());
+                }
+                orders.insert(id.to_string(), response.order);
+            }
+            Err(
+                KalshiHttpError::Status(404)
+                | KalshiHttpError::Http { status: 404, .. }
+                | KalshiHttpError::Venue { status: 404, .. },
+            ) => {
+                if let Some(ticker) = expected.or_else(|| ticker.map(ustr::Ustr::from))
+                    && fallbacks.insert(ticker)
+                {
+                    let fallback =
+                        collect_orders(http, account, Some(ticker.as_str()), max_pages).await?;
+                    for (key, order) in fallback {
+                        let id = VenueOrderId::from(key.as_str());
+                        if let Some((Some(expected), _)) = parents.get(&id)
+                            && expected.as_str() != order.ticker
+                        {
+                            return Err(identity_mismatch());
+                        }
+                        if order.ticker == ticker.as_str() || orders.contains_key(&key) {
+                            merge(&mut orders, key, order)?;
+                        }
+                    }
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let mut missing = Vec::new();
+    for (id, (expected, earliest)) in &parents {
+        match orders.get(id.as_str()) {
+            Some(order) if expected.is_some_and(|ticker| ticker.as_str() != order.ticker) => {
+                return Err(identity_mismatch());
+            }
+            Some(_) => {}
+            None => missing.push(format!("MissingParent {id}, earliest fill {earliest:?}")),
+        }
+    }
+    if !missing.is_empty() {
+        return Err(KalshiHttpError::Parse(missing.join(", ")));
+    }
+    let mut targets = BTreeMap::<_, BTreeMap<_, _>>::new();
+    {
+        let registry = intake.map(|intake| intake.lock().expect("fill registry"));
+        let pending: HashMap<_, _> = owned
+            .iter()
+            .filter(|order| order.venue_order_id().is_none())
+            .map(|order| (order.client_order_id().inner().as_str(), order))
+            .collect();
+        let bindings = owned
+            .iter()
+            .filter_map(|order| Some((orders.get(order.venue_order_id()?.as_str())?, order)));
+        let unmatched = (!pending.is_empty()).then(|| {
+            orders
+                .values()
+                .filter_map(|order| Some((order, *pending.get(order.client_order_id.as_str())?)))
+        });
+        let outstanding: HashSet<_> = registry
+            .iter()
+            .flat_map(|registry| registry.notices())
+            .filter_map(|(trade, notice)| {
+                notice.order.filter(|id| {
+                    reader
+                        .index
+                        .selected(trade.as_str())
+                        .is_none_or(|fill| fill.order_id != id.as_str())
+                })
+            })
+            .collect();
+        for (order, context) in bindings.chain(unmatched.into_iter().flatten()) {
+            if order.ticker == context.instrument_id().symbol.as_str()
+                && (reader
+                    .index
+                    .needs_detail(order, context, registry.as_deref())?
+                    || outstanding.contains(&VenueOrderId::from(order.order_id.as_str())))
+            {
+                let since = context.ts_init();
+                targets
+                    .entry(order.ticker.as_str())
+                    .or_default()
+                    .entry(order.order_id.as_str())
+                    .and_modify(|ts: &mut UnixNanos| *ts = (*ts).min(since))
+                    .or_insert(since);
+            }
+        }
+    }
+    reader.ts_init = get_atomic_clock_realtime().get_time_ns();
+    for (&ticker, orders) in &targets {
+        query.ticker = Some(ticker.into());
+        for (&id, &since) in orders {
+            query.order_id = Some(id.into());
+            reader.read(&query, Some(since), false, None).await?;
+        }
+    }
+    query.order_id = None;
+    for (ticker, orders) in targets {
+        if let Some(&since) = orders.values().min().filter(|&&since| since < start) {
+            query.ticker = Some(ticker.into());
+            reader
+                .read(&query, Some(since), true, Some(&orders))
+                .await?;
+        }
+    }
+    let (fills, by_order) = reader.index.finish_recovery();
+    let orders = retain_orders(orders, &fills, Some(start), &parents)?;
     let positions =
         collect_positions_current_scoped(http, account, ticker, max_pages, instrument_ids).await?;
     let mut targets: HashSet<_> = tracked.iter().map(|id| id.symbol.to_string()).collect();
@@ -313,7 +411,7 @@ pub(super) async fn collect_recovery_snapshot(
     }
 
     positions_settled.sort_by(|a, b| a.ticker.cmp(&b.ticker));
-    Ok(KalshiExecutionSnapshot {
+    let snapshot = KalshiExecutionSnapshot {
         orders,
         fills,
         positions,
@@ -321,101 +419,48 @@ pub(super) async fn collect_recovery_snapshot(
         cutoff,
         lookback_start: Some(start),
         ts_init: get_atomic_clock_realtime().get_time_ns(),
-    })
+    };
+    Ok((snapshot, by_order))
 }
 
-async fn recover_order(
-    http: &KalshiHttpClient,
-    account: &AccountQuery,
-    id: &str,
-    ticker: &str,
-    max_pages: u32,
-    orders: &mut HashMap<String, Order>,
-) -> Result<(), KalshiHttpError> {
-    if orders.contains_key(id) {
-        return Ok(());
-    }
+type ParentRequirements = BTreeMap<VenueOrderId, (Option<ustr::Ustr>, Option<UnixNanos>)>;
 
-    match http.get_order(id).await {
-        Ok(response) => {
-            validate_order_scope(&response.order, account, false)?;
-            merge(orders, response.order.order_id.clone(), response.order)?;
-        }
-        Err(
-            KalshiHttpError::Status(404)
-            | KalshiHttpError::Http { status: 404, .. }
-            | KalshiHttpError::Venue { status: 404, .. },
-        ) => {
-            for order in collect_orders(http, account, Some(ticker), max_pages)
-                .await?
-                .into_values()
-            {
-                merge(orders, order.order_id.clone(), order)?;
-            }
-        }
-        Err(e) => return Err(e),
-    }
-
-    Ok(())
-}
-
-async fn recover_order_fills(
-    http: &KalshiHttpClient,
-    account: &AccountQuery,
-    orders: &HashMap<String, Order>,
+fn parent_requirements(
     owned: &[OrderAny],
-    cutoff: &HistoricalCutoff,
-    fills: &mut Vec<Fill>,
-    intake: Option<&Mutex<FillRegistry>>,
-) -> Result<(), KalshiHttpError> {
-    use nautilus_model::orders::Order as _;
-    let mut retained: HashMap<_, _> = fills
-        .drain(..)
-        .map(|fill| (fill.fill_id.clone(), fill))
+    external: &HashMap<VenueOrderId, Option<InstrumentId>>,
+    fills: &FillIndex,
+) -> Result<ParentRequirements, KalshiHttpError> {
+    let mut parents: ParentRequirements = external
+        .iter()
+        .map(|(&id, instrument)| (id, (instrument.map(|id| id.symbol.inner()), None)))
         .collect();
-
-    for context in owned {
-        let Some(id) = context.venue_order_id() else {
-            continue;
-        };
-
-        let Some(order) = orders.get(id.as_str()) else {
-            continue;
-        };
-
-        if order.fill_count_fp.0 <= context.filled_qty().as_decimal() {
-            continue;
-        }
-
-        let query = FillsQuery {
-            ticker: Some(order.ticker.clone()),
-            order_id: Some(order.order_id.clone()),
-            exchange_index: account.exchange_index,
-            subaccount: account.subaccount,
-            ..Default::default()
-        };
-
-        for fill in collect_fills_with(
-            http,
-            &query,
-            Some(context.ts_init()),
-            get_atomic_clock_realtime().get_time_ns(),
-            cutoff,
-            RECOVERY_MAX_PAGES,
+    let owned = owned.iter().filter_map(|order| {
+        Some((
+            order.venue_order_id()?,
+            order.instrument_id().symbol.inner(),
             None,
-            |page| page.retain(intake),
+        ))
+    });
+    let selected = fills.rows.iter().map(|(fill, ts)| {
+        (
+            VenueOrderId::from(fill.order_id.as_str()),
+            ustr::Ustr::from(&fill.ticker),
+            Some(*ts),
         )
-        .await?
-        {
-            if fill.order_id == order.order_id {
-                merge(&mut retained, fill.fill_id.clone(), fill)?;
-            }
+    });
+    for (id, expected, time) in owned.chain(selected) {
+        let (ticker, earliest) = parents.entry(id).or_default();
+        if ticker.is_some_and(|ticker| ticker != expected) {
+            return Err(KalshiHttpError::Parse(
+                "fill and order market identities differ".into(),
+            ));
+        }
+        *ticker = Some(expected);
+        if let Some(time) = time {
+            *earliest = Some(earliest.map_or(time, |ts| ts.min(time)));
         }
     }
-
-    *fills = retained.into_values().collect();
-    fills.sort_by(|a, b| a.fill_id.cmp(&b.fill_id));
-    Ok(())
+    Ok(parents)
 }
 
 pub(super) async fn collect_orders(
@@ -450,10 +495,9 @@ async fn collect_orders_window(
     )
     .await?;
 
-    let mut archived_orders = HashMap::new();
     collect_pages(
         max_pages,
-        &mut archived_orders,
+        &mut orders,
         |order: &Order| order.order_id.clone(),
         |cursor| async move {
             let page = http
@@ -468,16 +512,16 @@ async fn collect_orders_window(
                 .await?;
 
             let empty = page.orders.is_empty();
-            Ok((page.orders, page.cursor, empty))
+            let mut scoped = Vec::new();
+            for order in page.orders {
+                if validate_order_scope(&order, account, true)? {
+                    scoped.push(order);
+                }
+            }
+            Ok((scoped, page.cursor, empty))
         },
     )
     .await?;
-
-    for order in archived_orders.into_values() {
-        if validate_order_scope(&order, account, true)? {
-            merge(&mut orders, order.order_id.clone(), order)?;
-        }
-    }
 
     Ok(orders)
 }
@@ -487,6 +531,10 @@ async fn collect_orders_live(
     query: &OrdersQuery,
     max_pages: u32,
 ) -> Result<HashMap<String, Order>, KalshiHttpError> {
+    let account = &AccountQuery {
+        subaccount: query.subaccount,
+        exchange_index: query.exchange_index,
+    };
     let mut orders = HashMap::new();
     collect_pages(
         max_pages,
@@ -501,181 +549,273 @@ async fn collect_orders_live(
                 })
                 .await?;
 
+            for order in &page.orders {
+                validate_order_scope(order, account, false)?;
+            }
             let empty = page.orders.is_empty();
             Ok((page.orders, page.cursor, empty))
         },
     )
     .await?;
 
-    for order in orders.values() {
-        validate_order_scope(
-            order,
-            &AccountQuery {
-                subaccount: query.subaccount,
-                exchange_index: query.exchange_index,
-            },
-            false,
-        )?;
-    }
-
     Ok(orders)
 }
 
-pub(super) async fn collect_fills(
-    http: &KalshiHttpClient,
+pub(super) async fn collect_fills_with<'a, H: FnMut(FillPage<'_>)>(
+    http: &'a KalshiHttpClient,
     query: &FillsQuery,
     lookback_start: Option<UnixNanos>,
     ts_init: UnixNanos,
-    cutoff: &HistoricalCutoff,
-    max_pages: u32,
-) -> Result<Vec<Fill>, KalshiHttpError> {
-    collect_fills_with(
-        http,
-        query,
-        lookback_start,
-        ts_init,
-        cutoff,
-        max_pages,
-        None,
-        |page| page.for_each(|_, _| {}),
-    )
-    .await
-}
-
-pub(super) async fn collect_fills_with(
-    http: &KalshiHttpClient,
-    query: &FillsQuery,
-    lookback_start: Option<UnixNanos>,
-    ts_init: UnixNanos,
-    cutoff: &HistoricalCutoff,
+    cutoff: &'a HistoricalCutoff,
     max_pages: u32,
     requested_end: Option<UnixNanos>,
-    mut on_page: impl FnMut(FillPage<'_>) -> Result<(), KalshiHttpError>,
-) -> Result<Vec<Fill>, KalshiHttpError> {
-    let account = AccountQuery {
-        subaccount: query.subaccount,
-        exchange_index: query.exchange_index,
-    };
-
-    let selection_end = requested_end.map_or(ts_init, |end| end.min(ts_init));
-    let exchange_index = query.exchange_index;
-    let start = lookback_start.map(|value| (value.as_u64() / NANOSECONDS_IN_SECOND) as i64);
-    let end = (ts_init.as_u64() / NANOSECONDS_IN_SECOND + 1) as i64;
-    let mut fills = HashMap::new();
-    let live_start = Some(
-        start
-            .unwrap_or(0)
-            .max(cutoff.trades_created_ts.as_second())
-            .saturating_sub(1)
-            .max(0),
-    );
-    collect_pages_with(
+    on_page: H,
+) -> Result<FillReader<'a, H>, KalshiHttpError> {
+    let mut reader = FillReader {
+        http,
+        cutoff,
         max_pages,
-        &mut fills,
-        |fill: &Fill| format!("{}:{}", fill.exchange_index, fill.fill_id),
-        |cursor| async move {
-            let page = http
-                .get_fills(&FillsQuery {
-                    ticker: query.ticker.clone(),
-                    order_id: query.order_id.clone(),
-                    cursor,
-                    limit: Some(1000),
-                    min_ts: live_start,
-                    max_ts: Some(end),
-                    subaccount: account.subaccount,
-                    exchange_index,
-                })
-                .await?;
+        ts_init,
+        requested_end,
+        index: FillIndex::default(),
+        on_page,
+    };
+    for archived in [false, true] {
+        reader.read(query, lookback_start, archived, None).await?;
+    }
+    Ok(reader)
+}
 
-            let empty = page.fills.is_empty();
-            Ok((page.fills, page.cursor, empty))
-        },
-        |page| {
-            on_page(FillPage {
-                account: &account,
-                query,
-                rows: page,
-                archived: false,
-                start: lookback_start,
-                end: selection_end,
-            })
-        },
-    )
-    .await?;
+#[derive(Default)]
+struct FillIndex {
+    rows: Vec<(Fill, UnixNanos)>,
+    seen: HashMap<String, FillEvidence>,
+    by_order: OrderFillIndices,
+}
 
-    let mut fills = {
-        let mut scoped = HashMap::new();
-        for (key, fill) in fills {
-            // Live shard mismatch is `Err`. `Ok(false)` is not a live row.
-            if validate_fill_scope(&fill, &account, false)? {
-                scoped.insert(key, fill);
+enum FillEvidence {
+    Selected(usize),
+    Excluded(Box<Fill>),
+}
+
+impl FillIndex {
+    fn selected(&self, id: &str) -> Option<&Fill> {
+        match self.seen.get(id)? {
+            FillEvidence::Selected(i) => Some(&self.rows[*i].0),
+            FillEvidence::Excluded(_) => None,
+        }
+    }
+
+    fn insert(&mut self, fill: Fill, ts: Option<UnixNanos>) -> Result<(), KalshiHttpError> {
+        let id = fill.fill_id.clone();
+        if let Some(evidence) = self.seen.get(&id) {
+            let (previous, selected) = match evidence {
+                FillEvidence::Selected(i) => (&self.rows[*i].0, true),
+                FillEvidence::Excluded(previous) => (previous.as_ref(), false),
+            };
+            if *previous != fill {
+                return Err(conflicting_record());
+            }
+            if selected || ts.is_none() {
+                return Ok(());
             }
         }
-        scoped
-    };
+        let evidence = if let Some(ts) = ts {
+            let index = self.rows.len();
+            self.by_order
+                .entry(fill.order_id.clone())
+                .or_default()
+                .push(index);
+            self.rows.push((fill, ts));
+            FillEvidence::Selected(index)
+        } else {
+            FillEvidence::Excluded(Box::new(fill))
+        };
+        self.seen.insert(id, evidence);
+        Ok(())
+    }
 
-    let mut archived_fills = HashMap::new();
-    collect_pages_with(
-        max_pages,
-        &mut archived_fills,
-        |fill: &Fill| format!("{}:{}", fill.exchange_index, fill.fill_id),
-        |cursor| async move {
-            let page = http
-                .get_historical_fills(&HistoryQuery {
-                    ticker: query.ticker.clone(),
-                    cursor,
-                    limit: Some(1000),
-                    min_ts: start.map(|start| start.saturating_sub(1).max(0)),
-                    max_ts: Some(end),
-                    subaccount: account.subaccount,
-                })
-                .await?;
-
-            let empty = page.fills.is_empty();
-            let mut kept = Vec::with_capacity(page.fills.len());
-            for fill in page.fills {
-                match validate_fill_scope(&fill, &account, true) {
-                    Ok(false) => {}
-                    Ok(true) | Err(_) => kept.push(fill),
+    fn needs_detail(
+        &self,
+        order: &Order,
+        context: &OrderAny,
+        registry: Option<&FillRegistry>,
+    ) -> Result<bool, KalshiHttpError> {
+        let mut amounts = self
+            .by_order
+            .get(&order.order_id)
+            .into_iter()
+            .flatten()
+            .map(|&i| self.rows[i].0.count_fp.0);
+        let add = |sum: Decimal, qty| {
+            sum.checked_add(qty)
+                .ok_or_else(|| KalshiHttpError::Parse("execution quantity overflow".into()))
+        };
+        let mut covered = amounts.try_fold(Decimal::ZERO, add)?;
+        if let Some(registry) = registry {
+            let inferred = inferred_reconciliation_trade_ids(context)
+                .map_err(|e| KalshiHttpError::Parse(e.to_string()))?;
+            let mut active: HashSet<_> = context.trade_ids().into_iter().collect();
+            let client = context.client_order_id();
+            for event in context.events() {
+                if let OrderEventAny::Filled(fill) = event
+                    && fill.venue_order_id.as_str() == order.order_id
+                    && self.selected(fill.trade_id.as_str()).is_none()
+                    && !inferred.contains(&fill.trade_id)
+                    && registry.is_accepted(client, fill.trade_id)
+                    && FillTerms::from_event(fill).is_some_and(|terms| {
+                        registry
+                            .evaluate(client, fill.trade_id, Some(terms))
+                            .source_eligible()
+                    })
+                    && active.remove(&fill.trade_id)
+                {
+                    covered = add(covered, fill.last_qty.as_decimal())?;
                 }
             }
-            Ok((kept, page.cursor, empty))
-        },
-        |page| {
-            on_page(FillPage {
-                account: &account,
-                query,
-                rows: page,
-                archived: true,
-                start: lookback_start,
-                end: selection_end,
-            })
-        },
-    )
-    .await?;
-
-    for fill in archived_fills.into_values() {
-        if validate_fill_scope(&fill, &account, true)? {
-            let key = format!("{}:{}", fill.exchange_index, fill.fill_id);
-            merge(&mut fills, key, fill)?;
         }
+        Ok(covered < order.fill_count_fp.0)
     }
 
-    let mut retained_fills = Vec::new();
+    fn finish_recovery(mut self) -> (Vec<Fill>, OrderFillIndices) {
+        for indices in self.by_order.values_mut() {
+            indices.sort_unstable_by_key(|&index| self.rows[index].0.fill_id.as_str());
+        }
+        (
+            self.rows.into_iter().map(|(fill, _)| fill).collect(),
+            self.by_order,
+        )
+    }
+}
 
-    for fill in fills.into_values() {
-        if !fill_in_request(&fill, query) {
-            continue;
-        }
-        let timestamp = timestamp(&fill.created_time)?;
-        if lookback_start.is_none_or(|start| timestamp >= start) && timestamp <= selection_end {
-            retained_fills.push((timestamp, fill));
-        }
+pub(super) struct FillReader<'a, H> {
+    http: &'a KalshiHttpClient,
+    cutoff: &'a HistoricalCutoff,
+    max_pages: u32,
+    ts_init: UnixNanos,
+    requested_end: Option<UnixNanos>,
+    index: FillIndex,
+    on_page: H,
+}
+
+impl<H: FnMut(FillPage<'_>)> FillReader<'_, H> {
+    pub(super) fn into_sorted(self) -> Vec<Fill> {
+        let mut retained_fills = self.index.rows;
+        retained_fills.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.fill_id.cmp(&b.0.fill_id)));
+        retained_fills.into_iter().map(|(fill, _)| fill).collect()
     }
 
-    retained_fills.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.fill_id.cmp(&b.1.fill_id)));
-    let retained_fills: Vec<_> = retained_fills.into_iter().map(|(_, fill)| fill).collect();
-    Ok(retained_fills)
+    async fn read(
+        &mut self,
+        query: &FillsQuery,
+        lookback_start: Option<UnixNanos>,
+        archived: bool,
+        targets: Option<&BTreeMap<&str, UnixNanos>>,
+    ) -> Result<(), KalshiHttpError> {
+        let ts_init = self.ts_init;
+        let end = self.requested_end.unwrap_or(ts_init).min(ts_init);
+        let account = AccountQuery {
+            subaccount: query.subaccount,
+            exchange_index: query.exchange_index,
+        };
+        let start = lookback_start.map(|value| (value.as_u64() / NANOSECONDS_IN_SECOND) as i64);
+        let max_ts = Some((ts_init.as_u64() / NANOSECONDS_IN_SECOND + 1) as i64);
+        let live_start = Some(
+            start
+                .unwrap_or(0)
+                .max(self.cutoff.trades_created_ts.as_second())
+                .saturating_sub(1)
+                .max(0),
+        );
+        let http = self.http;
+        read_pages(
+            self.max_pages,
+            |cursor| async move {
+                let page = if archived {
+                    http.get_historical_fills(&HistoryQuery {
+                        ticker: query.ticker.clone(),
+                        cursor,
+                        limit: Some(1000),
+                        min_ts: start.map(|start| start.saturating_sub(1).max(0)),
+                        max_ts,
+                        subaccount: account.subaccount,
+                    })
+                    .await?
+                } else {
+                    http.get_fills(&FillsQuery {
+                        cursor,
+                        limit: Some(1000),
+                        min_ts: live_start,
+                        max_ts,
+                        ..query.clone()
+                    })
+                    .await?
+                };
+                let empty = page.fills.is_empty();
+                Ok((page.fills, page.cursor, empty))
+            },
+            |page| {
+                self.index.admit(
+                    page,
+                    &account,
+                    query,
+                    (lookback_start, end),
+                    archived,
+                    targets,
+                    &mut self.on_page,
+                )
+            },
+        )
+        .await
+    }
+}
+
+impl FillIndex {
+    fn admit(
+        &mut self,
+        page: Vec<Fill>,
+        account: &AccountQuery,
+        query: &FillsQuery,
+        (start, end): (Option<UnixNanos>, UnixNanos),
+        archived: bool,
+        targets: Option<&BTreeMap<&str, UnixNanos>>,
+        on_page: impl FnOnce(FillPage<'_>),
+    ) -> Result<(), KalshiHttpError> {
+        let mut error = None;
+        let mut selected = Vec::new();
+        for fill in page {
+            let result = (|| {
+                if !validate_fill_scope(&fill, account, archived)? {
+                    return Ok(());
+                }
+                let floor = targets.map_or(Some(start), |ids| {
+                    ids.get(fill.order_id.as_str()).copied().map(Some)
+                });
+                if let Some(floor) = floor
+                    && fill_in_request(&fill, query)
+                {
+                    let ts = timestamp(&fill.created_time)?;
+                    if floor.is_none_or(|start| start <= ts) && ts <= end {
+                        selected.push((fill, ts));
+                        return Ok(());
+                    }
+                }
+                self.insert(fill, None)
+            })();
+            error = error.or(result.err());
+        }
+        // Retain selected evidence before returning a page error or advancing its cursor.
+        on_page(&selected);
+        for (fill, ts) in selected {
+            if fill.fill_id != fill.trade_id || TradeId::new_checked(&fill.trade_id).is_err() {
+                error
+                    .get_or_insert_with(|| KalshiHttpError::Parse("fill identity conflict".into()));
+            } else if let Err(e) = self.insert(fill, Some(ts)) {
+                error.get_or_insert(e);
+            }
+        }
+        error.map_or(Ok(()), Err)
+    }
 }
 
 pub(super) async fn collect_positions_current(
@@ -864,29 +1004,7 @@ where
     F: FnMut(Option<String>) -> Fut,
     Fut: Future<Output = Result<(Vec<T>, Field<String>, bool), KalshiHttpError>>,
 {
-    collect_pages_with(max_pages, records, identity, fetch, |_| Ok(())).await
-}
-
-async fn collect_pages_with<T, F, Fut, H>(
-    max_pages: u32,
-    records: &mut HashMap<String, T>,
-    identity: fn(&T) -> String,
-    mut fetch: F,
-    mut on_page: H,
-) -> Result<(), KalshiHttpError>
-where
-    T: PartialEq,
-    F: FnMut(Option<String>) -> Fut,
-    Fut: Future<Output = Result<(Vec<T>, Field<String>, bool), KalshiHttpError>>,
-    H: FnMut(&[T]) -> Result<(), KalshiHttpError>,
-{
-    let mut cursor = None;
-    let mut pagination = Pagination::new(None);
-
-    for _ in 0..max_pages {
-        let (page, next, empty) = fetch(cursor).await?;
-        // Record a validated page before the next await can drop it. Design:33, root 3.
-        on_page(&page)?;
+    read_pages(max_pages, fetch, |page| {
         for record in page {
             let key = identity(&record);
             if key.is_empty() {
@@ -894,16 +1012,32 @@ where
                     "missing execution record identity".into(),
                 ));
             }
-
             merge(records, key, record)?;
         }
+        Ok(())
+    })
+    .await
+}
 
+async fn read_pages<T, F, Fut>(
+    max_pages: u32,
+    mut fetch: F,
+    mut admit: impl FnMut(Vec<T>) -> Result<(), KalshiHttpError>,
+) -> Result<(), KalshiHttpError>
+where
+    F: FnMut(Option<String>) -> Fut,
+    Fut: Future<Output = Result<(Vec<T>, Field<String>, bool), KalshiHttpError>>,
+{
+    let mut cursor = None;
+    let mut pagination = Pagination::new(None);
+    for _ in 0..max_pages {
+        let (page, next, empty) = fetch(cursor).await?;
+        admit(page)?;
         cursor = pagination.advance(next, empty)?;
         if cursor.is_none() {
             return Ok(());
         }
     }
-
     Err(KalshiHttpError::Pagination(
         "execution snapshot page budget exhausted",
     ))
@@ -920,53 +1054,7 @@ fn fill_in_request(fill: &Fill, query: &FillsQuery) -> bool {
             .is_none_or(|order| fill.order_id == *order)
 }
 
-pub(super) struct FillPage<'a> {
-    account: &'a AccountQuery,
-    query: &'a FillsQuery,
-    rows: &'a [Fill],
-    archived: bool,
-    start: Option<UnixNanos>,
-    end: UnixNanos,
-}
-
-impl FillPage<'_> {
-    pub(super) fn for_each(
-        &self,
-        mut selected: impl FnMut(&Fill, UnixNanos),
-    ) -> Result<(), KalshiHttpError> {
-        for fill in self.rows {
-            if !validate_fill_scope(fill, self.account, self.archived)?
-                || !fill_in_request(fill, self.query)
-            {
-                continue;
-            }
-            // Assembly still rejects missing timestamps. Other rows can preserve their bounds now
-            let Ok(ts) = timestamp(&fill.created_time) else {
-                continue;
-            };
-            if self.start.is_none_or(|start| ts >= start) && ts <= self.end {
-                selected(fill, ts);
-            }
-        }
-        Ok(())
-    }
-
-    fn retain(self, registry: Option<&Mutex<FillRegistry>>) -> Result<(), KalshiHttpError> {
-        let mut registry = registry.map(|registry| registry.lock().expect("fill registry"));
-        self.for_each(|fill, ts| {
-            if let Some(registry) = &mut registry {
-                registry.retain_rest(
-                    &fill.fill_id,
-                    &fill.trade_id,
-                    &fill.ticker,
-                    &fill.order_id,
-                    ts,
-                    None,
-                );
-            }
-        })
-    }
-}
+pub(super) type FillPage<'a> = &'a [(Fill, UnixNanos)];
 
 fn merge<T: PartialEq>(
     records: &mut HashMap<String, T>,
@@ -975,9 +1063,7 @@ fn merge<T: PartialEq>(
 ) -> Result<(), KalshiHttpError> {
     if let Some(existing) = records.get(&key) {
         if *existing != record {
-            return Err(KalshiHttpError::Parse(
-                "conflicting execution record".into(),
-            ));
+            return Err(conflicting_record());
         }
     } else {
         records.insert(key, record);
@@ -986,11 +1072,20 @@ fn merge<T: PartialEq>(
     Ok(())
 }
 
-pub(super) fn validate_order_scope(
+fn conflicting_record() -> KalshiHttpError {
+    KalshiHttpError::Parse("conflicting execution record".into())
+}
+
+fn validate_order_scope(
     order: &Order,
     account: &AccountQuery,
     archived: bool,
 ) -> Result<bool, KalshiHttpError> {
+    if VenueOrderId::new_checked(&order.order_id).is_err() {
+        return Err(KalshiHttpError::Parse(
+            "missing execution record identity".into(),
+        ));
+    }
     if matches!(order.subaccount_number, Field::Value(value) if i64::from(value) != i64::from(account.subaccount))
     {
         return Err(KalshiHttpError::Parse("order subaccount mismatch".into()));
@@ -1022,7 +1117,10 @@ fn validate_fill_scope(
     account: &AccountQuery,
     archived: bool,
 ) -> Result<bool, KalshiHttpError> {
-    if fill.fill_id.is_empty() || fill.order_id.is_empty() || fill.trade_id.is_empty() {
+    if fill.fill_id.is_empty()
+        || VenueOrderId::new_checked(&fill.order_id).is_err()
+        || fill.trade_id.is_empty()
+    {
         return Err(KalshiHttpError::Parse("missing fill identity".into()));
     }
 
@@ -1150,15 +1248,51 @@ mod tests {
         }
     }
 
+    fn fill_fixture() -> Fill {
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap()
+    }
+
+    #[test]
+    fn conflicting_fill_duplicates_straddle_selection_in_both_arrival_orders() {
+        let selected = fill_fixture();
+        let start = timestamp(&selected.created_time).unwrap();
+        let mut excluded = selected.clone();
+        excluded.created_time =
+            Field::Value(jiff::Timestamp::from_nanosecond(i128::from(start.as_u64() - 1)).unwrap());
+        for pages in [[&selected, &excluded], [&excluded, &selected]] {
+            let mut intake = Vec::new();
+            let mut index = FillIndex::default();
+            let mut admit = |fill: &Fill, archived| {
+                let account = AccountQuery {
+                    exchange_index: fill.exchange_index.try_into().unwrap(),
+                    subaccount: 0,
+                };
+                index.admit(
+                    vec![fill.clone()],
+                    &account,
+                    &FillsQuery::default(),
+                    (Some(start), start),
+                    archived,
+                    None,
+                    |page| intake.extend(page.iter().map(|(_, ts)| *ts)),
+                )
+            };
+            admit(pages[0], false).unwrap();
+            let error = admit(pages[1], true).unwrap_err();
+            assert!(error.to_string().contains("conflicting execution record"));
+            assert_eq!(intake, [start]);
+        }
+    }
+
     #[rstest]
     fn archived_foreign_shard_does_not_enter_intake() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
         use nautilus_model::identifiers::TradeId;
 
-        let fixtures: serde_json::Value =
-            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
-        let local: Fill = serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
+        let local = fill_fixture();
         let mut foreign = local.clone();
         foreign.exchange_index = local.exchange_index + 1;
         foreign.fill_id = "fill-u".into();
@@ -1180,24 +1314,22 @@ mod tests {
             None,
         );
         let ready = AtomicBool::new(true);
-        let query = FillsQuery {
-            exchange_index: account.exchange_index,
-            subaccount: account.subaccount,
-            ..Default::default()
-        };
         let retain = |rows: &[Fill], archived| -> Result<(), KalshiHttpError> {
             let mut registry = registry.lock().unwrap();
-            FillPage {
-                account: &account,
-                query: &query,
-                rows,
+            FillIndex::default().admit(
+                rows.to_vec(),
+                &account,
+                &FillsQuery::default(),
+                (None, UnixNanos::from(u64::MAX)),
                 archived,
-                start: None,
-                end: UnixNanos::from(u64::MAX),
-            }
-            .for_each(|fill, ts| {
-                super::super::retain_report_evidence(&mut registry, &ready, fill, ts, true);
-            })
+                None,
+                |page| {
+                    for (fill, ts) in page {
+                        use super::super::retain_report_evidence;
+                        retain_report_evidence(&mut registry, &ready, fill, *ts, true);
+                    }
+                },
+            )
         };
         retain(&[foreign.clone(), local.clone()], true).unwrap();
 

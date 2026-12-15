@@ -49,7 +49,7 @@ use super::{
     },
     fill_registry::FillRegistry,
     load_definition, reports,
-    snapshot::collect_settlement,
+    snapshot::{OrderFillIndices, collect_settlement},
     timestamp,
 };
 use crate::{
@@ -376,6 +376,7 @@ impl PrivateStream {
             snapshot,
             started_at,
             notices_cutoff,
+            by_order,
         } = self
             .collect(receiver, requests, refresh_again, &query, &mut notices)
             .await?;
@@ -385,7 +386,7 @@ impl PrivateStream {
             self.load_definitions(&snapshot, &settlements).await?;
             // Plans hold cancellations against every notice received so far
             self.check_preparation(receiver, &mut notices).await?;
-            let (plans, holds) = self.prepare_orders(&snapshot, started_at)?;
+            let (plans, holds) = self.prepare_orders(&snapshot, &by_order, started_at)?;
             Ok::<_, anyhow::Error>((settlements, plans, holds))
         }
         .await;
@@ -1206,7 +1207,7 @@ impl PrivateStream {
                 _,
                 Vec<_>,
                 Vec<_>,
-                HashSet<_>,
+                HashMap<_, _>,
                 _,
             ) = {
                 let mut state = self
@@ -1238,43 +1239,22 @@ impl PrivateStream {
                         .filter(|context| !context.order.is_closed())
                         .map(|context| context.order.clone())
                         .collect(),
-                    state
-                        .external_order_notices()
-                        .into_iter()
-                        .chain(state.ledger.external_reservations().map(|(id, _)| id))
-                        .collect(),
+                    state.external_order_requirements(),
                     Arc::clone(&state.registry),
                 )
             };
 
-            let mut snapshot = collect_recovery_snapshot(
+            let (snapshot, by_order) = collect_recovery_snapshot(
                 &http,
                 query,
                 start,
                 &tracked,
                 &owned,
+                &external,
                 Some(&registry),
                 &self.instrument_ids,
             )
             .await?;
-
-            for id in external {
-                if snapshot
-                    .orders
-                    .iter()
-                    .any(|order| order.order_id == id.as_str())
-                {
-                    continue;
-                }
-
-                let order = http.get_order(id.as_str()).await?.order;
-                super::validate_order_scope(&order, query, false)?;
-                anyhow::ensure!(
-                    order.order_id == id.as_str(),
-                    "external order lookup identity mismatch"
-                );
-                snapshot.orders.push(order);
-            }
 
             self.state
                 .lock()
@@ -1285,6 +1265,7 @@ impl PrivateStream {
                 snapshot,
                 started_at,
                 notices_cutoff,
+                by_order,
             })
         };
 
@@ -1565,6 +1546,7 @@ impl PrivateStream {
     fn prepare_orders(
         &self,
         snapshot: &KalshiExecutionSnapshot,
+        by_order: &OrderFillIndices,
         started_at: UnixNanos,
     ) -> anyhow::Result<(Vec<OrderPlan>, HashMap<ReservationId, Decimal>)> {
         let mut holds = HashMap::new();
@@ -1607,11 +1589,7 @@ impl PrivateStream {
                 )?;
 
                 anyhow::ensure!(
-                    source.fill_count_fp.0.is_zero()
-                        && snapshot
-                            .fills
-                            .iter()
-                            .all(|fill| fill.order_id != source.order_id),
+                    source.fill_count_fp.0.is_zero() && !by_order.contains_key(&source.order_id),
                     RecoveryContextError::Order
                 );
 
@@ -1635,11 +1613,8 @@ impl PrivateStream {
 
             let mut fills = Vec::new();
 
-            for fill in snapshot
-                .fills
-                .iter()
-                .filter(|fill| fill.order_id == source.order_id)
-            {
+            for &index in by_order.get(&source.order_id).into_iter().flatten() {
+                let fill = &snapshot.fills[index];
                 let mut report = reports::fill(
                     fill,
                     &definition,
@@ -1708,6 +1683,7 @@ impl PrivateStream {
 }
 
 struct CollectedRecovery {
+    by_order: OrderFillIndices,
     snapshot: KalshiExecutionSnapshot,
     started_at: UnixNanos,
     notices_cutoff: u64,
@@ -1991,6 +1967,17 @@ impl PrivateStream {
 
 #[cfg(test)]
 mod tests {
+    fn index_fills(snapshot: &KalshiExecutionSnapshot) -> OrderFillIndices {
+        let mut index = OrderFillIndices::new();
+        for (position, fill) in snapshot.fills.iter().enumerate() {
+            index
+                .entry(fill.order_id.clone())
+                .or_default()
+                .push(position);
+        }
+        index
+    }
+
     #[cfg(not(all(feature = "simulation", madsim)))]
     use nautilus_core::UUID4;
     use nautilus_core::time::get_atomic_clock_realtime;
@@ -2609,7 +2596,7 @@ mod tests {
 
         let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
         private.emitter.set_sender(sender);
-        let result = private.prepare_orders(&snapshot, snapshot.ts_init);
+        let result = private.prepare_orders(&snapshot, &index_fills(&snapshot), snapshot.ts_init);
 
         if delayed {
             assert_eq!(
@@ -2630,7 +2617,7 @@ mod tests {
         private.instruments.clear();
         assert_eq!(
             private
-                .prepare_orders(&snapshot, snapshot.ts_init)
+                .prepare_orders(&snapshot, &index_fills(&snapshot), snapshot.ts_init)
                 .err()
                 .unwrap()
                 .to_string(),
@@ -2738,7 +2725,9 @@ mod tests {
             ts_init: UnixNanos::from(3),
         };
 
-        let (plans, holds) = private.prepare_orders(&snapshot, snapshot.ts_init).unwrap();
+        let (plans, holds) = private
+            .prepare_orders(&snapshot, &index_fills(&snapshot), snapshot.ts_init)
+            .unwrap();
 
         assert_eq!(plans.len(), 1);
         assert!(plans[0].mapped);
@@ -2767,7 +2756,9 @@ mod tests {
         next.created_time = Field::Value("2026-10-16T02:02:02.200000002Z".parse().unwrap());
         snapshot.fills.push(next);
 
-        let (plans, holds) = private.prepare_orders(&snapshot, snapshot.ts_init).unwrap();
+        let (plans, holds) = private
+            .prepare_orders(&snapshot, &index_fills(&snapshot), snapshot.ts_init)
+            .unwrap();
 
         assert_eq!(plans.len(), 1);
         assert!(plans[0].mapped);
@@ -2996,7 +2987,7 @@ mod tests {
 
             let tracked = if canceled_empty { Vec::new() } else { vec![id] };
 
-            let snapshot = collect_recovery_snapshot(
+            let (snapshot, _) = collect_recovery_snapshot(
                 &http,
                 &AccountQuery {
                     subaccount: 0,
@@ -3005,6 +2996,7 @@ mod tests {
                 start,
                 &tracked,
                 &owned,
+                &HashMap::new(),
                 None,
                 &[],
             )
@@ -4053,12 +4045,13 @@ mod tests {
 
             stream.http = KalshiHttpClient::new_authenticated(&private).unwrap();
             let recovery_start = stream.state.lock().unwrap().start;
-            let snapshot = collect_recovery_snapshot(
+            let (snapshot, _) = collect_recovery_snapshot(
                 &stream.http,
                 &stream.config.account_query(),
                 recovery_start,
                 &[],
                 &[],
+                &HashMap::new(),
                 None,
                 &[],
             )

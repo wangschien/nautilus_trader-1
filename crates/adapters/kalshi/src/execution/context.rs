@@ -3053,11 +3053,31 @@ impl PrivateState {
             .any(|rows| rows.contains_key(&id))
     }
 
-    pub(super) fn external_order_notices(&self) -> Vec<VenueOrderId> {
-        self.notices_orders
-            .keys()
-            .filter(|id| self.has_external_order(**id))
-            .copied()
+    pub(super) fn external_order_requirements(
+        &self,
+    ) -> HashMap<VenueOrderId, Option<InstrumentId>> {
+        self.ledger
+            .external_reservations()
+            .map(|(id, _)| id)
+            .chain(
+                self.notices_orders
+                    .keys()
+                    .copied()
+                    .filter(|&id| self.has_external_order(id)),
+            )
+            .map(|id| {
+                let instrument = self
+                    .notices_orders
+                    .get(&id)
+                    .and_then(|notice| notice.instrument)
+                    .or_else(|| {
+                        self.bindings
+                            .get(&id)
+                            .and_then(|client| self.orders.get(&client))
+                            .map(|context| context.order.instrument_id())
+                    });
+                (id, instrument)
+            })
             .collect()
     }
 
@@ -10935,6 +10955,8 @@ mod tests {
                 .unwrap()["order_created_payload"]
                 .clone();
         notice["order_id"] = serde_json::json!(id.as_str());
+        let ticker = "KXBTC15M-TEST";
+        notice["ticker"] = ticker.into();
         state.test_order(&notice, false).unwrap();
         assert_eq!(
             state.start,
@@ -10944,9 +10966,11 @@ mod tests {
                 1_000_000_000
             })
         );
+        let instrument = crate::common::parse::parse_instrument_id(ticker).unwrap();
+        let external = external.then_some((id, Some(instrument)));
         assert_eq!(
-            state.external_order_notices(),
-            if external { vec![id] } else { Vec::new() }
+            state.external_order_requirements(),
+            external.into_iter().collect()
         );
     }
 

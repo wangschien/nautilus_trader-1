@@ -1760,7 +1760,7 @@ async fn mass_report_rejects_individually_valid_fills_exceeding_the_order_total(
         first["count_fp"] = "1.75".into();
         let mut second = first.clone();
         second["fill_id"] = "fill-b".into();
-        second["trade_id"] = "trade-b".into();
+        second["trade_id"] = "fill-b".into();
         f["fills"]["fills"] = vec![first, second].into();
         let replies = snapshot_replies(&f);
         let (listener, address) = http::bind_peer(0).await;
@@ -2037,7 +2037,7 @@ async fn standalone_fills_enforce_coverage_only_for_the_requested_window(#[case]
             first["count_fp"] = "1.75".into();
             let mut second = first.clone();
             second["fill_id"] = "fill-b".into();
-            second["trade_id"] = "trade-b".into();
+            second["trade_id"] = "fill-b".into();
             f["fills"]["fills"] = vec![first, second].into();
         }
 

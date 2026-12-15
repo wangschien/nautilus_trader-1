@@ -84,9 +84,8 @@ use self::{
     mutation::{ADMISSION_TIMEOUT, Command, Mutation, PendingMutation},
     settlement::Registration,
     snapshot::{
-        FillPage, collect_fills, collect_fills_with, collect_orders, collect_positions_current,
+        FillPage, collect_fills_with, collect_orders, collect_positions_current,
         collect_recovery_snapshot, collect_snapshot_at, load_definition, timestamp,
-        validate_order_scope,
     },
     stream::{PrivateStream, PrivateStreamCommand, ScopedIntake},
 };
@@ -108,7 +107,6 @@ use crate::{
     },
     http::{
         client::KalshiHttpClient,
-        error::KalshiHttpError,
         models::{
             Field, Fill, MarketPosition, Order as VenueOrder, OrderStatus as VenueOrderStatus,
         },
@@ -124,7 +122,6 @@ type InstrumentDefinitions = RwLock<HashMap<InstrumentId, BinaryOption>>;
 
 #[derive(Default)]
 struct ReportIntake {
-    start: Option<UnixNanos>,
     recovery_start: Option<UnixNanos>,
     // An order stays ineligible for omission after this report treats any partial as local
     local_orders: HashSet<VenueOrderId>,
@@ -801,20 +798,22 @@ impl KalshiExecutionClient {
             ..Default::default()
         };
 
-        let fills = if let Some((snapshot, _)) = historical {
-            collect_fills(
-                &self.http,
-                &query,
-                None,
-                ts_init,
-                &snapshot.cutoff,
-                max_pages,
-            )
-            .await?
-        } else {
-            let cutoff = self.http.get_historical_cutoff().await?;
-            collect_fills(&self.http, &query, None, ts_init, &cutoff, max_pages).await?
+        let cutoff = match historical {
+            Some((snapshot, _)) => snapshot.cutoff.clone(),
+            None => self.http.get_historical_cutoff().await?,
         };
+        let fills = collect_fills_with(
+            &self.http,
+            &query,
+            None,
+            ts_init,
+            &cutoff,
+            max_pages,
+            None,
+            |_| {},
+        )
+        .await?
+        .into_sorted();
         anyhow::ensure!(
             fills.iter().all(|fill| fill.order_id != value.order_id),
             "external order recovery lacks command metadata for collected fills"
@@ -2271,7 +2270,8 @@ impl ExecutionClient for KalshiExecutionClient {
             cmd.end,
             |page| self.retain_report_page(|id| orders.get(id), page, &mut intake),
         )
-        .await?;
+        .await?
+        .into_sorted();
         if let Some(e) = intake.identity_error {
             return Err(e);
         }
@@ -2352,7 +2352,6 @@ impl ExecutionClient for KalshiExecutionClient {
             .map(|duration| requested_at.saturating_sub(duration));
         let max_pages = 100;
         let mut intake = ReportIntake {
-            start,
             recovery_start: Some(recovery_start),
             ..Default::default()
         };
@@ -2510,8 +2509,8 @@ impl KalshiExecutionClient {
         source_order: impl Fn(&str) -> Option<&'a VenueOrder>,
         page: FillPage<'_>,
         intake: &mut ReportIntake,
-    ) -> Result<(), KalshiHttpError> {
-        let result = {
+    ) {
+        {
             let private = self
                 .private
                 .lock()
@@ -2519,10 +2518,8 @@ impl KalshiExecutionClient {
             let cache = self.cache.try_borrow().ok();
             let cache = cache.as_deref();
             let mut registry = private.registry.lock().expect("fill registry");
-            let result = page.for_each(|fill, ts| {
-                if intake.start.is_some_and(|start| ts < start) {
-                    return;
-                }
+            for (fill, ts) in page {
+                let ts = *ts;
                 let source = source_order(&fill.order_id);
                 let disposition =
                     self.report_fill_disposition(&private, &registry, cache, fill, source);
@@ -2547,7 +2544,7 @@ impl KalshiExecutionClient {
                                     .or_insert_with(|| (source.clone(), Vec::new()))
                                     .1
                                     .push((fill.clone(), ts));
-                                return;
+                                continue;
                             }
                             Err(e) => {
                                 intake.identity_error.get_or_insert(e.into());
@@ -2559,12 +2556,10 @@ impl KalshiExecutionClient {
                 }
 
                 self.retain_owner_fill(&mut registry, fill, ts, disposition, intake);
-            });
+            }
             self.recheck_report_intake(&private, cache, &mut registry, intake, None);
-            result
-        };
+        }
         self.wake_report_recovery(std::mem::take(&mut intake.refresh_due));
-        result
     }
 
     fn retain_owner_fill(
