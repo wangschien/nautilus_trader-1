@@ -45,6 +45,7 @@ use nautilus_common::{
     clients::ExecutionClient,
     live::{
         runner::{try_get_data_event_sender, try_get_exec_event_sender},
+        sender::EventSender,
         timer::LiveTimer,
     },
     messages::{DataEvent, execution::*},
@@ -76,10 +77,9 @@ use nautilus_model::{
 use nautilus_network::dst::time::Instant;
 use rust_decimal::Decimal;
 
-pub(crate) use self::snapshot::validate_definition;
 use self::{
     account::AccountRefresh,
-    context::{RecoveryContextError, StartupCash},
+    context::{RecoveryContextError, StartupCash, VenueBindings},
     fill_registry::{CacheLookup, FillRegistry},
     mutation::{ADMISSION_TIMEOUT, Command, Mutation, PendingMutation},
     settlement::Registration,
@@ -88,7 +88,7 @@ use self::{
         collect_recovery_snapshot, collect_snapshot_at, load_definition, timestamp,
         validate_order_scope,
     },
-    stream::{PrivateStream, PrivateStreamCommand},
+    stream::{PrivateStream, PrivateStreamCommand, ScopedIntake},
 };
 pub use self::{
     context::{OrderPlan, PrivateState},
@@ -96,6 +96,7 @@ pub use self::{
     snapshot::{KalshiExecutionSnapshot, collect_snapshot},
     submit::request,
 };
+pub(crate) use self::{snapshot::validate_definition, stream::ExecutionNotice};
 use crate::{
     common::{
         consts::KALSHI_VENUE,
@@ -111,10 +112,10 @@ use crate::{
         models::{
             Field, Fill, MarketPosition, Order as VenueOrder, OrderStatus as VenueOrderStatus,
         },
-        query::{AccountQuery, FillsQuery},
+        query::FillsQuery,
     },
     websocket::{
-        client::KalshiWebSocketClient,
+        client::{ExecutionIntake, KalshiWebSocketClient},
         messages::{KalshiChannel, KalshiSubscription},
     },
 };
@@ -157,6 +158,7 @@ struct ReportOmissions<'a> {
 struct FillWatch {
     filled: TypedHandler<OrderEventAny>,
     declined: TypedHandler<OrderEventAny>,
+    identity: TypedHandler<OrderEventAny>,
 }
 
 /// Owner delivery of `AccountState`. It observes the barrier and does not hydrate fills.
@@ -339,13 +341,10 @@ impl KalshiExecutionClient {
             return;
         }
 
-        let registry = Arc::clone(
-            &self
-                .private
-                .lock()
-                .expect("private state lock is not poisoned")
-                .registry,
-        );
+        let (registry, bindings) = {
+            let state = self.private.lock().expect("private state lock");
+            (Arc::clone(&state.registry), state.bindings.clone())
+        };
         let ready = Arc::clone(&self.ready);
         let core = self.core.clone();
         let account_id = self.core.account_id;
@@ -495,7 +494,34 @@ impl KalshiExecutionClient {
             declined.clone(),
             None,
         );
-        self.fill_watch = Some(FillWatch { filled, declined });
+        let cache = self.cache.clone();
+        let client = self.core.client_id;
+        let identity = TypedHandler::from(move |event: &OrderEventAny| {
+            if matches!(
+                event,
+                OrderEventAny::Accepted(_) | OrderEventAny::Updated(_)
+            ) && event.instrument_id().venue == venue
+            {
+                let cache = cache.try_borrow().ok();
+                Self::refresh_binding(
+                    &bindings,
+                    cache.as_deref(),
+                    client,
+                    account_id,
+                    event.client_order_id(),
+                );
+            }
+        });
+        nautilus_common::msgbus::subscribe_order_events(
+            "events.order.*".into(),
+            identity.clone(),
+            None,
+        );
+        self.fill_watch = Some(FillWatch {
+            filled,
+            declined,
+            identity,
+        });
     }
 
     /// Subscribe to the configured account and observe the barrier. No fill hydration.
@@ -558,6 +584,10 @@ impl KalshiExecutionClient {
 
     fn release_fill_watch(&mut self) {
         if let Some(watch) = self.fill_watch.take() {
+            nautilus_common::msgbus::unsubscribe_order_events(
+                "events.order.*".into(),
+                &watch.identity,
+            );
             nautilus_common::msgbus::unsubscribe_order_events(
                 "events.order_filled.*".into(),
                 &watch.filled,
@@ -1127,6 +1157,28 @@ impl KalshiExecutionClient {
         self.settlement_timer = Some(timer);
     }
 
+    fn refresh_binding(
+        bindings: &VenueBindings,
+        cache: Option<&Cache>,
+        client: ClientId,
+        account: AccountId,
+        id: ClientOrderId,
+    ) {
+        if let Some(cache) = cache
+            && cache.client_id(&id) == Some(&client)
+            && let Some(order) = cache.order_ref(&id)
+            && order.account_id() == Some(account)
+            && order.instrument_id().venue == *KALSHI_VENUE
+            && let Some(venue) = order.venue_order_id()
+            && cache.venue_order_id(&id) == Some(&venue)
+            && cache.client_order_id(&venue) == Some(&id)
+        {
+            bindings.install(venue, &order, Some(account));
+        } else {
+            bindings.revoke(id);
+        }
+    }
+
     fn restore_cache(&self) -> anyhow::Result<()> {
         let cache = self.core.cache();
         if let Some(account) = cache.account_owned(&self.core.account_id) {
@@ -1143,6 +1195,7 @@ impl KalshiExecutionClient {
         private.bump_accounting_base();
         private.invalidate();
 
+        private.bindings.clear_authority();
         let orders: Vec<_> = cache
             .orders(Some(&KALSHI_VENUE), None, None, None, None)
             .into_iter()
@@ -1163,18 +1216,26 @@ impl KalshiExecutionClient {
 
         for order in orders {
             let in_balance_scope =
-                cache
-                    .instrument(&order.instrument_id())
-                    .is_some_and(|definition| {
-                        Self::apply_instrument(
-                            self.config.exchange_index,
-                            &self.definitions,
-                            definition.clone(),
-                        )
-                    });
+                if let Some(definition) = cache.instrument(&order.instrument_id()) {
+                    Self::apply_instrument(
+                        self.config.exchange_index,
+                        &self.definitions,
+                        definition.clone(),
+                        None,
+                    )?
+                } else {
+                    false
+                };
             private.restore_order(
                 order.cloned(),
                 in_balance_scope.then_some(self.core.account_id),
+            );
+            Self::refresh_binding(
+                &private.bindings,
+                Some(&cache),
+                self.core.client_id,
+                self.core.account_id,
+                order.client_order_id(),
             );
         }
 
@@ -1313,7 +1374,8 @@ impl KalshiExecutionClient {
         self.instrument_subscription = Some(InstrumentSubscription::new(
             get_instruments_pattern(self.venue()),
             TypedHandler::from(move |instrument: &InstrumentAny| {
-                Self::apply_instrument(exchange_index, &definitions, instrument.clone());
+                let _ =
+                    Self::apply_instrument(exchange_index, &definitions, instrument.clone(), None);
             }),
         ));
     }
@@ -1322,28 +1384,35 @@ impl KalshiExecutionClient {
         exchange_index: u32,
         definitions: &InstrumentDefinitions,
         instrument: InstrumentAny,
-    ) -> bool {
+        data_sender: Option<&EventSender<DataEvent>>,
+    ) -> anyhow::Result<bool> {
         let InstrumentAny::BinaryOption(instrument) = instrument else {
-            return false;
+            return Ok(false);
         };
 
         if instrument.id.venue != *KALSHI_VENUE
             || validate_definition(&instrument, exchange_index).is_err()
         {
-            return false;
+            return Ok(false);
         }
 
         let mut definitions = definitions
             .write()
             .expect("instrument definitions lock is not poisoned");
 
-        if definitions
-            .get(&instrument.id)
-            .is_none_or(|current| current.ts_init <= instrument.ts_init)
-        {
+        let current = definitions.get(&instrument.id);
+        if current.is_none_or(|current| current.ts_init <= instrument.ts_init) {
+            if current.is_none()
+                && let Some(sender) = data_sender
+            {
+                let data = InstrumentAny::BinaryOption(instrument.clone()).into();
+                sender
+                    .send(DataEvent::Data(data))
+                    .map_err(|_| anyhow::anyhow!("private instrument receiver closed"))?;
+            }
             definitions.insert(instrument.id, instrument);
         }
-        true
+        Ok(true)
     }
 
     fn account_refresh(&self) -> anyhow::Result<AccountRefresh> {
@@ -1393,32 +1462,19 @@ impl KalshiExecutionClient {
         self.ws_client = None;
     }
 
-    /// Execution-socket fill hook. Record and revoke under the producer guard.
-    ///
-    /// The handler calls this before the nonblocking enqueue and holds the
-    /// producer mutex across both. The hook locks only the registry.
-    /// Design:55, Design:68. `KalshiWebSocketClient::set_fill_intake`.
-    fn execution_fill_intake(
-        registry: Arc<Mutex<fill_registry::FillRegistry>>,
-        ready: Arc<AtomicBool>,
-        scope: AccountQuery,
-    ) -> Arc<dyn Fn(&crate::websocket::messages::KalshiWsMessage) + Send + Sync> {
-        Arc::new(move |message| {
-            // Same subaccount and shard predicate as the worker. A foreign fill
-            // is not recorded and does not clear readiness.
-            if !stream::relevant(message, &scope) {
-                return;
-            }
-            let crate::websocket::messages::KalshiWsMessage::Fill(data) = message else {
-                return;
-            };
-            let Ok((trade, notice, _)) = context::parse_fill_notice(&data.msg) else {
-                return;
-            };
-            let mut registry = registry.lock().expect("fill registry");
-            registry.record_ws_notice(trade, notice);
-            ready.store(false, Ordering::Release);
-        })
+    fn scoped_intake(&self) -> ExecutionIntake {
+        let state = self.private.lock().expect("private state lock");
+        let intake = ScopedIntake {
+            scope: self.config.account_query(),
+            account: self.core.account_id,
+            instruments: Arc::clone(&self.instrument_ids),
+            opening: self.opening_window.map(|opening| opening.instrument_id()),
+            definitions: Arc::clone(&self.definitions),
+            bindings: state.bindings.clone(),
+            registry: Arc::clone(&state.registry),
+            ready: Arc::clone(&self.ready),
+        };
+        Arc::new(move |message| intake.admit(message))
     }
 }
 
@@ -1495,7 +1551,12 @@ impl ExecutionClient for KalshiExecutionClient {
     }
 
     fn on_instrument(&mut self, instrument: InstrumentAny) {
-        Self::apply_instrument(self.config.exchange_index, &self.definitions, instrument);
+        let _ = Self::apply_instrument(
+            self.config.exchange_index,
+            &self.definitions,
+            instrument,
+            None,
+        );
     }
 
     fn oms_type(&self) -> OmsType {
@@ -1605,25 +1666,29 @@ impl ExecutionClient for KalshiExecutionClient {
         self.session_tasks.start_generation()?;
         self.command_tasks.start_generation()?;
         self.restore_cache()?;
+        let data_sender = try_get_data_event_sender();
+        let instruments = {
+            let cache = self.core.cache();
+            for id in self.instrument_ids.iter() {
+                if let Some(definition) = cache.instrument(id) {
+                    Self::apply_instrument(
+                        self.config.exchange_index,
+                        &self.definitions,
+                        definition.clone(),
+                        data_sender.as_ref(),
+                    )?;
+                }
+            }
+            cache
+                .instruments(&KALSHI_VENUE, None)
+                .iter()
+                .map(|instrument| instrument.id())
+                .collect()
+        };
         self.start_settlement_timer();
 
-        let (ws_client, receiver) = KalshiWebSocketClient::new(self.transport.clone())?;
-        // Producer records the fill before enqueue. It does not lock private state.
-        // Design:55, Design:68, root 3. Tests install this same hook.
-        {
-            let registry = Arc::clone(
-                &self
-                    .private
-                    .lock()
-                    .expect("private state lock is not poisoned")
-                    .registry,
-            );
-            ws_client.set_fill_intake(Self::execution_fill_intake(
-                registry,
-                Arc::clone(&self.ready),
-                self.config.account_query(),
-            ));
-        }
+        let (ws_client, receiver) =
+            KalshiWebSocketClient::new_execution(self.transport.clone(), self.scoped_intake())?;
         for channel in [
             KalshiChannel::UserOrders,
             KalshiChannel::Fill,
@@ -1662,17 +1727,11 @@ impl ExecutionClient for KalshiExecutionClient {
             config: self.config.clone(),
             http: self.http.clone(),
             emitter: self.emitter.clone(),
-            data_sender: try_get_data_event_sender(),
+            data_sender,
             state: Arc::clone(&self.private),
             definitions: Arc::clone(&self.definitions),
             instrument_ids: Arc::clone(&self.instrument_ids),
-            instruments: self
-                .core
-                .cache()
-                .instruments(&KALSHI_VENUE, None)
-                .iter()
-                .map(|instrument| instrument.id())
-                .collect(),
+            instruments,
             ready: Arc::clone(&self.ready),
             ws_client: ws_client.clone(),
             spawned_generation: 0,
@@ -3519,6 +3578,132 @@ mod tests {
     }
 
     #[rstest::rstest]
+    fn ws_identity_uses_current_cache_binding_through_native_amend() {
+        use nautilus_model::events::{OrderAccepted, OrderUpdated};
+        use serde_json::json;
+
+        let config = KalshiExecutionClientConfig {
+            api_key_id: Some("binding-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            exchange_index: 3,
+            subaccount: 7,
+            ..Default::default()
+        };
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let core = ExecutionClientCore::new(
+            "TRADER-001".into(),
+            "KALSHI".into(),
+            *KALSHI_VENUE,
+            OmsType::Netting,
+            config.account_id,
+            AccountType::Cash,
+            Some(Currency::USD()),
+            Rc::clone(&cache),
+        );
+        let mut client =
+            KalshiExecutionClient::new(core, config, Rc::clone(&cache).into()).unwrap();
+        client.install_fill_watch();
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(parse_instrument_id("MARKET-A").unwrap())
+            .quantity(Quantity::from("1.00"))
+            .price(Price::from("0.600000"))
+            .build();
+        let id = order.client_order_id();
+        let venue: VenueOrderId = "native-1".into();
+        let client_id = client.core.client_id;
+        let account = client.core.account_id;
+        let accept = OrderEventAny::Accepted(OrderAccepted::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            id,
+            venue,
+            account,
+            UUID4::new(),
+            UnixNanos::from(1),
+            UnixNanos::from(1),
+            false,
+        ));
+        let publish = |event: &OrderEventAny| {
+            let topic =
+                nautilus_common::msgbus::switchboard::get_event_order_topic(order.strategy_id());
+            nautilus_common::msgbus::publish_order_event(topic, event);
+        };
+        let intake = client.scoped_intake();
+        let classify =
+            |trade: &str, named: VenueOrderId| {
+                intake(serde_json::from_value(json!({
+            "type":"fill","sid":1,"msg":{"trade_id":trade,"order_id":named,
+                 "market_ticker":order.instrument_id().symbol.as_str(),"exchange_index":3}
+        })).unwrap())
+            };
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(client_id), false)
+            .unwrap();
+        {
+            let mut unavailable = cache.borrow_mut();
+            unavailable.update_order(&accept).unwrap();
+            publish(&accept);
+            assert!(matches!(
+                classify("no-cache", venue),
+                ExecutionNotice::Ignored
+            ));
+        }
+        publish(&accept);
+        assert!(matches!(
+            classify("accepted", venue),
+            ExecutionNotice::Fill(..)
+        ));
+        let update = |named| {
+            OrderEventAny::Updated(OrderUpdated::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                id,
+                order.quantity(),
+                UUID4::new(),
+                UnixNanos::from(2),
+                UnixNanos::from(2),
+                false,
+                Some(named),
+                Some(account),
+                Some(Price::from("0.610000")),
+                None,
+                None,
+                false,
+            ))
+        };
+        let amend = update(venue);
+        cache.borrow_mut().update_order(&amend).unwrap();
+        publish(&amend);
+        assert!(matches!(
+            classify("native-amend", venue),
+            ExecutionNotice::Fill(..)
+        ));
+
+        let replacement: VenueOrderId = "current-venue".into();
+        let newer = update(replacement);
+        let canonical = cache.borrow_mut().update_order(&newer).unwrap();
+        publish(&newer);
+        assert_eq!(cache.borrow().client_order_id(&venue), Some(&id));
+        assert!(matches!(
+            classify("old-alias", venue),
+            ExecutionNotice::Ignored
+        ));
+        cache
+            .borrow_mut()
+            .add_order(canonical, None, Some("OTHER".into()), true)
+            .unwrap();
+        publish(&newer);
+        assert!(matches!(
+            classify("wrong-route", replacement),
+            ExecutionNotice::Ignored
+        ));
+        client.release_fill_watch();
+    }
+
+    #[rstest::rstest]
     fn account_watch_observes_each_current_worker_installation() {
         use nautilus_common::clock::VirtualClock;
         use nautilus_portfolio::{Portfolio, config::PortfolioConfig};
@@ -4583,7 +4768,11 @@ mod tests {
             );
             let mut client =
                 KalshiExecutionClient::new(core, config, Rc::clone(&cache).into()).unwrap();
-            let (ws, _ws_events) = KalshiWebSocketClient::new(client.transport.clone()).unwrap();
+            let (ws, _ws_events) = KalshiWebSocketClient::new_execution(
+                client.transport.clone(),
+                client.scoped_intake(),
+            )
+            .unwrap();
             ws.connect().await.unwrap();
             let epoch = ws.connection_epoch().unwrap();
             client.ws_client = Some(ws.clone());
@@ -4715,8 +4904,11 @@ mod tests {
 
             let mut client =
                 KalshiExecutionClient::new(core, config, Rc::clone(&cache).into()).unwrap();
-            let (ws_client, _events) =
-                KalshiWebSocketClient::new(client.transport.clone()).unwrap();
+            let (ws_client, _events) = KalshiWebSocketClient::new_execution(
+                client.transport.clone(),
+                client.scoped_intake(),
+            )
+            .unwrap();
             ws_client.connect().await.unwrap();
             let epoch = ws_client.connection_epoch().unwrap();
             client.ws_client = Some(ws_client.clone());
@@ -4877,8 +5069,11 @@ mod tests {
             client.emitter.set_sender(events_tx);
             let (refresh_tx, refresh_rx) = tokio::sync::mpsc::unbounded_channel();
             client.refresh = Some(refresh_tx);
-            let (ws_client, _ws_events) =
-                KalshiWebSocketClient::new(client.transport.clone()).unwrap();
+            let (ws_client, _ws_events) = KalshiWebSocketClient::new_execution(
+                client.transport.clone(),
+                client.scoped_intake(),
+            )
+            .unwrap();
             ws_client.connect().await.unwrap();
             client.ws_client = Some(ws_client);
             client.core.set_connected();
@@ -5513,7 +5708,7 @@ mod tests {
             client.emitter.set_sender(held_tx);
 
             let (ws_client, mut receiver) =
-                KalshiWebSocketClient::new(client.transport.clone()).unwrap();
+                KalshiWebSocketClient::new_execution(client.transport.clone(), client.scoped_intake()).unwrap();
             ws_client.connect().await.unwrap();
             // Every event discarded before the pass is this connect's initial Ready.
             // The handler publishes the generation it captured with fetch_add; the wrapper
@@ -5522,7 +5717,7 @@ mod tests {
             let mut ready_seen = 0u32;
             while let Ok(event) = receiver.try_recv() {
                 match event {
-                    crate::websocket::client::KalshiWsEvent::Ready { generation } => {
+                    crate::websocket::client::ExecutionEvent::Ready { generation } => {
                         assert_eq!(
                             generation.saturating_add(1),
                             epoch_at_connect.0,
@@ -6325,7 +6520,7 @@ mod tests {
             client.emitter.set_sender(held_tx);
 
             let (ws_client, mut receiver) =
-                KalshiWebSocketClient::new(client.transport.clone()).unwrap();
+                KalshiWebSocketClient::new_execution(client.transport.clone(), client.scoped_intake()).unwrap();
             ws_client.connect().await.unwrap();
             // Every event discarded before the pass is this connect's initial Ready.
             // The handler publishes the generation it captured with fetch_add; the wrapper
@@ -6334,7 +6529,7 @@ mod tests {
             let mut ready_seen = 0u32;
             while let Ok(event) = receiver.try_recv() {
                 match event {
-                    crate::websocket::client::KalshiWsEvent::Ready { generation } => {
+                    crate::websocket::client::ExecutionEvent::Ready { generation } => {
                         assert_eq!(
                             generation.saturating_add(1),
                             epoch_at_connect.0,

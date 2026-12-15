@@ -433,23 +433,13 @@ impl KalshiWsHandler {
             });
 
             if let Some(topic) = topic {
-                // Record, revoke, and enqueue under one producer guard.
-                // The hook locks only the registry, never private state. Design:55, root 3.
-                let _producer = self
+                // Execution classification, recording and enqueue share the producer guard
+                let producer = self
                     .shared
                     .state
                     .lock()
                     .expect("client state lock is not poisoned");
-                if _producer.desired.contains_key(topic) {
-                    if let Some(intake) = self
-                        .shared
-                        .fill_intake
-                        .lock()
-                        .expect("fill intake lock is not poisoned")
-                        .clone()
-                    {
-                        intake(&decoded);
-                    }
+                if producer.desired.contains_key(topic) {
                     let _ = self.shared.events.send(KalshiWsEvent::Message {
                         generation: self.generation,
                         message: decoded,

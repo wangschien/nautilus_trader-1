@@ -24,6 +24,7 @@ use nautilus_model::{
 };
 
 use super::super::fill_registry::{ApplicationState, CacheLookup, FillRegistry, ProofSource};
+use crate::websocket::client::ExecutionEvent as PrivateEvent;
 
 const TRADE: &str = "fill-a";
 const CLIENT: &str = "client-a";
@@ -59,6 +60,7 @@ struct Books {
     orders: serde_json::Value,
     fills: serde_json::Value,
     positions: serde_json::Value,
+    finalized_at: Option<String>,
     /// Archived `/historical/fills` body. Defaults to the empty fixture.
     historical_fills: serde_json::Value,
     /// Fail the next live fills response after this many successful hits.
@@ -82,11 +84,11 @@ struct ProofPeer {
     cached_order: OrderAny,
     account_id: AccountId,
     // Design:144. The handler stops when this receiver is dropped, which clears the active epoch.
-    ws_events: tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+    ws_events: tokio::sync::mpsc::UnboundedReceiver<PrivateEvent>,
     // Design:64. A closed command or event sender is a stopped worker, not an empty queue.
     command_sender: tokio::sync::mpsc::UnboundedSender<PrivateStreamCommand>,
-    event_sender: tokio::sync::mpsc::UnboundedSender<KalshiWsEvent>,
-    receiver: tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+    event_sender: tokio::sync::mpsc::UnboundedSender<PrivateEvent>,
+    receiver: tokio::sync::mpsc::UnboundedReceiver<PrivateEvent>,
     requests: tokio::sync::mpsc::UnboundedReceiver<PrivateStreamCommand>,
     emitted: tokio::sync::mpsc::UnboundedReceiver<nautilus_common::messages::ExecutionEvent>,
     emitted_account: Option<AccountState>,
@@ -122,6 +124,17 @@ impl ProofPeer {
         remaining: &str,
         subscribe_fill: bool,
     ) -> Self {
+        Self::open_book_scoped(order_qty, fill_qty, remaining, subscribe_fill, false, true).await
+    }
+
+    async fn open_book_scoped(
+        order_qty: &str,
+        fill_qty: &str,
+        remaining: &str,
+        subscribe_fill: bool,
+        select: bool,
+        restore_order: bool,
+    ) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let http_address = listener.local_addr().unwrap();
         let websocket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -144,7 +157,8 @@ impl ProofPeer {
         let instrument_id = instrument.id;
         let ticker = instrument_id.symbol.to_string();
         let mut venue_order = fixtures["order"]["order"].clone();
-        venue_order["client_order_id"] = CLIENT.into();
+        let client_id = if restore_order { CLIENT } else { VENUE_ORDER };
+        venue_order["client_order_id"] = client_id.into();
         venue_order["order_id"] = VENUE_ORDER.into();
         venue_order["ticker"] = ticker.clone().into();
         venue_order["outcome_side"] = "yes".into();
@@ -191,6 +205,7 @@ impl ProofPeer {
                 "event_positions": [],
                 "cursor": ""
             }),
+            finalized_at: None,
             historical_fills: empty_fills.clone(),
             fail_live_fills_after: None,
             fail_historical_fills_after: None,
@@ -235,11 +250,23 @@ impl ProofPeer {
                 "/historical/orders" => empty_orders.clone(),
                 "/portfolio/fills" => books.fills.clone(),
                 "/historical/fills" => books.historical_fills.clone(),
-                "/portfolio/positions" if target.contains("settlement_status=settled") => {
+                "/portfolio/positions"
+                    if target.contains("settlement_status=settled")
+                        != books.finalized_at.is_some() =>
+                {
                     empty_positions.clone()
                 }
                 "/portfolio/positions" | "/historical/positions" => books.positions.clone(),
-                _ if path.starts_with("/markets/") => market_reply.clone(),
+                _ if path.starts_with("/markets/") => {
+                    let mut market = market_reply.clone();
+                    if let Some(ts) = &books.finalized_at {
+                        market["market"]["status"] = "finalized".into();
+                        market["market"]["result"] = "no".into();
+                        market["market"]["settlement_value_dollars"] = "0.000000".into();
+                        market["market"]["settlement_ts"] = ts.as_str().into();
+                    }
+                    market
+                }
                 _ if path.starts_with("/events/") => event_reply.clone(),
                 _ if path.starts_with("/series/") => series_reply.clone(),
                 _ => panic!("unexpected request {target}"),
@@ -259,6 +286,7 @@ impl ProofPeer {
             loop {
                 let (socket, _) = websocket.accept().await.unwrap();
                 let mut ws_client = tokio_tungstenite::accept_async(socket).await.unwrap();
+                let mut sids = HashMap::new();
                 loop {
                     tokio::select! {
                         incoming = ws_client.next() => {
@@ -278,6 +306,7 @@ impl ProofPeer {
                                 .and_then(|channel| channel.as_str())
                                 .unwrap_or("fill");
                             let sid = next_sid;
+                            sids.insert(channel.to_owned(), sid);
                             next_sid = next_sid.saturating_add(1);
                             if channel == "fill" {
                                 fill_sid_server.store(sid, Ordering::SeqCst);
@@ -297,7 +326,17 @@ impl ProofPeer {
                             }
                         }
                         frame = notice_rx.recv() => {
-                            let Some(frame): Option<String> = frame else { return; };
+                            let Some(mut frame): Option<String> = frame else { return; };
+                            let mut value: serde_json::Value = serde_json::from_str(&frame).unwrap();
+                            if value.get("sid").is_none() {
+                                let channel = match value["type"].as_str() {
+                                    Some("user_order") => "user_orders",
+                                    Some("market_position") => "market_positions",
+                                    _ => "fill",
+                                };
+                                value["sid"] = sids[channel].into();
+                                frame = value.to_string();
+                            }
                             if ws_client
                                 .send(Message::Text(frame.into()))
                                 .await
@@ -319,7 +358,12 @@ impl ProofPeer {
         };
         let mut private = stream(&transport);
         private.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
-        let (ws, ws_events) = KalshiWebSocketClient::new(transport.clone()).unwrap();
+        private.config.exchange_index = 3;
+        if select {
+            private.instrument_ids = Arc::from([instrument_id]);
+        }
+        let (ws, ws_events) =
+            KalshiWebSocketClient::new_execution(transport.clone(), private.test_intake()).unwrap();
         if subscribe_fill {
             ws.subscribe(crate::websocket::messages::KalshiSubscription {
                 channel: crate::websocket::messages::KalshiChannel::Fill,
@@ -327,15 +371,24 @@ impl ProofPeer {
             })
             .unwrap();
         }
+        if select {
+            use crate::websocket::messages::{KalshiChannel, KalshiSubscription};
+            for channel in [KalshiChannel::UserOrders, KalshiChannel::MarketPositions] {
+                ws.subscribe(KalshiSubscription {
+                    channel,
+                    market_tickers: Vec::new(),
+                })
+                .unwrap();
+            }
+        }
         ws.connect().await.unwrap();
         private.ws_client = ws.clone();
-        private.config.exchange_index = 3;
         private
             .definitions
             .write()
             .unwrap()
             .insert(instrument_id, instrument);
-        let client_id = ClientOrderId::from(CLIENT);
+        let client_id = ClientOrderId::from(client_id);
         let trade_id = TradeId::from(TRADE);
         let strategy_id = StrategyId::from("PROOF-001");
         let mut order = OrderTestBuilder::new(OrderType::Limit)
@@ -346,7 +399,9 @@ impl ProofPeer {
             .side(OrderSide::Buy)
             .quantity(Quantity::from(order_qty))
             .price(Price::from("0.600000"))
+            .post_only(!restore_order)
             .build();
+        let initialized = order.clone();
         let account_id = private.emitter.account_id();
         order
             .apply(OrderEventAny::Submitted(OrderSubmitted::new(
@@ -374,12 +429,18 @@ impl ProofPeer {
                 false,
             )))
             .unwrap();
-        let cached_order = order.clone();
+        let cached_order = if restore_order {
+            order.clone()
+        } else {
+            initialized
+        };
         {
             let mut state = private.state.lock().unwrap();
             state.start = UnixNanos::from(1);
             state.positions.insert(instrument_id, Decimal::ZERO);
-            state.restore(order);
+            if restore_order {
+                state.restore(order);
+            }
             super::super::account::fixtures::seed_total(
                 &mut state.ledger,
                 Decimal::from(100),
@@ -454,7 +515,7 @@ impl ProofPeer {
         );
     }
 
-    fn notice_trade(&self, trade: &str, ts: u64) {
+    fn notice_trade(&self, trade: &str, ts: u64) -> bool {
         let message: KalshiWsMessage = serde_json::from_value(serde_json::json!({
             "type": "fill",
             "sid": 3,
@@ -463,11 +524,11 @@ impl ProofPeer {
                 "order_id": VENUE_ORDER,
                 "market_ticker": self.instrument_id.symbol.as_str(),
                 "ts": ts,
-                "exchange_index": 3
+                "exchange_index": 3, "subaccount": 0
             }
         }))
         .unwrap();
-        assert!(self.private.notice(&message, None).unwrap());
+        self.private.test_notice(message).unwrap()
     }
 
     /// A legacy replay omits `order_id`. The named id already stored must survive.
@@ -480,15 +541,12 @@ impl ProofPeer {
                 "trade_id": trade,
                 "market_ticker": self.instrument_id.symbol.as_str(),
                 "ts": ts,
-                "exchange_index": 3
+                "exchange_index": 3, "subaccount": 0
             }
         });
         let message: KalshiWsMessage = serde_json::from_value(message).unwrap();
         self.event_sender
-            .send(KalshiWsEvent::Message {
-                generation: 1,
-                message,
-            })
+            .send(PrivateEvent::Notice(self.private.test_admit(message)))
             .unwrap();
     }
 
@@ -840,6 +898,7 @@ fn open_observed_replay(peer: &mut ProofPeer, closed: &RecoveryOutcome) {
         !is_complete(closed),
         "the replacement account keeps the replay closed: {closed:?}"
     );
+
     let opened = peer.private.finish_retained(&mut peer.receiver);
     assert!(
         is_complete(&opened.outcome),
@@ -1265,8 +1324,10 @@ async fn proof_case_02_ws_before_and_during_rest_three_readings() {
     let template = peer.books.lock().unwrap().fills["fills"][0].clone();
     peer.set_fill("0.00", "2.00", "0.00");
     peer.notice_trade(TRADE, 1_760_672_490);
+    let original = notice_facts(&peer, TRADE).unwrap();
     peer.queue_legacy_notice(TRADE, 1_760_672_491);
     let outcome = peer.recover().await;
+    assert_eq!(notice_facts(&peer, TRADE), Some(original));
     let events = peer.drain();
     assert_eq!(
         count_trade(&events, peer.trade_id),
@@ -1357,7 +1418,7 @@ fn maker_notice_requires_matching_rest_venue_order() {
 
     let mut state = PrivateState::new();
     state
-        .notice(&serde_json::from_value(frame).unwrap(), false)
+        .test_notice(&serde_json::from_value(frame).unwrap(), false)
         .unwrap();
     let mut snapshot = KalshiExecutionSnapshot {
         orders: Vec::new(),
@@ -1397,7 +1458,7 @@ async fn stale_amend(mode: &str) {
     // Flat position read. The fill is still in the snapshot. Design:33, root 3.
     peer.set_fill("1.00", "1.00", "0.00");
     match mode {
-        "named" => peer.notice_trade(TRADE, 1_760_672_490),
+        "named" => assert!(peer.notice_trade(TRADE, 1_760_672_490)),
         "legacy" => peer.queue_legacy_notice(TRADE, 1_760_672_490),
         _ => {}
     }
@@ -1432,6 +1493,7 @@ async fn stale_amend(mode: &str) {
     let outcome = peer
         .private
         .apply_collected(&mut peer.receiver, prepared, &peer.refresh_again)
+        .await
         .unwrap_or_else(|error| panic!("{mode} apply: {error}"));
     let events = peer.drain();
     assert_eq!(
@@ -1537,8 +1599,8 @@ async fn later_positive_after_rollback(verify_cash_retry: bool) {
         books.positions["market_positions"][0]["position_fp"] = "3.00".into();
     }
     if verify_cash_retry {
-        peer.notice_trade("fill-late", 1_792_207_900);
-        peer.notice_trade("fill-late", 1_792_207_900);
+        assert!(peer.notice_trade("fill-late", 1_792_207_900));
+        assert!(!peer.notice_trade("fill-late", 1_792_207_900));
     }
     let second = peer.recover().await;
     let more = peer.drain();
@@ -3305,14 +3367,17 @@ async fn proof_explicit_refresh_waiting_both_sites_three_readings() {
     let pre = owner.read(&peer, peer.trade_id, is_complete(&outcome), &counts);
     assert_closed_pending(&pre);
 
-    let burst_read = peer.private.burst_needs_rest(
-        CommandBurst {
-            application: true,
-            refresh: true,
-            ..Default::default()
-        },
-        &mut peer.receiver,
-    );
+    let burst_read = peer
+        .private
+        .burst_needs_rest(
+            CommandBurst {
+                application: true,
+                refresh: true,
+                ..Default::default()
+            },
+            &mut peer.receiver,
+        )
+        .await;
     assert!(
         burst_read,
         "Refresh plus Application asks for one covering read"
@@ -3324,42 +3389,51 @@ async fn proof_explicit_refresh_waiting_both_sites_three_readings() {
         PassContinuation::Waiting,
         "the retained pass is still waiting on delivery"
     );
-    let application_only = peer.private.burst_needs_rest(
-        CommandBurst {
-            application: true,
-            ..Default::default()
-        },
-        &mut peer.receiver,
-    );
+    let application_only = peer
+        .private
+        .burst_needs_rest(
+            CommandBurst {
+                application: true,
+                ..Default::default()
+            },
+            &mut peer.receiver,
+        )
+        .await;
     assert!(
         !application_only,
         "Application alone reads nothing while Waiting"
     );
     assert!(
-        !peer.private.refresh_needs_rest(&mut peer.receiver),
+        !peer.private.refresh_needs_rest(&mut peer.receiver).await,
         "the timer does not re-read a Waiting pass"
     );
     let refresh_again = AtomicBool::new(false);
-    peer.private.on_inflight_command(
-        PrivateStreamCommand::Refresh,
-        &refresh_again,
-        &mut peer.receiver,
-    );
-    peer.private.on_inflight_command(
-        PrivateStreamCommand::Refresh,
-        &refresh_again,
-        &mut peer.receiver,
-    );
+    peer.private
+        .on_inflight_command(
+            PrivateStreamCommand::Refresh,
+            &refresh_again,
+            &mut peer.receiver,
+        )
+        .await;
+    peer.private
+        .on_inflight_command(
+            PrivateStreamCommand::Refresh,
+            &refresh_again,
+            &mut peer.receiver,
+        )
+        .await;
     assert!(
         refresh_again.load(Ordering::Acquire),
         "two parked Refresh commands are one flag"
     );
     refresh_again.store(false, Ordering::Release);
-    peer.private.on_inflight_command(
-        PrivateStreamCommand::Application,
-        &refresh_again,
-        &mut peer.receiver,
-    );
+    peer.private
+        .on_inflight_command(
+            PrivateStreamCommand::Application,
+            &refresh_again,
+            &mut peer.receiver,
+        )
+        .await;
     assert!(
         !refresh_again.load(Ordering::Acquire),
         "Application while parked does not request a follow-up read"
@@ -3413,14 +3487,17 @@ async fn proof_explicit_refresh_complete_both_sites_three_readings() {
         assert_eq!(mid.state, Some(ApplicationState::Accepted));
         assert_eq!(mid.manager, 1);
         assert!(!mid.ready, "process does not open admission");
-        let burst_read = peer.private.burst_needs_rest(
-            CommandBurst {
-                application: true,
-                refresh: true,
-                ..Default::default()
-            },
-            &mut peer.receiver,
-        );
+        let burst_read = peer
+            .private
+            .burst_needs_rest(
+                CommandBurst {
+                    application: true,
+                    refresh: true,
+                    ..Default::default()
+                },
+                &mut peer.receiver,
+            )
+            .await;
         assert!(burst_read);
         assert!(
             peer.private.ready.load(Ordering::Acquire),
@@ -3441,13 +3518,16 @@ async fn proof_explicit_refresh_complete_both_sites_three_readings() {
             post.complete && post.ready,
             "the observed account opens the replay: {opened:?}"
         );
-        let application_only = peer.private.burst_needs_rest(
-            CommandBurst {
-                application: true,
-                ..Default::default()
-            },
-            &mut peer.receiver,
-        );
+        let application_only = peer
+            .private
+            .burst_needs_rest(
+                CommandBurst {
+                    application: true,
+                    ..Default::default()
+                },
+                &mut peer.receiver,
+            )
+            .await;
         assert!(
             !application_only,
             "Application alone after Complete reads nothing"
@@ -3473,7 +3553,7 @@ async fn proof_explicit_refresh_complete_both_sites_three_readings() {
         assert_eq!(mid.manager, 1);
         assert!(!mid.ready);
         assert!(
-            !peer.private.refresh_needs_rest(&mut peer.receiver),
+            !peer.private.refresh_needs_rest(&mut peer.receiver).await,
             "a timer re-evaluates the retained Complete and does not read"
         );
         let post = owner.read(&peer, peer.trade_id, true, &counts);
@@ -3502,26 +3582,32 @@ async fn proof_explicit_refresh_complete_both_sites_three_readings() {
         assert_eq!(mid.state, Some(ApplicationState::Accepted));
         assert_eq!(mid.manager, 1);
         let refresh_again = AtomicBool::new(false);
-        peer.private.on_inflight_command(
-            PrivateStreamCommand::Application,
-            &refresh_again,
-            &mut peer.receiver,
-        );
+        peer.private
+            .on_inflight_command(
+                PrivateStreamCommand::Application,
+                &refresh_again,
+                &mut peer.receiver,
+            )
+            .await;
         assert!(!refresh_again.load(Ordering::Acquire));
         assert!(
             peer.private.ready.load(Ordering::Acquire),
             "parked Application completed the pass"
         );
-        peer.private.on_inflight_command(
-            PrivateStreamCommand::Refresh,
-            &refresh_again,
-            &mut peer.receiver,
-        );
-        peer.private.on_inflight_command(
-            PrivateStreamCommand::Refresh,
-            &refresh_again,
-            &mut peer.receiver,
-        );
+        peer.private
+            .on_inflight_command(
+                PrivateStreamCommand::Refresh,
+                &refresh_again,
+                &mut peer.receiver,
+            )
+            .await;
+        peer.private
+            .on_inflight_command(
+                PrivateStreamCommand::Refresh,
+                &refresh_again,
+                &mut peer.receiver,
+            )
+            .await;
         assert!(refresh_again.load(Ordering::Acquire), "one follow-up flag");
         let follow_up = peer.recover().await;
         assert_eq!(
@@ -4936,26 +5022,11 @@ const TRADE_TWO_TS: u64 = 1_760_672_500;
 const YEAR_2100: u64 = 4_102_444_800_000_000_000;
 const BALANCE_VENUE_NANOS: u64 = 1_792_800_000_000_000_000;
 
-fn install_fill_intake(peer: &ProofPeer) {
-    let registry = Arc::clone(&peer.private.state.lock().expect("private state").registry);
-    let intake_ready = Arc::clone(&peer.private.ready);
-    // The shipping execution intake. Connect installs this same function.
-    // Design:55, Design:68. `KalshiWebSocketClient::set_fill_intake`.
-    peer.ws
-        .set_fill_intake(super::super::KalshiExecutionClient::execution_fill_intake(
-            registry,
-            intake_ready,
-            peer.private.config.account_query(),
-        ));
-}
-
 /// Drop subscribed and ready frames. A fill stays queued for the worker.
-fn drain_socket_controls(events: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>) {
+fn drain_socket_controls(events: &mut tokio::sync::mpsc::UnboundedReceiver<PrivateEvent>) {
     loop {
         match events.try_recv() {
-            Ok(KalshiWsEvent::Message { message, .. })
-                if matches!(message, KalshiWsMessage::Fill(_)) =>
-            {
+            Ok(PrivateEvent::Notice(ExecutionNotice::Fill(..))) => {
                 panic!("a fill was queued while draining socket controls");
             }
             Ok(_) => {}
@@ -4973,9 +5044,7 @@ async fn settle_socket(peer: &mut ProofPeer) {
     let mut quiet = start;
     while start.elapsed() < std::time::Duration::from_secs(2) {
         match peer.ws_events.try_recv() {
-            Ok(KalshiWsEvent::Message { message, .. })
-                if matches!(message, KalshiWsMessage::Fill(_)) =>
-            {
+            Ok(PrivateEvent::Notice(ExecutionNotice::Fill(..))) => {
                 panic!("a fill arrived before the schedule sent one");
             }
             Ok(_) => quiet = std::time::Instant::now(),
@@ -5096,7 +5165,7 @@ fn portfolio_on(cache: &Rc<RefCell<Cache>>) -> nautilus_portfolio::Portfolio {
 fn drive_wakes(
     private: &PrivateStream,
     requests: &mut tokio::sync::mpsc::UnboundedReceiver<PrivateStreamCommand>,
-    events: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<PrivateEvent>,
     requeue: &tokio::sync::mpsc::UnboundedSender<PrivateStreamCommand>,
     count: usize,
 ) -> Vec<PassFinish> {
@@ -5132,14 +5201,14 @@ fn drive_wakes(
 fn fill_frame(peer: &ProofPeer, trade: &str, ts: u64) -> String {
     serde_json::json!({
         "type": "fill",
-        "sid": 7,
+        "sid": peer.fill_sid.load(Ordering::SeqCst),
         "msg": {
             "trade_id": trade,
             "fill_id": trade,
             "order_id": VENUE_ORDER,
             "market_ticker": peer.instrument_id.symbol.as_str(),
             "ts": ts,
-            "exchange_index": 3
+            "exchange_index": 3, "subaccount": 0
         }
     })
     .to_string()
@@ -5156,6 +5225,625 @@ fn notice_facts(peer: &ProofPeer, trade: &str) -> Option<(u64, u64, bool, UnixNa
             notice.ts_event,
         )
     })
+}
+
+fn add_socket_partial(peer: &ProofPeer, net: &str) {
+    let mut books = peer.books.lock().unwrap();
+    books.orders["orders"][0]["fill_count_fp"] = "2.00".into();
+    books.orders["orders"][0]["remaining_count_fp"] = "0.00".into();
+    books.positions["market_positions"][0]["position_fp"] = net.into();
+    let mut second = books.fills["fills"][0].clone();
+    second["fill_id"] = TRADE_TWO.into();
+    second["trade_id"] = TRADE_TWO.into();
+    second["count_fp"] = "1.00".into();
+    second["created_time"] = "2026-10-17T03:31:40Z".into();
+    books.fills["fills"].as_array_mut().unwrap().push(second);
+}
+
+async fn send_socket_fill(peer: &ProofPeer, frame: String) {
+    let queued = peer.ws_events.len();
+    peer.notices.send(frame).unwrap();
+    wait_queued(peer, queued + 1).await;
+    peer.ws.with_producer_epoch(|_| ());
+}
+
+#[tokio::test]
+async fn ws_fill_records_once_before_and_after_dequeue() {
+    let mut peer = ProofPeer::open_fill_socket().await;
+    let (_owner, _) = accept_socket(&mut peer).await;
+    let targets = http_len(&peer);
+    send_socket_fill(&peer, fill_frame(&peer, TRADE_TWO, TRADE_TWO_TS)).await;
+    let before = notice_facts(&peer, TRADE_TWO).unwrap();
+    assert_ne!(before.0, 0);
+    assert_eq!(before.1, 0);
+    assert_eq!(obligation_floor(&peer), Some(before.3));
+    assert!(!peer.private.ready.load(Ordering::Acquire));
+
+    let PrivateEvent::Notice(notice) = peer.ws_events.try_recv().unwrap() else {
+        panic!("expected producer reference");
+    };
+    assert!(matches!(notice, ExecutionNotice::Fill(_, version, _) if version == before.0));
+    assert!(peer.private.notice(notice, None).await.unwrap());
+    let after = notice_facts(&peer, TRADE_TWO).unwrap();
+    assert_eq!(after, (before.0, 1, before.2, before.3));
+    assert_eq!(obligation_floor(&peer), Some(before.3));
+    assert_eq!(http_len(&peer), targets);
+    assert!(peer.ws_events.is_empty());
+    assert!(
+        !peer
+            .private
+            .notice(
+                ExecutionNotice::Fill(TradeId::from(TRADE_TWO), before.0, false),
+                None
+            )
+            .await
+            .unwrap()
+    );
+    assert_eq!(notice_facts(&peer, TRADE_TWO), Some(after));
+    assert_eq!(
+        peer.private
+            .state
+            .lock()
+            .unwrap()
+            .registry
+            .lock()
+            .unwrap()
+            .notices()
+            .len(),
+        1
+    );
+    peer.shutdown().await;
+}
+
+#[tokio::test]
+async fn ws_duplicate_preserves_pending_and_retired_coverage() {
+    let mut peer = ProofPeer::open_fill_socket().await;
+    let (owner, counts) = accept_socket(&mut peer).await;
+    let frame = fill_frame(&peer, TRADE_TWO, TRADE_TWO_TS);
+    let mut changed: serde_json::Value = serde_json::from_str(&frame).unwrap();
+    changed["msg"]["count_fp"] = "4.00".into();
+    changed["msg"]["yes_price_dollars"] = "0.700000".into();
+    changed["msg"]["fee_cost"] = "0.2000".into();
+
+    let targets = http_len(&peer);
+    send_socket_fill(&peer, frame.clone()).await;
+    let recorded = notice_facts(&peer, TRADE_TWO).unwrap();
+    send_socket_fill(&peer, changed.to_string()).await;
+    assert_eq!(peer.ws_events.len(), 2);
+    assert_eq!(notice_facts(&peer, TRADE_TWO), Some(recorded));
+    assert_eq!(http_len(&peer), targets);
+    let PrivateEvent::Notice(notice) = peer.ws_events.try_recv().unwrap() else {
+        panic!("expected original fill");
+    };
+    assert!(peer.private.notice(notice, None).await.unwrap());
+    drain_socket_controls(&mut peer.ws_events);
+    add_socket_partial(&peer, "2.00");
+    recover_socket(&mut peer).await;
+    let second = TradeId::from(TRADE_TWO);
+    let events = peer.drain();
+    assert_eq!(count_trade(&events, second), 1);
+    let (_, held) = split_held(events, second);
+    let registry = Arc::clone(&peer.private.state.lock().unwrap().registry);
+    let covered_version = || registry.lock().unwrap().notices()[&second].covered_version;
+    let pending = notice_facts(&peer, TRADE_TWO).unwrap();
+    let attempt = registry.lock().unwrap().attempt_id(peer.client_id, second);
+    assert!(attempt.is_some());
+    assert_eq!(covered_version(), Some(recorded.0));
+    assert_eq!(pending.0, recorded.0);
+    assert!(pending.2);
+    assert_eq!(peer.registry_state(second), Some(ApplicationState::Pending));
+
+    let targets = http_len(&peer);
+    send_socket_fill(&peer, changed.to_string()).await;
+    let (waiting, refresh) = peer.private.recheck_retained(&mut peer.ws_events).await;
+    assert_eq!(waiting.continuation, PassContinuation::Waiting);
+    assert!(!refresh);
+    assert_eq!(notice_facts(&peer, TRADE_TWO), Some(pending));
+    assert_eq!(covered_version(), Some(recorded.0));
+    {
+        let registry = registry.lock().unwrap();
+        assert_eq!(registry.attempt_id(peer.client_id, second), attempt);
+        assert_eq!(registry.notices().len(), 1);
+    }
+    assert_eq!(http_len(&peer), targets);
+    assert!(peer.emitted.is_empty());
+    owner.engine.borrow_mut().process(&held.unwrap());
+    assert_eq!(
+        finish_socket(&mut peer).continuation,
+        PassContinuation::Settled
+    );
+    assert!(notice_facts(&peer, TRADE_TWO).is_none());
+
+    send_socket_fill(&peer, frame).await;
+    assert!(matches!(
+        peer.ws_events.try_recv().unwrap(),
+        PrivateEvent::Notice(ExecutionNotice::Ignored)
+    ));
+    let accepted = owner.read(&peer, second, true, &counts);
+    assert!(accepted.ready);
+    assert_eq!(accepted.manager, 2);
+    assert_eq!(accepted.cache_trades, 2);
+    assert_eq!(http_len(&peer), targets);
+    assert!(peer.emitted.is_empty());
+    assert!(obligation_floor(&peer).is_none());
+    peer.shutdown().await;
+
+    let mut peer = ProofPeer::open_book_scoped("2.00", "1.00", "1.00", true, true, true).await;
+    let (owner, counts) = accept_socket(&mut peer).await;
+    let corrected = fill_frame(&peer, TRADE_TWO, TRADE_TWO_TS);
+    let mut malformed: serde_json::Value = serde_json::from_str(&corrected).unwrap();
+    malformed["msg"]["market_ticker"] = "?".into();
+    malformed["msg"]["ts"] = (TRADE_TWO_TS - 1).into();
+    send_socket_fill(&peer, malformed.to_string()).await;
+    let registry = Arc::clone(&peer.private.state.lock().unwrap().registry);
+    let read_notice = || registry.lock().unwrap().notices()[&second].clone();
+    let original = read_notice();
+    assert_eq!(original.instrument, None);
+    assert_eq!(original.ticker, "?");
+    assert_eq!(original.order, Some(VENUE_ORDER.into()));
+    assert_eq!(obligation_floor(&peer), Some(original.ts_event));
+    assert!(!peer.private.ready.load(Ordering::Acquire));
+    send_socket_fill(&peer, corrected.clone()).await;
+    let notice = read_notice();
+    assert_eq!(registry.lock().unwrap().notices().len(), 1);
+    assert_eq!(notice.instrument, Some(peer.instrument_id));
+    assert_eq!(notice.ticker, peer.instrument_id.symbol.as_str());
+    assert_eq!(notice.order, original.order);
+    assert_eq!(notice.contributed, original.contributed);
+    assert_eq!(notice.ts_event, original.ts_event);
+    assert!(notice.version > original.version);
+    let strengthened = (notice.version, 0, false, original.ts_event);
+    for (version, current) in [(original.version, false), (notice.version, true)] {
+        let PrivateEvent::Notice(notice) = peer.ws_events.try_recv().unwrap() else {
+            panic!("expected queued fill reference");
+        };
+        assert!(matches!(notice, ExecutionNotice::Fill(id, v, _) if id == second && v == version));
+        assert_eq!(peer.private.notice(notice, None).await.unwrap(), current);
+        if !current {
+            assert_eq!(notice_facts(&peer, TRADE_TWO), Some(strengthened));
+            assert_eq!(obligation_floor(&peer), Some(original.ts_event));
+            assert!(!peer.private.ready.load(Ordering::Acquire));
+        }
+    }
+    add_socket_partial(&peer, "2.00");
+    recover_socket(&mut peer).await;
+    let events = peer.drain();
+    assert_eq!(count_trade(&events, second), 1);
+    assert_eq!(read_notice().covered_version, Some(notice.version));
+    let (_, held) = split_held(events, second);
+    owner.engine.borrow_mut().process(&held.unwrap());
+    let finish = finish_socket(&mut peer);
+    assert_eq!(finish.continuation, PassContinuation::Settled);
+    let check = |peer: &ProofPeer| {
+        let reading = owner.read(peer, second, true, &counts);
+        assert!(reading.ready && !reading.notice);
+        assert_eq!(reading.state, Some(ApplicationState::Accepted));
+        assert_eq!((reading.manager, reading.cache_trades), (2, 2));
+        assert!(obligation_floor(peer).is_none());
+    };
+    check(&peer);
+    let targets = http_len(&peer);
+    send_socket_fill(&peer, corrected).await;
+    assert!(matches!(
+        peer.ws_events.try_recv().unwrap(),
+        PrivateEvent::Notice(ExecutionNotice::Ignored)
+    ));
+    check(&peer);
+    assert_eq!(http_len(&peer), targets);
+    assert!(peer.emitted.is_empty());
+    peer.shutdown().await;
+}
+
+async fn send_private_scope(peer: &ProofPeer, ticker: &str, shard: u32, account: u32) {
+    for (kind, field) in [
+        ("user_order", "ticker"),
+        ("market_position", "market_ticker"),
+        ("fill", "market_ticker"),
+    ] {
+        send_socket_fill(peer, serde_json::json!({
+            "type": kind, "msg": {(field): ticker, "exchange_index": shard, "subaccount": account,
+                "order_id": VENUE_ORDER, "trade_id": "foreign", "fill_count_fp": "1.00"}
+        }).to_string()).await;
+    }
+}
+
+#[tokio::test]
+async fn foreign_private_messages_preserve_retained_pass() {
+    let mut peer = ProofPeer::open_book_scoped("2.00", "1.00", "1.00", true, true, true).await;
+    recover_socket(&mut peer).await;
+    let events = peer.drain();
+    let counts = Counts {
+        adapter: count_trade(&events, peer.trade_id),
+        ..Counts::new()
+    };
+    let owner = Owner::new(&peer, &counts, true);
+    let (_, held) = split_held(events, peer.trade_id);
+    let session = peer.private.state.lock().unwrap().session.clone();
+    let targets = http_len(&peer);
+    let ticker = peer.instrument_id.symbol.to_string();
+    for (shard, account) in [(2, 0), (3, 7)] {
+        send_private_scope(&peer, &ticker, shard, account).await;
+    }
+    owner.engine.borrow_mut().process(&held.unwrap());
+    let (finish, refresh) = peer.private.recheck_retained(&mut peer.ws_events).await;
+    assert_eq!(finish.continuation, PassContinuation::Settled);
+    assert!(!refresh);
+    for (shard, account) in [(2, 0), (3, 7)] {
+        send_private_scope(&peer, &ticker, shard, account).await;
+    }
+    for _ in 0..6 {
+        let PrivateEvent::Notice(notice) = peer.ws_events.try_recv().unwrap() else {
+            panic!("expected ignored private frame");
+        };
+        assert!(!peer.private.notice(notice, None).await.unwrap());
+    }
+    let after = owner.read(&peer, peer.trade_id, true, &counts);
+    assert_eq!(after.session, session);
+    assert!(after.ready);
+    assert_eq!((after.manager, after.cache_trades), (1, 1));
+    assert_eq!(http_len(&peer), targets);
+    assert!(peer.emitted.is_empty());
+    peer.shutdown().await;
+}
+
+#[tokio::test]
+async fn previous_window_private_messages_are_noops() {
+    let mut peer = ProofPeer::open_book_scoped("2.00", "1.00", "1.00", true, true, true).await;
+    let (_owner, _) = accept_socket(&mut peer).await;
+    let previous = "PREVIOUS-WINDOW";
+    let targets = http_len(&peer);
+    let session = peer.private.state.lock().unwrap().session.clone();
+    send_private_scope(&peer, previous, 3, 0).await;
+    for _ in 0..3 {
+        let PrivateEvent::Notice(notice) = peer.ws_events.try_recv().unwrap() else {
+            panic!("expected skipped frame");
+        };
+        assert!(!peer.private.notice(notice, None).await.unwrap());
+    }
+    send_private_scope(&peer, previous, 3, 0).await;
+    peer.private
+        .check_preparation(&mut peer.ws_events, &mut RecoveryNotices::default())
+        .await
+        .unwrap();
+    assert_eq!(http_len(&peer), targets);
+    assert_eq!(peer.private.state.lock().unwrap().session, session);
+    assert!(peer.private.ready.load(Ordering::Acquire));
+
+    send_private_scope(&peer, previous, 3, 0).await;
+    let prepared = peer
+        .private
+        .prepare_pass(&mut peer.ws_events, &mut peer.requests, &peer.refresh_again)
+        .await
+        .unwrap();
+    assert!(
+        peer.ws_events.is_empty(),
+        "collection drains previous-window frames"
+    );
+    assert_eq!(peer.private.state.lock().unwrap().session, session);
+    assert!(peer.private.ready.load(Ordering::Acquire));
+    let outcome = peer
+        .private
+        .apply_collected(&mut peer.ws_events, prepared, &peer.refresh_again)
+        .await
+        .unwrap();
+    assert!(!is_complete(&outcome));
+    send_private_scope(&peer, previous, 3, 0).await;
+    send_socket_fill(&peer, fill_frame(&peer, TRADE_TWO, TRADE_TWO_TS)).await;
+    let (finish, refresh) = peer.private.recheck_retained(&mut peer.ws_events).await;
+    assert_eq!(finish.continuation, PassContinuation::Stale);
+    assert!(refresh);
+    assert_eq!(notice_facts(&peer, TRADE_TWO).unwrap().1, 1);
+    let id = parse_instrument_id(previous).unwrap();
+    let state = peer.private.state.lock().unwrap();
+    assert!(!state.has_market_notice(id));
+    assert!(!state.recovery_targets().contains(&id));
+    assert!(
+        !peer
+            .http_targets
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|target| target.contains(previous))
+    );
+    drop(state);
+    peer.shutdown().await;
+}
+
+#[tokio::test]
+async fn ws_close_waits_for_recorded_fill_before_dequeue() {
+    use PassContinuation::{NeedsVenue, Settled, Waiting};
+    use nautilus_common::{
+        clients::ExecutionClient,
+        messages::{
+            ExecutionEvent,
+            execution::{ExecutionReport, SubmitOrder},
+        },
+    };
+    use nautilus_model::{
+        enums::{LiquiditySide::Maker, PositionSide},
+        events::OrderEventType,
+        identifiers::PositionId,
+    };
+
+    use super::super::settlement::{Registration, publish_close};
+
+    #[derive(Debug, PartialEq)]
+    enum Schedule {
+        Live,
+        Retired,
+        PreBinding,
+        Pending,
+    }
+    use Schedule::*;
+
+    for (conflict, schedule) in [
+        (false, Live),
+        (false, Retired),
+        (true, PreBinding),
+        (true, Pending),
+        (true, Live),
+        (true, Retired),
+    ] {
+        let mut peer = ProofPeer::open_book_scoped("2.00", "1.00", "1.00", true, true, false).await;
+        peer.books.lock().unwrap().fills["fills"][0]["is_taker"] = false.into();
+        settle_socket(&mut peer).await;
+        let counts = Counts::new();
+        let owner = Owner::new(&peer, &counts, false);
+        let cache = &owner.cache;
+        let client = admission_client(&peer, Rc::clone(cache));
+        let order = &peer.cached_order;
+        let trader = order.trader_id();
+        let route = Some(client.client_id());
+        let account = peer.account_id;
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, route, false)
+            .unwrap();
+        let command =
+            SubmitOrder::from_order(order, trader, route, None, UUID4::new(), order.ts_init());
+        client.submit_order(command).unwrap();
+        owner
+            .engine
+            .borrow_mut()
+            .register_client(Box::new(client))
+            .unwrap();
+        let ExecutionEvent::Account(reservation) = peer.emitted.recv().await.unwrap() else {
+            panic!("expected submission reservation Cash");
+        };
+        stage_account(cache, &reservation);
+        for kind in [OrderEventType::Submitted, OrderEventType::Accepted] {
+            let ExecutionEvent::Order(event) = peer.emitted.recv().await.unwrap() else {
+                panic!("expected {kind:?}");
+            };
+            assert_eq!(event.event_type(), kind);
+            owner.engine.borrow_mut().process(&event);
+        }
+        recover_socket(&mut peer).await;
+        let first = split_held(peer.drain(), peer.trade_id).1.unwrap();
+        let unit = Quantity::from("1.00");
+        assert!(
+            matches!(&first, OrderEventAny::Filled(f) if f.liquidity_side == Maker && f.last_qty == unit)
+        );
+        stage_account(cache, peer.emitted_account.as_ref().unwrap());
+        owner.engine.borrow_mut().process(&first);
+        assert_eq!(finish_socket(&mut peer).continuation, Settled);
+        let opened = owner.read(&peer, peer.trade_id, true, &counts);
+        assert!(opened.ready);
+        assert_eq!(opened.state, Some(ApplicationState::Accepted));
+        assert_eq!((opened.manager, opened.cache_trades), (1, 1));
+        assert_eq!(opened.position, Decimal::ONE);
+
+        let id = peer.instrument_id;
+        let ts = UnixNanos::from(1_792_800_000_000_000_000);
+        let close_type = InstrumentCloseType::ContractExpired;
+        let close = InstrumentClose::new(id, Price::from("0.000000"), close_type, ts, ts);
+        let requested = [(id, Decimal::ZERO, ts)];
+        let (barrier, registry) = {
+            let state = peer.private.state.lock().unwrap();
+            state.barrier.lock().unwrap().track(id);
+            (Arc::clone(&state.barrier), Arc::clone(&state.registry))
+        };
+        let (raw, mut output) = tokio::sync::mpsc::unbounded_channel();
+        let sender: EventSender<DataEvent> = raw.into();
+        let _registration = Registration::new(sender.clone(), &barrier, &registry);
+        let assert_held = || {
+            assert!(!publish_close(&sender, close).unwrap());
+            assert!(output.is_empty());
+            assert_eq!(barrier.lock().unwrap().requested(), requested);
+        };
+        assert_held();
+        assert!(!barrier.lock().unwrap().sealed(id));
+
+        let second = TradeId::from(TRADE_TWO);
+        let frame = fill_frame(&peer, TRADE_TWO, TRADE_TWO_TS);
+        let mut contradictory: serde_json::Value = serde_json::from_str(&frame).unwrap();
+        contradictory["msg"]["order_id"] = "contradictory-venue-order".into();
+        let open_fills = || registry.lock().unwrap().open_fill_instruments();
+        let disputed = |peer: &ProofPeer| {
+            assert!(registry.lock().unwrap().has_identity_conflict());
+            assert!(!peer.private.ready.load(Ordering::Acquire));
+            assert_eq!(open_fills(), HashSet::from([id]), "{schedule:?}");
+            assert_held();
+        };
+        async fn consume_conflict(peer: &mut ProofPeer) {
+            let PrivateEvent::Notice(notice @ ExecutionNotice::Malformed(_)) =
+                peer.ws_events.try_recv().unwrap()
+            else {
+                panic!("expected the conflicting notification");
+            };
+            let error = peer.private.notice(notice, None).await.unwrap_err();
+            assert!(error.to_string().contains("identities disagree"));
+        }
+        let assert_ignored = |peer: &mut ProofPeer| match peer.ws_events.try_recv().unwrap() {
+            PrivateEvent::Notice(ExecutionNotice::Ignored) => (),
+            _ => panic!("expected an ignored notification"),
+        };
+        send_socket_fill(&peer, frame.clone()).await;
+        let (version, sequence, covered, searchable) = notice_facts(&peer, TRADE_TWO).unwrap();
+        assert_ne!(version, 0);
+        assert_eq!(sequence, 0);
+        assert!(!covered && !peer.private.ready.load(Ordering::Acquire));
+        assert_eq!(open_fills(), HashSet::from([id]));
+        assert_held();
+        let PrivateEvent::Notice(notice) = peer.ws_events.try_recv().unwrap() else {
+            panic!("expected queued partial");
+        };
+        let expected = (second, version);
+        assert!(matches!(notice, ExecutionNotice::Fill(trade, v, false) if (trade, v) == expected));
+        assert!(peer.private.notice(notice, None).await.unwrap());
+        let before_binding = schedule == PreBinding;
+        let client_id = peer.client_id;
+        let (_, consumed, _, _) = notice_facts(&peer, TRADE_TWO).unwrap();
+        let witness = before_binding.then(|| "contradictory-venue-order".into());
+        let check_notice = |covered: bool| {
+            let registry = registry.lock().unwrap();
+            let notice = &registry.notices()[&second];
+            assert_eq!(notice.order, Some(VENUE_ORDER.into()));
+            assert_eq!(notice.instrument, Some(id));
+            assert_eq!(notice.ticker, id.symbol.as_str());
+            assert_eq!(notice.ts_event, searchable);
+            assert_eq!((notice.version, notice.sequence), (version, consumed));
+            assert_eq!(notice.conflicting_order, witness);
+            assert_eq!(notice.rest_covered, covered);
+            assert_eq!(notice.covered_version, covered.then_some(version));
+        };
+        if before_binding {
+            assert_eq!(peer.registry_state(second), None);
+            send_socket_fill(&peer, contradictory.to_string()).await;
+            disputed(&peer);
+            check_notice(false);
+            consume_conflict(&mut peer).await;
+            check_notice(false);
+        }
+
+        add_socket_partial(&peer, "0.00");
+        {
+            let mut books = peer.books.lock().unwrap();
+            books.orders["orders"][0]["status"] = "executed".into();
+            books.finalized_at = Some("2026-10-24T00:00:00Z".into());
+        }
+        recover_socket(&mut peer).await;
+        let events: Vec<_> = std::iter::from_fn(|| peer.emitted.try_recv().ok()).collect();
+        let [
+            ExecutionEvent::Order(held @ OrderEventAny::Filled(fill)),
+            ExecutionEvent::Report(ExecutionReport::Position(flat)),
+            ExecutionEvent::Account(cash),
+        ] = events.as_slice()
+        else {
+            panic!("expected one held fill, flat position and Cash, received {events:?}");
+        };
+        assert_eq!((flat.account_id, flat.instrument_id), (account, id));
+        assert_eq!(flat.position_side, PositionSide::Flat);
+        assert_eq!((flat.signed_decimal_qty, flat.ts_last), (Decimal::ZERO, ts));
+        assert_eq!((fill.trade_id, fill.position_id), (second, None));
+        assert_eq!((fill.liquidity_side, fill.last_qty), (Maker, unit));
+        let mut expected = fill.clone();
+        expected.position_id = Some(PositionId::new(format!("{id}-{}", peer.strategy_id)));
+        check_notice(!before_binding);
+        let continuation = if before_binding { NeedsVenue } else { Waiting };
+        assert_eq!(finish_socket(&mut peer).continuation, continuation);
+        let pending = owner.read(&peer, second, false, &counts);
+        assert_eq!(pending.state, Some(ApplicationState::Pending));
+        assert!(!pending.ready);
+        assert!(pending.order_included && pending.net_included);
+        assert_eq!((pending.manager, pending.cache_trades), (1, 1));
+        assert_held();
+        let economics = || registry.lock().unwrap().bound_economics(client_id, second);
+        let original = economics().unwrap();
+        assert_eq!(original.venue_order_id, VENUE_ORDER.into());
+        if schedule == Pending {
+            send_socket_fill(&peer, contradictory.to_string()).await;
+            disputed(&peer);
+            check_notice(true);
+            assert_eq!(economics(), Some(original));
+        }
+        owner.engine.borrow_mut().process(held);
+        stage_account(cache, cash);
+        {
+            let mut state = peer.private.state.lock().unwrap();
+            state.observe_cached(&cache.borrow(), account);
+            observe_delivered_account(&mut state, &cache.borrow(), cash);
+        }
+        let retired = schedule == Retired;
+        if retired || before_binding {
+            let expected = if retired { Settled } else { continuation };
+            assert_eq!(finish_socket(&mut peer).continuation, expected);
+        }
+        if retired {
+            let state = peer.private.state.lock().unwrap();
+            state.observe_cached(&cache.borrow(), account);
+        }
+        let check_two = |peer: &ProofPeer, ready| {
+            let reading = owner.read(peer, second, false, &counts);
+            assert_eq!(reading.ready, ready);
+            assert!(reading.order_included && reading.net_included);
+            assert_eq!(reading.notice, !retired);
+            assert_eq!(economics(), Some(original));
+            let cache = cache.borrow();
+            let order = cache.order(&client_id).unwrap();
+            assert!(order.is_closed());
+            assert!(cache.is_order_closed(&peer.client_id));
+            assert_eq!(order.position_id(), expected.position_id);
+            assert_eq!(order.last_event(), &OrderEventAny::Filled(expected.clone()));
+            let actual_cash = cache.account(&account).unwrap().last_event().unwrap();
+            assert_eq!(actual_cash, *cash);
+            assert_eq!(actual_cash.balances, cash.balances);
+            assert!(peer.emitted.is_empty());
+            let state = peer.private.state.lock().unwrap();
+            assert_eq!(state.positions[&id], Decimal::ZERO);
+            assert_eq!(reading.state, Some(ApplicationState::Accepted));
+            assert_eq!((reading.manager, reading.cache_trades), (2, 2));
+            assert_eq!(reading.declines, 0);
+            assert_eq!(reading.position, Decimal::TWO);
+            assert_eq!(reading.leaves, Decimal::ZERO);
+            (reading.proof.unwrap(), reading.accepted, reading.cash)
+        };
+        let proof = check_two(&peer, retired);
+        assert_eq!(barrier.lock().unwrap().requested(), requested);
+
+        if matches!(schedule, Live | Retired) {
+            assert!(open_fills().is_empty());
+            assert!(barrier.lock().unwrap().sealed(id));
+            if !conflict {
+                contradictory["msg"]["market_ticker"] = "PREVIOUS-WINDOW".into();
+                send_socket_fill(&peer, contradictory.to_string()).await;
+                assert_ignored(&mut peer);
+                assert!(!registry.lock().unwrap().has_identity_conflict());
+                assert_eq!(check_two(&peer, retired), proof);
+            }
+            if !retired {
+                check_notice(true);
+            }
+            if conflict {
+                send_socket_fill(&peer, contradictory.to_string()).await;
+            }
+        }
+        if conflict {
+            for after in 0..3 {
+                disputed(&peer);
+                assert_eq!(check_two(&peer, false), proof);
+                if !retired {
+                    check_notice(after == 0 && !before_binding);
+                }
+                if after == 0 && !before_binding {
+                    consume_conflict(&mut peer).await;
+                }
+                if after == 1 {
+                    send_socket_fill(&peer, frame.clone()).await;
+                    assert_ignored(&mut peer);
+                }
+            }
+        } else {
+            assert!(publish_close(&sender, close).unwrap());
+            let DataEvent::Data(Data::InstrumentClose(actual)) = output.try_recv().unwrap() else {
+                panic!("expected the original close");
+            };
+            assert_eq!(actual, close);
+            assert!(output.is_empty());
+            assert!(barrier.lock().unwrap().requested().is_empty());
+        }
+        peer.shutdown().await;
+    }
 }
 
 #[rstest]
@@ -5206,7 +5894,6 @@ async fn recovered_owned_maker_cancel_preserves_cash_until_late_fill_is_covered(
         books.orders["orders"][0]["outcome_side"] = "no".into();
     }
 
-    install_fill_intake(&peer);
     settle_socket(&mut peer).await;
     recover_socket(&mut peer).await;
     peer.drain();
@@ -5393,7 +6080,6 @@ fn stage_account(cache: &Rc<RefCell<Cache>>, event: &AccountState) {
 /// Design:55. `ExecutionClient::is_connected`.
 async fn piece5_companion_before_dequeue() {
     let mut peer = ProofPeer::open_fill_socket().await;
-    install_fill_intake(&peer);
     settle_socket(&mut peer).await;
     let _ = recover_socket(&mut peer).await;
     let events = peer.drain();
@@ -5469,7 +6155,6 @@ async fn piece5_later_partial_body() {
     piece5_companion_before_dequeue().await;
 
     let mut peer = ProofPeer::open_fill_socket().await;
-    install_fill_intake(&peer);
     settle_socket(&mut peer).await;
     let _outcome = recover_socket(&mut peer).await;
     let events = peer.drain();
@@ -5718,52 +6403,23 @@ async fn piece5_later_partial_body() {
     let trades = filled_trade_ids(&cached);
     assert_eq!(trades, vec![peer.trade_id, t2]);
 
-    // Same fill, same order. The socket assigns a new version. Dequeue may assign
-    // another. Neither zero nor the previous acceptance covers it. Design:55.
-    let replayed = notice_facts(&peer, TRADE_TWO);
+    let targets = http_len(&peer);
     peer.notices
         .send(fill_frame(&peer, TRADE_TWO, TRADE_TWO_TS))
-        .expect("duplicate delivery");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        if let Some((version, _, covered, _)) = notice_facts(&peer, TRADE_TWO) {
-            if replayed.is_none_or(|(previous, _, _, _)| version != previous) {
-                assert_ne!(version, 0, "a producer record is never version zero");
-                assert!(
-                    !covered,
-                    "the previous acceptance does not cover the new version"
-                );
-                break;
-            }
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the duplicate fill was not recorded"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(
-        !peer.private.ready.load(Ordering::Acquire),
-        "the replay closes admission"
-    );
-    let replay_finish = finish_socket(&mut peer);
-    let replay = owner.read(&peer, t2, is_complete(&replay_finish.outcome), &counts);
-    assert!(
-        !replay.complete && !replay.ready,
-        "the replay needs its own covered version: {replay_finish:?}"
-    );
-    assert_eq!(replay.state, Some(ApplicationState::Accepted));
-    assert_eq!(replay.manager, 2);
-    let (still_version, _, still_covered, _) = notice_facts(&peer, TRADE_TWO).unwrap();
-    assert_ne!(still_version, 0);
-    assert!(
-        !still_covered,
-        "the replay's current version is not covered"
-    );
-    assert!(
-        !passive_connected(&client),
-        "the replay is closed admission on this client"
-    );
+        .unwrap();
+    wait_queued(&peer, 1).await;
+    assert!(peer.private.ready.load(Ordering::Acquire));
+    assert!(notice_facts(&peer, TRADE_TWO).is_none());
+    assert!(obligation_floor(&peer).is_none());
+    let replay = peer.ws_events.try_recv().unwrap();
+    assert!(matches!(
+        replay,
+        PrivateEvent::Notice(ExecutionNotice::Ignored)
+    ));
+    assert_eq!(http_len(&peer), targets);
+    assert!(peer.emitted.is_empty());
+    assert_eq!(owner.read(&peer, t2, true, &counts).manager, 2);
+    assert!(passive_connected(&client));
     client.release_account_watch();
     drop(client);
     drop(owner);
@@ -5942,7 +6598,7 @@ async fn piece5_released_worker_holds_cash_across_a_tick() {
 
     drain_socket_controls(&mut peer.ws_events);
     let targets = peer.http_targets.lock().expect("targets").len();
-    let tick_reads = peer.private.refresh_needs_rest(&mut peer.ws_events);
+    let tick_reads = peer.private.refresh_needs_rest(&mut peer.ws_events).await;
     assert!(
         !tick_reads,
         "an ordinary tick does not recollect while E1 is the only obligation"
@@ -6844,29 +7500,27 @@ async fn piece5_stop_before_dequeue_body() {
         stop_done: Mutex::new(false),
         cv: std::sync::Condvar::new(),
     });
-    let production = super::super::KalshiExecutionClient::execution_fill_intake(
-        Arc::clone(&registry),
-        Arc::clone(&client.ready),
-        client.config.account_query(),
-    );
     let gate_hook = Arc::clone(&gate);
     client
         .ws_client
         .as_ref()
         .expect("connected socket")
-        .set_fill_intake(Arc::new(move |message| {
-            let fill = matches!(message, KalshiWsMessage::Fill(_));
-            production(message);
-            if !fill {
-                return;
-            }
-            // Still inside the producer mutex, before the handler enqueues.
-            // Stop can run; the biased select then prefers cancellation.
-            let mut stop_done = gate_hook.stop_done.lock().expect("stop gate");
-            while !*stop_done {
-                stop_done = gate_hook.cv.wait(stop_done).expect("stop gate");
-            }
-        }));
+        .wrap_execution_intake(|production| {
+            Arc::new(move |message| {
+                let fill = matches!(&message, KalshiWsMessage::Fill(_));
+                let notice = production(message);
+                if !fill {
+                    return notice;
+                }
+                // Still inside the producer mutex, before the handler enqueues.
+                // Stop can run; the biased select then prefers cancellation.
+                let mut stop_done = gate_hook.stop_done.lock().expect("stop gate");
+                while !*stop_done {
+                    stop_done = gate_hook.cv.wait(stop_done).expect("stop gate");
+                }
+                notice
+            })
+        });
     let old_ws = client.ws_client.clone().expect("connected socket");
     let sid = peer.fill_sid.load(Ordering::SeqCst);
     let frame = serde_json::json!({
@@ -6878,7 +7532,7 @@ async fn piece5_stop_before_dequeue_body() {
             "order_id": VENUE_ORDER,
             "market_ticker": peer.instrument_id.symbol.as_str(),
             "ts": TRADE_TWO_TS,
-            "exchange_index": 3
+            "exchange_index": 3, "subaccount": 0
         }
     })
     .to_string();
@@ -7181,7 +7835,8 @@ fn position_frame(peer: &ProofPeer, volume: &str, position_fp: &str) -> KalshiWs
             "position_fp": position_fp,
             "realized_pnl_dollars": "0.00",
             "fees_paid_dollars": "0.00",
-            "volume_fp": volume
+            "volume_fp": volume,
+            "subaccount": 0
         }
     }))
     .unwrap()
@@ -7268,7 +7923,7 @@ async fn piece5_consumed_summary_stays_closed_on_insufficient_volume() {
     }
     assert!(
         peer.private
-            .notice(&position_frame(&peer, "2.00", "2.00"), None)
+            .test_notice(position_frame(&peer, "2.00", "2.00"))
             .unwrap()
     );
     let consumed = recover_socket(&mut peer).await;
@@ -7288,21 +7943,12 @@ async fn piece5_consumed_summary_stays_closed_on_insufficient_volume() {
         );
     }
 
-    peer.notice_trade(TRADE, 1_792_207_890);
-    let replay = recover_socket(&mut peer).await;
-    let replay_finish = finish_socket(&mut peer);
+    assert!(!peer.notice_trade(TRADE, 1_792_207_890));
     {
         let state = peer.private.state.lock().expect("private state");
         let registry = state.registry.lock().expect("fill registry");
-        assert_eq!(
-            registry.coverage_time(peer.instrument_id),
-            Some(UnixNanos::from(SOURCE_0332)),
-            "the A-only replay establishes 03:32, not the consumed 06:00; {replay:?} {replay_finish:?}"
-        );
-        assert_ne!(
-            registry.position_source_time(peer.instrument_id),
-            Some(UnixNanos::from(SOURCE_0600))
-        );
+        assert!(registry.coverage_time(peer.instrument_id).is_none());
+        assert!(registry.position_source_time(peer.instrument_id).is_none());
     }
 
     arm_worker(&mut peer, true);
@@ -7312,7 +7958,7 @@ async fn piece5_consumed_summary_stays_closed_on_insufficient_volume() {
     client.install_account_watch();
     assert!(
         peer.private
-            .notice(&position_frame(&peer, "5.00", "2.00"), None)
+            .test_notice(position_frame(&peer, "5.00", "2.00"))
             .unwrap()
     );
     peer.books.lock().expect("books").positions["market_positions"][0]["last_updated_ts"] =
@@ -7390,7 +8036,7 @@ async fn piece5_consumed_summary_stays_closed_on_insufficient_volume() {
 }
 
 /// Finding 2a. Q discarded A's stale source, so P's saved match cannot retire
-/// version 2. A later current collection retires that same version.
+/// the original version. A later current collection retires that same version.
 ///
 /// One `OrderFilled` is applied once through `ExecutionEngine::process`.
 /// The receipt is `Cache::order(A).events()`. The raw count is
@@ -7416,19 +8062,12 @@ async fn piece5_stale_collection_cannot_retire_another_pass() {
         "P's first collection covered the original version"
     );
 
-    peer.notice_trade(TRADE, 1_792_207_890);
-    let replay = notice_facts(&peer, TRADE).expect("the replay notice");
-    assert!(!replay.2 && replay.0 > initial.0);
-    let covered = recover_socket(&mut peer).await;
-    assert!(!is_complete(&covered), "{covered:?}");
-    assert_eq!(
-        count_trade(&peer.drain(), peer.trade_id),
-        0,
-        "the replay emits nothing"
-    );
-    let pending = notice_facts(&peer, TRADE).expect("version 2 is still live");
-    assert_eq!(pending.0, replay.0);
-    assert!(pending.2, "P covered version 2 while the fill was Pending");
+    let targets = http_len(&peer);
+    assert!(!peer.notice_trade(TRADE, 1_792_207_890));
+    let replay = notice_facts(&peer, TRADE).expect("the original notice");
+    assert_eq!(replay, initial);
+    assert_eq!(http_len(&peer), targets);
+    assert!(peer.emitted.is_empty());
     assert_eq!(
         peer.registry_state(peer.trade_id),
         Some(ApplicationState::Pending)
@@ -7438,7 +8077,7 @@ async fn piece5_stale_collection_cannot_retire_another_pass() {
         "2026-10-17T03:31:50Z".into();
     assert!(
         peer.private
-            .notice(&position_frame(&peer, "1.00", "1.00"), None)
+            .test_notice(position_frame(&peer, "1.00", "1.00"))
             .unwrap()
     );
     assert!(!peer.private.state.lock().unwrap().has_retained_pass());
@@ -7453,7 +8092,8 @@ async fn piece5_stale_collection_cannot_retire_another_pass() {
         exact_receipts(&owner.cache, &peer.client_id),
         vec![peer.trade_id]
     );
-    let version_before_q = notice_facts(&peer, TRADE).expect("version 2 survived the position");
+    let version_before_q =
+        notice_facts(&peer, TRADE).expect("the original version survived the position");
     assert_eq!(version_before_q.0, replay.0);
     assert!(
         !version_before_q.2,
@@ -7474,14 +8114,16 @@ async fn piece5_stale_collection_cannot_retire_another_pass() {
         prepared.plans.is_empty(),
         "the 03:31:50 order is older than A's recorded source"
     );
-    let before = notice_facts(&peer, TRADE).expect("version 2 is present before Q finishes");
+    let before =
+        notice_facts(&peer, TRADE).expect("the original version is present before Q finishes");
     assert_eq!(before.0, replay.0);
     let window_before = peer.private.state.lock().expect("private state").start;
     let q = peer
         .private
         .apply_collected(&mut peer.ws_events, prepared, &peer.refresh_again)
+        .await
         .expect("Q decides");
-    let after = notice_facts(&peer, TRADE).expect("Q keeps version 2");
+    let after = notice_facts(&peer, TRADE).expect("Q keeps the original version");
     assert_eq!(after.0, replay.0);
     assert!(
         !after.2,
@@ -7523,7 +8165,7 @@ async fn piece5_stale_collection_cannot_retire_another_pass() {
         peer.private.state.lock().expect("private state").start,
         window_before
     );
-    let still = notice_facts(&peer, TRADE).expect("the wake does not retire version 2");
+    let still = notice_facts(&peer, TRADE).expect("the wake does not retire the original version");
     assert_eq!(still.0, replay.0);
     assert_eq!(obligation_floor(&peer), Some(still.3));
     let wake_reading = owner.read(&peer, peer.trade_id, false, &counts);
@@ -7547,7 +8189,7 @@ async fn piece5_stale_collection_cannot_retire_another_pass() {
     }
     assert!(
         notice_facts(&peer, TRADE).is_none(),
-        "the current collection retires version 2 on its own evidence: {current:?}"
+        "the current collection retires the original version on its own evidence: {current:?}"
     );
     assert_eq!(
         peer.registry_state(peer.trade_id),
@@ -7579,7 +8221,6 @@ async fn piece5_stale_collection_cannot_retire_another_pass() {
 /// through the installed account watch. Design:117. Nautilus structure §§2, 3, 5.
 async fn piece5_replay_after_clear_body() {
     let mut peer = ProofPeer::open_fill_socket().await;
-    install_fill_intake(&peer);
     settle_socket(&mut peer).await;
     zero_position_economics(&peer);
     let sibling = restore_sibling(&peer, "client-b", "order-b", "2.00");
@@ -7646,17 +8287,19 @@ async fn piece5_replay_after_clear_body() {
     }
     assert!(
         peer.private
-            .notice(&position_frame(&peer, "2.00", "2.00"), None)
+            .test_notice(position_frame(&peer, "2.00", "2.00"))
             .unwrap()
     );
 
+    let t2 = TradeId::from(TRADE_TWO);
     let gap_ran = Arc::new(AtomicBool::new(false));
     let ran = Arc::clone(&gap_ran);
     let notices = peer.notices.clone();
     let registry = Arc::clone(&peer.private.state.lock().expect("private state").registry);
     let socket = peer.ws.clone();
     let instrument = peer.instrument_id;
-    let frame = fill_frame(&peer, TRADE, 1_792_207_890);
+    let duplicate = fill_frame(&peer, TRADE, 1_792_207_890);
+    let frame = fill_frame(&peer, TRADE_TWO, 1_792_207_891);
     peer.private
         .state
         .lock()
@@ -7680,10 +8323,11 @@ async fn piece5_replay_after_clear_body() {
                     "06:00 is not readable after the notice is cleared"
                 );
             }
+            notices.send(duplicate.clone()).unwrap();
             notices
                 .send(frame.clone())
-                .expect("execution socket accepts the duplicate of A");
-            let trade = TradeId::from(TRADE);
+                .expect("execution socket accepts the distinct partial");
+            let trade = t2;
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             loop {
                 let recorded = {
@@ -7695,35 +8339,38 @@ async fn piece5_replay_after_clear_body() {
                 };
                 if let Some((version, covered, ts_event)) = recorded {
                     assert_ne!(version, 0, "a producer record is never version zero");
-                    assert!(!covered, "recording the duplicate does not cover it");
+                    assert!(!covered, "recording the partial does not cover it");
                     assert_eq!(
                         ts_event,
-                        UnixNanos::from(1_792_207_890 * 1_000_000_000),
-                        "the duplicate keeps its own inclusive floor"
+                        UnixNanos::from(1_792_207_891 * 1_000_000_000),
+                        "the partial keeps its own inclusive floor"
                     );
                     break;
                 }
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "the execution socket did not record the duplicate"
+                    "the execution socket did not record the partial"
                 );
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             socket.with_producer_epoch(|_| ());
+            let registry = registry.lock().expect("fill registry");
+            assert!(!registry.notices().contains_key(&TradeId::from(TRADE)));
+            assert!(registry.coverage_time(instrument).is_none());
         })));
 
     let discarded = recover_socket(&mut peer).await;
     assert!(
         gap_ran.load(Ordering::SeqCst),
-        "the duplicate must arrive after the clear and before commit"
+        "the partial must arrive after the clear and before commit"
     );
     assert!(
         !is_complete(&discarded),
-        "dequeuing the replay discards the position pass: {discarded:?}"
+        "dequeuing the partial discards the position pass: {discarded:?}"
     );
-    let replay_floor = UnixNanos::from(1_792_207_890 * 1_000_000_000);
+    let replay_floor = UnixNanos::from(1_792_207_891 * 1_000_000_000);
     let (replay_version, _, replay_covered, replay_ts) =
-        notice_facts(&peer, TRADE).expect("the replay notice survived the discarded pass");
+        notice_facts(&peer, TRADE_TWO).expect("the partial survived the discarded pass");
     assert_ne!(replay_version, 0);
     assert!(!replay_covered);
     assert_eq!(replay_ts, replay_floor);
@@ -7739,7 +8386,7 @@ async fn piece5_replay_after_clear_body() {
     assert_eq!(
         count_trade(&peer.drain(), peer.trade_id),
         0,
-        "the duplicate emits no second OrderFilled"
+        "the new partial emits no second OrderFilled"
     );
     let after_gap = owner.read(&peer, peer.trade_id, false, &counts);
     assert_eq!(after_gap.manager, 2);
@@ -7748,26 +8395,30 @@ async fn piece5_replay_after_clear_body() {
         vec![peer.trade_id]
     );
 
+    add_socket_partial(&peer, "3.00");
     let replay = recover_socket(&mut peer).await;
-    let _replay_finish = finish_socket(&mut peer);
+    let events = peer.drain();
+    assert_eq!(count_trade(&events, peer.trade_id), 0);
+    let (_, held) = split_held(events, t2);
+    owner
+        .engine
+        .borrow_mut()
+        .process(&held.expect("one new partial"));
+    let finish = finish_socket(&mut peer);
+    assert!(is_complete(&finish.outcome), "{replay:?} {finish:?}");
     {
         let state = peer.private.state.lock().expect("private state");
         let registry = state.registry.lock().expect("fill registry");
-        assert!(
-            registry.notices().get(&peer.trade_id).is_none(),
-            "the A-only collection retires the replay on its own evidence: {replay:?}"
-        );
+        assert!(registry.notices().get(&t2).is_none());
         assert_eq!(
             registry.coverage_time(peer.instrument_id),
-            Some(UnixNanos::from(SOURCE_0332)),
-            "the A-only collection establishes 03:32, not the consumed 06:00"
+            Some(UnixNanos::from(SOURCE_0332))
         );
         assert_ne!(
             registry.position_source_time(peer.instrument_id),
             Some(UnixNanos::from(SOURCE_0600))
         );
     }
-    assert_eq!(count_trade(&peer.drain(), peer.trade_id), 0);
 
     arm_worker(&mut peer, true);
     install_worker_wake(&peer);
@@ -7776,7 +8427,7 @@ async fn piece5_replay_after_clear_body() {
     client.install_account_watch();
     assert!(
         peer.private
-            .notice(&position_frame(&peer, "5.00", "2.00"), None)
+            .test_notice(position_frame(&peer, "5.00", "3.00"))
             .unwrap()
     );
     peer.books.lock().expect("books").positions["market_positions"][0]["last_updated_ts"] =
@@ -7789,7 +8440,7 @@ async fn piece5_replay_after_clear_body() {
     };
     assert!(
         text.contains("traded volume"),
-        "volume 5.00 against local 2.00 stays Incomplete: {text}"
+        "volume 5.00 against local 3.00 stays Incomplete: {text}"
     );
     assert!(!passive_connected(&client));
     let window_closed = peer.private.state.lock().expect("private state").start;
@@ -7799,11 +8450,11 @@ async fn piece5_replay_after_clear_body() {
     );
     let reading = owner.read(&peer, peer.trade_id, false, &counts);
     assert!(!reading.ready);
-    assert_eq!(reading.manager, 2);
+    assert_eq!(reading.manager, 3);
     assert_eq!(
         exact_receipts(&owner.cache, &peer.client_id),
-        vec![peer.trade_id],
-        "Cache::order(A).events() still has the one OrderFilled"
+        vec![peer.trade_id, t2],
+        "Cache::order(A).events() has the two distinct OrderFilled events"
     );
 
     let trade_id = peer.trade_id;
@@ -7836,12 +8487,12 @@ async fn piece5_replay_after_clear_body() {
     );
     let end = owner.read(&peer, peer.trade_id, false, &counts);
     assert_eq!(end.state, Some(ApplicationState::Accepted));
-    assert_eq!(end.manager, 2);
+    assert_eq!(end.manager, 3);
     assert_eq!(
         exact_receipts(&owner.cache, &peer.client_id),
-        vec![peer.trade_id]
+        vec![peer.trade_id, t2]
     );
-    assert_eq!(end.cache_trades, 1);
+    assert_eq!(end.cache_trades, 2);
     client.release_account_watch();
     drop(portfolio);
     drop(client);
@@ -8121,29 +8772,27 @@ async fn piece5_canceled_installation_body(pause_before_retain: bool) {
         stop_done: std::sync::Mutex::new(false),
         cv: std::sync::Condvar::new(),
     });
-    let production = super::super::KalshiExecutionClient::execution_fill_intake(
-        Arc::clone(&registry),
-        Arc::clone(&client.ready),
-        client.config.account_query(),
-    );
     let gate_hook = Arc::clone(&intake_gate);
     client
         .ws_client
         .as_ref()
         .expect("connected socket")
-        .set_fill_intake(Arc::new(move |message| {
-            let fill = matches!(message, KalshiWsMessage::Fill(_));
-            production(message);
-            if !fill {
-                return;
-            }
-            // Producer mutex is held. Release only after begin_shutdown so the
-            // old worker cannot dequeue this duplicate. Design:55, Design:102.
-            let mut stop_done = gate_hook.stop_done.lock().expect("intake gate");
-            while !*stop_done {
-                stop_done = gate_hook.cv.wait(stop_done).expect("intake gate");
-            }
-        }));
+        .wrap_execution_intake(|production| {
+            Arc::new(move |message| {
+                let fill = matches!(&message, KalshiWsMessage::Fill(_));
+                let notice = production(message);
+                if !fill {
+                    return notice;
+                }
+                // Producer mutex is held. Release only after begin_shutdown so the
+                // old worker cannot dequeue this duplicate. Design:55, Design:102.
+                let mut stop_done = gate_hook.stop_done.lock().expect("intake gate");
+                while !*stop_done {
+                    stop_done = gate_hook.cv.wait(stop_done).expect("intake gate");
+                }
+                notice
+            })
+        });
     let sid = peer.fill_sid.load(Ordering::SeqCst);
     let frame = serde_json::json!({
         "type": "fill",
@@ -8154,7 +8803,7 @@ async fn piece5_canceled_installation_body(pause_before_retain: bool) {
             "order_id": VENUE_ORDER,
             "market_ticker": peer.instrument_id.symbol.as_str(),
             "ts": REPLAY_TS,
-            "exchange_index": 3
+            "exchange_index": 3, "subaccount": 0
         }
     })
     .to_string();
@@ -8718,7 +9367,6 @@ async fn piece7_mixed_archive_skips_foreign_shard() {
 #[tokio::test]
 async fn piece7_foreign_socket_fill_leaves_the_local_pass() {
     let mut peer = ProofPeer::open_fill_socket().await;
-    install_fill_intake(&peer);
     settle_socket(&mut peer).await;
     let _outcome = recover_socket(&mut peer).await;
     let events = peer.drain();
@@ -9434,18 +10082,16 @@ async fn piece7_omission_checks_queued_notices(
     }
 
     let queued = Arc::new(tokio::sync::Notify::new());
-    let intake = super::super::KalshiExecutionClient::execution_fill_intake(
-        Arc::clone(&peer.private.state.lock().unwrap().registry),
-        Arc::clone(&peer.private.ready),
-        peer.private.config.account_query(),
-    );
-    peer.ws.set_fill_intake(Arc::new({
-        let queued = Arc::clone(&queued);
-        move |message| {
-            intake(message);
-            queued.notify_one();
-        }
-    }));
+    peer.ws.wrap_execution_intake(|intake| {
+        Arc::new({
+            let queued = Arc::clone(&queued);
+            move |message| {
+                let notice = intake(message);
+                queued.notify_one();
+                notice
+            }
+        })
+    });
     let second = T1_NANOS + 1_000_000_000;
     let trade = if order == Some("other-order") {
         "other-partial-2"
@@ -9783,6 +10429,19 @@ fn arm_close(
     InstrumentClose,
     tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
 ) {
+    arm_close_at(peer, owner, Price::from("1.000000"))
+}
+
+fn arm_close_at(
+    peer: &ProofPeer,
+    owner: &Owner,
+    close_price: Price,
+) -> (
+    EventSender<DataEvent>,
+    super::super::settlement::Registration,
+    InstrumentClose,
+    tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+) {
     let session = peer
         .private
         .state
@@ -9801,7 +10460,7 @@ fn arm_close(
     let ts = UnixNanos::from(1_792_800_000_000_000_000);
     let close = InstrumentClose::new(
         peer.instrument_id,
-        Price::from("1.000000"),
+        close_price,
         InstrumentCloseType::ContractExpired,
         ts,
         ts,
@@ -9838,7 +10497,6 @@ fn arm_close(
 }
 
 async fn accept_socket(peer: &mut ProofPeer) -> (Owner, Counts) {
-    install_fill_intake(peer);
     settle_socket(peer).await;
     let _outcome = recover_socket(peer).await;
     let events = peer.drain();
@@ -9909,20 +10567,10 @@ async fn piece7_late_partial_withholds_close_until_covered() {
     // socket hook uses. Nothing is queued, so the covering read can finish.
     let message: KalshiWsMessage =
         serde_json::from_str(&fill_frame(&peer, TRADE, 1_760_672_490)).expect("local frame");
-    let KalshiWsMessage::Fill(data) = &message else {
-        panic!("local frame is a fill");
-    };
-    let (trade, notice, _) =
-        super::super::context::parse_fill_notice(&data.msg).expect("applied partial notice");
-    {
-        let state = peer.private.state.lock().expect("private state");
-        state
-            .registry
-            .lock()
-            .expect("fill registry")
-            .record_ws_notice(trade, notice);
-    }
-    peer.private.ready.store(false, Ordering::Release);
+    assert!(matches!(
+        peer.private.test_admit(message),
+        ExecutionNotice::Fill(..)
+    ));
     assert!(notice_facts(&peer, TRADE).is_some());
     assert!(!super::super::settlement::publish_close(&sender, close).expect("held close"));
     assert!(output.try_recv().is_err());
@@ -10394,8 +11042,8 @@ impl ScopedProofVenue {
         &self,
         ticker: &str,
         net: &str,
-        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
-    ) -> KalshiWsEvent {
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<PrivateEvent>,
+    ) -> PrivateEvent {
         self.frames
             .send(serde_json::json!({
                 "type": "market_position",
@@ -10410,12 +11058,14 @@ impl ScopedProofVenue {
             .unwrap();
         loop {
             let event = receiver.recv().await.unwrap();
-            if matches!(&event, KalshiWsEvent::Message { message: KalshiWsMessage::MarketPosition(data), .. }
-                if data.msg["market_ticker"] == ticker)
+            if matches!(&event, PrivateEvent::Notice(ExecutionNotice::Position(id, _))
+                if id.symbol.as_str() == ticker)
+                || (ticker == SCOPED_PREVIOUS
+                    && matches!(&event, PrivateEvent::Notice(ExecutionNotice::Ignored)))
             {
                 return event;
             }
-            assert!(!matches!(event, KalshiWsEvent::Message { .. }), "{event:?}");
+            assert!(!matches!(event, PrivateEvent::Notice(_)), "{event:?}");
         }
     }
 
@@ -11086,8 +11736,9 @@ async fn cash_and_fill_recovery(delivery: CashDelivery, direct_manager: bool) {
         if another_fill {
             let close_hold = delivery == CashDelivery::WithFinalClose;
             engine.process(&fill);
+            // Drain Application and Portfolio's AccountObserved after the earlier Cash wake
             observe_decision(
-                1,
+                2,
                 PassContinuation::Waiting,
                 ApplicationState::Accepted,
                 first_qty,
@@ -11460,7 +12111,7 @@ async fn scoped_foreground_stream(
     client: &mut super::super::KalshiExecutionClient,
 ) -> (
     PrivateStream,
-    tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+    tokio::sync::mpsc::UnboundedReceiver<PrivateEvent>,
 ) {
     use crate::websocket::messages::{KalshiChannel, KalshiSubscription};
 
@@ -11473,7 +12124,9 @@ async fn scoped_foreground_stream(
     .unwrap();
     client.install_fill_watch();
     client.install_account_watch();
-    let (ws, mut receiver) = KalshiWebSocketClient::new(client.transport.clone()).unwrap();
+    let (ws, mut receiver) =
+        KalshiWebSocketClient::new_execution(client.transport.clone(), client.scoped_intake())
+            .unwrap();
     ws.subscribe(KalshiSubscription {
         channel: KalshiChannel::MarketPositions,
         market_tickers: client
@@ -11488,14 +12141,8 @@ async fn scoped_foreground_stream(
         market_tickers: Vec::new(),
     })
     .unwrap();
-    let registry = Arc::clone(&client.private.lock().unwrap().registry);
-    ws.set_fill_intake(super::super::KalshiExecutionClient::execution_fill_intake(
-        registry,
-        Arc::clone(&client.ready),
-        client.config.account_query(),
-    ));
     ws.connect().await.unwrap();
-    while !matches!(receiver.recv().await.unwrap(), KalshiWsEvent::Ready { .. }) {}
+    while !matches!(receiver.recv().await.unwrap(), PrivateEvent::Ready { .. }) {}
     (
         PrivateStream {
             config: client.config.clone(),
@@ -11520,11 +12167,15 @@ async fn scoped_foreground_stream(
     )
 }
 
-fn assert_excluded_notice(worker: &PrivateStream, event: KalshiWsEvent) {
-    let KalshiWsEvent::Message { message, .. } = event else {
-        panic!("expected venue position notification");
+fn assert_excluded_notice(worker: &PrivateStream, event: PrivateEvent) {
+    let PrivateEvent::Notice(notice @ ExecutionNotice::Ignored) = event else {
+        panic!("expected skipped position notification");
     };
-    assert!(!worker.notice(&message, None).unwrap());
+    assert!(
+        !worker
+            .consume_notice(&mut worker.state.lock().unwrap(), notice, None)
+            .unwrap()
+    );
 }
 
 #[rstest]
@@ -11587,6 +12238,7 @@ async fn scoped_previous_settlement_cannot_obstruct_recovery(
                 .unwrap();
             worker
                 .check_preparation(&mut incoming, &mut prepared.notices)
+                .await
                 .unwrap();
             assert!(incoming.is_empty());
         }
@@ -11595,6 +12247,7 @@ async fn scoped_previous_settlement_cannot_obstruct_recovery(
         assert!(prepared.snapshot.positions_settled.is_empty());
         let outcome = worker
             .apply_collected(&mut incoming, prepared, &refresh)
+            .await
             .unwrap();
         assert!(matches!(outcome, RecoveryOutcome::Incomplete(_)));
         let ExecutionEvent::Account(account) = output.recv().await.unwrap() else {
@@ -11645,11 +12298,14 @@ async fn scoped_maker_fill_uses_one_populated_recovery_pass(#[case] schedule: Sc
         clients::ExecutionClient,
         live::runner::{replace_data_event_sender, replace_exec_event_sender},
         messages::{
-            ExecutionEvent,
+            DataEvent, ExecutionEvent,
             execution::{ExecutionReport, SubmitOrder},
         },
     };
-    use nautilus_model::enums::{LiquiditySide, OrderStatus, TimeInForce};
+    use nautilus_model::{
+        data::Data,
+        enums::{LiquiditySide, OrderStatus, TimeInForce},
+    };
 
     tokio::time::timeout(Duration::from_secs(30), async {
         let venue = ScopedProofVenue::open().await;
@@ -11704,6 +12360,11 @@ async fn scoped_maker_fill_uses_one_populated_recovery_pass(#[case] schedule: Sc
             }
         }
         assert!(client.is_connected());
+        let DataEvent::Data(Data::Instrument(definition)) = data.try_recv().unwrap() else {
+            panic!("expected the selected startup instrument");
+        };
+        assert_eq!(definition.id(), instrument);
+        assert!(data.try_recv().is_err());
         let id = ClientOrderId::from(SCOPED_ORDER);
         let trade = TradeId::from(SCOPED_TRADE);
         let order = OrderTestBuilder::new(OrderType::Limit)
@@ -11898,7 +12559,7 @@ async fn scoped_maker_fill_uses_one_populated_recovery_pass(#[case] schedule: Sc
             }
         }
 
-        let (finish, venue_refresh) = worker.recheck_retained(&mut incoming);
+        let (finish, venue_refresh) = worker.recheck_retained(&mut incoming).await;
         let finished = read(&finish.outcome);
         if matches!(schedule, ScopedProofSchedule::QueuedBeforeSelected) {
             assert_eq!(finish.continuation, PassContinuation::Stale);
@@ -11965,10 +12626,7 @@ async fn scoped_maker_fill_uses_one_populated_recovery_pass(#[case] schedule: Sc
             loop {
                 if matches!(
                     socket.recv().await.unwrap(),
-                    KalshiWsEvent::Message {
-                        message: KalshiWsMessage::Fill(_),
-                        ..
-                    }
+                    PrivateEvent::Notice(ExecutionNotice::Fill(..))
                 ) {
                     break;
                 }

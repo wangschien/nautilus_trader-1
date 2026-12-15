@@ -5127,7 +5127,7 @@ async fn piece6_zero_fill_cancel_cannot_open_traded_volume(#[case] updated: &str
     );
     assert!(
         peer.private
-            .notice(&position_frame(&peer, "5.00", "2.00"), None)
+            .test_notice(position_frame(&peer, "5.00", "2.00"))
             .expect("position notice")
     );
     peer.books.lock().expect("books").positions["market_positions"][0]["last_updated_ts"] =
@@ -5851,7 +5851,7 @@ async fn piece6_resting_b_canceled_at_0600_cannot_mask_volume() {
     }
     assert!(
         peer.private
-            .notice(&position_frame(&peer, "5.00", "2.00"), None)
+            .test_notice(position_frame(&peer, "5.00", "2.00"))
             .expect("position notice")
     );
     peer.books.lock().expect("books").positions["market_positions"][0]["last_updated_ts"] =
@@ -6934,7 +6934,8 @@ async fn piece6_flat_cash(
         .unwrap_or_else(|error| panic!("{label} prepare: {error:#}"));
     let result = peer
         .private
-        .apply_collected(&mut peer.ws_events, prepared, &peer.refresh_again);
+        .apply_collected(&mut peer.ws_events, prepared, &peer.refresh_again)
+        .await;
     let emitted = piece6_split(piece6_take(peer));
     let Err(error) = result else {
         let outcome = result.expect("outcome");
@@ -7377,6 +7378,7 @@ async fn piece6_unsent_owned_fill_recollects_on_released_tick() {
     let error = peer
         .private
         .apply_collected(&mut peer.ws_events, prepared, &peer.refresh_again)
+        .await
         .expect_err("lagged zero contradicts the installed opening before dispatch");
     assert!(opening_cycle_conflict(&error), "{error:#}");
     piece6_revoke_opening(&peer, &client, &error, t);
@@ -7448,7 +7450,7 @@ async fn piece6_unsent_owned_fill_recollects_on_released_tick() {
     piece6_set_book(&peer, "3.00", "1.00", "2.00", "1.00");
     piece6_set_times(&peer, &wire_time);
     peer.books.lock().unwrap().fills = exact_fills;
-    assert!(peer.ws.is_active() && peer.private.refresh_needs_rest(&mut peer.ws_events));
+    assert!(peer.ws.is_active() && peer.private.refresh_needs_rest(&mut peer.ws_events).await);
     let sufficient = recover_socket(&mut peer).await;
     let sufficient = piece6_pass(&peer, sufficient);
     assert_eq!(piece6_dispatch(&peer), (vec![id], 0));
@@ -7751,6 +7753,7 @@ fn piece6_reconcile_fifo(
                         command = requests.recv() => {
                             match command.expect("worker command sender") {
                                 PrivateStreamCommand::Application | PrivateStreamCommand::AccountObserved => {
+
                                     decisions.push(private.finish_retained(events));
                                 }
                                 PrivateStreamCommand::Refresh => refreshes += 1,
@@ -9367,21 +9370,25 @@ async fn faultgate_submission_reaches_the_peer_until_the_first_fault() {
     {
         let registry_handle = desk.registry();
         let mut registry = registry_handle.lock().expect("registry");
-        registry.record_ws_notice(
-            TradeId::from("faultgate-notice"),
-            FillNotice {
-                instrument: Some(desk.instrument_id),
-                order: None,
-                ticker: desk.instrument_id.symbol.to_string(),
-                ts_event: UnixNanos::from(1_792_207_890_000_000_000),
-                sequence: 1,
-                version: 0,
-                covered_version: None,
-                rest_covered: false,
-                malformed_order: false,
-                contributed: None,
-            },
-        );
+        registry
+            .record_ws_notice(
+                TradeId::from("faultgate-notice"),
+                FillNotice {
+                    instrument: Some(desk.instrument_id),
+                    order: None,
+                    conflicting_order: None,
+                    ticker: desk.instrument_id.symbol.to_string(),
+                    ts_event: UnixNanos::from(1_792_207_890_000_000_000),
+                    sequence: 1,
+                    version: 0,
+                    covered_version: None,
+                    rest_covered: false,
+                    malformed_order: false,
+                    contributed: None,
+                },
+            )
+            .unwrap()
+            .expect("new notice");
         assert!(
             registry.hard_trade_fault().is_none(),
             "a leading notice is quarantine"
@@ -9520,7 +9527,7 @@ async fn faultgate_submission_reaches_the_peer_until_the_first_fault() {
         .private
         .lock()
         .expect("private state")
-        .notice(&message, false)
+        .test_notice(&message, false)
         .expect("target position notice");
     let waiting = desk
         .submit(&reduce("faultgate-pending-notice", OrderSide::Sell, "0.10"))

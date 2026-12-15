@@ -1024,10 +1024,11 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
   collecting REST evidence.
 - **Ownership**: Recovery validates account, subaccount, and shard ownership. It restores readiness
   only when received fill IDs, order fill counts, and position economics agree with REST evidence.
-- **Subaccount identity**: Records naming another subaccount fail collection. Subaccount `0` accepts
-  missing subaccount fields in scoped REST requests and private notices. Nonzero subaccounts
-  require explicit matching identity: REST records without it fail collection, and private notices
-  without it are ignored.
+- **Subaccount identity**: REST records naming another subaccount fail collection. Scoped REST
+  requests accept omitted annotations for subaccount `0`. Numbered accounts require a match. On WebSocket notifications, every
+  supplied subaccount annotation must match. When both annotations are absent, orders and fills
+  require a current venue order binding for the configured account and instrument. Positions
+  require an explicit matching annotation.
 - **Failed passes**: Missing identities, fees, pagination, or conflicting evidence fail the pass.
   A pass also fails when report generation, such as a reconciliation query, admits new order or
   fill reports after the pass starts its REST reads. This keeps the pass from settling a market or

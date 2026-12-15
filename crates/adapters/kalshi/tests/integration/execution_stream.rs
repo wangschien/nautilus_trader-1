@@ -2418,14 +2418,20 @@ async fn startup_filtering_omits_unclaimed_resting_order() {
             connect_consuming_accounts(client.as_mut(), &mut output).await
         };
 
-        replay_bootstrap(&queued);
-        assert!(
-            harness
-                .cache()
+        let cache = harness.cache();
+        let empty_cache = || {
+            cache
                 .borrow()
                 .orders(None, None, None, None, None)
                 .is_empty()
-        );
+        };
+        replay_bootstrap(&queued);
+        assert!(empty_cache());
+
+        // Hold idle recovery before it can publish replacement Cash during the mass report.
+        let (position_requested, release_position) = peer.park_next_position_response();
+        position_requested.await.unwrap();
+        assert!(maker_ready(&harness));
         let mass = harness
             .exec_engine()
             .borrow()
@@ -2447,6 +2453,34 @@ async fn startup_filtering_omits_unclaimed_resting_order() {
                 .unwrap()
                 .is_connected()
         );
+
+        release_position.send(()).unwrap();
+        let external = output.recv().await.unwrap();
+        let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) = &external
+        else {
+            panic!("expected the external resting order, received {external:?}");
+        };
+        assert_eq!(report.account_id, harness.account_id());
+        assert_eq!(report.instrument_id, instrument.id);
+        assert_eq!(report.venue_order_id, VenueOrderId::from("order-a"));
+        assert_eq!(report.client_order_id, Some(ClientOrderId::from("order-a")));
+        assert_eq!(report.order_status, OrderStatus::Accepted);
+        assert_eq!(report.order_side, Some(OrderSide::Buy));
+        assert_eq!(report.order_type, OrderType::Limit);
+        assert_eq!(report.quantity, Quantity::from("2.00"));
+        assert_eq!(report.price, Some(Price::from("0.600100")));
+        assert_eq!(report.filled_qty, Quantity::from("0.00"));
+        assert!(fills.is_empty());
+        AsyncRunner::handle_exec_event(external);
+        assert!(empty_cache());
+
+        let ExecutionEvent::Account(replacement) = output.recv().await.unwrap() else {
+            panic!("expected idle recovery to publish replacement Cash");
+        };
+        assert!(!replacement.is_reported);
+        assert!(!maker_ready(&harness));
+        AsyncRunner::handle_exec_event(ExecutionEvent::Account(replacement));
+
         let mut canceled = peer.orders.lock().unwrap()["orders"][0].clone();
         canceled["status"] = "canceled".into();
         canceled["remaining_count_fp"] = "0.00".into();
@@ -2463,10 +2497,12 @@ async fn startup_filtering_omits_unclaimed_resting_order() {
             serde_json::from_str::<Value>(include_str!("../../test_data/websocket_messages.json"))
                 .unwrap()["order_canceled_unfilled"]
                 .clone();
+        notification["msg"]["ticker"] = instrument.id.symbol.as_str().into();
         notification["msg"]["last_updated_ts_ms"] = serde_json::json!(canceled_ms);
+        let seen = peer.cutoff_reads.load(Ordering::SeqCst);
         *peer.notification.lock().unwrap() = Some(notification);
-
         peer.notification_ready.notify_one();
+        wait_until_cutoff_after(&peer, seen).await;
         native_wait(&mut output, || {
             native_balance(&harness).locked.as_decimal().is_zero() && maker_ready(&harness)
         })
@@ -2483,13 +2519,7 @@ async fn startup_filtering_omits_unclaimed_resting_order() {
         assert!(!mass.reports_complete());
         assert!(mass.order_reports().is_empty());
         assert!(mass.fill_reports().is_empty());
-        assert!(
-            harness
-                .cache()
-                .borrow()
-                .orders(None, None, None, None, None)
-                .is_empty()
-        );
+        assert!(empty_cache());
         let mut engine = harness.exec_engine().borrow_mut();
         let client = engine.get_client_adapter_mut(&harness.client_id()).unwrap();
         client.disconnect().await.unwrap();
@@ -2544,6 +2574,7 @@ async fn startup_claimed_amend_rejects_newer_private_terms() {
             serde_json::from_str::<Value>(include_str!("../../test_data/websocket_messages.json"))
                 .unwrap()["order_native"]
                 .clone();
+        notice["msg"]["ticker"] = bootstrap_instrument().id.symbol.as_str().into();
         notice["msg"]["order_id"] = "order-a".into();
         *peer.notification.lock().unwrap() = Some(notice);
         peer.notification_ready.notify_one();
@@ -6441,10 +6472,11 @@ async fn native_private_notice_keeps_submissions_admitted_during_recovery() {
             .last_event()
             .unwrap()
             .info;
-        let notification =
+        let mut notification =
             serde_json::from_str::<Value>(include_str!("../../test_data/websocket_messages.json"))
                 .unwrap()["order_native"]
                 .clone();
+        notification["msg"]["ticker"] = bootstrap_instrument().id.symbol.as_str().into();
         *peer.notification.lock().unwrap() = Some(notification);
         peer.notification_ready.notify_one();
         let during = native_order(&harness, "notice-during-recovery", OrderSide::Buy, false);
@@ -7224,13 +7256,214 @@ async fn maker_ws_before_ack_requires_rest_and_applies_once() {
         *peer.notification.lock().unwrap() = Some(frame);
         peer.notification_ready.notify_one();
         peer.scoped_positions.notice_sent.notified().await;
-        wait_until_async(|| async { !maker_ready(&harness) }, Duration::from_secs(5)).await;
         assert_maker_replay(&peer, &harness, &mut output, "-0.10").await;
         assert_filled();
         native_disconnect(&harness).await;
         assert!(drain_maker_events(&mut output).is_empty());
         assert_maker_creates(&peer, &[&order]);
         assert!(peer.changes.writes.lock().unwrap().is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn maker_numbered_account_unannotated_fill_applies_once() {
+    use nautilus_model::events::OrderEventType::{Accepted, Filled, Submitted};
+
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let peer = Peer::with_scope(None, 25, 7).await;
+        let (harness, mut output, _data) = maker_consumer(&peer).await;
+        let order = native_order_builder(&harness, "maker-numbered", OrderSide::Sell)
+            .quantity(Quantity::from("0.10"))
+            .post_only(true)
+            .build();
+        let id = order.client_order_id();
+        peer.submissions.ack_gate.add_permits(1);
+        native_submit(&harness, &order, None);
+        let mut events = native_wait_observing(&mut output, assert_no_maker_order_reports, || {
+            maker_ready(&harness) && native_status(&harness, id) == OrderStatus::Accepted
+        })
+        .await;
+        assert_maker_events(
+            &harness,
+            &order,
+            "native-1",
+            &events,
+            &[Submitted, Accepted],
+        );
+        assert_eq!(
+            peer.orders.lock().unwrap()["orders"][0]["subaccount_number"],
+            7
+        );
+        let balance_reads = peer.balance_reads.load(Ordering::SeqCst);
+
+        let mut notice = peer.orders.lock().unwrap()["orders"][0].clone();
+        notice["subaccount"] = 7.into();
+        let seen = peer.cutoff_reads.load(Ordering::SeqCst);
+        *peer.notification.lock().unwrap() = Some(json!({"type":"user_order","msg":notice}));
+        peer.notification_ready.notify_one();
+        peer.scoped_positions.notice_sent.notified().await;
+        wait_until_cutoff_after(&peer, seen).await;
+        assert!(
+            native_wait_observing(&mut output, assert_no_maker_order_reports, || maker_ready(
+                &harness
+            ))
+            .await
+            .is_empty()
+        );
+
+        peer.cutoff_gate
+            .forget_permits(peer.cutoff_gate.available_permits());
+        let created = maker_parent_created_at(&peer, &order);
+        let time = jiff::Timestamp::from_millisecond(created.as_millisecond() + 1).unwrap();
+        let frame = json!({"type":"fill","msg":{
+            "trade_id":"numbered-fill","fill_id":"numbered-fill","order_id":"native-1",
+            "market_ticker":order.instrument_id().symbol.as_str(),"exchange_index":3,
+            "is_taker":false,"outcome_side":"no","book_side":"ask","count_fp":"0.10",
+            "yes_price_dollars":"0.600000","no_price_dollars":"0.400000","fee_cost":"0.000000",
+            "ts_ms":time.as_millisecond(),"ts":time.as_second()
+        }});
+        let seen = peer.cutoff_reads.load(Ordering::SeqCst);
+        *peer.notification.lock().unwrap() = Some(frame.clone());
+        peer.notification_ready.notify_one();
+        peer.scoped_positions.notice_sent.notified().await;
+        wait_until_async(|| async { !maker_ready(&harness) }, Duration::from_secs(5)).await;
+        wait_until_cutoff_after(&peer, seen).await;
+        let seen = peer.cutoff_reads.load(Ordering::SeqCst);
+        peer.cutoff_gate.add_permits(1);
+        assert!(
+            apply_until_observing(
+                &mut output,
+                wait_until_cutoff_after(&peer, seen),
+                assert_no_maker_order_reports
+            )
+            .await
+            .is_empty()
+        );
+        assert_eq!(native_status(&harness, id), OrderStatus::Accepted);
+        assert!(
+            harness
+                .cache()
+                .borrow()
+                .order_ref(&id)
+                .unwrap()
+                .trade_ids()
+                .is_empty()
+        );
+
+        maker_fill_row(&peer, &order, "numbered-fill", "0.10", "executed", time);
+        peer.fills.lock().unwrap()["fills"][0]["subaccount_number"] = 7.into();
+        maker_snapshot(&peer, "-0.10", "0.9601", ["0.04", "0.04", "0"], time);
+        let covering_read = peer.cutoff_reads.load(Ordering::SeqCst);
+        peer.cutoff_gate.add_permits(1);
+        events.extend(
+            native_wait_observing(&mut output, assert_no_maker_order_reports, || {
+                maker_ready(&harness) && native_status(&harness, id) == OrderStatus::Filled
+            })
+            .await,
+        );
+        assert_maker_events(
+            &harness,
+            &order,
+            "native-1",
+            &events,
+            &[Submitted, Accepted, Filled],
+        );
+        assert_maker_fill(
+            &events[2],
+            OrderSide::Sell,
+            "numbered-fill",
+            ["0.10", "0.600000"],
+            time,
+        );
+        let assert_economics = || {
+            assert_maker_position(&harness, &order, "-0.10");
+            assert_maker_cash(
+                &harness,
+                false,
+                ["1.0001", "0.0400", "0.9601"],
+                "0",
+                "0.0400",
+            );
+        };
+        assert_economics();
+
+        // The idle read preserves the grant while parked.
+        wait_until_cutoff_after(&peer, covering_read).await;
+        let cache = harness.cache();
+        let account_id = harness.account_id();
+        let read = || {
+            let cache = cache.borrow();
+            let cash = cache.account(&account_id).unwrap().last_event().unwrap();
+            let order = cache.order_ref(&id).unwrap();
+            let executions = order
+                .events()
+                .iter()
+                .filter(|event| event.event_type() == Filled)
+                .count();
+            (
+                maker_ready(&harness),
+                executions,
+                cash.info.unwrap()["kalshi_session"].clone(),
+                peer.balance_reads.load(Ordering::SeqCst),
+            )
+        };
+        let before = read();
+        assert_eq!((before.0, before.1), (true, 1));
+        assert_eq!(before.3, balance_reads);
+        let seen = peer.cutoff_reads.load(Ordering::SeqCst);
+        *peer.notification.lock().unwrap() = Some(frame);
+        peer.notification_ready.notify_one();
+        peer.scoped_positions.notice_sent.notified().await;
+
+        let marker = "KX-TEST-NUMBERED-REPLAY-COMPLETION".to_owned();
+        assert!(ustr::Ustr::from_existing(&marker).is_none());
+        *peer.notification.lock().unwrap() = Some(json!({"type":"fill","msg":{
+            "market_ticker": marker, "exchange_index": 3
+        }}));
+        peer.notification_ready.notify_one();
+        // The adapter interns the foreign ticker while classifying the next frame on the
+        // same fill subscription, after the duplicate has passed through producer admission.
+        wait_until_async(
+            || async { ustr::Ustr::from_existing(&marker).is_some() },
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(read(), before);
+        assert_eq!(peer.cutoff_reads.load(Ordering::SeqCst), seen);
+
+        let (position_requested, release_position) = peer.park_next_position_response();
+        peer.cutoff_gate.add_permits(1);
+        position_requested.await.unwrap();
+        assert_eq!(read(), before);
+        assert_eq!(peer.cutoff_reads.load(Ordering::SeqCst), seen);
+        release_position.send(()).unwrap();
+        let position = output.recv().await.unwrap();
+        let ExecutionEvent::Report(ExecutionReport::Position(report)) = &position else {
+            panic!("expected idle position report, received {position:?}");
+        };
+        assert_eq!(report.instrument_id, order.instrument_id());
+        assert_eq!(report.account_id, harness.account_id());
+        assert_eq!(report.signed_decimal_qty, dec("-0.10"));
+        AsyncRunner::handle_exec_event(position);
+        let cash = output.recv().await.unwrap();
+        let ExecutionEvent::Account(replacement) = &cash else {
+            panic!("expected idle replacement Cash, received {cash:?}");
+        };
+        assert!(!replacement.is_reported);
+        assert!(!maker_ready(&harness));
+        AsyncRunner::handle_exec_event(cash);
+        let ready = || maker_ready(&harness);
+        let events = native_wait_observing(&mut output, assert_no_maker_order_reports, ready).await;
+        assert!(events.is_empty() && drain_maker_events(&mut output).is_empty());
+        assert_eq!(read(), before);
+        assert_eq!(
+            harness.cache().borrow().order_ref(&id).unwrap().trade_ids(),
+            vec![&TradeId::from("numbered-fill")]
+        );
+        assert_economics();
+        native_disconnect(&harness).await;
     })
     .await
     .unwrap();
@@ -12635,10 +12868,11 @@ async fn native_change_dispatches_while_recovery_is_pending(#[case] batch: bool)
         let started = peer.cutoff_read.notified();
         peer.cutoff_gate
             .forget_permits(peer.cutoff_gate.available_permits());
-        let notification =
+        let mut notification =
             serde_json::from_str::<Value>(include_str!("../../test_data/websocket_messages.json"))
                 .unwrap()["order_native"]
                 .clone();
+        notification["msg"]["ticker"] = bootstrap_instrument().id.symbol.as_str().into();
         *peer.notification.lock().unwrap() = Some(notification);
         peer.notification_ready.notify_one();
         started.await;

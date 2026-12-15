@@ -132,12 +132,14 @@ impl FillTerms {
 /// Retained WebSocket or pre-bind venue evidence. This is not an application state.
 ///
 /// Coverage is the validated `(trade, version)` pair. `sequence == 0` is the producer
-/// default and is never a cutoff that marks the row read. A later record of the same
-/// fill gets a new version; an older validation does not cover it.
+/// default and is never a cutoff that marks the row read. An identity upgrade
+/// takes a new version. Equivalent delivery keeps the validated version.
 #[derive(Clone, Debug)]
 pub(super) struct FillNotice {
     pub instrument: Option<InstrumentId>,
     pub order: Option<VenueOrderId>,
+    /// First contradictory named order received before the original fill was bound.
+    pub conflicting_order: Option<VenueOrderId>,
     /// Supplied market ticker. Empty when the frame omitted it.
     pub ticker: String,
     pub ts_event: UnixNanos,
@@ -303,6 +305,7 @@ struct BoundFill {
     lookback: UnixNanos,
     venue_order_id: Option<VenueOrderId>,
     instrument_id: Option<InstrumentId>,
+    retired_ws_version: Option<u64>,
     /// First validated scoped expectation. Distinct from the applied event.
     economics: Option<FillTerms>,
     /// Observation order of `economics`. Zero until the first full terms are stored.
@@ -344,6 +347,7 @@ impl BoundFill {
             lookback,
             venue_order_id: None,
             instrument_id: None,
+            retired_ws_version: None,
             economics: None,
             economics_at: 0,
             objection_at: 0,
@@ -1647,61 +1651,92 @@ impl FillRegistry {
         self.notice_version
     }
 
-    /// Preserve a named venue id when a later legacy notice omits it. Design:55, root 3.
-    ///
-    /// Every record takes a new nonzero version and drops coverage. An earlier
-    /// validation does not cover this arrival, including a sequence-zero producer row.
-    pub(super) fn record_ws_notice(&mut self, trade: TradeId, mut notice: FillNotice) {
-        let version = self.next_notice_version();
-        if notice.malformed_order
-            && let Some(existing) = self.notices.get(&trade)
+    /// A replay leaves the original queued obligation and its proof intact.
+    pub(super) fn record_ws_notice(
+        &mut self,
+        trade: TradeId,
+        mut notice: FillNotice,
+    ) -> anyhow::Result<Option<u64>> {
+        let conflicts = |order, instrument| {
+            notice.order.zip(order).is_some_and(|(a, b)| a != b)
+                || notice
+                    .instrument
+                    .zip(instrument)
+                    .is_some_and(|(a, b)| a != b)
+        };
+        let existing = self.notices.get_mut(&trade);
+        let original_order = existing.as_ref().and_then(|row| row.order);
+        let bound = self.bound.iter_mut().find_map(|((_, id), row)| {
+            let live = row.owned
+                && notice.instrument.is_some()
+                && notice.instrument == row.instrument_id
+                && row.venue_order_id.is_some()
+                && original_order.is_none_or(|order| row.venue_order_id == Some(order));
+            (*id == trade && (row.retired_ws_version.is_some() || live)).then_some(row)
+        });
+        let retired = bound
+            .as_ref()
+            .is_some_and(|row| row.retired_ws_version.is_some());
+        anyhow::ensure!(
+            notice.instrument.is_some() || (existing.is_none() && !retired),
+            "private fill notification lacks market identity"
+        );
+        if existing
+            .as_ref()
+            .is_some_and(|row| conflicts(row.order, row.instrument))
+            || bound
+                .as_ref()
+                .is_some_and(|row| conflicts(row.venue_order_id, row.instrument_id))
         {
-            let mut kept = existing.clone();
-            kept.rest_covered = false;
-            kept.covered_version = None;
-            kept.version = version;
-            kept.sequence = kept.sequence.max(notice.sequence);
-            if notice.ts_event != UnixNanos::default() {
-                kept.ts_event = kept.ts_event.min(notice.ts_event);
+            self.identity_conflict = true;
+            if let Some(row) = bound {
+                row.established_conflict_at = self.occurrence.fetch_add(1, Ordering::AcqRel) + 1;
+            } else if let Some(row) = existing
+                && row.instrument.is_some()
+                && let Some(order) = notice.order
+                && row.order.is_some_and(|original| original != order)
+            {
+                row.conflicting_order.get_or_insert(order);
+                row.rest_covered = false;
+                row.covered_version = None;
             }
-            if kept.ticker.is_empty() {
-                kept.ticker = notice.ticker;
-            }
-            self.notices.insert(trade, kept);
-            return;
+            anyhow::bail!("private fill notification identities disagree");
         }
-        let carried = self
-            .notices
-            .get(&trade)
-            .and_then(|existing| existing.contributed);
-        if let Some(existing) = self.notices.get(&trade) {
-            if existing.order.is_some() && notice.order.is_none() {
-                notice.order = existing.order;
-                notice.instrument = notice.instrument.or(existing.instrument);
+
+        if let Some(existing) = existing {
+            let strengthened = (existing.order.is_none() && notice.order.is_some())
+                || (existing.instrument.is_none() && notice.instrument.is_some())
+                || (existing.malformed_order && !notice.malformed_order);
+            if !strengthened && (!notice.malformed_order || existing.malformed_order) {
+                return Ok(None);
+            }
+            if notice.malformed_order {
                 notice.malformed_order = existing.malformed_order;
-                if notice.ticker.is_empty() {
-                    notice.ticker.clone_from(&existing.ticker);
-                }
             }
-            if existing.ts_event != UnixNanos::default() {
-                notice.ts_event = existing.ts_event.min(notice.ts_event);
-            }
-            if notice.ticker.is_empty() {
+            notice.order = existing.order.or(notice.order);
+            if (existing.instrument.is_some() || notice.instrument.is_none())
+                && !existing.ticker.is_empty()
+            {
                 notice.ticker.clone_from(&existing.ticker);
             }
-            if notice.sequence == 0 {
-                notice.sequence = existing.sequence;
+            notice.instrument = existing.instrument.or(notice.instrument);
+            if existing.ts_event != UnixNanos::default()
+                && (notice.ts_event == UnixNanos::default() || existing.ts_event < notice.ts_event)
+            {
+                notice.ts_event = existing.ts_event;
             }
+            notice.contributed = existing.contributed;
+            notice.conflicting_order = existing.conflicting_order;
+        } else if retired && !notice.malformed_order {
+            return Ok(None);
         }
+
+        let version = self.next_notice_version();
         notice.version = version;
         notice.covered_version = None;
         notice.rest_covered = false;
-        // The replacement is the same fill's surviving notice, so it keeps the
-        // contribution it already owned. It does not pick up a summary-only time.
-        if notice.contributed.is_none() {
-            notice.contributed = carried;
-        }
         self.notices.insert(trade, notice);
+        Ok(Some(version))
     }
 
     /// Declined attempt still eligible for one local retry. Not an initial send.
@@ -2344,7 +2379,7 @@ impl FillRegistry {
                 let Some(notice) = self.notices.get_mut(trade) else {
                     continue;
                 };
-                if notice.version != *version {
+                if notice.version != *version || notice.conflicting_order.is_some() {
                     continue;
                 }
                 notice.rest_covered = true;
@@ -2456,63 +2491,54 @@ impl FillRegistry {
     /// a notice this pass did not cover, or a row with an open objection stays.
     #[cfg(test)]
     pub(super) fn retire_authorized(&mut self, authorized: &[(TradeId, u64, UnixNanos)]) {
-        let accepted: Vec<(TradeId, Option<InstrumentId>, UnixNanos, Option<UnixNanos>)> =
-            authorized
-                .iter()
-                .filter_map(|(trade, version, _)| {
-                    if *version == 0 {
-                        return None;
-                    }
-                    let notice = self.notices.get(trade)?;
-                    if notice.version != *version
-                        || !notice.rest_covered
-                        || notice.covered_version != Some(*version)
-                    {
-                        return None;
-                    }
-                    let proved = self.accepted_owner(*trade).is_some();
-                    proved.then_some((
-                        *trade,
-                        notice.instrument,
-                        notice.ts_event,
-                        notice.contributed,
-                    ))
-                })
-                .collect();
-
-        for (trade, instrument, ts_event, contributed) in accepted {
-            self.seed_retired_notice(trade, instrument, ts_event, contributed);
+        for &(trade, version, _) in authorized {
+            let Some(notice) = self.notices.get(&trade) else {
+                continue;
+            };
+            if version != 0
+                && notice.version == version
+                && notice.rest_covered
+                && notice.covered_version == Some(version)
+                && let Some(owner) = self.accepted_owner(trade)
+            {
+                self.bound
+                    .get_mut(&(owner, trade))
+                    .unwrap()
+                    .retired_ws_version = Some(version);
+                self.seed_retired_notice(
+                    trade,
+                    notice.instrument,
+                    notice.ts_event,
+                    notice.contributed,
+                );
+            }
         }
     }
 
     /// Retire one Accepted key. A different order's acceptance does not match.
     pub(super) fn retire_bound(&mut self, authorized: &[(ClientOrderId, TradeId, u64, UnixNanos)]) {
-        let accepted: Vec<(TradeId, Option<InstrumentId>, UnixNanos, Option<UnixNanos>)> =
-            authorized
-                .iter()
-                .filter_map(|(client, trade, version, _)| {
-                    if *version == 0 {
-                        return None;
-                    }
-                    let notice = self.notices.get(trade)?;
-                    if notice.version != *version
-                        || !notice.rest_covered
-                        || notice.covered_version != Some(*version)
-                    {
-                        return None;
-                    }
-                    let proved = self.is_accepted(*client, *trade)
-                        && self.evaluate(*client, *trade, None).credits();
-                    proved.then_some((
-                        *trade,
-                        notice.instrument,
-                        notice.ts_event,
-                        notice.contributed,
-                    ))
-                })
-                .collect();
-        for (trade, instrument, ts_event, contributed) in accepted {
-            self.seed_retired_notice(trade, instrument, ts_event, contributed);
+        for &(client, trade, version, _) in authorized {
+            let Some(notice) = self.notices.get(&trade) else {
+                continue;
+            };
+            if version != 0
+                && notice.version == version
+                && notice.rest_covered
+                && notice.covered_version == Some(version)
+                && self.is_accepted(client, trade)
+                && self.evaluate(client, trade, None).credits()
+            {
+                self.bound
+                    .get_mut(&(client, trade))
+                    .expect("accepted fill")
+                    .retired_ws_version = Some(version);
+                self.seed_retired_notice(
+                    trade,
+                    notice.instrument,
+                    notice.ts_event,
+                    notice.contributed,
+                );
+            }
         }
     }
 
@@ -3309,21 +3335,25 @@ mod tests {
 
     fn noticed(registry: &mut FillRegistry, trade: &str, ts: u64) -> (TradeId, u64) {
         let trade = TradeId::from(trade);
-        registry.record_ws_notice(
-            trade,
-            FillNotice {
-                instrument: Some(InstrumentId::from("POS.KALSHI")),
-                order: None,
-                ticker: "POS".into(),
-                ts_event: UnixNanos::from(ts),
-                sequence: 1,
-                version: 0,
-                covered_version: None,
-                rest_covered: false,
-                malformed_order: false,
-                contributed: None,
-            },
-        );
+        registry
+            .record_ws_notice(
+                trade,
+                FillNotice {
+                    instrument: Some(InstrumentId::from("POS.KALSHI")),
+                    order: None,
+                    conflicting_order: None,
+                    ticker: "POS".into(),
+                    ts_event: UnixNanos::from(ts),
+                    sequence: 1,
+                    version: 0,
+                    covered_version: None,
+                    rest_covered: false,
+                    malformed_order: false,
+                    contributed: None,
+                },
+            )
+            .unwrap()
+            .expect("new notice");
         let version = registry.notices()[&trade].version;
         (trade, version)
     }
@@ -3481,13 +3511,28 @@ mod tests {
             registry.position_source_time(instrument).is_none(),
             "once no notice or summary owns the time, it is gone"
         );
-        let (replay, replay_version) = noticed(&mut registry, "T1", 332);
+        let (replay, replay_version) = noticed(&mut registry, "T3", 332);
+        registry.observe_bound(
+            client,
+            replay,
+            UnixNanos::from(332),
+            true,
+            None,
+            Some(instrument),
+        );
+        assert!(registry.record_positive(
+            client,
+            replay,
+            ProofSource::CacheReceipt,
+            UnixNanos::from(332),
+            true
+        ));
         registry.note_execution_time(instrument, UnixNanos::from(332));
         registry.cover_validated(&[(replay, replay_version, UnixNanos::from(332))], &[]);
         assert_eq!(
             registry.coverage_time(instrument),
             Some(UnixNanos::from(332)),
-            "the replay's own evidence does not restore the consumed 06:00"
+            "the new notice's own evidence does not restore the consumed 06:00"
         );
     }
 
@@ -3525,7 +3570,22 @@ mod tests {
             registry.position_source_time(instrument).is_none(),
             "the spent summary is not readable after it is consumed"
         );
-        let (replay, replay_version) = noticed(&mut registry, "T1", 332);
+        let (replay, replay_version) = noticed(&mut registry, "T3", 332);
+        registry.observe_bound(
+            client,
+            replay,
+            UnixNanos::from(332),
+            true,
+            None,
+            Some(instrument),
+        );
+        assert!(registry.record_positive(
+            client,
+            replay,
+            ProofSource::CacheReceipt,
+            UnixNanos::from(332),
+            true
+        ));
         registry.note_execution_time(instrument, UnixNanos::from(332));
         registry.cover_validated(&[(replay, replay_version, UnixNanos::from(332))], &[]);
         assert_eq!(

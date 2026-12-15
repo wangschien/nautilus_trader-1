@@ -16,13 +16,16 @@
 use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{Arc, Mutex, RwLock, atomic::AtomicBool},
 };
 
 use anyhow::Context;
 use nautilus_common::{cache::Cache, live::dst::time::Instant, messages::ExecutionReport};
 use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
-use nautilus_live::{ExecutionEventEmitter, execution::context::OrderContext};
+use nautilus_live::{
+    ExecutionEventEmitter,
+    execution::context::{OrderContext, OrderIdentity},
+};
 use nautilus_model::{
     enums::{AccountType, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
     events::{
@@ -232,12 +235,11 @@ use super::{
     submit, timestamp,
 };
 use crate::{
-    common::{enums::OrderType as VenueOrderType, parse::parse_instrument_id},
+    common::enums::OrderType as VenueOrderType,
     http::models::{
         BookSide, Field, Fill, FixedPoint, MarketPosition, Order as VenueOrder,
         OrderStatus as VenueStatus, OutcomeSide,
     },
-    websocket::messages::KalshiWsMessage,
 };
 
 /// Inputs of one coherent pass that is waiting on delivery or a guard.
@@ -646,6 +648,53 @@ impl ReductionGate {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub(super) struct VenueBindings(
+    Arc<RwLock<HashMap<VenueOrderId, (OrderIdentity, Option<AccountId>)>>>,
+);
+
+impl VenueBindings {
+    fn get(&self, venue: &VenueOrderId) -> Option<ClientOrderId> {
+        self.0
+            .read()
+            .expect("venue bindings")
+            .get(venue)
+            .map(|(id, _)| id.client_order_id)
+    }
+
+    pub(super) fn proven(&self, venue: VenueOrderId, account: AccountId) -> Option<OrderIdentity> {
+        let (identity, owner) = *self.0.read().expect("venue bindings").get(&venue)?;
+        (owner == Some(account)).then_some(identity)
+    }
+
+    pub(super) fn install(&self, venue: VenueOrderId, order: &OrderAny, owner: Option<AccountId>) {
+        let identity = OrderIdentity::from(order);
+        let mut bindings = self.0.write().expect("venue bindings");
+        if let Some((known, proof)) = bindings.get_mut(&venue)
+            && *known == identity
+        {
+            *proof = owner.or(*proof);
+            return;
+        }
+        bindings.retain(|_, (known, _)| known.client_order_id != identity.client_order_id);
+        bindings.insert(venue, (identity, owner));
+    }
+
+    pub(super) fn clear_authority(&self) {
+        for (_, owner) in self.0.write().expect("venue bindings").values_mut() {
+            *owner = None;
+        }
+    }
+
+    pub(super) fn revoke(&self, client: ClientOrderId) {
+        for (identity, owner) in self.0.write().expect("venue bindings").values_mut() {
+            if identity.client_order_id == client {
+                *owner = None;
+            }
+        }
+    }
+}
+
 /// Execution state the private stream uses to turn venue evidence into order events.
 #[derive(Debug)]
 pub struct PrivateState {
@@ -665,7 +714,7 @@ pub struct PrivateState {
     pub(super) batches_blocking_admission: Vec<BatchGuard>,
     pub(super) mutations: HashMap<ClientOrderId, PendingMutation>,
     pub(super) mutations_dispatched: HashSet<UUID4>,
-    bindings: HashMap<VenueOrderId, ClientOrderId>,
+    pub(super) bindings: VenueBindings,
     pub(super) registry: Arc<Mutex<FillRegistry>>,
     pub(super) positions: HashMap<InstrumentId, Decimal>,
     pub(super) external_leaves: HashMap<(InstrumentId, OrderSide), Decimal>,
@@ -834,7 +883,7 @@ impl PrivateState {
             batches_blocking_admission: Vec::new(),
             mutations: HashMap::new(),
             mutations_dispatched: HashSet::new(),
-            bindings: HashMap::new(),
+            bindings: VenueBindings::default(),
             registry: FillRegistry::shared(),
             positions: HashMap::new(),
             external_leaves: HashMap::new(),
@@ -1933,7 +1982,7 @@ impl PrivateState {
                 let Ok(venue_id) = VenueOrderId::new_checked(&row.order_id) else {
                     return None;
                 };
-                self.bindings.get(&venue_id) == Some(&child) && row.order_id == bound.as_str()
+                self.bindings.get(&venue_id) == Some(child) && row.order_id == bound.as_str()
             } else {
                 row.client_order_id == child.to_string()
             };
@@ -2326,7 +2375,7 @@ impl PrivateState {
         let context = PrivateOrder { order, source_ts };
 
         if let Some(venue_id) = venue_id {
-            self.bindings.insert(venue_id, id);
+            self.bindings.install(venue_id, &context.order, None);
         }
 
         self.orders.insert(id, context);
@@ -2525,9 +2574,7 @@ impl PrivateState {
         emitter: &ExecutionEventEmitter,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.bindings
-                .get(&venue_id)
-                .is_none_or(|owner| *owner == id),
+            self.bindings.get(&venue_id).is_none_or(|owner| owner == id),
             "Kalshi acknowledgement venue identity mismatch"
         );
         let context = self
@@ -2566,7 +2613,8 @@ impl PrivateState {
             next.apply(event.clone())?;
             emitter.try_send_order_event(event)?;
             context.order = next;
-            self.bindings.insert(venue_id, id);
+            self.bindings
+                .install(venue_id, &context.order, Some(emitter.account_id()));
         }
 
         if uncovered_fill {
@@ -2801,39 +2849,48 @@ impl PrivateState {
             .expire_coverage_authority();
     }
 
-    pub(super) fn notice(
+    pub(super) fn consume_fill(
         &mut self,
-        message: &KalshiWsMessage,
-        require_order_terms: bool,
-    ) -> anyhow::Result<()> {
+        id: TradeId,
+        version: u64,
+        malformed: bool,
+    ) -> anyhow::Result<bool> {
+        let next = self.notices_sequence + 1;
+        let (time, covered, missing_market) = {
+            let mut registry = self.registry.lock().expect("fill registry");
+            let Some(row) = registry
+                .notices_mut()
+                .get_mut(&id)
+                .filter(|row| row.version == version && row.sequence == 0)
+            else {
+                return Ok(false);
+            };
+            row.sequence = next;
+            (
+                row.ts_event,
+                row.rest_covered && row.covered_version == Some(version),
+                row.instrument.is_none(),
+            )
+        };
+        self.next_notice();
+        if covered {
+            // This pass already checked the producer version at sequence zero
+            if let Some(pass) = &mut self.retained
+                && pass.notices_sequence == next - 1
+            {
+                pass.notices_sequence = next;
+            }
+            return Ok(false);
+        }
         self.invalidate();
-
-        match message {
-            KalshiWsMessage::Fill(data) => self.notice_fill(&data.msg),
-            KalshiWsMessage::UserOrder(data) => self.notice_order(&data.msg, require_order_terms),
-            KalshiWsMessage::MarketPosition(data) => self.notice_position(&data.msg),
-            _ => Ok(()),
-        }
-    }
-
-    fn notice_fill(&mut self, value: &serde_json::Value) -> anyhow::Result<()> {
-        let (id, mut notice, malformed) = parse_fill_notice(value)?;
-        notice.sequence = self.next_notice();
-        let ts_event = notice.ts_event;
-        let missing_market = notice.instrument.is_none();
-        // Named identity survives a later legacy replay. A bad field keeps the last valid notice.
-        // Design:55, Design:68, root 3.
-        self.registry
-            .lock()
-            .expect("fill registry")
-            .record_ws_notice(id, notice);
         if !malformed {
-            self.rewind_recovery(ts_event);
+            self.rewind_recovery(time);
+            anyhow::ensure!(
+                !missing_market,
+                "private fill notification lacks market identity"
+            );
         }
-        if missing_market && !malformed {
-            anyhow::bail!("private fill notification lacks market identity");
-        }
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn record_startup_fills(
@@ -2869,8 +2926,9 @@ impl PrivateState {
         Ok(())
     }
 
-    fn notice_order(
+    pub(super) fn notice_order(
         &mut self,
+        instrument_id: Option<InstrumentId>,
         value: &serde_json::Value,
         require_terms: bool,
     ) -> anyhow::Result<()> {
@@ -2890,11 +2948,6 @@ impl PrivateState {
             })
             .transpose()?
             .map(UnixNanos::from);
-
-        let instrument_id = value
-            .get("ticker")
-            .and_then(serde_json::Value::as_str)
-            .and_then(|ticker| parse_instrument_id(ticker).ok());
 
         let sequence = self.next_notice();
         let notice = self.notices_orders.entry(id).or_default();
@@ -2916,7 +2969,7 @@ impl PrivateState {
         let has_new_fills = self
             .bindings
             .get(&id)
-            .and_then(|id| self.orders.get(id))
+            .and_then(|id| self.orders.get(&id))
             .is_some_and(|context| notice.filled > context.order.filled_qty().as_decimal());
 
         if self.has_external_order(id) && !has_new_fills {
@@ -2926,7 +2979,7 @@ impl PrivateState {
         let start = self
             .bindings
             .get(&id)
-            .and_then(|id| self.orders.get(id))
+            .and_then(|id| self.orders.get(&id))
             .map(|context| context.order.ts_init())
             .or_else(|| {
                 value
@@ -2941,13 +2994,11 @@ impl PrivateState {
         terms
     }
 
-    fn notice_position(&mut self, value: &serde_json::Value) -> anyhow::Result<()> {
-        let ticker = value
-            .get("market_ticker")
-            .and_then(serde_json::Value::as_str)
-            .context("private position notification lacks market identity")?;
-        let id = crate::common::parse::parse_instrument_id(ticker)?;
-
+    pub(super) fn notice_position(
+        &mut self,
+        id: InstrumentId,
+        value: &serde_json::Value,
+    ) -> anyhow::Result<()> {
         let sequence = self.next_notice();
         let notice = self.notices_positions.entry(id).or_default();
         notice.sequence = sequence;
@@ -3015,7 +3066,7 @@ impl PrivateState {
             || self
                 .bindings
                 .get(&id)
-                .and_then(|id| self.orders.get(id))
+                .and_then(|id| self.orders.get(&id))
                 .is_some_and(|context| context.order.strategy_id().is_external())
     }
 
@@ -3261,7 +3312,7 @@ impl PrivateState {
             let Ok(venue) = VenueOrderId::new_checked(&fill.order_id) else {
                 continue;
             };
-            let client = self.bindings.get(&venue).copied().or_else(|| {
+            let client = self.bindings.get(&venue).or_else(|| {
                 self.orders.iter().find_map(|(id, context)| {
                     (context.order.venue_order_id() == Some(venue)).then_some(*id)
                 })
@@ -3573,7 +3624,7 @@ impl PrivateState {
             .filter(|fill| fill.version != 0)
             .map(|fill| {
                 let resolved = fill.venue_order.as_ref().and_then(|venue| {
-                    self.bindings.get(venue).copied().or_else(|| {
+                    self.bindings.get(venue).or_else(|| {
                         self.orders.iter().find_map(|(id, context)| {
                             (context.order.venue_order_id() == Some(*venue)).then_some(*id)
                         })
@@ -3758,7 +3809,7 @@ impl PrivateState {
         let by_venue = self
             .bindings
             .get(&venue_id)
-            .and_then(|id| self.orders.get(id));
+            .and_then(|id| self.orders.get(&id));
 
         let by_client = wire_id.and_then(|id| self.orders.get(&id));
         anyhow::ensure!(
@@ -5264,7 +5315,7 @@ impl PrivateState {
             staged_holds.push(reservation_amount(&staged)?);
         }
 
-        self.bindings.insert(plan.venue_id, id);
+        self.bindings.install(plan.venue_id, &plan.original, None);
         let source_ts = self
             .orders
             .get(&id)
@@ -5323,6 +5374,13 @@ impl PrivateState {
             self.commit_reservation(id, amount);
         }
 
+        let installed = &self.orders[&id].order;
+        let account = installed.account_id().filter(|account| {
+            *account == emitter.account_id()
+                && installed.venue_order_id() == Some(plan.venue_id)
+                && plan.mapped
+        });
+        self.bindings.install(plan.venue_id, installed, account);
         Ok(())
     }
 
@@ -5489,22 +5547,10 @@ pub(super) struct RecoveryNotices {
     pub(super) positions: HashSet<InstrumentId>,
 }
 
-impl RecoveryNotices {
-    pub(super) fn record(&mut self, message: &KalshiWsMessage) -> anyhow::Result<()> {
-        if let KalshiWsMessage::MarketPosition(data) = message {
-            let ticker = data.msg["market_ticker"]
-                .as_str()
-                .context("private position notification lacks market identity")?;
-            self.positions.insert(parse_instrument_id(ticker)?);
-        }
-
-        Ok(())
-    }
-}
-
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 struct RecoveryOrderTerms {
     ticker: String,
+    #[serde(default)]
     client_order_id: String,
     book_side: BookSide,
     outcome_side: OutcomeSide,
@@ -5552,7 +5598,7 @@ impl RecoveryOrderTerms {
             return Ok(order.remaining_count_fp.0.is_zero());
         }
 
-        if self.client_order_id != order.client_order_id {
+        if !self.client_order_id.is_empty() && self.client_order_id != order.client_order_id {
             return Ok(false);
         }
 
@@ -5974,12 +6020,23 @@ pub(super) fn terms_of(fill: &FillReport) -> FillTerms {
     }
 }
 
+pub(super) fn wire_order_id(value: &serde_json::Value) -> (Option<VenueOrderId>, bool) {
+    let wire = value.get("order_id");
+    let order = wire
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| !id.is_empty())
+        .and_then(|id| VenueOrderId::new_checked(id).ok());
+    (order, wire.is_some() && order.is_none())
+}
+
 /// Parse one fill notice. The bool is true when a supplied field is present but unusable.
 ///
 /// A missing `order_id` is a legacy omit. A null, empty, or non-string `order_id` is malformed
 /// and must not be treated as that omit. Design:55, Design:68, root 3.
 pub(super) fn parse_fill_notice(
     value: &serde_json::Value,
+    instrument: Option<InstrumentId>,
+    (order, malformed_order): (Option<VenueOrderId>, bool),
 ) -> anyhow::Result<(TradeId, FillNotice, bool)> {
     let raw = value
         .get("trade_id")
@@ -6001,10 +6058,6 @@ pub(super) fn parse_fill_notice(
         .and_then(serde_json::Value::as_str)
         .unwrap_or("")
         .to_owned();
-    let instrument = (!ticker.is_empty())
-        .then(|| crate::common::parse::parse_instrument_id(&ticker).ok())
-        .flatten();
-
     let ts_event = value
         .get("ts_ms")
         .and_then(serde_json::Value::as_u64)
@@ -6019,16 +6072,6 @@ pub(super) fn parse_fill_notice(
         })
         .unwrap_or_default();
 
-    let (order, malformed_order) = match value.get("order_id") {
-        None => (None, false),
-        Some(serde_json::Value::String(order)) if !order.is_empty() => {
-            match VenueOrderId::new_checked(order) {
-                Ok(order) => (Some(order), false),
-                Err(_) => (None, true),
-            }
-        }
-        Some(_) => (None, true),
-    };
     malformed |= malformed_order;
 
     Ok((
@@ -6036,6 +6079,7 @@ pub(super) fn parse_fill_notice(
         FillNotice {
             instrument,
             order,
+            conflicting_order: None,
             ticker,
             ts_event,
             sequence: 0,
@@ -6095,6 +6139,77 @@ fn apply_fill(
 }
 
 #[cfg(test)]
+impl PrivateState {
+    pub(super) fn test_notice(
+        &mut self,
+        message: &crate::websocket::messages::KalshiWsMessage,
+        terms: bool,
+    ) -> anyhow::Result<()> {
+        use crate::websocket::messages::KalshiWsMessage;
+        match message {
+            KalshiWsMessage::Fill(data) => self.test_fill(&data.msg),
+            KalshiWsMessage::UserOrder(data) => {
+                self.invalidate();
+                self.test_order(&data.msg, terms)
+            }
+            KalshiWsMessage::MarketPosition(data) => {
+                self.invalidate();
+                self.test_position(&data.msg)
+            }
+            _ => unreachable!("private fixture"),
+        }
+    }
+
+    fn test_fill(&mut self, raw: &serde_json::Value) -> anyhow::Result<()> {
+        let instrument = raw["market_ticker"]
+            .as_str()
+            .and_then(|ticker| crate::common::parse::parse_instrument_id(ticker).ok());
+        let (trade, notice, malformed) = parse_fill_notice(raw, instrument, wire_order_id(raw))?;
+        let version = self
+            .registry
+            .lock()
+            .unwrap()
+            .record_ws_notice(trade, notice)?;
+        if let Some(version) = version {
+            self.consume_fill(trade, version, malformed)?;
+        }
+        Ok(())
+    }
+
+    fn test_order(&mut self, raw: &serde_json::Value, terms: bool) -> anyhow::Result<()> {
+        let instrument = raw["ticker"]
+            .as_str()
+            .and_then(|ticker| crate::common::parse::parse_instrument_id(ticker).ok());
+        self.notice_order(instrument, raw, terms)
+    }
+
+    fn test_position(&mut self, raw: &serde_json::Value) -> anyhow::Result<()> {
+        let id = crate::common::parse::parse_instrument_id(
+            raw["market_ticker"]
+                .as_str()
+                .context("private position notification lacks market identity")?,
+        )?;
+        self.notice_position(id, raw)
+    }
+}
+
+#[cfg(test)]
+impl RecoveryNotices {
+    fn test_record(
+        &mut self,
+        message: &crate::websocket::messages::KalshiWsMessage,
+    ) -> anyhow::Result<()> {
+        if let crate::websocket::messages::KalshiWsMessage::MarketPosition(data) = message {
+            self.positions
+                .insert(crate::common::parse::parse_instrument_id(
+                    data.msg["market_ticker"].as_str().unwrap(),
+                )?);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use nautilus_common::messages::{DataEvent, ExecutionEvent, execution::CancelOrder};
     use nautilus_model::{
@@ -6112,12 +6227,13 @@ mod tests {
 
     use super::*;
     use crate::{
+        common::parse::parse_instrument_id,
         execution::account::ReservationId,
         http::{
             models::{BookSide, Event, Field, Fill, FixedPoint, Market, OutcomeSide},
             parse::parse_instrument,
         },
-        websocket::messages::KalshiDataMessage,
+        websocket::messages::{KalshiDataMessage, KalshiWsMessage},
     };
 
     fn instrument() -> BinaryOption {
@@ -7579,17 +7695,20 @@ mod tests {
         fill.no_price_dollars = resting.no_price_dollars;
         fill.count_fp = FixedPoint(Decimal::new(10, 2));
         fill.fee_cost = FixedPoint(Decimal::ZERO);
-        let (trade, notice, _) = parse_fill_notice(&serde_json::json!({
+        let raw = serde_json::json!({
             "market_ticker": fill.ticker,
             "order_id": fill.order_id,
             "trade_id": fill.trade_id,
-        }))
-        .unwrap();
+        });
+        let (trade, notice, _) =
+            parse_fill_notice(&raw, Some(instrument.id), wire_order_id(&raw)).unwrap();
         state
             .registry
             .lock()
             .unwrap()
-            .record_ws_notice(trade, notice);
+            .record_ws_notice(trade, notice)
+            .unwrap()
+            .unwrap();
         state.apply_plans(vec![unchecked], &emitter).unwrap();
 
         assert!(
@@ -8054,7 +8173,7 @@ mod tests {
         )
         .unwrap();
         state.orders.clear();
-        state.bindings.clear();
+        state.bindings.0.write().unwrap().clear();
         state.restore(cached);
         let plan = state
             .plan_order(
@@ -8235,14 +8354,14 @@ mod tests {
             let mut notice = messages["order_updated_payload"].clone();
             notice["order_id"] = serde_json::json!(lagging.order_id);
             notice["fill_count_fp"] = serde_json::json!("1.25");
-            state.notice_order(&notice, false).unwrap();
+            state.test_order(&notice, false).unwrap();
         } else {
             let mut notice = messages["fill_native"]["msg"].clone();
             notice["trade_id"] = serde_json::json!(second.trade_id.as_str());
             notice["fill_id"] = serde_json::json!(second.trade_id.as_str());
             notice["order_id"] = serde_json::json!(lagging.order_id);
             notice["market_ticker"] = serde_json::json!(lagging.ticker);
-            state.notice_fill(&notice).unwrap();
+            state.test_fill(&notice).unwrap();
         }
 
         let plan = |source: &VenueOrder, fills: &[FillReport]| {
@@ -8698,7 +8817,7 @@ mod tests {
                 .clone();
         let notice = serde_json::from_value(notice).unwrap();
 
-        let error = state.notice(&notice, false).unwrap_err();
+        let error = state.test_notice(&notice, false).unwrap_err();
 
         assert_eq!(
             error.to_string(),
@@ -8807,9 +8926,9 @@ mod tests {
         };
 
         let mut state = PrivateState::new();
-        state.notice(&notice, true).unwrap();
+        state.test_notice(&notice, true).unwrap();
         let mut concurrent = RecoveryNotices::default();
-        concurrent.record(&notice).unwrap();
+        concurrent.test_record(&notice).unwrap();
 
         let result = state
             .check_notices(&snapshot, &[], &concurrent, u64::MAX)
@@ -8873,7 +8992,7 @@ mod tests {
         };
 
         let amended = notice(&amend);
-        state.notice(&amended, !triggers_recovery).unwrap();
+        state.test_notice(&amended, !triggers_recovery).unwrap();
 
         assert_eq!(
             state
@@ -8886,8 +9005,8 @@ mod tests {
         state.invalidate();
         let mut retry = RecoveryNotices::default();
         let unrelated = notice(&unrelated);
-        state.notice(&unrelated, true).unwrap();
-        retry.record(&unrelated).unwrap();
+        state.test_notice(&unrelated, true).unwrap();
+        retry.test_record(&unrelated).unwrap();
 
         assert_eq!(
             state
@@ -8902,8 +9021,8 @@ mod tests {
             let mut another = snapshot.orders[0].clone();
             another.yes_price_dollars = FixedPoint(Decimal::new(70, 2));
             let later = notice(&another);
-            state.notice(&later, true).unwrap();
-            retry.record(&later).unwrap();
+            state.test_notice(&later, true).unwrap();
+            retry.test_record(&later).unwrap();
 
             assert_eq!(
                 state
@@ -8970,13 +9089,13 @@ mod tests {
         };
 
         let mut state = PrivateState::new();
-        state.notice_order(&wire, false).unwrap();
+        state.test_order(&wire, false).unwrap();
         let notices = RecoveryNotices::default();
 
         if missing_fill {
             let fill: Fill = serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
             state
-                .notice_fill(&serde_json::json!({
+                .test_fill(&serde_json::json!({
                     "trade_id": fill.fill_id,
                     "market_ticker": fill.ticker,
                 }))
@@ -9025,7 +9144,7 @@ mod tests {
             "REST order does not yet cover notified update time",
         );
 
-        state.notice_order(&wire, false).unwrap();
+        state.test_order(&wire, false).unwrap();
         snapshot.orders[0] = newer;
         assert_eq!(
             state
@@ -9055,7 +9174,7 @@ mod tests {
         let mut state = PrivateState::new();
         if repeat {
             state
-                .notice_order(&serde_json::to_value(&amended).unwrap(), true)
+                .test_order(&serde_json::to_value(&amended).unwrap(), true)
                 .unwrap();
         }
 
@@ -9071,13 +9190,13 @@ mod tests {
             serde_json::to_value(&original).unwrap()
         };
 
-        state.notice_order(&first, false).unwrap();
+        state.test_order(&first, false).unwrap();
         let mut wire = serde_json::to_value(&amended).unwrap();
         if same_millisecond {
             wire["last_updated_ts_ms"] = serde_json::json!(version.as_millis());
         }
 
-        state.notice_order(&wire, true).unwrap();
+        state.test_order(&wire, true).unwrap();
 
         let fixtures: Value =
             serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
@@ -9146,12 +9265,12 @@ mod tests {
         if versioned {
             let mut earlier = sparse.clone();
             earlier["last_updated_ts_ms"] = serde_json::json!(stale_version.as_millis());
-            assert!(state.notice_order(&earlier, true).is_err());
+            assert!(state.test_order(&earlier, true).is_err());
         }
 
-        assert!(state.notice_order(&sparse, true).is_err());
+        assert!(state.test_order(&sparse, true).is_err());
         state
-            .notice_order(&serde_json::to_value(&latest).unwrap(), true)
+            .test_order(&serde_json::to_value(&latest).unwrap(), true)
             .unwrap();
 
         // The failed pass can see an exact match from before either amendment
@@ -9202,7 +9321,7 @@ mod tests {
 
         let mut state = PrivateState::new();
         state
-            .notice_order(&serde_json::to_value(&original).unwrap(), true)
+            .test_order(&serde_json::to_value(&original).unwrap(), true)
             .unwrap();
         let mut wire = serde_json::to_value(&amended).unwrap();
         if versioned {
@@ -9210,7 +9329,7 @@ mod tests {
             wire["last_updated_ts_ms"] = serde_json::json!(version + 1);
         }
 
-        state.notice_order(&wire, true).unwrap();
+        state.test_order(&wire, true).unwrap();
 
         let fixtures: Value =
             serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
@@ -9325,7 +9444,7 @@ mod tests {
         fill_notice["msg"]["trade_id"] = serde_json::json!(fill.fill_id);
         fill_notice["msg"]["market_ticker"] = serde_json::json!(fill.ticker);
         let fill_notice = serde_json::from_value(fill_notice).unwrap();
-        state.notice(&fill_notice, false).unwrap();
+        state.test_notice(&fill_notice, false).unwrap();
         let mut position: MarketPosition =
             serde_json::from_value(fixtures["positions"]["market_positions"][0].clone()).unwrap();
         position.ticker = instrument.id.symbol.to_string();
@@ -9339,7 +9458,7 @@ mod tests {
                 .clone();
         position_notice["msg"]["market_ticker"] = serde_json::json!(position.ticker);
         let position_notice = serde_json::from_value(position_notice).unwrap();
-        state.notice(&position_notice, false).unwrap();
+        state.test_notice(&position_notice, false).unwrap();
 
         let mut snapshot = super::super::KalshiExecutionSnapshot {
             orders: vec![source],
@@ -9353,7 +9472,7 @@ mod tests {
 
         let plans = vec![plan];
         let mut concurrent = RecoveryNotices::default();
-        concurrent.record(&position_notice).unwrap();
+        concurrent.test_record(&position_notice).unwrap();
         assert_eq!(
             state
                 .check_notices(&snapshot, &plans, &concurrent, u64::MAX)
@@ -9371,7 +9490,7 @@ mod tests {
                 .clone();
         future["msg"]["market_ticker"] = serde_json::json!(instrument.id.symbol.as_str());
         let future = serde_json::from_value(future).unwrap();
-        state.notice(&future, false).unwrap();
+        state.test_notice(&future, false).unwrap();
         state
             .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
             .unwrap();
@@ -9427,7 +9546,13 @@ mod tests {
                 .clone();
         mismatched["msg"]["market_ticker"] = serde_json::json!(other.symbol.as_str());
         let mismatched = serde_json::from_value(mismatched).unwrap();
-        state.notice(&mismatched, false).unwrap();
+        let conflict = state.test_notice(&mismatched, false).unwrap_err();
+        assert_eq!(
+            conflict.to_string(),
+            "private fill notification identities disagree"
+        );
+        let original = snapshot.fills[0].ticker.clone();
+        snapshot.fills[0].ticker = other.symbol.to_string();
         assert_eq!(
             state
                 .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
@@ -9436,10 +9561,11 @@ mod tests {
             "REST recovery does not yet cover received fill identities"
         );
 
-        state.notice(&fill_notice, false).unwrap();
+        snapshot.fills[0].ticker = original;
+        state.test_notice(&fill_notice, false).unwrap();
         state.notices_positions.clear();
         state.clear_notices(u64::MAX);
-        state.notice(&fill_notice, false).unwrap();
+        state.test_notice(&fill_notice, false).unwrap();
         let position_updated = snapshot.positions[0].last_updated_ts;
         snapshot.positions[0].last_updated_ts = "2100-01-01T00:00:00Z".parse().unwrap();
 
@@ -9469,10 +9595,9 @@ mod tests {
             .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
             .unwrap();
         state.clear_notices(u64::MAX);
-        state.notice(&fill_notice, false).unwrap();
+        state.test_notice(&fill_notice, false).unwrap();
         state.notices_positions.clear();
-        // The replay took a new version. Only a fresh check of that version
-        // may restore the position-coverage summary. A cutoff clear does not.
+        // A fresh REST check can contribute coverage for the existing notice.
         state
             .check_notices(&snapshot, &plans, &RecoveryNotices::default(), u64::MAX)
             .unwrap();
@@ -9550,7 +9675,7 @@ mod tests {
         fill_notice["msg"]["trade_id"] = serde_json::json!("source-fill");
         fill_notice["msg"]["market_ticker"] = serde_json::json!(instrument.id.symbol.as_str());
         let fill_notice = serde_json::from_value(fill_notice).unwrap();
-        state.notice(&fill_notice, false).unwrap();
+        state.test_notice(&fill_notice, false).unwrap();
         let trade = TradeId::from("source-fill");
         let version = state.registry.lock().expect("fill registry").notices()[&trade].version;
         let rest = UnixNanos::from(1_792_112_400_000_000_000);
@@ -9670,7 +9795,7 @@ mod tests {
         fill_notice["msg"]["trade_id"] = serde_json::json!("source-fill");
         fill_notice["msg"]["market_ticker"] = serde_json::json!(instrument.id.symbol.as_str());
         let fill_notice = serde_json::from_value(fill_notice).unwrap();
-        state.notice(&fill_notice, false).unwrap();
+        state.test_notice(&fill_notice, false).unwrap();
         let trade = TradeId::from("source-fill");
         state.record_execution(&[plan_at(owned.clone(), discarded, Vec::new())]);
         assert!(
@@ -9765,7 +9890,7 @@ mod tests {
         fill_notice["msg"]["trade_id"] = serde_json::json!(trade);
         fill_notice["msg"]["market_ticker"] = serde_json::json!(instrument.id.symbol.as_str());
         let fill_notice = serde_json::from_value(fill_notice).unwrap();
-        state.notice(&fill_notice, false).unwrap();
+        state.test_notice(&fill_notice, false).unwrap();
     }
 
     fn retain_and_finish(
@@ -9838,7 +9963,9 @@ mod tests {
             );
             registry.notices()[&t1].version
         };
-        state.bindings.insert(venue, client);
+        state
+            .bindings
+            .install(venue, &state.orders[&client].order, None);
         state.validated_fills.push(super::ProvisionalFill {
             trade: t1,
             version,
@@ -10095,7 +10222,7 @@ mod tests {
                 .clone();
         notice["msg"]["market_ticker"] = serde_json::json!(instrument.id.symbol.as_str());
         let notice = serde_json::from_value(notice).unwrap();
-        state.notice(&notice, false).unwrap();
+        state.test_notice(&notice, false).unwrap();
         let fixtures: Value =
             serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
         let mut position: MarketPosition =
@@ -10599,7 +10726,7 @@ mod tests {
                 .unwrap()["order_partial_payload"]
                 .clone();
         notice["order_id"] = serde_json::json!(source.order_id);
-        state.notice_order(&notice, false).unwrap();
+        state.test_order(&notice, false).unwrap();
         assert_eq!(
             state.start,
             original.ts_init(),
@@ -10646,7 +10773,7 @@ mod tests {
         covered["fill_id"] = "covered-fill".into();
         covered["market_ticker"] = ticker.into();
         covered["ts_ms"] = 1_000.into();
-        state.notice_fill(&covered).unwrap();
+        state.test_fill(&covered).unwrap();
 
         let cutoff = state.begin_recovery();
         let mut notice = messages[late].get("msg").unwrap_or(&messages[late]).clone();
@@ -10657,9 +10784,9 @@ mod tests {
         notice["ts_ms"] = 2_000.into();
         notice["created_ts_ms"] = 2_000.into();
         match late {
-            "fill_native" => state.notice_fill(&notice).unwrap(),
-            "order_updated_payload" => state.notice_order(&notice, false).unwrap(),
-            _ => state.notice_position(&notice).unwrap(),
+            "fill_native" => state.test_fill(&notice).unwrap(),
+            "order_updated_payload" => state.test_order(&notice, false).unwrap(),
+            _ => state.test_position(&notice).unwrap(),
         }
 
         let fixtures: Value =
@@ -10743,7 +10870,7 @@ mod tests {
                 .clone();
         notice["order_id"] = serde_json::json!(source.order_id);
         notice["last_updated_ts_ms"] = serde_json::json!(updated.as_u64() / 1_000_000 + 1);
-        state.notice_order(&notice, false).unwrap();
+        state.test_order(&notice, false).unwrap();
 
         if evidence == 1 {
             source.fill_count_fp = FixedPoint(Decimal::ZERO);
@@ -10808,7 +10935,7 @@ mod tests {
                 .unwrap()["order_created_payload"]
                 .clone();
         notice["order_id"] = serde_json::json!(id.as_str());
-        state.notice_order(&notice, false).unwrap();
+        state.test_order(&notice, false).unwrap();
         assert_eq!(
             state.start,
             UnixNanos::from(if external {
@@ -10971,7 +11098,7 @@ mod tests {
         notice["msg"]["market_ticker"] = serde_json::json!(position.ticker);
         let notice = serde_json::from_value(notice).unwrap();
         state.advance_recovery(UnixNanos::from(u64::MAX - 1000));
-        state.notice(&notice, false).unwrap();
+        state.test_notice(&notice, false).unwrap();
         state.invalidate();
         assert_eq!(state.start, UnixNanos::from(0));
 
@@ -11065,7 +11192,7 @@ mod tests {
                 .clone();
         notice["msg"]["market_ticker"] = serde_json::json!(instrument.id.symbol.as_str());
         let notice = serde_json::from_value(notice).unwrap();
-        state.notice(&notice, false).unwrap();
+        state.test_notice(&notice, false).unwrap();
         let fixtures: Value =
             serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
 
@@ -11142,7 +11269,7 @@ mod tests {
 
         assert!(
             state
-                .notice(&serde_json::from_value(message.clone()).unwrap(), false)
+                .test_notice(&serde_json::from_value(message.clone()).unwrap(), false)
                 .is_err()
         );
         state.invalidate();
@@ -11168,14 +11295,14 @@ mod tests {
         message["msg"]["fees_paid_dollars"] =
             serde_json::to_value(position.fees_paid_dollars).unwrap();
         state
-            .notice(&serde_json::from_value(message.clone()).unwrap(), false)
+            .test_notice(&serde_json::from_value(message.clone()).unwrap(), false)
             .unwrap();
         state
             .check_notices(&snapshot, &[], &RecoveryNotices::default(), u64::MAX)
             .unwrap();
         message["msg"]["position_fp"] = "-0.37".into();
         state
-            .notice(&serde_json::from_value(message).unwrap(), false)
+            .test_notice(&serde_json::from_value(message).unwrap(), false)
             .unwrap();
         assert_eq!(
             state
@@ -11235,13 +11362,13 @@ mod tests {
         message["msg"]["fees_paid_dollars"] =
             serde_json::json!(if malformed { "malformed" } else { "0.000000" });
 
-        let result = state.notice(&serde_json::from_value(message.clone()).unwrap(), false);
+        let result = state.test_notice(&serde_json::from_value(message.clone()).unwrap(), false);
         assert_eq!(result.is_err(), malformed);
         state.invalidate();
         message["msg"]["volume_fp"] = "1.50".into();
         message["msg"]["fees_paid_dollars"] = "0.000000".into();
         state
-            .notice(&serde_json::from_value(message).unwrap(), false)
+            .test_notice(&serde_json::from_value(message).unwrap(), false)
             .unwrap();
 
         let snapshot = super::super::KalshiExecutionSnapshot {

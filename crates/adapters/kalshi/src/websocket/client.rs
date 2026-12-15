@@ -32,6 +32,7 @@ use nautilus_network::{
     http::create_standard_nautilus_headers,
     websocket::{AuthTracker, MessageHandler, SubscriptionState, WebSocketClient, WebSocketConfig},
 };
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -40,7 +41,10 @@ use super::{
     handler::{HandlerCommand, KalshiWsHandler},
     messages::{KalshiSubscription, KalshiUpdateAction, KalshiWsMessage},
 };
-use crate::{common::credential::KalshiCredential, config::KalshiDataClientConfig};
+use crate::{
+    common::credential::KalshiCredential, config::KalshiDataClientConfig,
+    execution::ExecutionNotice,
+};
 
 /// Events from one authenticated protocol generation.
 #[derive(Clone, Debug, PartialEq)]
@@ -73,6 +77,60 @@ impl KalshiWsEvent {
             | Self::Error { generation, .. }
             | Self::BookSequenceGap { generation, .. }
             | Self::BookSnapshotRequested { generation, .. } => *generation,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum ExecutionEvent {
+    Ready { generation: u64 },
+    Error { generation: u64, message: String },
+    Notice(ExecutionNotice),
+}
+
+pub(crate) type ExecutionIntake = Arc<dyn Fn(KalshiWsMessage) -> ExecutionNotice + Send + Sync>;
+
+pub(super) enum EventSender {
+    Data(UnboundedSender<KalshiWsEvent>),
+    Execution(UnboundedSender<ExecutionEvent>, Mutex<ExecutionIntake>),
+}
+
+impl EventSender {
+    pub(super) fn send(&self, event: KalshiWsEvent) -> Result<(), ()> {
+        match self {
+            Self::Data(sender) => sender.send(event).map_err(|_| ()),
+            Self::Execution(sender, intake) => {
+                let event = match event {
+                    KalshiWsEvent::Ready { generation } => ExecutionEvent::Ready { generation },
+                    KalshiWsEvent::Error {
+                        generation,
+                        message,
+                    } => ExecutionEvent::Error {
+                        generation,
+                        message,
+                    },
+                    KalshiWsEvent::Message { message, .. } => {
+                        let admit = intake.lock().expect("execution intake lock").clone();
+                        ExecutionEvent::Notice(admit(message))
+                    }
+                    _ => return Ok(()),
+                };
+                sender.send(event).map_err(|_| ())
+            }
+        }
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        match self {
+            Self::Data(sender) => sender.is_closed(),
+            Self::Execution(sender, _) => sender.is_closed(),
+        }
+    }
+
+    pub(super) async fn closed(&self) {
+        match self {
+            Self::Data(sender) => sender.closed().await,
+            Self::Execution(sender, _) => sender.closed().await,
         }
     }
 }
@@ -111,9 +169,26 @@ impl KalshiWebSocketClient {
     pub fn new(
         config: KalshiDataClientConfig,
     ) -> anyhow::Result<(Self, tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>)> {
-        config.validate()?;
-        let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (events, receiver) = unbounded_channel();
+        Ok((
+            Self::with_events(config, EventSender::Data(events))?,
+            receiver,
+        ))
+    }
 
+    pub(crate) fn new_execution(
+        config: KalshiDataClientConfig,
+        intake: ExecutionIntake,
+    ) -> anyhow::Result<(Self, UnboundedReceiver<ExecutionEvent>)> {
+        let (events, receiver) = unbounded_channel();
+        Ok((
+            Self::with_events(config, EventSender::Execution(events, Mutex::new(intake)))?,
+            receiver,
+        ))
+    }
+
+    fn with_events(config: KalshiDataClientConfig, events: EventSender) -> anyhow::Result<Self> {
+        config.validate()?;
         let inner = Arc::new(Shared {
             config,
             state: Mutex::new(ClientState::default()),
@@ -124,16 +199,12 @@ impl KalshiWebSocketClient {
             ready: AtomicBool::new(false),
             ready_notify: tokio::sync::Notify::new(),
             events,
-            fill_intake: Mutex::new(None),
         });
 
-        Ok((
-            Self {
-                inner,
-                tasks: Arc::new(TaskGroup::new()),
-            },
-            receiver,
-        ))
+        Ok(Self {
+            inner,
+            tasks: Arc::new(TaskGroup::new()),
+        })
     }
 
     /// Connects, authenticates, and waits for retained subscriptions to be confirmed.
@@ -336,20 +407,6 @@ impl KalshiWebSocketClient {
         } else {
             None
         }
-    }
-
-    /// Records scoped fill evidence on the execution connection before a message is queued.
-    ///
-    /// Market-data connections leave this unset. Design:55, Design:68, root 3.
-    pub(crate) fn set_fill_intake(
-        &self,
-        intake: Arc<dyn Fn(&crate::websocket::messages::KalshiWsMessage) + Send + Sync>,
-    ) {
-        *self
-            .inner
-            .fill_intake
-            .lock()
-            .expect("fill intake lock is not poisoned") = Some(intake);
     }
 
     /// Adds one local reference and records intent, including before connection.
@@ -634,11 +691,7 @@ pub(super) struct Shared {
     pub auth: AuthTracker,
     pub ready: AtomicBool,
     pub ready_notify: tokio::sync::Notify,
-    pub events: tokio::sync::mpsc::UnboundedSender<KalshiWsEvent>,
-    /// Execution fill intake. Called under the producer state lock before enqueue.
-    /// Design:55, Design:68, root 3.
-    pub fill_intake:
-        Mutex<Option<Arc<dyn Fn(&crate::websocket::messages::KalshiWsMessage) + Send + Sync>>>,
+    pub events: EventSender,
 }
 
 #[derive(Default)]
@@ -730,6 +783,20 @@ fn connection_config(config: &KalshiDataClientConfig) -> anyhow::Result<WebSocke
         .backend(config.transport_backend)
         .build()?;
     Ok(transport)
+}
+
+#[cfg(test)]
+impl KalshiWebSocketClient {
+    pub(crate) fn wrap_execution_intake(
+        &self,
+        wrap: impl FnOnce(ExecutionIntake) -> ExecutionIntake,
+    ) {
+        let EventSender::Execution(_, intake) = &self.inner.events else {
+            panic!("expected execution socket");
+        };
+        let mut intake = intake.lock().expect("execution intake lock");
+        *intake = wrap(intake.clone());
+    }
 }
 
 #[cfg(all(test, not(all(feature = "simulation", madsim))))]
