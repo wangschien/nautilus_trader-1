@@ -13116,17 +13116,53 @@ async fn settlement_credit_cannot_discharge_unresolved_execution() {
 
 #[tokio::test]
 async fn cumulative_gap_without_fill_rows_holds_close() {
-    assert_cumulative_gap_holds_close(None).await;
+    assert_cumulative_gap_holds_close(None, None).await;
 }
 
 #[tokio::test]
 async fn cumulative_gap_survives_sibling_error() {
     for sibling in ["order-0", "order-b"] {
-        assert_cumulative_gap_holds_close(Some(sibling)).await;
+        assert_cumulative_gap_holds_close(Some(sibling), None).await;
     }
 }
 
-async fn assert_cumulative_gap_holds_close(failing_sibling: Option<&str>) {
+#[tokio::test]
+async fn report_gaps_retain_cumulative_evidence() {
+    use nautilus_model::orders::stubs::TestOrderEventStubs;
+
+    for schedule in ["positions", "mass page", "fill page", "fill zero"] {
+        assert_cumulative_gap_holds_close(None, Some(schedule)).await;
+    }
+    let mut peer = ProofPeer::open_book_scoped("0.60", "0.30", "0.30", false, false, false).await;
+    let mut init = peer.cached_order.init_event().clone();
+    init.client_order_id = CLIENT.into();
+    let mut order = OrderAny::try_from(init).unwrap();
+    order
+        .apply(TestOrderEventStubs::submitted(&order, peer.account_id))
+        .unwrap();
+    peer.private.state.lock().unwrap().restore(order);
+    replace_row_client_id(&peer, VENUE_ORDER, CLIENT);
+    peer.set_fill("0.50", "0.10", "0.30");
+    peer.books.lock().unwrap().fills["fills"][0]["is_taker"] = false.into();
+    assert!(!is_complete(&peer.recover().await));
+    {
+        let state = peer.private.state.lock().unwrap();
+        assert!(state.bindings.get(&VENUE_ORDER.into()).is_none());
+        let registry = state.registry.lock().unwrap();
+        assert!(registry.expectation(CLIENT.into(), peer.trade_id).is_some());
+    }
+    let client = admission_client(&peer, Rc::new(RefCell::new(Cache::default())));
+    {
+        let mut books = peer.books.lock().unwrap();
+        books.orders["orders"] = serde_json::json!([]);
+        books.fills["fills"][0]["count_fp"] = "0.31".into();
+    }
+    let err = run_fill_report(&client, &peer, false).await.unwrap_err();
+    assert_eq!(err.to_string(), "orphan fill contradicts bound execution");
+    peer.shutdown().await;
+}
+
+async fn assert_cumulative_gap_holds_close(failing_sibling: Option<&str>, schedule: Option<&str>) {
     use nautilus_common::messages::{ExecutionEvent, ExecutionReport};
 
     use super::super::settlement::{Registration, publish_close};
@@ -13175,7 +13211,76 @@ async fn assert_cumulative_gap_holds_close(failing_sibling: Option<&str>) {
         let mut books = peer.books.lock().unwrap();
         books.orders["orders"][0]["status"] = "executed".into();
     }
-    if failing_sibling.is_some() {
+    use super::super::FILL_SHORTFALL;
+    let shortfall =
+        |result: anyhow::Result<()>| assert_eq!(result.unwrap_err().to_string(), FILL_SHORTFALL);
+    let client = schedule.map(|_| admission_client(&peer, Rc::clone(&owner.cache)));
+    if let (Some(schedule), Some(client)) = (schedule, &client) {
+        stage_account(&owner.cache, peer.emitted_account.as_ref().unwrap());
+        assert!(passive_connected(client));
+        let page = schedule.ends_with("page");
+        if page {
+            peer.push_fill("maker-b", "0.30", "2026-10-17T03:31:31Z");
+            if schedule == "mass page" {
+                peer.push_fill(TRADE, "0.30", "2026-10-17T03:31:30Z");
+            }
+            let mut books = peer.books.lock().unwrap();
+            books.fills["fills"][0]["order_id"] = "order-b".into();
+            for fill in books.fills["fills"].as_array_mut().unwrap() {
+                fill["is_taker"] = false.into();
+            }
+            books.orders["orders"][1]["fill_count_fp"] = "0.30".into();
+            books.fills["cursor"] = "next".into();
+            books.fail_live_fills_after = Some(books.live_fill_hits + 1);
+        } else if schedule == "positions" {
+            peer.books.lock().unwrap().overrides.push((
+                "/portfolio/positions",
+                500,
+                serde_json::Value::Null,
+            ));
+        }
+        let mass = matches!(schedule, "positions" | "mass page");
+        let err = run_fill_report(client, &peer, mass).await.unwrap_err();
+        let expected = if schedule == "fill zero" {
+            FILL_SHORTFALL
+        } else {
+            "500"
+        };
+        assert!(format!("{err:#}").contains(expected));
+        assert_eq!(peer.requests.len(), 1);
+        assert!(!passive_connected(client));
+        let start = peer.private.state.lock().unwrap().start;
+        assert_eq!(start, peer.cached_order.ts_init());
+
+        if page {
+            assert_eq!(rest_contains(&peer, TRADE), mass);
+            assert_eq!(rest_contains(&peer, "maker-b"), mass);
+        }
+        peer.books.lock().unwrap().overrides.clear();
+        omit_local_fill(&peer);
+        peer.set_fill("0.00", "0.50", "0.00");
+        let orders = {
+            let mut books = peer.books.lock().unwrap();
+            books.orders["orders"][0]["status"] = "resting".into();
+            std::mem::replace(&mut books.orders["orders"], serde_json::json!([]))
+        };
+        shortfall(run_fill_report(client, &peer, false).await);
+        peer.books.lock().unwrap().orders["orders"] = orders;
+        shortfall(run_fill_report(client, &peer, false).await);
+        assert_eq!(peer.requests.len(), 1);
+        if page {
+            let required = peer
+                .private
+                .state
+                .lock()
+                .unwrap()
+                .report_gap(VENUE_ORDER.into(), None);
+            assert_eq!(required, Decimal::new(50, 2));
+            assert!(!publish_close(&data, close).unwrap());
+            peer.shutdown().await;
+            return;
+        }
+    } else if failing_sibling.is_some() {
         peer.books.lock().unwrap().orders["orders"][1]["no_price_dollars"] = "0.45".into();
         let e = peer
             .recover_result()
@@ -13228,6 +13333,9 @@ async fn assert_cumulative_gap_holds_close(failing_sibling: Option<&str>) {
     }
     assert!(owner.cache.borrow().is_order_closed(&b));
     peer.push_fill(TRADE, "0.30", "2026-10-17T03:31:30Z");
+    if schedule.is_some() {
+        peer.books.lock().unwrap().fills["fills"][0]["is_taker"] = false.into();
+    }
     assert!(!is_complete(&peer.recover().await));
     assert!(
         peer.drain()
@@ -13284,6 +13392,33 @@ async fn assert_cumulative_gap_holds_close(failing_sibling: Option<&str>) {
         .unwrap()
         .filled_qty();
     assert_eq!(filled, Quantity::from("0.50"));
+    if schedule == Some("fill zero") {
+        let client = client.as_ref().unwrap();
+        assert!(passive_connected(client));
+        let requests = peer.requests.len();
+        let mut saved = std::mem::take(&mut peer.books.lock().unwrap().fills["fills"]);
+        for rows in [1, 0] {
+            peer.books.lock().unwrap().fills["fills"] =
+                saved.as_array().unwrap()[..rows].to_vec().into();
+            shortfall(run_fill_report(client, &peer, false).await);
+            assert!(passive_connected(client));
+            assert_eq!(peer.requests.len(), requests);
+        }
+        {
+            let mut books = peer.books.lock().unwrap();
+            books.orders["orders"] = serde_json::json!([]);
+            books.fills["fills"] = saved.clone();
+        }
+        let err = run_fill_report(client, &peer, false).await.unwrap_err();
+        assert_eq!(err.to_string(), "fill lacks order evidence");
+        assert!(passive_connected(client));
+        assert_eq!(peer.requests.len(), requests);
+        saved[0]["yes_price_dollars"] = "0.610000".into();
+        saved[0]["no_price_dollars"] = "0.390000".into();
+        peer.books.lock().unwrap().fills["fills"] = saved;
+        let err = run_fill_report(client, &peer, false).await.unwrap_err();
+        assert_eq!(err.to_string(), "orphan fill contradicts bound execution");
+    }
     peer.shutdown().await;
 }
 

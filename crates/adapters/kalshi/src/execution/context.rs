@@ -654,7 +654,7 @@ pub(super) struct VenueBindings(
 );
 
 impl VenueBindings {
-    fn get(&self, venue: &VenueOrderId) -> Option<ClientOrderId> {
+    pub(super) fn get(&self, venue: &VenueOrderId) -> Option<ClientOrderId> {
         self.0
             .read()
             .expect("venue bindings")
@@ -777,7 +777,7 @@ pub struct PrivateState {
 }
 
 /// Converts an already scoped venue row to the registry's evidence fields.
-fn snapshot_fill_terms(fill: &Fill) -> Option<FillTerms> {
+pub(super) fn snapshot_fill_terms(fill: &Fill) -> Option<FillTerms> {
     if fill.market_ticker != fill.ticker
         || fill.fill_id.is_empty()
         || fill.fill_id != fill.trade_id
@@ -2658,17 +2658,44 @@ impl PrivateState {
     }
 
     pub(super) fn retain_fill_gap(&mut self, gap: &MissingFillDetail) {
-        self.retain_cumulative(
+        let key = (
             gap.venue_order_id,
             gap.instrument_id,
-            gap.required,
             gap.earliest,
-        )
-        .rest_shortfall = true;
-        if let Some(receipt) = &gap.receipt {
-            let mut barrier = self.barrier.lock().expect("settlement barrier lock");
+            gap.required,
+        );
+        self.retain_report_gap(key, gap.receipt.as_ref(), false);
+    }
+
+    pub(super) fn report_gap(&self, venue: VenueOrderId, scope: Option<InstrumentId>) -> Decimal {
+        self.notices_orders
+            .get(&venue)
+            .filter(|n| n.rest_shortfall && scope.is_none_or(|id| n.instrument == Some(id)))
+            .map_or(Decimal::ZERO, |n| n.filled)
+    }
+
+    pub(super) fn retain_report_gap(
+        &mut self,
+        (venue, instrument, start, required): (VenueOrderId, InstrumentId, UnixNanos, Decimal),
+        receipt: Option<&OrderStatusReport>,
+        owner: bool,
+    ) -> bool {
+        if owner && self.report_gap(venue, None) >= required && start >= self.start {
+            return false;
+        }
+        self.retain_cumulative(venue, instrument, required, start)
+            .rest_shortfall = true;
+        let mut barrier = self.barrier.lock().expect("settlement barrier lock");
+        if let Some(receipt) = receipt {
             barrier.admit_order(receipt);
         }
+        if owner {
+            self.session = UUID4::new().to_string();
+            self.epoch = None;
+            self.reports_admitted = true;
+            barrier.invalidate(&self.session);
+        }
+        true
     }
 
     pub(super) fn resolve_mutation(
@@ -4014,11 +4041,7 @@ impl PrivateState {
         );
 
         let reported = source.fill_count_fp.0;
-        let required = self
-            .notices_orders
-            .get(&venue_id)
-            .filter(|notice| notice.rest_shortfall)
-            .map_or(reported, |notice| notice.filled.max(reported));
+        let required = self.report_gap(venue_id, None).max(reported);
         if required == reported && self.order_is_stale(source, fills, &order, ts_last) {
             return Ok(None);
         }

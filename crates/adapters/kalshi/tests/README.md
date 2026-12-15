@@ -141,7 +141,9 @@ Deferred production behavior (B1-8)
 - Block 3 owns duplicate recovery balance reads and actual read cadence (RP-34).
 - Block 4 owns prior-window account-wide Fill and UserOrder readiness loss, queued foreign notifications
   invalidating a pass (RP-62), and missing subaccount annotations discarding genuine evidence (RP-97).
-- Block 5 owns independent progress when a parent order or complete fill detail is unavailable (RP-67/RP-68).
+- Block 5b2 returns complete standalone fill groups independently when a sibling lacks a parent or
+  execution detail (RP-67/RP-68). Targeted and mass reports fail on required gaps. The internal witness
+  checks cumulative recovery evidence after fill-page and position-source failures.
 
 Run from the repository root for B1-9.
 

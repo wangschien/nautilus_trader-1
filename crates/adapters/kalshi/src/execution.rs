@@ -80,12 +80,13 @@ use rust_decimal::Decimal;
 use self::{
     account::AccountRefresh,
     context::{RecoveryContextError, StartupCash, VenueBindings},
-    fill_registry::{CacheLookup, FillRegistry},
+    fill_registry::{CacheLookup, FillRegistry, FillTerms},
     mutation::{ADMISSION_TIMEOUT, Command, Mutation, PendingMutation},
     settlement::Registration,
     snapshot::{
-        FillPage, collect_fills_with, collect_orders, collect_positions_current,
+        FillPage, MissingParent, collect_fills_with, collect_orders, collect_positions_current,
         collect_recovery_snapshot, collect_snapshot_at, load_definition, timestamp,
+        validate_orphan,
     },
     stream::{PrivateStream, PrivateStreamCommand, ScopedIntake},
 };
@@ -118,6 +119,7 @@ use crate::{
     },
 };
 
+const FILL_SHORTFALL: &str = "order fills are not yet completely visible";
 type InstrumentDefinitions = RwLock<HashMap<InstrumentId, BinaryOption>>;
 
 #[derive(Default)]
@@ -128,6 +130,7 @@ struct ReportIntake {
     deferred: HashMap<VenueOrderId, (VenueOrder, Vec<(Fill, UnixNanos)>)>,
     identity_error: Option<anyhow::Error>,
     refresh_due: bool,
+    recovery_requested: bool,
     // Eligible conversions and whether they already reached the registry as owned evidence.
     checked_fills: HashMap<(VenueOrderId, TradeId), bool>,
 }
@@ -138,7 +141,7 @@ enum ReportFillOwner {
 }
 
 enum ReportFill {
-    Unresolved,
+    Unresolved(Option<FillTerms>),
     PreviouslyApplied,
     NoLocalIndication,
 }
@@ -2274,20 +2277,27 @@ impl ExecutionClient for KalshiExecutionClient {
             cmd.end,
             |page| self.retain_report_page(|id| orders.get(id), page, &mut intake),
         )
-        .await?
-        .into_sorted();
-        if let Some(e) = intake.identity_error {
-            return Err(e);
+        .await
+        .map(|fills| fills.into_sorted());
+        let (mut reports, mut orphans) = (Vec::new(), HashSet::new());
+        let result = async {
+            let fills = fills?;
+            intake.identity_error.take().map_or(Ok(()), Err)?;
+            for value in &fills {
+                if let Some(order) = orders.get(&value.order_id) {
+                    reports.push(self.fill_report(value, order, ts_init, &mut intake).await?);
+                } else if orphans.insert(VenueOrderId::from(value.order_id.as_str())) {
+                    let gap = MissingParent {
+                        venue_order_id: value.order_id.as_str().into(),
+                        ticker: Some(value.ticker.as_str().into()),
+                        earliest: timestamp(&value.created_time).ok(),
+                    };
+                    log::warn!("{gap}");
+                }
+            }
+            Ok(())
         }
-        let mut reports = Vec::new();
-
-        for value in &fills {
-            let order = orders
-                .get(value.order_id.as_str())
-                .context("fill lacks order evidence")?;
-            reports.push(self.fill_report(value, order, ts_init, &mut intake).await?);
-        }
-
+        .await;
         let selected_orders = orders.values().filter(|order| {
             cmd.instrument_id
                 .is_none_or(|id| id.symbol.as_str() == order.ticker)
@@ -2296,7 +2306,34 @@ impl ExecutionClient for KalshiExecutionClient {
                     .is_none_or(|id| id.as_str() == order.order_id)
         });
 
-        validate_fill_coverage(selected_orders, &reports, cmd.start, cmd.end)?;
+        let window = (cmd.start, cmd.end);
+        let observed = result.is_ok().then_some(reports.as_slice());
+        let gaps = result.and(fill_gaps(self, selected_orders, observed, window, &intake))?;
+        reports.retain(|report| !gaps.contains(&report.venue_order_id));
+        anyhow::ensure!(
+            !reports.is_empty() || orphans.is_empty(),
+            "fill lacks order evidence"
+        );
+        if let (Some(id), None, None) = (cmd.venue_order_id, cmd.start, cmd.end)
+            && reports.is_empty()
+        {
+            let state = self.private.lock().expect("private state lock");
+            let required = state.report_gap(id, cmd.instrument_id);
+            anyhow::ensure!(required.is_zero(), FILL_SHORTFALL);
+            let registry = state.registry.lock().expect("fill registry");
+            let retained = registry.rest_rows().values().any(|row| {
+                row.venue_order_id == id.as_str()
+                    && ticker.is_none_or(|ticker| row.ticker == ticker)
+            });
+            if retained {
+                anyhow::bail!(if orders.contains_key(id.as_str()) {
+                    FILL_SHORTFALL
+                } else {
+                    "fill lacks order evidence"
+                });
+            }
+        }
+        anyhow::ensure!(!reports.is_empty() || gaps.is_empty(), FILL_SHORTFALL);
         self.admit_reports(&[], &reports, Some(&intake), None)?;
         Ok(reports)
     }
@@ -2359,13 +2396,17 @@ impl ExecutionClient for KalshiExecutionClient {
             recovery_start: Some(recovery_start),
             ..Default::default()
         };
+        let (mut order_evidence, window) = (None, (start, Some(requested_at)));
         let snapshot = collect_snapshot_at(
             &self.http,
             &self.config.account_query(),
             start,
             max_pages,
             requested_at,
-            |orders, page| self.retain_report_page(|id| orders.get(id), page, &mut intake),
+            |orders, page| {
+                order_evidence.get_or_insert_with(|| orders.clone());
+                self.retain_report_page(|id| orders.get(id), page, &mut intake);
+            },
         )
         .await;
         let reports = async {
@@ -2394,6 +2435,8 @@ impl ExecutionClient for KalshiExecutionClient {
                 fills.push(report);
             }
 
+            order_evidence = None;
+            let coverage = fill_gaps(self, snapshot.orders.iter(), Some(&fills), window, &intake);
             let mut orders = Vec::new();
             let mut omitted = 0;
             let mut omitted_history = HashSet::new();
@@ -2424,12 +2467,7 @@ impl ExecutionClient for KalshiExecutionClient {
                 }
             }
 
-            validate_fill_coverage(
-                snapshot.orders.iter(),
-                &fills,
-                start,
-                Some(snapshot.ts_init),
-            )?;
+            anyhow::ensure!(coverage?.is_empty(), FILL_SHORTFALL);
 
             let mut positions = Vec::new();
 
@@ -2461,6 +2499,8 @@ impl ExecutionClient for KalshiExecutionClient {
             Ok(reports) => reports,
             Err(e) => {
                 self.refresh_report_intake(&mut intake, None);
+                let orders = order_evidence.iter().flat_map(HashMap::values);
+                let _ = fill_gaps(self, orders, None, window, &intake);
                 return Err(e);
             }
         };
@@ -2563,6 +2603,7 @@ impl KalshiExecutionClient {
             }
             self.recheck_report_intake(&private, cache, &mut registry, intake, None);
         }
+        intake.recovery_requested |= intake.refresh_due;
         self.wake_report_recovery(std::mem::take(&mut intake.refresh_due));
     }
 
@@ -2581,8 +2622,19 @@ impl KalshiExecutionClient {
             ts,
             !matches!(disposition, Ok(ReportFill::PreviouslyApplied)),
         );
-        if let Err(e) = disposition {
-            intake.identity_error.get_or_insert(e);
+        match disposition {
+            Ok(ReportFill::Unresolved(Some(terms))) => registry.retain_rest(
+                &fill.fill_id,
+                &fill.trade_id,
+                &fill.ticker,
+                &fill.order_id,
+                ts,
+                Some(terms),
+            ),
+            Err(e) => {
+                intake.identity_error.get_or_insert(e);
+            }
+            _ => {}
         }
     }
 
@@ -2607,6 +2659,7 @@ impl KalshiExecutionClient {
             let mut registry = private.registry.lock().expect("fill registry");
             self.recheck_report_intake(&private, cache.as_deref(), &mut registry, intake, order);
         }
+        intake.recovery_requested |= intake.refresh_due;
         self.wake_report_recovery(std::mem::take(&mut intake.refresh_due));
     }
 
@@ -2774,16 +2827,13 @@ impl KalshiExecutionClient {
         fill: &Fill,
         source: Option<&VenueOrder>,
     ) -> anyhow::Result<ReportFill> {
-        let Some(source) = source else {
-            return Ok(ReportFill::Unresolved);
-        };
-
         let venue = VenueOrderId::new_checked(&fill.order_id)?;
         let instrument = parse_instrument_id(&fill.ticker)?;
         anyhow::ensure!(
-            source.order_id == fill.order_id
-                && source.ticker == fill.ticker
-                && fill.market_ticker == fill.ticker,
+            fill.market_ticker == fill.ticker
+                && source.is_none_or(
+                    |order| order.order_id == fill.order_id && order.ticker == fill.ticker
+                ),
             "fill order or instrument identity mismatch"
         );
         anyhow::ensure!(
@@ -2792,18 +2842,58 @@ impl KalshiExecutionClient {
         );
         let trade = TradeId::new_checked(&fill.trade_id)?;
         let notice = registry.notices().get(&trade);
-        let (client_id, local) = self.report_order_identity(private, registry, cache, source)?;
+        let orphan_terms = source
+            .is_none()
+            .then_some(fill)
+            .and_then(context::snapshot_fill_terms);
         anyhow::ensure!(
             notice.is_none_or(|notice| {
                 !notice.malformed_order
                     && notice.order.is_none_or(|id| id == venue)
                     && (notice.ticker.is_empty() || notice.ticker == fill.ticker)
+                    && notice.instrument.is_none_or(|id| id == instrument)
             }) && registry.rest_rows().get(&trade).is_none_or(|row| {
                 (row.venue_order_id.is_empty() || row.venue_order_id == fill.order_id)
                     && (row.ticker.is_empty() || row.ticker == fill.ticker)
+                    && (source.is_some() || row.terms.is_none() || row.terms == orphan_terms)
             }),
             "fill identity conflict"
         );
+        let registry_owner =
+            orphan_terms.and_then(|terms| registry.owned_report_client(None, trade, terms));
+        let (client_id, local) = if let Some(source) = source {
+            self.report_order_identity(private, registry, cache, source)?
+        } else {
+            let mapped = cache.and_then(|c| c.client_order_id(&venue).copied());
+            let owner = private.bindings.get(&venue).or(mapped).or(registry_owner);
+            let id = owner.unwrap_or_else(|| venue.as_str().into());
+            let cached = cache.and_then(|c| c.order_ref(&id));
+            let local = private.orders.get(&id).map(|ctx| &ctx.order);
+            let mut orders = cached.as_deref().into_iter().chain(local);
+            let side = orders.clone().next().map(Order::order_side);
+            validate_orphan(fill, side)?;
+            let forward = cache.and_then(|c| c.venue_order_id(&id));
+            anyhow::ensure!(
+                mapped.is_none_or(|owner| owner == id)
+                    && registry_owner.is_none_or(|owner| owner == id)
+                    && forward.is_none_or(|id| *id == venue)
+                    && orders.all(|order| {
+                        order.instrument_id() == instrument
+                            && side == Some(order.order_side())
+                            && order
+                                .account_id()
+                                .is_none_or(|id| id == self.core.account_id)
+                            && order.venue_order_id().is_none_or(|id| id == venue)
+                    }),
+                "orphan fill identity mismatch"
+            );
+            let terms = orphan_terms.context("invalid orphan fill terms")?;
+            anyhow::ensure!(
+                registry.evaluate(id, trade, Some(terms)).source_eligible(),
+                "orphan fill contradicts bound execution"
+            );
+            (Some(id), true)
+        };
         if notice.is_none_or(|notice| notice.rest_covered)
             && let Some(id) = client_id
             && let Some(order) = cache.and_then(|cache| cache.order_ref(&id))
@@ -2814,7 +2904,8 @@ impl KalshiExecutionClient {
                         && event.instrument_id == instrument
                         && event.venue_order_id == venue
                         && event.client_order_id == id
-                        && event.trade_id == trade)
+                        && event.trade_id == trade
+                        && orphan_terms.is_none_or(|terms| FillTerms::from_event(event) == Some(terms)))
             })
         {
             return Ok(ReportFill::PreviouslyApplied);
@@ -2825,7 +2916,9 @@ impl KalshiExecutionClient {
             return Ok(ReportFill::NoLocalIndication);
         }
 
-        Ok(ReportFill::Unresolved)
+        Ok(ReportFill::Unresolved(
+            orphan_terms.filter(|_| registry_owner.is_none()),
+        ))
     }
 
     fn check_omission_ownership(
@@ -3092,14 +3185,15 @@ fn order_in_window(
     Ok(start.is_none_or(|start| last >= start) && end.is_none_or(|end| last <= end))
 }
 
-fn validate_fill_coverage<'a>(
+fn fill_gaps<'a>(
+    client: &KalshiExecutionClient,
     orders: impl Iterator<Item = &'a VenueOrder>,
-    fills: &[FillReport],
-    start: Option<UnixNanos>,
-    end: Option<UnixNanos>,
-) -> anyhow::Result<()> {
+    fills: Option<&[FillReport]>,
+    (start, end): (Option<UnixNanos>, Option<UnixNanos>),
+    intake: &ReportIntake,
+) -> anyhow::Result<HashSet<VenueOrderId>> {
     let mut fill_counts = HashMap::new();
-    for report in fills {
+    for report in fills.into_iter().flatten() {
         let count = fill_counts
             .entry(report.venue_order_id)
             .or_insert(Decimal::ZERO);
@@ -3108,7 +3202,11 @@ fn validate_fill_coverage<'a>(
             .context("fill count overflow")?;
     }
 
-    for order in orders {
+    let (mut gaps, mut wake) = (HashSet::new(), false);
+    let mut private = client.private.lock().expect("private state lock");
+    let defs = client.definitions.read().expect("instrument definitions");
+    let cache = client.core.cache();
+    let mut check = |order: &VenueOrder| -> anyhow::Result<()> {
         let id = VenueOrderId::new_checked(&order.order_id)?;
         let count = fill_counts.get(&id).copied().unwrap_or(Decimal::ZERO);
         anyhow::ensure!(
@@ -3120,14 +3218,49 @@ fn validate_fill_coverage<'a>(
         anyhow::ensure!(created <= updated, "order timestamps out of sequence");
 
         if start.is_none_or(|start| created >= start) && end.is_none_or(|end| updated <= end) {
-            anyhow::ensure!(
-                count == order.fill_count_fp.0,
-                "order fills are not yet completely visible"
-            );
+            let required = private.report_gap(id, None).max(order.fill_count_fp.0);
+            if count >= required {
+                return Ok(());
+            }
+            let instrument = parse_instrument_id(&order.ticker)?;
+            let (owner, _) = client.report_order_identity(
+                &private,
+                &private.registry.lock().expect("fill registry"),
+                Some(&cache),
+                order,
+            )?;
+            let cached = owner.and_then(|id| cache.order_ref(&id));
+            let local = private.source_order(order)?;
+            let known = cached.as_deref().or(local.as_ref());
+            let earliest = known.map_or(created, |order| created.min(order.ts_init()));
+            if fills.is_some() {
+                gaps.insert(id);
+                log::warn!("Missing fill detail {id} {instrument} {earliest}: {count}/{required}");
+            }
+            let cached = cache.instrument(&instrument);
+            let definition = defs.get(&instrument).or(match cached {
+                Some(InstrumentAny::BinaryOption(definition)) => Some(definition),
+                _ => None,
+            });
+            if let Some(definition) = definition {
+                validate_definition(definition, client.config.exchange_index)?;
+                let receipt =
+                    reports::order(order, definition, client.core.account_id, known, updated)?;
+                let requirement = (id, instrument, earliest, required);
+                if known.is_none_or(|order| order.filled_qty().as_decimal() < required) {
+                    wake |= private.retain_report_gap(requirement, receipt.as_ref(), true);
+                }
+            }
         }
+        Ok(())
+    };
+    let result = orders.map(&mut check).fold(Ok(()), Result::and);
+    if wake {
+        client.ready.store(false, Ordering::Release);
     }
-
-    Ok(())
+    drop(private);
+    client.wake_report_recovery(wake && !intake.recovery_requested);
+    result.map(|()| gaps)
 }
 
 impl KalshiExecutionClient {

@@ -2094,6 +2094,208 @@ async fn standalone_fills_enforce_coverage_only_for_the_requested_window(#[case]
     .unwrap();
 }
 
+async fn gap_report_peer(
+    replies: Vec<Value>,
+    known: usize,
+) -> (KalshiExecutionClient, tokio::task::JoinHandle<()>) {
+    let (listener, address) = http::bind_peer(0).await;
+    let peer = tokio::spawn(async move {
+        rest::quota_discovery(&listener).await;
+        for body in replies {
+            rest::reply(&listener, 200, body).await;
+        }
+    });
+    (report_client(address, known, true).0, peer)
+}
+
+fn gap_report_rows(case: &str, first: bool) -> (Value, UnixNanos) {
+    let mut f = report_fixtures();
+    let now = jiff::Timestamp::now().as_second();
+    let time = |secs| jiff::Timestamp::from_second(now - secs).unwrap();
+    let sibling_event = time(10);
+    let mut a = f["orders"]["orders"][0].clone();
+    a["last_update_time"] = time(2).to_string().into();
+    let mut b = a.clone();
+    b["created_time"] = time(20).to_string().into();
+    b["client_order_id"] = "client-b".into();
+    b["order_id"] = "order-b".into();
+    b["fill_count_fp"] = "0.30".into();
+    let age = if case == "clipped" { 90 } else { 20 };
+    a["created_time"] = time(age).to_string().into();
+    a["fill_count_fp"] = "0.50".into();
+    let mut a1 = f["fills"]["fills"][0].clone();
+    a1["count_fp"] = "0.30".into();
+    a1["is_taker"] = false.into();
+    let mut b1 = a1.clone();
+    b1["order_id"] = "order-b".into();
+    b1["created_time"] = sibling_event.to_string().into();
+    a1["created_time"] = time(if first { 12 } else { 8 }).to_string().into();
+    let mut a2 = a1.clone();
+    for (row, id) in [(&mut b1, "maker-b"), (&mut a2, "maker-a2")] {
+        row["fill_id"] = id.into();
+        row["trade_id"] = id.into();
+    }
+    a2["count_fp"] = "0.20".into();
+    match case {
+        "direction" => {
+            a2["book_side"] = "bid".into();
+            a2["outcome_side"] = "yes".into();
+        }
+        "identity" => a2["market_ticker"] = "other-market".into(),
+        "economics" => a2["fee_cost"] = "-0.01".into(),
+        "excess" => a2["count_fp"] = "0.30".into(),
+        _ => {}
+    }
+    let mut orders = vec![b, a];
+    if matches!(case, "parent" | "direction" | "identity" | "economics") {
+        orders.pop();
+    }
+    let mut fills = vec![b1, a1, a2];
+    let count = match case {
+        "zero" => 1,
+        "parent" | "detail" | "clipped" => 2,
+        _ => 3,
+    };
+    fills.truncate(count);
+    f["orders"]["orders"] = orders.into();
+    f["fills"]["fills"] = fills.into();
+    f["positions"]["market_positions"] = serde_json::json!([]);
+    let ts = sibling_event.as_second().cast_unsigned() * 1_000_000_000;
+    (f, ts.into())
+}
+
+fn assert_sibling_fill(report: &nautilus_model::reports::FillReport, ts: UnixNanos) {
+    assert_eq!(report.venue_order_id, "order-b".into());
+    assert_eq!(report.client_order_id, Some("client-b".into()));
+    assert_eq!(report.trade_id, "maker-b".into());
+    assert_eq!(report.last_qty, Quantity::from("0.30"));
+    assert_eq!(report.last_px, Price::from("0.123456"));
+    assert_eq!(report.order_side, OrderSide::Sell);
+    assert_eq!(report.liquidity_side, LiquiditySide::Maker);
+    let fee = report.commission.as_decimal();
+    assert_eq!(fee, rust_decimal::Decimal::new(1, 6));
+    assert_eq!(report.ts_event, ts);
+}
+
+#[rstest]
+#[case("parent", "")]
+#[case("detail", "")]
+#[case("zero", "")]
+#[case("direction", "orphan fill direction contradicts bound order")]
+#[case("identity", "fill order or instrument identity mismatch")]
+#[case("economics", "negative fill fee")]
+#[case("excess", "collected fills exceed order filled count")]
+#[tokio::test]
+async fn mixed_fill_reports_isolate_missing_order_evidence(
+    #[case] case: &str,
+    #[case] error: &str,
+    #[values(true, false)] first: bool,
+) {
+    let (f, ts) = gap_report_rows(case, first);
+    let fill_replies = |f: &Value| snapshot_replies(f).into_iter().take(5);
+    let mut replies: Vec<_> = fill_replies(&f).collect();
+    let mut cmd = GenerateFillReports::new(UUID4::new(), ts, None, None, None, None, None, None);
+    cmd.end = (case == "excess").then_some(UnixNanos::from(ts.as_u64() + 4_000_000_000));
+    if error.is_empty() {
+        let mut only_a = f.clone();
+        for key in ["orders", "fills"] {
+            only_a[key][key].as_array_mut().unwrap().remove(0);
+        }
+        let (complete, _) = gap_report_rows("complete", first);
+        if case == "parent" {
+            let mut contrary = f.clone();
+            contrary["fills"]["fills"][1]["count_fp"] = "0.31".into();
+            let mut absent = only_a.clone();
+            absent["fills"]["fills"].as_array_mut().unwrap().clear();
+            let mut stale = absent.clone();
+            let mut order = complete["orders"]["orders"][1].clone();
+            order["fill_count_fp"] = "0.00".into();
+            order["remaining_count_fp"] = order["initial_count_fp"].clone();
+            stale["orders"]["orders"] = vec![order].into();
+            replies.extend([stale, absent, contrary].iter().flat_map(fill_replies));
+        }
+        for book in [&f, &only_a, &complete] {
+            replies.extend(fill_replies(book));
+        }
+    }
+    let (client, peer) = gap_report_peer(replies, if case == "parent" { 0 } else { 2 }).await;
+    let result = client.generate_fill_reports(cmd.clone()).await;
+    if error.is_empty() {
+        let fills = result.unwrap();
+        assert_eq!(fills.len(), 1);
+        assert_sibling_fill(&fills[0], ts);
+        let mut target = cmd.clone();
+        target.venue_order_id = Some("order-a".into());
+        if case == "parent" {
+            for (command, expected) in [
+                (target.clone(), "order fills are not yet completely visible"),
+                (target.clone(), "fill lacks order evidence"),
+                (cmd.clone(), "fill identity conflict"),
+            ] {
+                let err = client.generate_fill_reports(command).await.unwrap_err();
+                assert_eq!(err.to_string(), expected);
+            }
+        }
+        assert!(client.generate_fill_reports(target.clone()).await.is_err());
+        assert!(client.generate_fill_reports(cmd).await.is_err());
+        assert_a_executions(&client.generate_fill_reports(target).await.unwrap(), 2);
+    } else {
+        assert!(result.unwrap_err().to_string().contains(error));
+    }
+    peer.await.unwrap();
+}
+
+fn assert_a_executions(fills: &[nautilus_model::reports::FillReport], count: usize) {
+    assert_eq!(fills.len(), count);
+    for (fill, (trade, qty)) in fills.iter().zip([("fill-a", "0.30"), ("maker-a2", "0.20")]) {
+        assert_eq!(fill.venue_order_id, "order-a".into());
+        assert_eq!(fill.client_order_id, Some("client-a".into()));
+        assert_eq!(fill.trade_id, trade.into());
+        assert_eq!(fill.last_qty, Quantity::from(qty));
+    }
+}
+
+#[rstest]
+#[case("parent", "fill has no authoritative order evidence")]
+#[case("detail", "order fills are not yet completely visible")]
+#[case("zero", "order fills are not yet completely visible")]
+#[case("excess", "collected fills exceed order filled count")]
+#[case("complete", "")]
+#[case("clipped", "order fills are not yet completely visible")]
+#[tokio::test]
+async fn required_mass_evidence_gap_returns_error(
+    #[case] case: &str,
+    #[case] error: &str,
+    #[values(None, Some(1))] lookback: Option<u64>,
+) {
+    let (f, ts) = gap_report_rows(case, true);
+    let mut replies = snapshot_replies(&f);
+    replies.truncate(if case == "parent" { 5 } else { 8 });
+    let (client, peer) = gap_report_peer(replies, 2).await;
+    let result = client.generate_mass_status(lookback).await;
+    if error.is_empty() || case == "clipped" && lookback.is_some() {
+        let mass = result.unwrap().unwrap();
+        assert!(mass.reports_complete());
+        assert_eq!(mass.order_reports().len(), 2);
+        let (a, b) = (VenueOrderId::from("order-a"), VenueOrderId::from("order-b"));
+        for (venue, client, qty) in [(a, "client-a", "0.50"), (b, "client-b", "0.30")] {
+            let report = &mass.order_reports()[&venue];
+            assert_eq!(report.venue_order_id, venue);
+            assert_eq!(report.client_order_id, Some(client.into()));
+            assert_eq!(report.filled_qty, Quantity::from(qty));
+        }
+        let count = if case == "complete" { 2 } else { 1 };
+        assert_a_executions(&mass.fill_reports()[&a], count);
+        let fills = &mass.fill_reports()[&b];
+        assert_eq!(fills.len(), 1);
+        assert_sibling_fill(&fills[0], ts);
+        assert!(mass.position_reports().is_empty());
+    } else {
+        assert!(result.unwrap_err().to_string().contains(error));
+    }
+    peer.await.unwrap();
+}
+
 fn report_fixtures() -> Value {
     let mut f = fixtures();
     let instrument = report_instrument();
@@ -2132,7 +2334,7 @@ fn report_instrument() -> BinaryOption {
 
 fn report_client(
     address: std::net::SocketAddr,
-    known: bool,
+    known: impl Into<usize>,
     cached_definition: bool,
 ) -> (KalshiExecutionClient, BinaryOption, Rc<RefCell<Cache>>) {
     let instrument = report_instrument();
@@ -2144,10 +2346,13 @@ fn report_client(
             .unwrap();
     }
 
-    if known {
+    for (client, venue) in [("client-a", "order-a"), ("client-b", "order-b")]
+        .into_iter()
+        .take(known.into())
+    {
         let order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(instrument.id)
-            .client_order_id(ClientOrderId::from("client-a"))
+            .client_order_id(client.into())
             .side(OrderSide::Sell)
             .quantity(Quantity::from_decimal_dp("5.75".parse().unwrap(), 2).unwrap())
             .price(Price::from_decimal_dp("0.123401".parse().unwrap(), 6).unwrap())
@@ -2160,11 +2365,7 @@ fn report_client(
             .unwrap();
         cache
             .borrow_mut()
-            .add_venue_order_id(
-                &ClientOrderId::from("client-a"),
-                &VenueOrderId::from("order-a"),
-                false,
-            )
+            .add_venue_order_id(&client.into(), &venue.into(), false)
             .unwrap();
     }
 

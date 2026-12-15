@@ -214,7 +214,7 @@ fn retain_orders(
     Ok(retained_orders)
 }
 
-fn validate_orphan(fill: &Fill, expected: Option<OrderSide>) -> anyhow::Result<()> {
+pub(super) fn validate_orphan(fill: &Fill, expected: Option<OrderSide>) -> anyhow::Result<()> {
     use nautilus_model::types::{Currency, Money};
 
     use crate::{common::consts, data::parse};
