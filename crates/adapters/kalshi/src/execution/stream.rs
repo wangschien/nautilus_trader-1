@@ -1074,7 +1074,7 @@ impl PrivateStream {
                     source,
                     &definition,
                     self.emitter.account_id(),
-                    cached.as_ref(),
+                    cached,
                     snapshot.ts_init,
                 )
                 .ok()
@@ -1617,13 +1617,13 @@ impl PrivateStream {
                     .lock()
                     .expect("private state lock is not poisoned");
 
-                anyhow::ensure!(
-                    state.source_order(source)?.is_some()
-                        || source.fill_count_fp.0 <= Decimal::ZERO
-                        || self.instruments.contains(&id),
-                    "external fill instrument must be loaded before execution connects"
-                );
-                state.recovery_order(source, &definition, &self.emitter, started_at)?
+                state.recovery_order(
+                    source,
+                    &definition,
+                    &self.emitter,
+                    started_at,
+                    self.instruments.contains(&id),
+                )?
             };
 
             let Some(context) = context else {
@@ -1677,6 +1677,8 @@ impl PrivateStream {
                 fills.push(report);
             }
 
+            let (client, side) = (context.client_order_id(), context.order_side());
+            let (open, leaves, price) = (!context.is_closed(), context.leaves_qty(), context.price());
             let result = self
                 .state
                 .lock()
@@ -1687,7 +1689,7 @@ impl PrivateStream {
                     &definition,
                     &self.emitter,
                     snapshot.ts_init,
-                    context.clone(),
+                    context,
                 );
             let plan = match result {
                 Ok(plan) => plan,
@@ -1697,25 +1699,19 @@ impl PrivateStream {
                 }
             };
 
-            if plan
-                .as_ref()
-                .map_or(!context.is_closed(), OrderPlan::is_open)
-            {
+            if plan.as_ref().map_or(open, OrderPlan::is_open) {
                 let (qty, price) = if let Some(plan) = &plan {
                     plan.hold_terms()
                 } else {
                     (
-                        context.leaves_qty().as_decimal(),
-                        context
-                            .price()
-                            .context("stale order lacks cached price")?
-                            .as_decimal(),
+                        leaves.as_decimal(),
+                        price.context("stale order lacks cached price")?.as_decimal(),
                     )
                 };
 
                 holds.insert(
-                    ReservationId::Client(context.client_order_id()),
-                    super::account::hold(context.order_side(), qty, price)?,
+                    ReservationId::Client(client),
+                    super::account::hold(side, qty, price)?,
                 );
             }
 
@@ -3210,11 +3206,10 @@ mod tests {
 
     /// Test-only acknowledgement for a venue write. GET recovery replies stay on `reply`.
     #[cfg(not(all(feature = "simulation", madsim)))]
-    fn write_ack(method: &str, target: &str, body: &str) -> serde_json::Value {
+    fn write_ack(method: &str, target: &str, body: &str, ts_ms: i64) -> serde_json::Value {
         let path = target.split('?').next().unwrap_or(target);
         let parsed: serde_json::Value =
             serde_json::from_str(body).unwrap_or_else(|_| serde_json::json!({}));
-        let ts_ms = 1_792_800_000_000i64;
         let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
         let order_id = segments
             .get(3)
@@ -3362,7 +3357,7 @@ mod tests {
                 }
                 let payload = String::from_utf8_lossy(&payload);
                 observed.lock().unwrap().push(format!("{method} {target}"));
-                let body = write_ack(method, target, &payload).to_string();
+                let body = write_ack(method, target, &payload, 1_792_800_000_000).to_string();
                 let response = format!(
                     "HTTP/1.1 200 Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()

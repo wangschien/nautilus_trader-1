@@ -17903,13 +17903,13 @@ async fn startup_recollection_and_concurrent_events_share_one_balance_attempt() 
 
 #[tokio::test]
 async fn execution_recovery_completes_while_balance_is_unavailable() {
+    let stage = Cell::new("bootstrap");
     tokio::time::timeout(Duration::from_secs(20), async {
         let peer = Peer::new(None).await;
-        let (harness, mut output, _) = native_consumer(&peer).await;
+        let (harness, mut output, _data) = native_consumer(&peer).await;
         let before = peer.balance_reads.load(Ordering::SeqCst);
         assert_eq!(before, 1);
-        peer.balance_gate
-            .forget_permits(peer.balance_gate.available_permits());
+        peer.balance_gate.forget_permits(peer.balance_gate.available_permits());
         peer.balance.lock().unwrap()["balance_dollars"] = "unavailable".into();
 
         let order = native_order_builder(&harness, "balance-unavailable", OrderSide::Buy)
@@ -17917,43 +17917,45 @@ async fn execution_recovery_completes_while_balance_is_unavailable() {
             .post_only(true)
             .build();
         let id = order.client_order_id();
-        peer.submissions.ack_gate.add_permits(1);
+        stage.set("submit dispatch");
         native_submit(&harness, &order, None);
-        native_wait(&mut output, || {
-            native_status(&harness, id) == OrderStatus::Accepted
-        })
-        .await;
+        peer.submissions.written.notified().await;
+        stage.set("submit acknowledgement");
+        peer.submissions.ack_gate.add_permits(1);
+        native_wait(&mut output, || native_status(&harness, id) == OrderStatus::Accepted).await;
 
         let when = jiff::Timestamp::now();
         maker_fill_row(&peer, &order, "unavailable-fill", "0.10", "resting", when);
         maker_snapshot(&peer, "0.10", "1.0001", ["0.06", "0.06", "0"], when);
-        native_refresh(&harness);
+        stage.set("recovery cutoff");
+        hold_maker_cutoff(&peer, &harness).await;
+        stage.set("recovery fill");
+        peer.cutoff_gate.add_permits(tokio::sync::Semaphore::MAX_PERMITS);
         let events = native_wait(&mut output, || {
+            assert_eq!(peer.balance_reads.load(Ordering::SeqCst), before, "{}", stage.get());
+            if native_status(&harness, id) != OrderStatus::PartiallyFilled {
+                return false;
+            }
+            stage.set("recovery Cash observation");
+            if maker_reservations(&harness) != (dec("0.0600"), dec("0.0600")) {
+                return false;
+            }
+            stage.set("recovery readiness");
             maker_ready(&harness)
-                && native_status(&harness, id) == OrderStatus::PartiallyFilled
-                && maker_reservations(&harness) == (dec("0.0600"), dec("0.0600"))
         })
         .await;
         assert_eq!(
-            events
-                .iter()
-                .filter(|event| matches!(event, OrderEventAny::Filled(_)))
-                .count(),
+            events.iter().filter(|event| matches!(event, OrderEventAny::Filled(_))).count(),
             1
         );
         assert_maker_position(&harness, &order, "0.10");
-        assert_maker_cash(
-            &harness,
-            false,
-            ["1.0001", "0.1200", "0.8801"],
-            "0.0600",
-            "0.0600",
-        );
+        assert_maker_cash(&harness, false, ["1.0001", "0.1200", "0.8801"], "0.0600", "0.0600");
         assert_eq!(peer.balance_reads.load(Ordering::SeqCst), before);
+        stage.set("shutdown");
         native_disconnect(&harness).await;
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| panic!("balance unavailable stalled at {}", stage.get()));
 }
 
 #[rstest]

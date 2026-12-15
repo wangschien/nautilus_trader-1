@@ -40,10 +40,12 @@ use std::{
     },
 };
 
+use nautilus_common::cache::Cache;
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
     enums::OrderSide,
-    identifiers::{ClientOrderId, InstrumentId, TradeId, VenueOrderId},
+    events::{OrderEventAny, OrderFilled},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
     orders::{Order, OrderAny},
     types::{Currency, Money, Price, Quantity},
 };
@@ -97,7 +99,7 @@ pub(super) enum CacheLookup {
 /// Validated economics for one fill. An id match without these terms is not a receipt.
 ///
 /// Design:45-46, root 6. Cache order events are the receipt (Nautilus structure §§3 and 6).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct FillTerms {
     pub side: OrderSide,
     pub quantity: Quantity,
@@ -482,6 +484,9 @@ pub(super) struct RollbackCandidate {
 #[derive(Debug, Default)]
 pub(super) struct FillRegistry {
     bound: HashMap<(ClientOrderId, TradeId), BoundFill>,
+    by_client: HashMap<ClientOrderId, HashSet<TradeId>>,
+    by_trade: HashMap<TradeId, HashSet<ClientOrderId>>,
+    rest_by_venue: HashMap<String, HashSet<TradeId>>,
     notices: HashMap<TradeId, FillNotice>,
     /// REST and owner-report rows retained before the worker binds them. Design:33, root 3.
     rest: HashMap<TradeId, RestIntake>,
@@ -500,7 +505,7 @@ pub(super) struct FillRegistry {
     wake: Option<Wake>,
     /// Close-only handle. The registry can revoke a grant. It cannot set one.
     ready_close: Option<Arc<AtomicBool>>,
-    /// Orders `hydrate_order` examined. A visit is not a receipt.
+    /// Canonical histories examined. A visit is not a receipt.
     #[cfg(test)]
     hydrated_orders: Vec<ClientOrderId>,
     /// Monotonic observation order for this client. Zero is unused.
@@ -1338,6 +1343,12 @@ impl FillRegistry {
             return;
         };
         let intake = self.rest.remove(&trade).expect("matching intake");
+        if let Some(trades) = self.rest_by_venue.get_mut(&intake.venue_order_id) {
+            trades.remove(&trade);
+            if trades.is_empty() {
+                self.rest_by_venue.remove(&intake.venue_order_id);
+            }
+        }
         let row = self.bound.get_mut(&key).expect("unique fill binding");
         let previous_objection = row.objection_at;
         let previous_conflict = row.established_conflict_at;
@@ -1365,13 +1376,9 @@ impl FillRegistry {
         trade: TradeId,
         intake: &RestIntake,
     ) -> Option<(ClientOrderId, TradeId)> {
-        let mut matches = self.bound.iter().filter_map(|(&key, row)| {
-            (key.1 == trade
-                && row
-                    .venue_order_id
-                    .zip(row.instrument_id)
-                    .is_some_and(|(venue, instrument)| intake.matches(key.0, venue, instrument)))
-            .then_some(key)
+        let mut matches = self.by_trade.get(&trade)?.iter().filter_map(|&client| {
+            let row = &self.bound[&(client, trade)];
+            intake.matches(client, row.venue_order_id?, row.instrument_id?).then_some((client, trade))
         });
         let key = matches.next()?;
         matches.next().is_none().then_some(key)
@@ -1450,6 +1457,12 @@ impl FillRegistry {
         }
     }
 
+    fn index_binding(&mut self, client: ClientOrderId, trade: TradeId) {
+        if self.by_client.entry(client).or_default().insert(trade) {
+            self.by_trade.entry(trade).or_default().insert(client);
+        }
+    }
+
     fn bind_evidence(
         &mut self,
         client: ClientOrderId,
@@ -1459,6 +1472,7 @@ impl FillRegistry {
         venue_order_id: Option<VenueOrderId>,
         instrument_id: Option<InstrumentId>,
     ) -> Option<bool> {
+        self.index_binding(client, trade);
         let row = self.bound.entry((client, trade)).or_insert_with(|| {
             // First ownership exposes debt immediately. The current pass can still
             // deliver the fill before any Application or Refresh is due.
@@ -1522,15 +1536,18 @@ impl FillRegistry {
                     && intake.matches(owner, terms.venue_order_id, terms.instrument_id)
             })
         });
-        let bound_owners = self.bound.iter().filter_map(|(&(id, bound_trade), row)| {
-            (row.owned
-                && client.is_none_or(|client| client == id)
-                && bound_trade == trade
-                && row.venue_order_id == Some(terms.venue_order_id)
-                && row.instrument_id == Some(terms.instrument_id))
-            .then_some(id)
-        });
-        let mut owners = intake_owner.into_iter().chain(bound_owners);
+        let bound_owner = |id| {
+            self.bound.get(&(id, trade)).is_some_and(|row| {
+                row.owned
+                    && row.venue_order_id == Some(terms.venue_order_id)
+                    && row.instrument_id == Some(terms.instrument_id)
+            })
+        };
+        if let Some(id) = client {
+            return (intake_owner.is_some() || bound_owner(id)).then_some(id);
+        }
+        let bound_owners = self.by_trade.get(&trade).into_iter().flatten().copied();
+        let mut owners = intake_owner.into_iter().chain(bound_owners.filter(|&id| bound_owner(id)));
         let owner = owners.next()?;
         owners.all(|id| id == owner).then_some(owner)
     }
@@ -1616,6 +1633,7 @@ impl FillRegistry {
         if intake.ticker.is_empty() {
             intake.ticker = ticker.to_owned();
         }
+        self.rest_by_venue.entry(intake.venue_order_id.clone()).or_default().insert(trade);
         let promoted = intake.client.is_none() && client.is_some();
         intake.client = intake.client.or(client);
         let previous_objection = intake.objection_at;
@@ -1873,6 +1891,7 @@ impl FillRegistry {
         lookback: UnixNanos,
         owned_if_new: bool,
     ) -> bool {
+        self.index_binding(client, trade);
         self.adopt_intake(trade);
         let (already, owned, was_blocked, blocked) = {
             let row = self
@@ -2009,7 +2028,7 @@ impl FillRegistry {
                 "Kalshi hard trade fault client={client} trade={trade} event={event_id}: {HARD_TRADE_FAULT_CAUSE}"
             );
         }
-        self.wake(false);
+        self.revoke_ready(false);
         true
     }
 
@@ -2018,76 +2037,23 @@ impl FillRegistry {
         self.hard_fault
     }
 
-    /// Owner verification after the Cache borrow was dropped.
-    ///
-    /// Rechecks the current attempt under this guard. An exact receipt wins.
-    /// A readable missing order or missing trade spends one matching deferred
-    /// rejection. A conflict ends that authority without a negative. A bare
-    /// `Pending` row with no recorded rejection stays `Pending`.
-    pub(super) fn resolve_readable(
-        &mut self,
-        client: ClientOrderId,
-        trade: TradeId,
-        order: Option<&OrderAny>,
-    ) -> bool {
-        if !self.bound.contains_key(&(client, trade)) {
-            return false;
+    fn observe_receipt(
+        &mut self, order: &OrderAny, fill: &OrderFilled, account: AccountId, hydrate: bool,
+    ) {
+        let lookup = self.cache_receipt(order, fill, account, hydrate);
+        let (client, trade) = (order.client_order_id(), fill.trade_id);
+        let Some(row) = self.bound.get_mut(&(client, trade)) else { return };
+        if row.state == ApplicationState::Accepted {
+            return;
         }
-        let lookup = match order {
-            Some(order) => self.classify_receipt(order, trade),
-            None => CacheLookup::Missing,
-        };
-        if self.is_accepted(client, trade) {
-            return false;
-        }
-        match lookup {
-            CacheLookup::Exact => {
-                let ts_event = order
-                    .and_then(|order| {
-                        order.events().iter().find_map(|event| {
-                            let nautilus_model::events::OrderEventAny::Filled(fill) = event else {
-                                return None;
-                            };
-                            (fill.trade_id == trade).then_some(fill.ts_event)
-                        })
-                    })
-                    .unwrap_or_else(|| {
-                        self.bound
-                            .get(&(client, trade))
-                            .map(|row| row.lookback)
-                            .unwrap_or_default()
-                    });
-                self.record_positive(client, trade, ProofSource::CacheReceipt, ts_event, false)
+        if lookup == CacheLookup::Exact {
+            self.record_positive(client, trade, ProofSource::CacheReceipt, fill.ts_event, false);
+        } else {
+            row.receipt_conflict = true;
+            if row.state == ApplicationState::Pending {
+                row.conflicted_attempt = row.attempt;
+                row.deferred_rejection = None;
             }
-            CacheLookup::Conflict => {
-                if let Some(row) = self.bound.get_mut(&(client, trade))
-                    && row.state != ApplicationState::Accepted
-                {
-                    // The readable Conflict belongs to the attempt still Pending.
-                    if row.state == ApplicationState::Pending {
-                        row.conflicted_attempt = row.attempt;
-                        row.deferred_rejection = None;
-                    }
-                    row.receipt_conflict = true;
-                }
-                false
-            }
-            CacheLookup::Missing => {
-                if let Some(order) = order {
-                    let agrees = self.bound.get(&(client, trade)).is_none_or(|row| {
-                        Self::binding_agrees(
-                            row,
-                            order.venue_order_id(),
-                            Some(order.instrument_id()),
-                        )
-                    });
-                    if !agrees {
-                        return false;
-                    }
-                }
-                self.spend_deferred_rejection(client, trade)
-            }
-            CacheLookup::Unavailable => false,
         }
     }
 
@@ -2114,71 +2080,101 @@ impl FillRegistry {
         self.decline_verified(client, trade, recorded)
     }
 
-    /// Owner hydration from fill events already on a Cache order. Seeds replay suppression.
     pub(super) fn hydrate_order(&mut self, order: &OrderAny) {
-        use nautilus_model::events::OrderEventAny;
-
         #[cfg(test)]
         self.hydrated_orders.push(order.client_order_id());
 
-        self.attribute_order(order);
-        let owned = !order.strategy_id().is_external();
-        for event in order.events() {
-            let OrderEventAny::Filled(fill) = event else {
-                continue;
-            };
-            let trade = fill.trade_id;
-            let client = order.client_order_id();
-            self.observe_cache_fill(fill, true, owned);
-            let terms = FillTerms::from_event(fill);
-            if terms
-                .is_none_or(|terms| !self.evaluate(client, trade, Some(terms)).source_eligible())
-            {
-                continue;
+        self.attribute_order(order, false);
+        if let Some(account) = order.account_id() {
+            for event in order.events_ref() {
+                if let OrderEventAny::Filled(fill) = event {
+                    self.observe_receipt(order, fill, account, true);
+                }
             }
-            // Pending is not skipped. Reconnect hydration records the exact receipt.
-            // Design:45-46, root 6. A timer must not enqueue another copy.
-            // A matching cache event can record the receipt. It does not clear a
-            // candidate objection and it does not overwrite an existing expectation.
-            self.record_positive(
-                client,
-                trade,
-                ProofSource::CacheReceipt,
-                fill.ts_event,
-                owned,
-            );
         }
     }
 
-    /// Preserve Cache attribution even when its order projection is older.
-    pub(super) fn attribute_order(&mut self, order: &OrderAny) {
+    /// Includes matching debt even when the claimed order has no fills yet.
+    pub(super) fn attribute_order(&mut self, order: &OrderAny, awaiting_publication: bool) {
         let Some(venue) = order
             .venue_order_id()
             .filter(|_| !order.strategy_id().is_external())
         else {
             return;
         };
-        let mut wake: Option<bool> = None;
-        for (&(client, _), row) in &mut self.bound {
-            if client == order.client_order_id()
-                && row.venue_order_id == Some(venue)
-                && row.instrument_id == Some(order.instrument_id())
-                && !row.owned
-            {
-                row.owned = true;
-                if let Some(application) = Self::promotion_wake(row, true) {
-                    wake = Some(wake.unwrap_or(true) && application);
+        let (client, instrument) = (order.client_order_id(), order.instrument_id());
+        let mut trades = self.by_client.get(&client).cloned().unwrap_or_default();
+        trades.extend(self.rest_by_venue.get(venue.as_str()).into_iter().flatten());
+        for trade in trades {
+            let bound = self.bound.get(&(client, trade)).filter(|row| {
+                !row.owned
+                    && row.venue_order_id == Some(venue)
+                    && row.instrument_id == Some(instrument)
+            });
+            let intake = self.rest.get(&trade).filter(|row| row.matches(client, venue, instrument));
+            // A covered dispatched attempt can acquire ownership with its exact publication.
+            if awaiting_publication && intake.is_none() && bound.is_some_and(|row| {
+                row.state == ApplicationState::Pending && row.attempt.is_some() && row.reading(None).credits()
+            }) {
+                continue;
+            }
+            if let Some(time) = bound.map(|row| row.lookback).or(intake.map(|row| row.ts_event)) {
+                self.observe_bound(client, trade, time, true, Some(venue), Some(instrument));
+            }
+        }
+    }
+
+    pub(super) fn observe_order(
+        &mut self, client: ClientOrderId, order: Option<&OrderAny>, account: AccountId,
+    ) {
+        let order = order.inspect(|order| self.attribute_order(order, false));
+        let mut pending = self.by_client.get(&client).cloned().unwrap_or_default();
+        if let Some(order) = order {
+            pending.retain(|&trade| Self::receipt_due(&self.bound[&(client, trade)]));
+            if pending.is_empty() {
+                return;
+            }
+            #[cfg(test)]
+            self.hydrated_orders.push(client);
+            for event in order.events_ref() {
+                if let OrderEventAny::Filled(fill) = event
+                    && pending.remove(&fill.trade_id)
+                {
+                    self.observe_receipt(order, fill, account, false);
                 }
             }
         }
-        if let Some(application) = wake {
-            self.revoke_ready(application);
+        let (venue, instrument) = order
+            .map(|order| (order.venue_order_id(), Some(order.instrument_id())))
+            .unwrap_or_default();
+        for trade in pending {
+            if Self::binding_agrees(&self.bound[&(client, trade)], venue, instrument) {
+                self.spend_deferred_rejection(client, trade);
+            }
         }
+    }
+
+    fn receipt_due(row: &BoundFill) -> bool {
+        row.owned && (row.state != ApplicationState::Accepted || row.attempt_verification_due())
+    }
+
+    pub(super) fn receipt_clients(&self, cache: &Cache) -> HashSet<ClientOrderId> {
+        self.bound
+            .iter()
+            .filter_map(|(&(id, _), row)| (Self::receipt_due(row) || !row.owned).then_some(id))
+            .chain(self.rest.values().filter_map(|row| {
+                row.client.or_else(|| {
+                    let venue = VenueOrderId::new_checked(&row.venue_order_id).ok()?;
+                    cache.client_order_id(&venue).copied()
+                })
+            }))
+            .collect()
     }
 
     fn observe_cache_fill(
         &mut self,
-        fill: &nautilus_model::events::OrderFilled,
+        fill: &OrderFilled,
+        terms: Option<FillTerms>,
         hydrate: bool,
         owned: bool,
     ) {
@@ -2204,7 +2200,7 @@ impl FillRegistry {
             Some(fill.instrument_id),
         );
         let incoming = Incoming::Cached {
-            terms: FillTerms::from_event(fill),
+            terms,
             bare: PartialFill::new(
                 fill.order_side,
                 fill.last_qty,
@@ -2219,59 +2215,58 @@ impl FillRegistry {
         self.integrate(client, trade, incoming);
     }
 
-    /// Compare a bound order's retained fill with the validated terms. Design:45-46, root 6.
-    ///
-    /// A missing order that was readable is `Missing`. The caller reports `Unavailable` when
-    /// the cache borrow itself fails. An id hit with different economics is `Conflict`.
-    pub(super) fn classify_receipt(&mut self, order: &OrderAny, trade: TradeId) -> CacheLookup {
-        use nautilus_model::events::OrderEventAny;
-
-        let client = order.client_order_id();
-        if let Some(venue) = order
-            .venue_order_id()
-            .filter(|_| !order.strategy_id().is_external())
-            && let Some(row) = self.bound.get(&(client, trade))
-            && row.venue_order_id == Some(venue)
-            && row.instrument_id == Some(order.instrument_id())
+    fn cache_receipt(
+        &mut self, order: &OrderAny, fill: &OrderFilled, account: AccountId, hydrate: bool,
+    ) -> CacheLookup {
+        let client = fill.client_order_id;
+        let trade = fill.trade_id;
+        if fill.account_id != account
+            || order.client_order_id() != client
+            || order.instrument_id() != fill.instrument_id
+            || order.order_side() != fill.order_side
+            || order.venue_order_id().is_some_and(|id| id != fill.venue_order_id)
         {
-            self.observe_bound(
-                client,
-                trade,
-                row.lookback,
-                true,
-                Some(venue),
-                row.instrument_id,
-            );
+            return CacheLookup::Conflict;
         }
-        let Some(found) = order.events().iter().find_map(|event| {
-            let OrderEventAny::Filled(fill) = event else {
-                return None;
-            };
-            (fill.trade_id == trade).then_some(fill)
-        }) else {
-            return CacheLookup::Missing;
-        };
-        if self.bound.contains_key(&(client, trade)) {
-            self.observe_cache_fill(found, false, !order.strategy_id().is_external());
+        let terms = FillTerms::from_event(fill);
+        if hydrate || self.bound.contains_key(&(client, trade)) {
+            self.observe_cache_fill(fill, terms, hydrate, !order.strategy_id().is_external());
         }
-        let exact = FillTerms::from_event(found).is_some_and(|terms| {
+        if terms.is_some_and(|terms| {
             self.expectation(client, trade) == Some(terms)
-                && self.evaluate(client, trade, Some(terms)).source_eligible
-        });
-        if exact {
+                && self.evaluate(client, trade, Some(terms)).source_eligible()
+        }) {
             CacheLookup::Exact
         } else {
             CacheLookup::Conflict
         }
     }
 
-    /// Owned keys the owner thread may promote from an exact Cache receipt.
-    pub(super) fn unverified_owned(&self) -> Vec<(ClientOrderId, TradeId)> {
-        self.bound
+    pub(super) fn decline_receipt(
+        &mut self,
+        order: &OrderAny,
+        declined: &OrderFilled,
+    ) -> (CacheLookup, UnixNanos) {
+        let (client, trade) = (order.client_order_id(), declined.trade_id);
+        if !order.strategy_id().is_external()
+            && let Some(row) = self.bound.get(&(client, trade))
+            && row.venue_order_id == order.venue_order_id()
+            && row.instrument_id == Some(order.instrument_id())
+        {
+            let (time, venue, instrument) = (row.lookback, row.venue_order_id, row.instrument_id);
+            self.observe_bound(client, trade, time, true, venue, instrument);
+        }
+        order
+            .events_ref()
             .iter()
-            .filter(|(_, row)| row.owned && row.state != ApplicationState::Accepted)
-            .map(|(key, _)| *key)
-            .collect()
+            .find_map(|event| match event {
+                OrderEventAny::Filled(fill) if fill.trade_id == trade => Some((
+                    self.cache_receipt(order, fill, declined.account_id, false),
+                    fill.ts_event,
+                )),
+                _ => None,
+            })
+            .unwrap_or((CacheLookup::Missing, declined.ts_event))
     }
 
     pub(super) fn fill_notice_pending(&self, instrument: InstrumentId, cutoff: u64) -> bool {
@@ -3068,7 +3063,7 @@ mod tests {
         registry.commit_send(client, trade);
         assert!(registry.deferred_rejection_of(client, trade).is_none());
         assert!(!registry.verification_is_due(client, trade));
-        assert!(!registry.resolve_readable(client, trade, None));
+        assert!(!registry.spend_deferred_rejection(client, trade));
         assert_eq!(
             registry.state(client, trade),
             Some(ApplicationState::Pending),
@@ -3092,7 +3087,7 @@ mod tests {
         );
         assert_eq!(wakes.try_recv(), Ok(false));
         assert!(wakes.try_recv().is_err());
-        assert!(registry.resolve_readable(client, trade, None));
+        assert!(registry.spend_deferred_rejection(client, trade));
         assert_eq!(wakes.try_recv(), Ok(false));
         assert!(wakes.try_recv().is_err());
         assert_eq!(
@@ -3103,7 +3098,7 @@ mod tests {
         assert!(!registry.verification_is_due(client, trade));
         assert!(registry.has_retry_obligation());
         assert_eq!(registry.attempt_id(client, trade), Some(first));
-        assert!(!registry.resolve_readable(client, trade, None));
+        assert!(!registry.spend_deferred_rejection(client, trade));
         assert_eq!(
             registry.state(client, trade),
             Some(ApplicationState::Declined),
@@ -3140,7 +3135,7 @@ mod tests {
         );
         assert_eq!(registry.attempt_id(client, trade), Some(second));
         assert!(registry.deferred_rejection_of(client, trade).is_none());
-        assert!(!registry.resolve_readable(client, trade, None));
+        assert!(!registry.spend_deferred_rejection(client, trade));
         assert_eq!(
             registry.state(client, trade),
             Some(ApplicationState::Pending),
@@ -3272,7 +3267,7 @@ mod tests {
             Some(ApplicationState::Pending)
         );
 
-        assert!(registry.resolve_readable(client, trade, None));
+        assert!(registry.spend_deferred_rejection(client, trade));
         let fault = registry.hard_trade_fault().expect("first deferred decline");
         assert_eq!(fault.client, client);
         assert_eq!(fault.trade, trade);

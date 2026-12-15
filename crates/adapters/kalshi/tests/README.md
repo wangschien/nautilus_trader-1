@@ -155,6 +155,12 @@ RUSTUP_TOOLCHAIN=1.100.1 CARGO_TARGET_DIR=/data/cargo-targets/nautilus cargo tes
 Expect 834 library cases and 384 execution-stream cases to pass with zero failures and zero ignored.
 Confirm all 57 selected cases pass, including 37 library cases and 20 execution-stream cases.
 
+## Block 6 acceptance
+
+The full suites expect 890 library, 403 execution-stream, 13 typed-balance, and 141 execution
+report cases. This includes the 57 Block 1 selectors above. The six Block 6 cases cover individual
+command isolation, unresolved receipts on the owner timer, and partial fills sharing one report parent.
+
 ## Execution cases
 
 | Case                                                       | Result         | Evidence                                                                                                                            |

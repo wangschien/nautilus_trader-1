@@ -698,6 +698,7 @@ impl VenueBindings {
 /// Execution state the private stream uses to turn venue evidence into order events.
 #[derive(Debug)]
 pub struct PrivateState {
+    pub(super) client_id: nautilus_model::identifiers::ClientId,
     pub(super) ledger: AccountLedger,
     pub(super) next_balance_attempt: Option<Instant>,
     pub(super) balance_permit: Arc<tokio::sync::Semaphore>,
@@ -869,6 +870,7 @@ impl PrivateState {
     )]
     pub fn new() -> Self {
         Self {
+            client_id: *crate::common::consts::KALSHI_CLIENT_ID,
             ledger: AccountLedger::new(),
             next_balance_attempt: None,
             balance_permit: Arc::new(tokio::sync::Semaphore::new(1)),
@@ -1656,29 +1658,17 @@ impl PrivateState {
     /// `Accepted` before the barrier reads open debt, so the window can advance.
     /// Design:45-46, Design:57, Design:592, root 6.
     pub(super) fn observe_cached(&self, cache: &Cache, account: AccountId) {
-        let barrier_handle = Arc::clone(&self.barrier);
-        let registry_handle = Arc::clone(&self.registry);
-        // Barrier then registry, matching `finish`. Both stay held from the
-        // open-fill read through observe so a concurrent notice cannot swap the set.
-        let mut barrier = barrier_handle.lock().expect("settlement barrier lock");
-        let mut registry = registry_handle.lock().expect("fill registry");
-        let mut clients: Vec<ClientOrderId> = self.orders.keys().copied().collect();
-        for (client, _) in registry.unverified_owned() {
-            if !clients.contains(&client) {
-                clients.push(client);
+        // Barrier then registry, matching `finish`.
+        let mut barrier = self.barrier.lock().expect("settlement barrier lock");
+        let mut registry = self.registry.lock().expect("fill registry");
+        for client in registry.receipt_clients(cache) {
+            if cache.client_id(&client).is_some_and(|id| *id != self.client_id) {
+                continue;
             }
-        }
-        for client in clients {
-            if let Some(order) = cache.order_ref(&client)
-                && order.account_id().is_none_or(|id| id == account)
-                && cache.client_id(&client).is_none_or(|route| {
-                    cache.unique_client_id_for_account(account, Some(order.instrument_id().venue))
-                        == Some(*route)
-                })
+            let order = cache.order_ref(&client);
+            if order.as_ref().is_none_or(|order| order.account_id().is_none_or(|id| id == account))
             {
-                // OrderRef derefs to the canonical order. Receipt hydration stays
-                // on this owner path, before the paired debt read.
-                registry.hydrate_order(&order);
+                registry.observe_order(client, order.as_deref(), account);
             }
         }
         let open = registry.open_fill_instruments();
@@ -1936,10 +1926,6 @@ impl PrivateState {
     /// This collection's fills on `venue_order_id` include every unresolved
     /// owned trade already bound to `child`.
     ///
-    /// `FillRegistry::unverified_owned` is the production query. A fresh row
-    /// corroborates the trade while owner delivery is still pending. A key
-    /// bound to another order is not this child's debt, so a covered guard
-    /// can retire while that debt blocks admission. Design:68, Design:70.
     ///
     /// Application of the fill is `ExecutionEngine::process(OrderEventAny::Filled)`
     /// or `ExecutionEngine::reconcile_fill_report`. This check does not read
@@ -2353,10 +2339,7 @@ impl PrivateState {
                     .into_iter()
                     .any(|id| !cached_trades.contains(id))
         }) {
-            self.registry
-                .lock()
-                .expect("fill registry")
-                .attribute_order(&order);
+            self.registry.lock().expect("fill registry").attribute_order(&order, false);
             return;
         }
 
@@ -3888,12 +3871,20 @@ impl PrivateState {
         self.start = barrier.recovery_start(start);
     }
 
-    pub(super) fn source_order(&self, value: &VenueOrder) -> anyhow::Result<Option<OrderAny>> {
+    pub(super) fn source_order(&self, value: &VenueOrder) -> anyhow::Result<Option<&OrderAny>> {
         let venue_id = VenueOrderId::new_checked(&value.order_id)?;
         let wire_id = (!value.client_order_id.is_empty())
             .then(|| ClientOrderId::new_checked(&value.client_order_id))
             .transpose()?;
+        self.source_order_for(value, venue_id, wire_id)
+    }
 
+    pub(super) fn source_order_for(
+        &self,
+        value: &VenueOrder,
+        venue_id: VenueOrderId,
+        wire_id: Option<ClientOrderId>,
+    ) -> anyhow::Result<Option<&OrderAny>> {
         let by_venue = self
             .bindings
             .get(&venue_id)
@@ -3941,7 +3932,7 @@ impl PrivateState {
             );
         }
 
-        Ok(order.map(|context| context.order.clone()))
+        Ok(order.map(|context| &context.order))
     }
 
     /// Plans the order and fill events one venue order requires.
@@ -3966,7 +3957,7 @@ impl PrivateState {
         ts_init: UnixNanos,
     ) -> anyhow::Result<Option<OrderPlan>> {
         let order = self
-            .recovery_order(source, instrument, emitter, ts_init)?
+            .recovery_order(source, instrument, emitter, ts_init, true)?
             .context("external Kalshi order lacks recoverable quantity")?;
         for fill in fills {
             anyhow::ensure!(
@@ -4382,11 +4373,15 @@ impl PrivateState {
         instrument: &BinaryOption,
         emitter: &ExecutionEventEmitter,
         ts_init: UnixNanos,
+        instrument_loaded: bool,
     ) -> anyhow::Result<Option<OrderAny>> {
         if let Some(order) = self.source_order(source)? {
-            return Ok(Some(order));
+            return Ok(Some(order.clone()));
         }
-
+        anyhow::ensure!(
+            instrument_loaded || source.fill_count_fp.0 <= Decimal::ZERO,
+            "external fill instrument must be loaded before execution connects"
+        );
         // Resting totals are authoritative from their filled and remaining counts
         if source.fill_count_fp.0.is_zero() && source.status != VenueStatus::Resting {
             return Ok(None);
@@ -4482,8 +4477,10 @@ impl PrivateState {
     ) -> anyhow::Result<()> {
         let mut barrier = self.barrier.lock().expect("settlement barrier lock");
         let mut changed = false;
+        let mut active = super::ReportTrades::default();
 
         let omitted = if let Some(omissions) = omissions {
+            active = omissions.active;
             let validated = omissions.through.and_then(|through| {
                 if let Some(through) = through {
                     self.check_report_omissions(
@@ -4491,8 +4488,8 @@ impl PrivateState {
                         &mut barrier,
                         orders,
                         fills,
-                        omissions.orders,
-                        through,
+                        (omissions.orders, through),
+                        &mut active,
                     )?;
                 }
                 Ok(())
@@ -4537,7 +4534,7 @@ impl PrivateState {
             // Conversion already handed off complete owned observations. For an
             // unclassified report keep the searchable bound until it can be bound.
             let owner = fill_owners.get(&(report.venue_order_id, report.trade_id));
-            if !matches!(owner, Some(super::ReportFillOwner::Owned)) {
+            if !matches!(owner, Some(super::ReportFillOwner::Owned(_))) {
                 self.registry.lock().expect("fill registry").retain_rest(
                     report.trade_id.as_str(),
                     report.trade_id.as_str(),
@@ -4547,7 +4544,7 @@ impl PrivateState {
                     None,
                 );
             }
-            if !self.check_fill_report(cache, &mut barrier, report)? {
+            if !self.check_fill_report(cache, &mut barrier, report, &mut active)? {
                 barrier.admit_fill(report);
                 self.start = self.start.min(report.ts_event);
                 changed = true;
@@ -4557,10 +4554,7 @@ impl PrivateState {
                 let registry = self.registry.lock().expect("fill registry");
                 let client =
                     match owner {
-                        super::ReportFillOwner::Owned => report
-                            .client_order_id
-                            .or_else(|| cache.client_order_id(&report.venue_order_id).copied())
-                            .or_else(|| registry.owned_report_client(None, report.trade_id, terms)),
+                        super::ReportFillOwner::Owned(id) => Some(*id),
                         super::ReportFillOwner::External(id) => {
                             let ticker = report.instrument_id.symbol.as_str();
                             let notice_matches = registry
@@ -4614,13 +4608,13 @@ impl PrivateState {
         barrier: &mut SettlementBarrier,
         orders: &[OrderStatusReport],
         fills: &[FillReport],
-        omitted: &HashSet<VenueOrderId>,
-        through: UnixNanos,
+        (omitted, through): (&HashSet<VenueOrderId>, UnixNanos),
+        active: &mut super::ReportTrades,
     ) -> anyhow::Result<()> {
         let mut rewinds = false;
 
         for report in fills {
-            let received = self.check_fill_report(cache, barrier, report)?;
+            let received = self.check_fill_report(cache, barrier, report, active)?;
             rewinds |= !omitted.contains(&report.venue_order_id)
                 && !received
                 && report.ts_event <= through;
@@ -4649,13 +4643,12 @@ impl PrivateState {
         cache: &Cache,
         barrier: &mut SettlementBarrier,
         report: &FillReport,
+        active: &mut super::ReportTrades,
     ) -> anyhow::Result<bool> {
         let id = report
             .client_order_id
             .or_else(|| cache.client_order_id(&report.venue_order_id).copied());
-        let received = id
-            .and_then(|id| cache.order_ref(&id))
-            .is_some_and(|order| order.trade_ids().contains(&&report.trade_id));
+        let received = id.is_some_and(|id| super::has_trade(cache, active, id, report.trade_id));
         let covered = id.is_some_and(|id| self.order_effect_matches(id, report));
 
         if !received
@@ -8017,7 +8010,7 @@ mod tests {
         let started_at = UnixNanos::from(100);
         let collected_at = UnixNanos::from(200);
         let order = state
-            .recovery_order(&source, &instrument, &emitter, started_at)
+            .recovery_order(&source, &instrument, &emitter, started_at, true)
             .unwrap()
             .unwrap();
 
@@ -8082,7 +8075,7 @@ mod tests {
         owned_source.order_id = "owned-venue-order".into();
         assert_eq!(
             state
-                .recovery_order(&owned_source, &instrument, &emitter, UnixNanos::from(543))
+                .recovery_order(&owned_source, &instrument, &emitter, UnixNanos::from(543), true)
                 .unwrap(),
             Some(owned.clone())
         );
@@ -8184,7 +8177,7 @@ mod tests {
         let mut source = source(&instrument, OrderSide::Buy);
         source.client_order_id.clear();
         let error = state
-            .recovery_order(&source, &instrument, &emitter, UnixNanos::from(543))
+            .recovery_order(&source, &instrument, &emitter, UnixNanos::from(543), true)
             .unwrap_err();
         assert_eq!(
             error.to_string(),
@@ -10718,6 +10711,7 @@ mod tests {
                         orders: &omissions,
                         through: Ok(Some(fill.ts_event)),
                         recheck: &mut |_, _| Ok(()),
+                        active: super::super::ReportTrades::default(),
                     }),
                 )
                 .unwrap_err()

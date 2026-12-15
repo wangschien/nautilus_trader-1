@@ -796,7 +796,7 @@ impl Owner {
             let mut registry = decline_registry.lock().expect("registry");
             let lookup = match &prepared {
                 Err(lookup) => *lookup,
-                Ok(order) => registry.classify_receipt(order, fill.trade_id),
+                Ok(order) => registry.decline_receipt(order, fill).0,
             };
             registry.record_decline(
                 fill.client_order_id,

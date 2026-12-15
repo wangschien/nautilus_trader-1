@@ -41,7 +41,7 @@ use std::{
 use anyhow::Context;
 use async_trait::async_trait;
 use nautilus_common::{
-    cache::{Cache, CacheView, external_netting_position_id},
+    cache::{Cache, CacheView, OrderRef, external_netting_position_id},
     clients::ExecutionClient,
     live::{
         runner::{try_get_data_event_sender, try_get_exec_event_sender},
@@ -65,7 +65,7 @@ use nautilus_live::{
 use nautilus_model::{
     accounts::AccountAny,
     enums::{AccountType, LiquiditySide, OmsType, OrderStatus},
-    events::{AccountState, OrderDeniedReason, OrderEventAny, OrderInitialized},
+    events::{AccountState, OrderDeniedReason, OrderEventAny, OrderFilled, OrderInitialized},
     identifiers::{
         AccountId, ClientId, ClientOrderId, InstrumentId, PositionId, TradeId, Venue, VenueOrderId,
     },
@@ -132,11 +132,47 @@ struct ReportIntake {
     refresh_due: bool,
     recovery_requested: bool,
     // Eligible conversions and whether they already reached the registry as owned evidence.
-    checked_fills: HashMap<(VenueOrderId, TradeId), bool>,
+    checked_fills: HashMap<(VenueOrderId, TradeId), Option<ClientOrderId>>,
+}
+
+type ReportParentEvidence = (InstrumentId, bool, HashSet<TradeId>);
+
+#[derive(Default)]
+struct ReportPageEvidence {
+    parents: HashMap<VenueOrderId, anyhow::Result<ReportParentEvidence>>,
+    orphans: HashMap<ClientOrderId, HashSet<(TradeId, FillTerms)>>,
+}
+
+struct ResolvedReportOrder<'a> {
+    venue: VenueOrderId,
+    instrument: InstrumentId,
+    client: Option<ClientOrderId>,
+    cached: Option<OrderRef<'a>>,
+    private: Option<&'a OrderAny>,
+    local: bool,
+    mapped: bool,
+}
+
+impl ResolvedReportOrder<'_> {
+    fn evidence(&self, account: AccountId) -> ReportParentEvidence {
+        let receipts = self.cached.as_deref().into_iter().flat_map(active_fills)
+            .filter(|fill| fill.account_id == account && fill.venue_order_id == self.venue
+                && fill.instrument_id == self.instrument && Some(fill.client_order_id) == self.client)
+            .map(|fill| fill.trade_id).collect();
+        (self.instrument, self.local, receipts)
+    }
+}
+
+fn active_fills(order: &OrderAny) -> impl Iterator<Item = &OrderFilled> {
+    let active: HashSet<_> = order.trade_ids().into_iter().collect();
+    order.events_ref().iter().filter_map(move |event| match event {
+        OrderEventAny::Filled(fill) if active.contains(&fill.trade_id) => Some(fill),
+        _ => None,
+    })
 }
 
 enum ReportFillOwner {
-    Owned,
+    Owned(ClientOrderId),
     External(ClientOrderId),
 }
 
@@ -148,10 +184,21 @@ enum ReportFill {
 
 type RecheckOmissions<'a> = dyn FnMut(&PrivateState, &mut FillRegistry) -> anyhow::Result<()> + 'a;
 
+type ReportTrades = HashMap<ClientOrderId, HashSet<TradeId>>;
+
+fn has_trade(cache: &Cache, active: &mut ReportTrades, id: ClientOrderId, trade: TradeId) -> bool {
+    let trades = active.entry(id).or_insert_with(|| match cache.order_ref(&id) {
+        Some(order) => order.trade_ids().into_iter().copied().collect(),
+        None => HashSet::new(),
+    });
+    trades.contains(&trade)
+}
+
 struct ReportOmissions<'a> {
     orders: &'a HashSet<VenueOrderId>,
     through: anyhow::Result<Option<UnixNanos>>,
     recheck: &'a mut RecheckOmissions<'a>,
+    active: ReportTrades,
 }
 
 /// Owner-thread subscriptions for engine fill and decline publications.
@@ -297,6 +344,7 @@ impl KalshiExecutionClient {
         core.set_disconnected();
         let ready = Arc::new(AtomicBool::new(false));
         let private = Arc::new(Mutex::new(PrivateState::new()));
+        private.lock().expect("private state lock").client_id = core.client_id;
         private
             .lock()
             .expect("private state lock is not poisoned")
@@ -419,7 +467,7 @@ impl KalshiExecutionClient {
             }
         });
 
-        let declined_registry = registry;
+        let declined_registry = Arc::clone(&registry);
         let declined_ready = ready;
         let declined_cache = self.cache.clone();
         let declined_core = core;
@@ -434,10 +482,8 @@ impl KalshiExecutionClient {
             let OrderEventAny::Filled(fill) = event else {
                 return;
             };
-            // Readable absence is Missing. A borrow conflict is Unavailable.
-            // Drop the cache borrow before the registry lock. Design:45-46, root 6.
-            // CacheView::try_borrow is the existing accessor. Design:29, Design:173.
-            let prepared = match declined_cache.try_borrow() {
+            let cache = declined_cache.try_borrow();
+            let prepared = match &cache {
                 Err(_) => Err(CacheLookup::Unavailable),
                 Ok(cache) => {
                     if cache
@@ -449,32 +495,29 @@ impl KalshiExecutionClient {
                     match cache.order_ref(&fill.client_order_id) {
                         None => Err(CacheLookup::Missing),
                         Some(order) => {
-                            if order.instrument_id() != fill.instrument_id {
+                            if order.instrument_id() != fill.instrument_id
+                                || order.account_id().is_some_and(|id| id != declined_account)
+                            {
                                 return;
                             }
-                            Ok(order.cloned())
+                            Ok(order)
                         }
                     }
                 }
             };
-            // The false store stays inside this guard. `record_decline` calls
-            // `record_positive` for an exact receipt, and that wake returns before
-            // the guard drops. Releasing the guard first lets the retained worker
-            // publish Complete and then this store overwrite it. Same exclusion
-            // as the filled handler above. The copied order is classified again
-            // under this guard. A classification from the previous borrow has no authority.
+            // The ready store and worker wake share the registry guard.
             {
                 let mut registry = declined_registry.lock().expect("fill registry");
-                let lookup = match &prepared {
-                    Err(lookup) => *lookup,
-                    Ok(order) => registry.classify_receipt(order, fill.trade_id),
+                let (lookup, ts) = match &prepared {
+                    Err(lookup) => (*lookup, fill.ts_event),
+                    Ok(order) => registry.decline_receipt(order, fill),
                 };
                 let close = registry.record_decline(
                     fill.client_order_id,
                     fill.trade_id,
                     fill.event_id,
                     lookup,
-                    fill.ts_event,
+                    ts,
                     Some(fill.venue_order_id),
                     Some(fill.instrument_id),
                 );
@@ -503,13 +546,15 @@ impl KalshiExecutionClient {
             ) && event.instrument_id().venue == venue
             {
                 let cache = cache.try_borrow().ok();
-                Self::refresh_binding(
+                if let Some(order) = Self::refresh_binding(
                     &bindings,
                     cache.as_deref(),
                     client,
                     account_id,
                     event.client_order_id(),
-                );
+                ) {
+                    registry.lock().expect("fill registry").attribute_order(&order, true);
+                }
             }
         });
         nautilus_common::msgbus::subscribe_order_events(
@@ -686,88 +731,39 @@ impl KalshiExecutionClient {
         Ok(wire_id.or(mapped_id))
     }
 
-    fn cached_order(&self, value: &VenueOrder) -> anyhow::Result<Option<OrderAny>> {
-        let client_order_id = self.client_order_id(value)?;
-        let cache = self.core.cache();
-        let cached =
-            client_order_id.and_then(|id| cache.order_ref(&id).map(|order| order.cloned()));
-
-        if let Some(order) = &cached {
-            let venue_order_id = VenueOrderId::new_checked(&value.order_id)?;
-            anyhow::ensure!(
-                order.venue_order_id().is_none_or(|id| id == venue_order_id)
-                    && cache
-                        .venue_order_id(&order.client_order_id())
-                        .is_none_or(|id| *id == venue_order_id),
-                "cached venue order identity mismatch"
-            );
-        }
-
-        Ok(cached)
-    }
-
-    async fn order_report(
-        &self,
-        value: &VenueOrder,
-        ts_init: UnixNanos,
-    ) -> anyhow::Result<Option<OrderStatusReport>> {
-        let definition = self.definition(&value.ticker, ts_init).await?;
-        let cached = self.cached_order(value)?;
-        let report = reports::order(
-            value,
-            &definition,
-            self.core.account_id,
-            cached.as_ref(),
-            ts_init,
-        )?;
-        // Standalone status reports cannot carry the fills needed to import an unknown order
-        Ok(report.filter(|_| cached.is_some()))
-    }
-
     async fn order_report_aggregate(
         &self,
         value: &VenueOrder,
         ts_init: UnixNanos,
         max_pages: u32,
         mut historical: Option<(&KalshiExecutionSnapshot, &mut ReportIntake)>,
+        standalone: bool,
     ) -> anyhow::Result<Option<OrderStatusReport>> {
-        let recovered = self
-            .private
-            .lock()
-            .expect("private state lock is not poisoned")
-            .source_order(value)?;
+        let definition = self.definition(&value.ticker, ts_init).await?;
+        let account = self.core.account_id;
+        let (venue, recovered, missing_context) = {
+            let cache = self.core.cache();
+            let private = self.private.lock().expect("private state lock");
+            let resolved = self.report_order_identity(&private, Some(&cache), value)?;
+            let cached = resolved.cached.as_deref();
+            let report = reports::order(value, &definition, account, cached, ts_init)?;
+            if standalone || report.is_some() && cached.is_some() {
+                return Ok(report.filter(|_| cached.is_some()));
+            }
+            if let Some(local) =
+                resolved.private.filter(|order| order.status() == OrderStatus::Rejected)
+                && let Some(report) = reports::order_aggregate(value, &definition, account, local, ts_init)?
+            {
+                return Ok(Some(report));
+            }
+            let recovered = resolved.private.map(|order| order.strategy_id().is_external());
+            (resolved.venue, recovered, cached.is_none() && !resolved.mapped)
+        };
         if recovered.is_some()
             && let Some((_, intake)) = &mut historical
         {
-            self.refresh_report_intake(intake, Some(VenueOrderId::new_checked(&value.order_id)?));
+            self.refresh_report_intake(intake, Some(venue));
         }
-        let report = self.order_report(value, ts_init).await?;
-        if report.is_some() {
-            return Ok(report);
-        }
-
-        if let Some(cached) = recovered
-            .as_ref()
-            .filter(|order| order.status() == OrderStatus::Rejected)
-        {
-            let definition = self.definition(&value.ticker, ts_init).await?;
-            let report = reports::order_aggregate(
-                value,
-                &definition,
-                self.core.account_id,
-                cached,
-                ts_init,
-            )?;
-
-            if report.is_some() {
-                return Ok(report);
-            }
-        }
-
-        let venue_order_id = VenueOrderId::new_checked(&value.order_id)?;
-        let missing_context = self.cached_order(value)?.is_none()
-            && self.core.cache().client_order_id(&venue_order_id).is_none();
-
         if missing_context && !value.fill_count_fp.0.is_zero() {
             if historical.is_some()
                 && recovered.is_none()
@@ -785,11 +781,8 @@ impl KalshiExecutionClient {
             return Err(e.into());
         }
 
-        let unfilled_external = recovered
-            .as_ref()
-            .is_some_and(|order| order.strategy_id().is_external());
         anyhow::ensure!(
-            missing_context && (unfilled_external || recovered.is_none()),
+            missing_context && recovered.unwrap_or(true),
             "order command metadata or canceled total is not authoritative"
         );
 
@@ -893,43 +886,49 @@ impl KalshiExecutionClient {
     ) -> anyhow::Result<FillReport> {
         let definition = self.definition(&value.ticker, ts_init).await?;
         let mut report = reports::fill(value, &definition, self.core.account_id, source, ts_init)?;
-        let known = match self.cached_order(source)? {
-            Some(order) => Some(order),
-            None => self
-                .private
-                .lock()
-                .expect("private state lock")
-                .source_order(source)?,
-        };
-        if let Some(order) = &known {
-            self.bind_cached_fill_report(&mut report, order)?;
-        }
-        self.observe_converted_fill(source, &report, intake);
+        let private = self.private.lock().expect("private state lock");
+        let cache = self.core.cache();
+        let order = self.report_order_identity(&private, Some(&cache), source)?;
+        let mut registry = private.registry.lock().expect("fill registry");
+        self.observe_converted_fill(source, &mut report, &order, &mut registry, intake)?;
         Ok(report)
     }
 
     fn observe_converted_fill(
         &self,
         source: &VenueOrder,
-        report: &FillReport,
+        report: &mut FillReport,
+        order: &ResolvedReportOrder<'_>,
+        registry: &mut FillRegistry,
         intake: &mut ReportIntake,
-    ) {
+    ) -> anyhow::Result<()> {
+        let mut known = order.cached.as_deref().into_iter().chain(order.private);
+        anyhow::ensure!(
+            known.clone().all(|order| order.order_side() == report.order_side),
+            "cached fill identity mismatch"
+        );
+        report.client_order_id = order.client.or(report.client_order_id);
         let key = (report.venue_order_id, report.trade_id);
-        if intake.checked_fills.get(&key) == Some(&true)
+        if intake.checked_fills.get(&key).is_some_and(Option::is_some)
             || !timestamp(&source.created_time).is_ok_and(|ts| report.ts_event >= ts)
             || !timestamp(&source.last_update_time).is_ok_and(|ts| report.ts_event <= ts)
         {
-            return;
+            return Ok(());
         }
 
-        let private = self.private.lock().expect("private state lock");
-        let cache = self.core.cache();
-        let mut registry = private.registry.lock().expect("fill registry");
-        let recorded = matches!(
-            self.observe_scoped_report(&private, &cache, &mut registry, report),
-            Some(ReportFillOwner::Owned)
-        );
-        intake.checked_fills.insert(key, recorded);
+        let terms = context::terms_of(report);
+        let owner = known
+            .find(|order| !order.strategy_id().is_external())
+            .map(Order::client_order_id)
+            .or_else(|| {
+                registry.owned_report_client(report.client_order_id, report.trade_id, terms)
+            });
+        if let Some(owner) = owner {
+            registry.observe_report(owner, report.trade_id, terms);
+            report.client_order_id = Some(owner);
+        }
+        intake.checked_fills.insert(key, owner);
+        Ok(())
     }
 
     fn observe_scoped_report(
@@ -938,31 +937,22 @@ impl KalshiExecutionClient {
         cache: &Cache,
         registry: &mut FillRegistry,
         report: &FillReport,
+        recorded: Option<ClientOrderId>,
     ) -> Option<ReportFillOwner> {
         let terms = context::terms_of(report);
         let mapped = cache.client_order_id(&report.venue_order_id).copied();
+        let bound = private.bindings.get(&report.venue_order_id);
+        let named = report.client_order_id.or(mapped).or(bound);
         if report.account_id != self.core.account_id
-            || report
-                .client_order_id
-                .zip(mapped)
-                .is_some_and(|(id, mapped)| id != mapped)
+            || [mapped, bound, recorded].into_iter().flatten().any(|id| Some(id) != named)
         {
             return None;
         }
-        let named = report.client_order_id.or(mapped);
         let retained = registry.owned_report_client(named, report.trade_id, terms);
         let attributed = named.or(retained);
         let client =
             attributed.unwrap_or_else(|| ClientOrderId::from(report.venue_order_id.as_str()));
-        if cache
-            .client_id(&client)
-            .is_some_and(|route| *route != self.core.client_id)
-            || cache
-                .venue_order_id(&client)
-                .is_some_and(|venue| *venue != report.venue_order_id)
-        {
-            return None;
-        }
+        self.route(cache, client, report.venue_order_id).ok()?;
 
         let cached = cache.order_ref(&client);
         let local = private.orders.get(&client).map(|context| &context.order);
@@ -980,30 +970,16 @@ impl KalshiExecutionClient {
             owned |= !order.strategy_id().is_external();
         }
         if owned {
-            registry.observe_report(attributed?, report.trade_id, terms);
-            Some(ReportFillOwner::Owned)
+            let id = attributed?;
+            if recorded.is_none() {
+                registry.observe_report(id, report.trade_id, terms);
+            }
+            Some(ReportFillOwner::Owned(id))
         } else if !position_excluded(&self.instrument_ids, report.instrument_id.symbol.as_str()) {
             Some(ReportFillOwner::External(client))
         } else {
             None
         }
-    }
-
-    fn bind_cached_fill_report(
-        &self,
-        report: &mut FillReport,
-        cached: &OrderAny,
-    ) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            cached.instrument_id() == report.instrument_id
-                && cached.order_side() == report.order_side
-                && cached
-                    .account_id()
-                    .is_none_or(|account| account == self.core.account_id),
-            "cached fill identity mismatch"
-        );
-        report.client_order_id = Some(cached.client_order_id());
-        Ok(())
     }
 
     fn admit_reports(
@@ -1028,33 +1004,35 @@ impl KalshiExecutionClient {
             .or(converted);
         let fill_owners = {
             let mut registry = private.registry.lock().expect("fill registry");
-            fills
-                .iter()
-                .filter_map(|report| {
-                    let key = (report.venue_order_id, report.trade_id);
-                    let recorded = *converted?.checked_fills.get(&key)?;
-                    let owner = if recorded {
-                        Some(ReportFillOwner::Owned)
-                    } else {
-                        self.observe_scoped_report(&private, &cache, &mut registry, report)
-                    };
-                    owner.map(|owner| (key, owner))
-                })
-                .collect()
+            let mut owners = HashMap::new();
+            for report in fills {
+                let key = (report.venue_order_id, report.trade_id);
+                let recorded = converted.and_then(|intake| intake.checked_fills.get(&key));
+                let Some(&recorded) = recorded else { continue };
+                let owner =
+                    self.observe_scoped_report(&private, &cache, &mut registry, report, recorded);
+                anyhow::ensure!(
+                    recorded.is_none() || matches!(owner, Some(ReportFillOwner::Owned(_))),
+                    "cached fill identity mismatch"
+                );
+                owners.extend(owner.map(|owner| (key, owner)));
+            }
+            owners
         };
         let unsettled = private.ledger.unsettled_amount()?;
         let mut refresh_due = false;
         let result = if let Some((snapshot, intake, omitted)) = historical {
+            let mut active = ReportTrades::default();
             let through = if omitted.is_empty() {
                 Ok(None)
             } else {
                 self.validate_historical_omissions(
                     &private,
                     snapshot,
-                    intake.recovery_start.expect("mass report recovery start"),
+                    (intake.recovery_start.expect("mass report recovery start"), omitted),
                     orders,
                     fills,
-                    omitted,
+                    (&cache, &mut active),
                 )
                 .map(Some)
             };
@@ -1072,6 +1050,7 @@ impl KalshiExecutionClient {
                     orders: omitted,
                     through,
                     recheck: &mut recheck,
+                    active,
                 }),
             )
         } else {
@@ -1096,30 +1075,6 @@ impl KalshiExecutionClient {
         result.and(cash)
     }
 
-    fn observe_settlement(&self) {
-        // Command and timer paths may record an exact receipt. A public admission read must not.
-        // Design:57, root 6.
-        self.confirm_cached_receipts();
-        self.observe_barrier();
-    }
-
-    fn observe_barrier(&self) {
-        let private = self
-            .private
-            .lock()
-            .expect("private state lock is not poisoned");
-        // Registry fill debt, not SettlementBarrier.reports. Design:592.
-        private.observe_cached(&self.core.cache(), self.core.account_id);
-    }
-
-    /// Promote an owned key only when the bound order's retained fill matches stored terms.
-    ///
-    /// An id hit with different economics stays unresolved. Cache is dropped before the registry
-    /// lock. Design:45-46, Design:57, root 6.
-    fn confirm_cached_receipts(&self) {
-        resolve_readable_receipts(&self.cache, &self.private, &self.ready);
-    }
-
     fn start_settlement_timer(&mut self) {
         if self.settlement_timer.is_some() {
             return;
@@ -1129,19 +1084,14 @@ impl KalshiExecutionClient {
             return;
         };
 
-        let core = self.core.clone();
+        let account = self.core.account_id;
         let cache_view = self.cache.clone();
         let private = Arc::downgrade(&self.private);
-        let ready = Arc::clone(&self.ready);
         let callback = TimeEventCallback::RustLocal(Rc::new(move |_| {
-            // Owner timer verifies exact receipts. The public getter is not this path.
-            // Design:57, Design:100, Design:148, root 6.
-            if let Some(private) = private.upgrade() {
-                // Owner timer verifies exact receipts. Design:57, root 6.
-                confirm_owned_receipts(&cache_view, &private, &ready);
-                let private = private.lock().expect("private state lock is not poisoned");
-                // Registry fill debt, not SettlementBarrier.reports. Design:592.
-                private.observe_cached(&core.cache(), core.account_id);
+            if let Some(private) = private.upgrade()
+                && let Ok(cache) = cache_view.try_borrow()
+            {
+                private.lock().expect("private state lock").observe_cached(&cache, account);
             }
         }));
 
@@ -1159,13 +1109,13 @@ impl KalshiExecutionClient {
         self.settlement_timer = Some(timer);
     }
 
-    fn refresh_binding(
+    fn refresh_binding<'a>(
         bindings: &VenueBindings,
-        cache: Option<&Cache>,
+        cache: Option<&'a Cache>,
         client: ClientId,
         account: AccountId,
         id: ClientOrderId,
-    ) {
+    ) -> Option<OrderRef<'a>> {
         if let Some(cache) = cache
             && cache.client_id(&id) == Some(&client)
             && let Some(order) = cache.order_ref(&id)
@@ -1176,8 +1126,10 @@ impl KalshiExecutionClient {
             && cache.client_order_id(&venue) == Some(&id)
         {
             bindings.install(venue, &order, Some(account));
+            Some(order)
         } else {
             bindings.revoke(id);
+            None
         }
     }
 
@@ -1309,59 +1261,7 @@ impl KalshiExecutionClient {
 
         // Registry fill debt, not SettlementBarrier.reports. Design:592.
         private.observe_cached(&cache, self.core.account_id);
-        drop(cache);
-        drop(private);
-        // Reconnect hydration records exact receipts, including rows still Pending. Design:45-46.
-        self.confirm_cached_receipts();
-
         Ok(())
-    }
-}
-
-fn confirm_owned_receipts(
-    cache_view: &CacheView,
-    private: &std::sync::Arc<std::sync::Mutex<context::PrivateState>>,
-    ready: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-) {
-    resolve_readable_receipts(cache_view, private, ready);
-}
-
-/// Shared owner scan for the command, restore, and settlement-timer callers.
-///
-/// Copies the order or its absence, drops the Cache borrow, then resolves under
-/// the private-state and registry guards. An unavailable borrow changes nothing.
-fn resolve_readable_receipts(
-    cache_view: &CacheView,
-    private: &std::sync::Arc<std::sync::Mutex<context::PrivateState>>,
-    ready: &std::sync::Arc<std::sync::atomic::AtomicBool>,
-) {
-    let pending = {
-        let private = private.lock().expect("private state lock is not poisoned");
-        private
-            .registry
-            .lock()
-            .expect("fill registry")
-            .unverified_owned()
-    };
-    for (client_order_id, trade_id) in pending {
-        // CacheView::try_borrow. Unavailable leaves the row untouched.
-        // Design:29, Design:45-46, Design:173.
-        let observed = match cache_view.try_borrow() {
-            Err(_) => continue,
-            Ok(cache) => cache
-                .order_ref(&client_order_id)
-                .as_ref()
-                .map(nautilus_common::cache::OrderRef::cloned),
-        };
-        let private = private.lock().expect("private state lock is not poisoned");
-        let close = private
-            .registry
-            .lock()
-            .expect("fill registry")
-            .resolve_readable(client_order_id, trade_id, observed.as_ref());
-        if close {
-            ready.store(false, Ordering::Release);
-        }
     }
 }
 
@@ -2091,7 +1991,9 @@ impl ExecutionClient for KalshiExecutionClient {
     }
 
     fn query_order(&self, cmd: QueryOrder) -> anyhow::Result<()> {
-        let order = self.core.get_order(&cmd.client_order_id)?;
+        let cache = self.cache.try_borrow()?;
+        let order =
+            cache.order_ref(&cmd.client_order_id).context("Kalshi queried order missing")?;
         anyhow::ensure!(
             cmd.trader_id == self.core.trader_id
                 && cmd.strategy_id == order.strategy_id()
@@ -2105,21 +2007,25 @@ impl ExecutionClient for KalshiExecutionClient {
                     .account_id()
                     .is_none_or(|id| id == self.core.account_id)
                 && cmd.params.is_none()
-                && self.core.cache().client_id(&cmd.client_order_id) == Some(&self.core.client_id),
+                && cache.client_id(&cmd.client_order_id) == Some(&self.core.client_id),
             "Kalshi order query identity or parameters mismatch"
         );
-        let pending = !self
-            .private
-            .lock()
-            .expect("private state lock is not poisoned")
-            .mutations
-            .is_empty();
-
-        if !pending {
-            self.ready.store(false, Ordering::Release);
-            self.restore_cache()?;
+        let mut private = self.private.lock().expect("private state lock");
+        if order.account_id() == Some(self.core.account_id)
+            && let Some(venue) = order.venue_order_id()
+            && cache.venue_order_id(&cmd.client_order_id) == Some(&venue)
+            && cache.client_order_id(&venue) == Some(&cmd.client_order_id)
+        {
+            private.bindings.install(venue, &order, Some(self.core.account_id));
         }
-
+        if private.mutations.is_empty() {
+            self.ready.store(false, Ordering::Release);
+            private.bump_accounting_base();
+            private.invalidate();
+        }
+        drop(private);
+        drop(order);
+        drop(cache);
         self.refresh
             .as_ref()
             .context("Kalshi account bootstrap is not active")?
@@ -2181,7 +2087,7 @@ impl ExecutionClient for KalshiExecutionClient {
             "targeted order identity mismatch"
         );
         let report = self
-            .order_report(value, ts_init)
+            .order_report_aggregate(value, ts_init, max_pages, None, true)
             .await?
             .context("order command metadata or canceled total is not authoritative")?;
         self.admit_reports(std::slice::from_ref(&report), &[], None, None)?;
@@ -2223,10 +2129,7 @@ impl ExecutionClient for KalshiExecutionClient {
                 continue;
             }
 
-            match self
-                .order_report_aggregate(value, ts_init, max_pages, None)
-                .await?
-            {
+            match self.order_report_aggregate(value, ts_init, max_pages, None, false).await? {
                 Some(report) => reports.push(report),
                 None => omitted += 1,
             }
@@ -2453,6 +2356,7 @@ impl ExecutionClient for KalshiExecutionClient {
                         snapshot.ts_init,
                         max_pages,
                         Some((&snapshot, &mut intake)),
+                        false,
                     )
                     .await?
                 {
@@ -2562,11 +2466,12 @@ impl KalshiExecutionClient {
             let cache = self.cache.try_borrow().ok();
             let cache = cache.as_deref();
             let mut registry = private.registry.lock().expect("fill registry");
+            let mut evidence = ReportPageEvidence::default();
             for (fill, ts) in page {
                 let ts = *ts;
                 let source = source_order(&fill.order_id);
                 let disposition =
-                    self.report_fill_disposition(&private, &registry, cache, fill, source);
+                    self.report_fill_disposition(&private, &registry, cache, fill, source, &mut evidence);
                 if let Ok(venue) = VenueOrderId::new_checked(&fill.order_id)
                     && let Some(start) = intake.recovery_start
                 {
@@ -2681,28 +2586,28 @@ impl KalshiExecutionClient {
                 continue;
             }
 
-            let Some(cached) = self.cached_order(source)? else {
+            self.refresh_report_intake(intake, Some(venue));
+            let cache = self.core.cache();
+            let private = self.private.lock().expect("private state lock");
+            let resolved = self.report_order_identity(&private, Some(&cache), source)?;
+            let Some(cached) = resolved.cached.as_deref() else {
                 continue;
             };
-            self.refresh_report_intake(intake, Some(venue));
-            // The original order report loaded this definition before deferring the order
-            let instrument = parse_instrument_id(&source.ticker)?;
             let definitions = self.definitions.read().expect("instrument definitions");
-            let definition = definitions
-                .get(&instrument)
-                .context(RecoveryContextError::Order)?;
+            let definition =
+                definitions.get(&resolved.instrument).context(RecoveryContextError::Order)?;
             let restored = reports::order(
                 source,
                 definition,
                 self.core.account_id,
-                Some(&cached),
+                Some(cached),
                 snapshot.ts_init,
             )?;
             drop(definitions);
             if let Some(report) = restored {
+                let mut registry = private.registry.lock().expect("fill registry");
                 for fill in fills.iter_mut().filter(|fill| fill.venue_order_id == venue) {
-                    self.bind_cached_fill_report(fill, &cached)?;
-                    self.observe_converted_fill(source, fill, intake);
+                    self.observe_converted_fill(source, fill, &resolved, &mut registry, intake)?;
                 }
                 orders.push(report);
                 omitted.remove(&venue);
@@ -2720,29 +2625,26 @@ impl KalshiExecutionClient {
         order: Option<VenueOrderId>,
     ) {
         let mut deferred = std::mem::take(&mut intake.deferred);
+        let mut evidence = ReportPageEvidence::default();
         deferred.retain(|venue, (source, fills)| {
-            if order.is_some_and(|id| id != *venue)
-                || !intake.local_orders.contains(venue)
-                    && fills.iter().all(|(fill, _)| {
-                        matches!(
-                            self.report_fill_disposition(
-                                private,
-                                registry,
-                                cache,
-                                fill,
-                                Some(source),
-                            ),
-                            Ok(ReportFill::NoLocalIndication)
-                        )
-                    })
+            if order.is_some_and(|id| id != *venue) {
+                return true;
+            }
+            let dispositions: Vec<_> = fills
+                .iter()
+                .map(|(fill, _)| {
+                    self.report_fill_disposition(private, registry, cache, fill, Some(source), &mut evidence)
+                })
+                .collect();
+            if !intake.local_orders.contains(venue)
+                && dispositions
+                    .iter()
+                    .all(|result| matches!(result, Ok(ReportFill::NoLocalIndication)))
             {
                 return true;
             }
-
             intake.local_orders.insert(*venue);
-            for (fill, ts) in fills {
-                let disposition =
-                    self.report_fill_disposition(private, registry, cache, fill, Some(source));
+            for ((fill, ts), disposition) in fills.iter().zip(dispositions) {
                 self.retain_owner_fill(registry, fill, *ts, disposition, intake);
             }
             false
@@ -2750,20 +2652,21 @@ impl KalshiExecutionClient {
         intake.deferred = deferred;
     }
 
-    fn report_order_identity(
+    fn report_order_identity<'a>(
         &self,
-        private: &PrivateState,
-        registry: &FillRegistry,
-        cache: Option<&Cache>,
+        private: &'a PrivateState,
+        cache: Option<&'a Cache>,
         source: &VenueOrder,
-    ) -> anyhow::Result<(Option<ClientOrderId>, bool)> {
+    ) -> anyhow::Result<ResolvedReportOrder<'a>> {
         let venue = VenueOrderId::new_checked(&source.order_id)?;
         let instrument = parse_instrument_id(&source.ticker)?;
-        let private_order = private.source_order(source)?;
-        let private_id = private_order.as_ref().map(|order| order.client_order_id());
         let wire_id = (!source.client_order_id.is_empty())
             .then(|| ClientOrderId::new_checked(&source.client_order_id))
             .transpose()?;
+        let private_order = private.source_order_for(source, venue, wire_id)?;
+        let binding = private.bindings.proven(venue, self.core.account_id);
+        let private_id = private_order.map(Order::client_order_id);
+        let bound = binding.map(|id| id.client_order_id);
         let reverse = cache.and_then(|cache| cache.client_order_id(&venue).copied());
         anyhow::ensure!(
             wire_id
@@ -2771,52 +2674,44 @@ impl KalshiExecutionClient {
                 .is_none_or(|(wire, mapped)| wire == mapped),
             "cached client order identity mismatch"
         );
-        let client_id = wire_id.or(reverse);
+        let client = wire_id.or(reverse).or(private_id).or(bound);
         anyhow::ensure!(
-            client_id
-                .zip(private_id)
-                .is_none_or(|(cached, private)| cached == private),
+            [private_id, bound].into_iter().flatten().all(|id| Some(id) == client)
+                && binding.is_none_or(|id| id.instrument_id == instrument),
             "private and cached client order identities disagree"
         );
-        let client_id = client_id.or(private_id);
 
-        let lookup_id = client_id.unwrap_or_else(|| ClientOrderId::from(venue.as_str()));
-        let forward = cache.and_then(|cache| cache.venue_order_id(&lookup_id));
-        anyhow::ensure!(
-            forward.is_none_or(|id| *id == venue),
-            "cached venue order identity mismatch"
-        );
+        let lookup_id = client.unwrap_or_else(|| ClientOrderId::from(venue.as_str()));
+        let forward = cache.map(|cache| self.route(cache, lookup_id, venue)).transpose()?.flatten();
         let cached = cache.and_then(|cache| cache.order_ref(&lookup_id));
-        if let Some(order) = &cached {
+        for order in cached.as_deref().into_iter().chain(private_order) {
             anyhow::ensure!(
                 order.venue_order_id().is_none_or(|id| id == venue)
                     && order.instrument_id() == instrument
-                    && order
-                        .account_id()
-                        .is_none_or(|id| id == self.core.account_id),
+                    && order.account_id().is_none_or(|id| id == self.core.account_id),
                 "cached fill identity mismatch"
             );
         }
-        if let Some(order) = &private_order {
-            anyhow::ensure!(
-                order.instrument_id() == instrument
-                    && order
-                        .account_id()
-                        .is_none_or(|id| id == self.core.account_id),
-                "private fill identity mismatch"
-            );
-        }
 
-        let local = private_id.is_some()
-            || private.submissions.contains(&lookup_id)
+        let mapped = reverse.is_some() || binding.is_some_and(|id| !id.strategy_id.is_external());
+        let local = mapped || bound.is_some()
+            || private_id.is_some()
             || cached.is_some()
-            || reverse.is_some()
             || forward.is_some()
-            || registry
-                .notices()
-                .values()
-                .any(|notice| notice.order == Some(venue));
-        Ok((client_id, local))
+            || private.submissions.contains(&lookup_id);
+        Ok(ResolvedReportOrder {
+            venue, instrument, client, cached, private: private_order, local, mapped,
+        })
+    }
+
+    fn route(&self, cache: &Cache, id: ClientOrderId, venue: VenueOrderId) -> anyhow::Result<Option<VenueOrderId>> {
+        let forward = cache.venue_order_id(&id).copied();
+        anyhow::ensure!(
+            forward.is_none_or(|bound| bound == venue)
+                && cache.client_id(&id).is_none_or(|route| *route == self.core.client_id),
+            "cached venue order identity mismatch"
+        );
+        Ok(forward)
     }
 
     fn report_fill_disposition(
@@ -2826,14 +2721,18 @@ impl KalshiExecutionClient {
         cache: Option<&Cache>,
         fill: &Fill,
         source: Option<&VenueOrder>,
+        evidence: &mut ReportPageEvidence,
     ) -> anyhow::Result<ReportFill> {
         let venue = VenueOrderId::new_checked(&fill.order_id)?;
+        let parent = source.map(|source| {
+            evidence.parents.entry(venue).or_insert_with(|| {
+                self.report_order_identity(private, cache, source)
+                    .map(|order| order.evidence(self.core.account_id))
+            }).as_ref().map_err(|e| anyhow::anyhow!("{e}"))
+        }).transpose()?;
         let instrument = parse_instrument_id(&fill.ticker)?;
         anyhow::ensure!(
-            fill.market_ticker == fill.ticker
-                && source.is_none_or(
-                    |order| order.order_id == fill.order_id && order.ticker == fill.ticker
-                ),
+            fill.market_ticker == fill.ticker && parent.is_none_or(|(id, _, _)| *id == instrument),
             "fill order or instrument identity mismatch"
         );
         anyhow::ensure!(
@@ -2842,10 +2741,7 @@ impl KalshiExecutionClient {
         );
         let trade = TradeId::new_checked(&fill.trade_id)?;
         let notice = registry.notices().get(&trade);
-        let orphan_terms = source
-            .is_none()
-            .then_some(fill)
-            .and_then(context::snapshot_fill_terms);
+        let orphan_terms = parent.is_none().then_some(fill).and_then(context::snapshot_fill_terms);
         anyhow::ensure!(
             notice.is_none_or(|notice| {
                 !notice.malformed_order
@@ -2855,14 +2751,14 @@ impl KalshiExecutionClient {
             }) && registry.rest_rows().get(&trade).is_none_or(|row| {
                 (row.venue_order_id.is_empty() || row.venue_order_id == fill.order_id)
                     && (row.ticker.is_empty() || row.ticker == fill.ticker)
-                    && (source.is_some() || row.terms.is_none() || row.terms == orphan_terms)
+                    && (parent.is_some() || row.terms.is_none() || row.terms == orphan_terms)
             }),
             "fill identity conflict"
         );
         let registry_owner =
             orphan_terms.and_then(|terms| registry.owned_report_client(None, trade, terms));
-        let (client_id, local) = if let Some(source) = source {
-            self.report_order_identity(private, registry, cache, source)?
+        let (receipt, local) = if let Some((_, local, receipts)) = parent {
+            (receipts.contains(&trade), *local)
         } else {
             let mapped = cache.and_then(|c| c.client_order_id(&venue).copied());
             let owner = private.bindings.get(&venue).or(mapped).or(registry_owner);
@@ -2872,17 +2768,14 @@ impl KalshiExecutionClient {
             let mut orders = cached.as_deref().into_iter().chain(local);
             let side = orders.clone().next().map(Order::order_side);
             validate_orphan(fill, side)?;
-            let forward = cache.and_then(|c| c.venue_order_id(&id));
             anyhow::ensure!(
                 mapped.is_none_or(|owner| owner == id)
                     && registry_owner.is_none_or(|owner| owner == id)
-                    && forward.is_none_or(|id| *id == venue)
+                    && cache.is_none_or(|cache| self.route(cache, id, venue).is_ok())
                     && orders.all(|order| {
                         order.instrument_id() == instrument
                             && side == Some(order.order_side())
-                            && order
-                                .account_id()
-                                .is_none_or(|id| id == self.core.account_id)
+                            && order.account_id().is_none_or(|id| id == self.core.account_id)
                             && order.venue_order_id().is_none_or(|id| id == venue)
                     }),
                 "orphan fill identity mismatch"
@@ -2892,33 +2785,30 @@ impl KalshiExecutionClient {
                 registry.evaluate(id, trade, Some(terms)).source_eligible(),
                 "orphan fill contradicts bound execution"
             );
-            (Some(id), true)
+            let receipt = cached.is_some_and(|order| {
+                let receipts = evidence.orphans.entry(id).or_insert_with(|| {
+                    active_fills(&order)
+                        .filter(|fill| fill.account_id == self.core.account_id && fill.client_order_id == id)
+                        .filter_map(|fill| FillTerms::from_event(fill).map(|terms| (fill.trade_id, terms)))
+                        .collect()
+                });
+                receipts.contains(&(trade, terms))
+            });
+            (receipt, true)
         };
-        if notice.is_none_or(|notice| notice.rest_covered)
-            && let Some(id) = client_id
-            && let Some(order) = cache.and_then(|cache| cache.order_ref(&id))
-            && order.trade_ids().contains(&&trade)
-            && order.events().iter().any(|event| {
-                matches!(event, OrderEventAny::Filled(event)
-                    if event.account_id == self.core.account_id
-                        && event.instrument_id == instrument
-                        && event.venue_order_id == venue
-                        && event.client_order_id == id
-                        && event.trade_id == trade
-                        && orphan_terms.is_none_or(|terms| FillTerms::from_event(event) == Some(terms)))
-            })
-        {
+        if notice.is_none_or(|notice| notice.rest_covered) && receipt {
             return Ok(ReportFill::PreviouslyApplied);
         }
 
-        // A notice keyed to this trade rules out omission even with incomplete identity
-        if cache.is_some() && !local && notice.is_none() {
+        if cache.is_some()
+            && !local
+            && notice.is_none()
+            && !registry.notices().values().any(|notice| notice.order == Some(venue))
+        {
             return Ok(ReportFill::NoLocalIndication);
         }
 
-        Ok(ReportFill::Unresolved(
-            orphan_terms.filter(|_| registry_owner.is_none()),
-        ))
+        Ok(ReportFill::Unresolved(orphan_terms.filter(|_| registry_owner.is_none())))
     }
 
     fn check_omission_ownership(
@@ -2938,10 +2828,11 @@ impl KalshiExecutionClient {
         for source in &snapshot.orders {
             let venue = VenueOrderId::new_checked(&source.order_id)?;
             if omitted.contains(&venue) {
-                let (_, local) =
-                    self.report_order_identity(private, registry, Some(cache), source)?;
+                let order = self.report_order_identity(private, Some(cache), source)?;
                 anyhow::ensure!(
-                    !local && !intake.local_orders.contains(&venue),
+                    !order.local
+                        && !intake.local_orders.contains(&venue)
+                        && !registry.notices().values().any(|notice| notice.order == Some(venue)),
                     RecoveryContextError::Order
                 );
             }
@@ -2953,10 +2844,10 @@ impl KalshiExecutionClient {
         &self,
         private: &PrivateState,
         snapshot: &KalshiExecutionSnapshot,
-        recovery_start: UnixNanos,
+        (recovery_start, omitted): (UnixNanos, &HashSet<VenueOrderId>),
         orders: &[OrderStatusReport],
         fills: &[FillReport],
-        omitted: &HashSet<VenueOrderId>,
+        (cache, active): (&Cache, &mut ReportTrades),
     ) -> anyhow::Result<UnixNanos> {
         let mut windows = HashMap::new();
         let mut tickers = HashSet::new();
@@ -2994,18 +2885,6 @@ impl KalshiExecutionClient {
             }
         }
 
-        self.check_historical_omission_coverage(snapshot, fills, omitted)?;
-        Ok(through)
-    }
-
-    fn check_historical_omission_coverage(
-        &self,
-        snapshot: &KalshiExecutionSnapshot,
-        fills: &[FillReport],
-        omitted: &HashSet<VenueOrderId>,
-    ) -> anyhow::Result<()> {
-        let cache = self.core.cache();
-
         for fill in fills
             .iter()
             .filter(|fill| !omitted.contains(&fill.venue_order_id))
@@ -3035,8 +2914,7 @@ impl KalshiExecutionClient {
                 .is_empty();
             let applied = fill
                 .client_order_id
-                .and_then(|id| cache.order_ref(&id))
-                .is_some_and(|order| order.trade_ids().contains(&&fill.trade_id));
+                .is_some_and(|id| has_trade(cache, active, id, fill.trade_id));
 
             anyhow::ensure!(
                 !has_open_position || applied,
@@ -3044,7 +2922,7 @@ impl KalshiExecutionClient {
             );
         }
 
-        Ok(())
+        Ok(through)
     }
 }
 
@@ -3222,16 +3100,9 @@ fn fill_gaps<'a>(
             if count >= required {
                 return Ok(());
             }
-            let instrument = parse_instrument_id(&order.ticker)?;
-            let (owner, _) = client.report_order_identity(
-                &private,
-                &private.registry.lock().expect("fill registry"),
-                Some(&cache),
-                order,
-            )?;
-            let cached = owner.and_then(|id| cache.order_ref(&id));
-            let local = private.source_order(order)?;
-            let known = cached.as_deref().or(local.as_ref());
+            let resolved = client.report_order_identity(&private, Some(&cache), order)?;
+            let instrument = resolved.instrument;
+            let known = resolved.cached.as_deref().or(resolved.private);
             let earliest = known.map_or(created, |order| created.min(order.ts_init()));
             if fills.is_some() {
                 gaps.insert(id);
@@ -3248,6 +3119,7 @@ fn fill_gaps<'a>(
                     reports::order(order, definition, client.core.account_id, known, updated)?;
                 let requirement = (id, instrument, earliest, required);
                 if known.is_none_or(|order| order.filled_qty().as_decimal() < required) {
+                    drop(resolved);
                     wake |= private.retain_report_gap(requirement, receipt.as_ref(), true);
                 }
             }
@@ -3486,7 +3358,8 @@ impl KalshiExecutionClient {
 
     fn mutate(&self, command: &Command) -> anyhow::Result<()> {
         let id = command.client_order_id();
-        let cached = self.core.get_order(&id)?;
+        let cache = self.cache.try_borrow()?;
+        let cached = cache.order_ref(&id).context("Kalshi change order missing")?;
 
         let (trader_id, client_id, strategy_id, instrument_id, venue_order_id) = match &command {
             Command::Modify(cmd) => (
@@ -3512,7 +3385,7 @@ impl KalshiExecutionClient {
                 && client_id.is_none_or(|id| id == self.core.client_id)
                 && cached.trader_id() == self.core.trader_id
                 && cached.account_id() == Some(self.core.account_id)
-                && self.core.cache().client_id(&id) == Some(&self.core.client_id),
+                && cache.client_id(&id) == Some(&self.core.client_id),
             "Kalshi change command or cached identity mismatch"
         );
 
@@ -3552,11 +3425,15 @@ impl KalshiExecutionClient {
                     true,
                     &self.emitter,
                 );
+                drop(cached);
+                drop(cache);
                 self.emitter.try_send_order_event(event)?;
                 return Ok(());
             }
         };
 
+        drop(cached);
+        drop(cache);
         if let Err(e) = self.command_tasks.spawn(mutation.run()) {
             log::warn!("Kalshi change task was not registered: {e}");
         }
@@ -3566,7 +3443,6 @@ impl KalshiExecutionClient {
 
     fn prepare_change(&self, command: &Command, cached: &OrderAny) -> anyhow::Result<Mutation> {
         let deadline = Instant::now() + ADMISSION_TIMEOUT;
-        self.observe_settlement();
         let id = command.client_order_id();
 
         let definition = match self
@@ -3602,6 +3478,8 @@ impl KalshiExecutionClient {
                 .private
                 .lock()
                 .expect("private state lock is not poisoned");
+
+            state.registry.lock().expect("fill registry").observe_order(id, Some(cached), self.core.account_id);
 
             let order = if !state.orders.contains_key(&id) && state.submissions.contains(&id) {
                 cached.clone()
@@ -3659,15 +3537,13 @@ impl KalshiExecutionClient {
     }
 
     fn claimed_order(state: &PrivateState, cached: &OrderAny) -> OrderAny {
-        let order = state
-            .orders
-            .get(&cached.client_order_id())
-            .map_or_else(|| cached.clone(), |context| context.order.clone());
+        let order =
+            state.orders.get(&cached.client_order_id()).map_or(cached, |context| &context.order);
         if order.strategy_id().is_external() && order.strategy_id() != cached.strategy_id() {
             return cached.clone();
         }
 
-        order
+        order.clone()
     }
 }
 
@@ -3689,6 +3565,17 @@ mod tests {
     use nautilus_network::http::Method;
 
     use super::*;
+
+    impl KalshiExecutionClient {
+        pub(super) fn observe_settlement(&self) {
+            if let Ok(cache) = self.cache.try_borrow() {
+                self.private
+                    .lock()
+                    .expect("private state lock")
+                    .observe_cached(&cache, self.core.account_id);
+            }
+        }
+    }
 
     #[cfg(not(all(feature = "simulation", madsim)))]
     impl KalshiExecutionClient {
@@ -4175,7 +4062,7 @@ mod tests {
         source["client_order_id"] = "".into();
         let source: VenueOrder = serde_json::from_value(source).unwrap();
         let fill_time = timestamp(&source.created_time).unwrap();
-        let report = FillReport::new(
+        let mut report = FillReport::new(
             client.core.account_id,
             parse_instrument_id(&source.ticker).unwrap(),
             "order-a".into(),
@@ -4192,7 +4079,15 @@ mod tests {
             None,
         );
         let mut intake = ReportIntake::default();
-        client.observe_converted_fill(&source, &report, &mut intake);
+        {
+            let cache = client.core.cache();
+            let private = client.private.lock().unwrap();
+            let order = client.report_order_identity(&private, Some(&cache), &source).unwrap();
+            let mut registry = private.registry.lock().unwrap();
+            client
+                .observe_converted_fill(&source, &mut report, &order, &mut registry, &mut intake)
+                .unwrap();
+        }
         client
             .admit_reports(&[], std::slice::from_ref(&report), Some(&intake), None)
             .unwrap();
@@ -4914,6 +4809,11 @@ mod tests {
             .unwrap();
 
         let state = client.private.lock().unwrap();
+        assert_eq!(
+            state.registry.lock().unwrap().hydrated_clients().len(),
+            2,
+            "query must not restore or inspect cached order history"
+        );
         let pending = dispatched.is_some();
         assert_eq!(state.session == session, pending);
         assert_eq!(state.epoch, pending.then_some((3, 4)));
@@ -6255,7 +6155,7 @@ mod tests {
     /// publishes that exact event on the decline topic while the owner `Cache` is mutably
     /// borrowed. The publish is a test-delivered rejection notification, not an engine
     /// decline. Both owner readings label the original return as the last worker decision.
-    /// `confirm_cached_receipts` then accepts the exact retained fill. The check ends there.
+    /// `observe_settlement` then accepts the exact retained fill. The check ends there.
     /// A later worker grant is piece 9. The readable-negative retry is piece 6.
     /// Design:46, Design:144-148, R2:118-120, Split:103, #327(c).
     #[cfg(not(all(feature = "simulation", madsim)))]
@@ -7014,7 +6914,7 @@ mod tests {
             // Borrow released. The owner receipt check ends the piece-3 observation.
             // Accepted comes from the exact retained fill already on Cache::order.
             // Design:45-46. A new worker decision has not been observed.
-            client.confirm_cached_receipts();
+            client.observe_settlement();
             let resolved = reading();
             assert_eq!(
                 resolved.outcome, before.outcome,

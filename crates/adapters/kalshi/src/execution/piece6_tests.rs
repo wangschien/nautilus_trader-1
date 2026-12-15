@@ -10144,7 +10144,16 @@ impl FaultgateHttp {
                 } else if method == "GET" || method == "HEAD" {
                     (404, serde_json::json!({"code": "not_found"}))
                 } else {
-                    (200, write_ack(method, target, &payload))
+                    let ts_ms = if path.starts_with("/portfolio/events/orders/faultgate-maker-venue") {
+                        head.lines().find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case(crate::common::consts::KALSHI_ACCESS_TIMESTAMP_HEADER)
+                                .then(|| value.trim().parse::<i64>().unwrap() + 1)
+                        }).unwrap()
+                    } else {
+                        1_792_800_000_000
+                    };
+                    (200, write_ack(method, target, &payload, ts_ms))
                 };
                 let body = body.to_string();
                 let response = format!(
@@ -10729,6 +10738,296 @@ async fn faultgate_insufficient_balance_rejects_once_without_a_trade_fault() {
         .expect("balance");
     assert!(balance.free.as_decimal() >= Decimal::ZERO);
     assert!(balance.locked.as_decimal() <= balance.total.as_decimal());
+    drop(desk);
+    peer.shutdown().await;
+}
+
+fn block6_cache_fill(
+    cache: &RefCell<Cache>,
+    client: ClientOrderId,
+    trade: TradeId,
+    qty: &str,
+    ts: UnixNanos,
+) -> OrderFilled {
+    let mut cache = cache.borrow_mut();
+    let order = cache.order_owned(&client).unwrap();
+    let fill = OrderFilled::new(
+        order.trader_id(),
+        order.strategy_id(),
+        order.instrument_id(),
+        client,
+        order.venue_order_id().unwrap(),
+        order.account_id().unwrap(),
+        trade,
+        order.order_side(),
+        OrderType::Limit,
+        Quantity::from(qty),
+        Price::from("0.600000"),
+        Currency::USD(),
+        nautilus_model::enums::LiquiditySide::Maker,
+        UUID4::new(),
+        ts,
+        ts,
+        false,
+        None,
+        Some(piece6_money("0.0001")),
+        None,
+    );
+    cache.update_order(&OrderEventAny::Filled(fill.clone())).unwrap();
+    fill
+}
+
+fn block6_pending(registry: &Mutex<FillRegistry>, fill: &OrderFilled) {
+    let mut registry = registry.lock().unwrap();
+    let client = fill.client_order_id;
+    let trade = fill.trade_id;
+    registry.observe_bound(
+        client,
+        trade,
+        fill.ts_event,
+        true,
+        Some(fill.venue_order_id),
+        Some(fill.instrument_id),
+    );
+    let terms = super::super::FillTerms::from_event(fill).unwrap();
+    registry.observe_candidate(client, trade, terms);
+    assert!(registry.begin_send(client, trade, fill.event_id));
+    assert!(registry.commit_send(client, trade));
+}
+
+#[rstest]
+#[case::amend(Some(true))]
+#[case::cancel(Some(false))]
+#[case::query(None)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn block6_individual_command_isolates_receipts(#[case] amend: Option<bool>) {
+    use nautilus_common::{clients::ExecutionClient, messages::execution::QueryOrder};
+
+    let peer = ProofPeer::open().await;
+    let http = FaultgateHttp::open(FaultgateHttpMode::ParkLimits).await;
+    http.release();
+    let mut desk = FaultgateDesk::open_at(&peer, Some(http.base.clone()));
+    let maker = faultgate_seed_maker(&mut desk);
+    let sibling = restore_sibling(&peer, "block6-b", "block6-venue-b", "2.00");
+    let order = peer.private.state.lock().unwrap().orders[&sibling].order.clone();
+    desk.cache_order(&order);
+    let registry = desk.registry();
+    let mut state = desk.client.private.lock().unwrap();
+    state.restore(order);
+    state.ledger.reserve(sibling, Decimal::new(120, 2)).unwrap();
+    state.epoch = Some((3, 4));
+    drop(state);
+    faultgate_seed_long(&desk, "FAULT-001");
+    let (session, positions, base) = {
+        let state = desk.client.private.lock().unwrap();
+        (state.session.clone(), state.positions.clone(), state.accounting_base())
+    };
+    let trade = TradeId::from("block6-b-trade");
+    let fill = block6_cache_fill(&desk.cache, sibling, trade, "0.50", UnixNanos::from(8));
+    block6_pending(&registry, &fill);
+    let hold = desk.hold(&sibling);
+    let visits = registry.lock().unwrap().hydrated_clients().len();
+    let (refresh, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    desk.client.refresh = Some(refresh);
+
+    if let Some(amend) = amend {
+        let command = faultgate_change(&maker, amend);
+        desk.client.mutate(&command).unwrap();
+        tokio::select! {
+            request = requests.recv() => assert!(matches!(request, Some(PrivateStreamCommand::Refresh))),
+            event = desk.events.recv() => panic!("change refused: {event:?}"),
+        }
+        let target = if amend {
+            "POST /portfolio/events/orders/faultgate-maker-venue/amend"
+        } else {
+            "DELETE /portfolio/events/orders/faultgate-maker-venue"
+        };
+        let requests = http.targets.lock().unwrap();
+        let writes: Vec<_> = requests
+            .iter()
+            .filter(|request| !request.starts_with("GET "))
+            .map(|request| request.split('?').next().unwrap())
+            .collect();
+        assert_eq!(writes, [target]);
+        let state = desk.client.private.lock().unwrap();
+        let pending = &state.mutations[&maker.client_order_id()];
+        assert_eq!(pending.command_id, command.id());
+        assert!(pending.dispatched && pending.acknowledgement.is_some());
+    } else {
+        desk.client
+            .query_order(QueryOrder::new(
+                maker.trader_id(),
+                Some(desk.client_id),
+                maker.strategy_id(),
+                maker.instrument_id(),
+                maker.client_order_id(),
+                maker.venue_order_id(),
+                UUID4::new(),
+                UnixNanos::default(),
+                None,
+                None,
+            ))
+            .unwrap();
+        let state = desk.client.private.lock().unwrap();
+        assert_ne!(state.session, session);
+        assert_eq!(state.epoch, None);
+        assert_eq!(state.accounting_base(), base.wrapping_add(1));
+        assert!(matches!(requests.try_recv(), Ok(PrivateStreamCommand::Refresh)));
+        assert!(requests.try_recv().is_err());
+        assert!(http.targets.lock().unwrap().is_empty());
+    }
+
+    assert_eq!(desk.hold(&sibling), hold);
+    assert_eq!(desk.client.private.lock().unwrap().positions, positions);
+    {
+        let registry = registry.lock().unwrap();
+        assert_eq!(registry.hydrated_clients().len(), visits);
+        assert_eq!(registry.state(sibling, trade), Some(ApplicationState::Pending));
+        assert_eq!(registry.attempt_id(sibling, trade), Some(fill.event_id));
+    }
+    desk.client.observe_settlement();
+    assert_eq!(piece6_row(&registry, sibling, trade).proof, Some(ProofSource::CacheReceipt));
+    assert_eq!(desk.hold(&sibling), hold);
+    peer.shutdown().await;
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn block6_timer_visits_only_unresolved_orders() {
+    let (peer, desk, client, instant) = piece6_bind_unfilled().await;
+    let registry = piece6_registry(&peer);
+    for (id, venue, trade) in [
+        ("block6-b", "block6-venue-b", "block6-trade-b"),
+        ("block6-c", "block6-venue-c", "block6-trade-c"),
+    ] {
+        piece6_accept_sibling(&desk, &client, &peer, id, venue, "1.00");
+        block6_cache_fill(&desk.cache, id.into(), trade.into(), "1.00", instant);
+    }
+    client.restore_cache().unwrap();
+
+    let trades = [peer.trade_id, TradeId::from("block6-second")];
+    for trade in trades {
+        let fill = block6_cache_fill(&desk.cache, peer.client_id, trade, "1.00", instant);
+        block6_pending(&registry, &fill);
+    }
+    let visits = piece6_hydrated(&peer).len();
+    let timer = Piece6Timer::install();
+    client.start_settlement_timer();
+    let tick = || assert!(timer.rx.recv().unwrap().dispatch());
+    {
+        let _unavailable = desk.cache.borrow_mut();
+        tick();
+    }
+    for trade in trades {
+        assert_eq!(
+            piece6_row(&registry, peer.client_id, trade).state,
+            Some(ApplicationState::Pending)
+        );
+    }
+    assert_eq!(piece6_hydrated(&peer).len(), visits);
+
+    tick();
+    assert_eq!(&piece6_hydrated(&peer)[visits..], &[peer.client_id]);
+    for trade in trades {
+        assert_eq!(
+            piece6_row(&registry, peer.client_id, trade).proof,
+            Some(ProofSource::CacheReceipt)
+        );
+    }
+    let observations = registry.lock().unwrap().occurrence();
+    tick();
+    assert_eq!(piece6_hydrated(&peer).len(), visits + 1);
+    assert_eq!(registry.lock().unwrap().occurrence(), observations);
+    assert_eq!(desk.manager_total(), 0, "the timer emitted a fill");
+    client.cancel_settlement_timer();
+    peer.shutdown().await;
+}
+
+#[rstest]
+#[case::exact_first(false)]
+#[case::contrary_first(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn block6_owner_report_reuses_parent_evidence(#[case] contrary: bool) {
+    use nautilus_common::clients::ExecutionClient;
+
+    let (peer, desk, client) = piece6_flat_fixture().await;
+    let first = piece6_ns("2026-10-17T03:31:30Z");
+    let second = UnixNanos::from(first.as_u64() + 2);
+    let other = TradeId::from("block6-parent-second");
+    let registry = piece6_registry(&peer);
+    let venue_client = client.client.borrow();
+    registry.lock().unwrap().observe_bound(
+        peer.client_id,
+        other,
+        second,
+        true,
+        Some(VENUE_ORDER.into()),
+        Some(peer.instrument_id),
+    );
+    peer.push_fill(TRADE, "1.00", &piece6_iso(first));
+    peer.push_fill(other.as_str(), "1.00", &piece6_iso(second));
+    piece6_set_fee(&peer, other.as_str(), "0.0002");
+    piece6_cover(&desk, &peer, peer.trade_id, "1.00", first, "0.0001");
+    let mut all = fill_reports_command(&peer);
+    all.venue_order_id = None;
+    let verify = |reports: &[FillReport]| {
+        for (trade, ts, fee) in [(peer.trade_id, first, "0.0001"), (other, second, "0.0002")] {
+            let row = reports.iter().find(|row| row.trade_id == trade).unwrap();
+            assert_eq!(row.client_order_id, Some(peer.client_id));
+            assert_eq!(row.venue_order_id, VenueOrderId::from(VENUE_ORDER));
+            assert_eq!(row.ts_event, ts);
+            assert_eq!(row.last_qty, Quantity::from("1.00"));
+            assert_eq!(row.commission, piece6_money(fee));
+        }
+    };
+    if contrary {
+        peer.books.lock().unwrap().fills["fills"].as_array_mut().unwrap().reverse();
+    }
+    let reports = venue_client.generate_fill_reports(all.clone()).await.unwrap();
+    verify(&reports);
+    if contrary {
+        peer.push_fill(other.as_str(), "1.00", &piece6_iso(UnixNanos::from(second.as_u64() + 1)));
+        piece6_set_fee(&peer, other.as_str(), "0.0002");
+        peer.books.lock().unwrap().fills["fills"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|row| row["trade_id"] != TRADE);
+        let sibling = venue_client.generate_fill_reports(all.clone()).await.unwrap();
+        assert_eq!(sibling.len(), 1);
+        assert_eq!(sibling[0].trade_id, TradeId::from("trade-b"));
+        assert!(venue_client.generate_mass_status(None).await.is_err());
+        let held = piece6_row(&registry, peer.client_id, other);
+        assert!(held.verification && held.proof.is_none());
+        assert!(held.floor.is_some_and(|time| time <= second));
+        let terms = registry.lock().unwrap().expectation(peer.client_id, other).unwrap();
+        assert_eq!(terms.ts_event, second);
+        peer.push_fill(TRADE, "1.00", &piece6_iso(first));
+        piece6_set_fee(&peer, TRADE, "0.0001");
+        peer.push_fill(other.as_str(), "1.00", &piece6_iso(second));
+        piece6_set_fee(&peer, other.as_str(), "0.0002");
+    }
+    assert_eq!(desk.manager(other), 0);
+    piece6_cover(&desk, &peer, other, "1.00", second, "0.0002");
+    let mass = venue_client.generate_mass_status(None).await.unwrap().unwrap();
+    verify(&mass.fill_reports()[&VenueOrderId::from(VENUE_ORDER)]);
+    let locked = piece6_locked(&peer);
+
+    piece6_cancel_and_purge(&desk, &peer);
+    let mut state = peer.private.state.lock().unwrap();
+    state.orders.remove(&peer.client_id);
+    drop(state);
+    verify(&venue_client.generate_fill_reports(all).await.unwrap());
+    assert_eq!(piece6_locked(&peer), locked);
+    for trade in [peer.trade_id, other] {
+        assert_eq!(desk.manager(trade), 1);
+        assert_eq!(desk.positives(trade), 1);
+        assert_eq!(
+            piece6_row(&registry, peer.client_id, trade).state,
+            Some(ApplicationState::Accepted)
+        );
+    }
+    drop(venue_client);
+    drop(client);
     drop(desk);
     peer.shutdown().await;
 }
