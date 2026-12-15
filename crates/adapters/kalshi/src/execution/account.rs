@@ -57,10 +57,9 @@ impl AccountRefresh {
     /// Returns whether a new authoritative observation was installed.
     pub(super) async fn refresh(&self, opening: bool) -> anyhow::Result<bool> {
         let query = self.config.account_query();
-        let (permit, generation, base, epoch, sampled_at, eligible) = {
+        let (permit, base, epoch, sampled_at, eligible) = {
             let mut state = self.state.lock().expect("private state lock");
-            if !state.worker_installed()
-                || self.cancellation.is_cancelled()
+            if self.cancellation.is_cancelled()
                 || !opening && state.startup_cash.is_some()
                 || state
                     .next_balance_attempt
@@ -78,7 +77,6 @@ impl AccountRefresh {
                 .context("Kalshi account transport is inactive")?;
             (
                 permit,
-                state.worker_generation(),
                 state.accounting_base(),
                 epoch,
                 get_atomic_clock_realtime().get_time_ns(),
@@ -93,10 +91,7 @@ impl AccountRefresh {
             .clone()
             .with_dispatch_check(self.cancellation.clone(), move || {
                 let mut state = state.lock().expect("private state lock");
-                if !state.retry_collector_current(generation)
-                    || state.accounting_base() != base
-                    || ws.connection_epoch() != Some(epoch)
-                {
+                if state.accounting_base() != base || ws.connection_epoch() != Some(epoch) {
                     return false;
                 }
                 let deadline = Instant::now() + BALANCE_INTERVAL;
@@ -121,9 +116,7 @@ impl AccountRefresh {
 
         let mut state = self.state.lock().expect("private state lock");
         anyhow::ensure!(
-            !self.cancellation.is_cancelled()
-                && state.retry_collector_current(generation)
-                && state.accounting_base() == base,
+            !self.cancellation.is_cancelled() && state.accounting_base() == base,
             "Kalshi account refresh context changed"
         );
         self.ws.with_producer_epoch(|live| {
@@ -159,9 +152,6 @@ impl AccountRefresh {
             // before selecting the next deadline, including an adjustment at dispatch.
             let (permit, deadline) = {
                 let state = self.state.lock().expect("private state lock");
-                if !state.worker_installed() {
-                    return;
-                }
                 (
                     Arc::clone(&state.balance_permit),
                     state.next_balance_attempt,
@@ -990,8 +980,7 @@ mod tests {
                     .unwrap();
 
                 let mut state = PrivateState::new();
-                state.install_worker_generation();
-                state.note_worker_spawned();
+
                 state.epoch = ws.connection_epoch();
                 assert!(state.epoch.is_some());
                 let mut emitter = ExecutionEventEmitter::new(
@@ -1355,7 +1344,7 @@ mod tests {
                 let mut state = peer.refresh.state.lock().unwrap();
                 state.rebase();
                 state.epoch = peer.refresh.ws.connection_epoch();
-                state.release_worker_generation();
+
                 assert!(!state.owner_account_ready());
                 state.session.clone()
             };

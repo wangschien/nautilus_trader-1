@@ -51,7 +51,6 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 
-/// Worker wake. `true` asks the worker to finish the retained pass without a new REST read.
 /// The closure is not part of the registry's debug output.
 #[derive(Clone)]
 struct Wake(Arc<dyn Fn(bool) + Send + Sync>);
@@ -157,10 +156,6 @@ pub(super) struct FillNotice {
     pub sequence: u64,
     /// Durable identity assigned at intake. Zero means the row was never recorded.
     pub version: u64,
-    /// The version a scoped collection matched. `None` until that exact version is current.
-    pub covered_version: Option<u64>,
-    /// The current version was matched to a scoped row. It stays until the bound key is `Accepted`.
-    pub rest_covered: bool,
     /// A supplied order id was present but not a usable venue id. Do not treat that as a legacy omit.
     ///
     /// Design:55, Design:68, root 3.
@@ -334,6 +329,10 @@ impl BoundFill {
         self.objection_at != 0 || self.receipt_unresolved()
     }
 
+    fn receipt_needs_source(&self) -> bool {
+        self.receipt.as_ref().is_some_and(|receipt| receipt.followed_decline)
+    }
+
     fn receipt_unresolved(&self) -> bool {
         self.established_conflict_at != 0
             || self.commission_unknown
@@ -478,8 +477,6 @@ impl FillRegistry {
     }
 
     /// Replaces the worker wake. A stopped client's old sender is not reused.
-    ///
-    /// The flag is true when the worker should finish a retained pass instead of reading REST.
     pub(super) fn set_wake(&mut self, wake: Arc<dyn Fn(bool) + Send + Sync>) {
         self.wake = Some(Wake(wake));
     }
@@ -490,9 +487,12 @@ impl FillRegistry {
         }
     }
 
-    /// A guard released outside the worker. Re-check the retained pass; do not read REST yet.
     pub(super) fn wake_application(&self) {
         self.wake(true);
+    }
+
+    pub(super) fn request_evidence(&self) {
+        self.revoke_ready(false);
     }
 
     pub(super) fn notices(&self) -> &HashMap<TradeId, FillNotice> {
@@ -872,7 +872,7 @@ impl FillRegistry {
     }
 
     fn has_bound_debt(row: &BoundFill) -> bool {
-        row.owned && !row.canonical_evidence_complete()
+        row.owned && (!row.canonical_evidence_complete() || row.receipt_needs_source())
     }
 
     /// Returns the first expectation for a bound key.
@@ -887,17 +887,6 @@ impl FillRegistry {
         self.occurrence.load(Ordering::Acquire)
     }
 
-    /// Drop exact sources from the previous pass. The next read records its own.
-    pub(super) fn bound_instrument(
-        &self,
-        client: ClientOrderId,
-        trade: TradeId,
-    ) -> Option<InstrumentId> {
-        self.bound
-            .get(&(client, trade))
-            .and_then(|row| row.instrument_id)
-    }
-
     /// The caller holds the finish guard and has checked current order and position evidence.
     pub(super) fn resolves_disagreement(
         &self,
@@ -910,31 +899,26 @@ impl FillRegistry {
     ) -> bool {
         reported == Some(exposure)
             && self.bound.get(&(client, trade)).is_some_and(|row| {
-                row.owned && row.objection_at > 0 && matches!(row.delivery, Delivery::Accepted(_))
+                row.owned && (row.objection_at > 0 || row.receipt_needs_source())
+                    && matches!(row.delivery, Delivery::Accepted(_))
             })
             && self.source_current(client, trade, terms, cutoff)
     }
 
-    pub(super) fn resolve_disagreements(&mut self, clear: &HashSet<(ClientOrderId, TradeId)>) {
-        for key in clear {
-            self.bound.get_mut(key).expect("resolved fill").objection_at = 0;
+    pub(super) fn resolve_disagreement(&mut self, client: ClientOrderId, trade: TradeId) {
+        let row = self.bound.get_mut(&(client, trade)).expect("resolved fill");
+        row.objection_at = 0;
+        if let Some(receipt) = &mut row.receipt {
+            receipt.followed_decline = false;
         }
     }
 
     /// Classifies every live obligation for the worker's current decision.
-    pub(super) fn finish_debt(&self, clear: &HashSet<(ClientOrderId, TradeId)>) -> (bool, bool) {
-        let mut needs_venue =
-            self.identity_conflict || !self.rest.is_empty() || self.has_uncovered_notice();
+    pub(super) fn recovery_debt(&self) -> (bool, bool) {
+        let mut needs_venue = !self.rest.is_empty() || self.has_uncovered_notice();
         let mut waiting = false;
-        for (key, row) in self.bound.iter().filter(|(_, row)| row.owned) {
-            if clear.contains(key) {
-                continue;
-            }
-            needs_venue |= matches!(
-                row.state(),
-                ApplicationState::Noticed | ApplicationState::Declined
-            ) || row.verification_due()
-                || row.state() == ApplicationState::Accepted && row.economics.is_none();
+        for row in self.bound.values().filter(|row| Self::has_bound_debt(row)) {
+            needs_venue |= row.state() != ApplicationState::Pending || row.verification_due();
             waiting |= row.state() != ApplicationState::Accepted;
         }
         (needs_venue, waiting)
@@ -978,7 +962,7 @@ impl FillRegistry {
     }
 
     pub(super) fn has_uncovered_notice(&self) -> bool {
-        self.notices.values().any(|notice| !notice.rest_covered)
+        !self.notices.is_empty()
     }
 
     /// Unresolved fill instruments. Settlement reads this instead of `SettlementBarrier.reports`.
@@ -986,7 +970,7 @@ impl FillRegistry {
     /// Design:592, root 3.
     pub(super) fn open_fill_instruments(&self) -> HashSet<InstrumentId> {
         let mut ids = HashSet::new();
-        for notice in self.notices.values().filter(|notice| !notice.rest_covered) {
+        for notice in self.notices.values() {
             if let Some(id) = notice.instrument {
                 ids.insert(id);
             }
@@ -997,9 +981,7 @@ impl FillRegistry {
             }
         }
         for row in self.bound.values() {
-            if (row.owned || matches!(row.delivery, Delivery::Pending(..)))
-                && !row.canonical_evidence_complete()
-            {
+            if Self::has_bound_debt(row) || matches!(row.delivery, Delivery::Pending(..)) {
                 ids.extend(row.instrument_id);
                 ids.extend(
                     row.witnesses()
@@ -1011,24 +993,6 @@ impl FillRegistry {
             }
         }
         ids
-    }
-
-    /// A fill obligation still pins the recovery window. Design:592, Design:68.
-    ///
-    /// An accepted execution can still owe scoped venue evidence.
-    pub(super) fn has_open_fill_debt(&self) -> bool {
-        let (venue, application) = self.finish_debt(&HashSet::new());
-        venue || application
-    }
-
-    /// Unaccepted bound rows and REST intake. These refuse to move the window forward
-    /// until canonical consumption. A REST-covered notice is not this debt. Design:57, Design:68.
-    pub(super) fn has_application_debt(&self) -> bool {
-        !self.rest.is_empty()
-            || self
-                .bound
-                .values()
-                .any(|row| row.owned && row.state() != ApplicationState::Accepted)
     }
 
     fn adopt_matching_intake(&mut self, trade: TradeId) {
@@ -1108,11 +1072,7 @@ impl FillRegistry {
 
     /// Earliest retained notice time. A later position timestamp must not raise it. Design:68.
     pub(super) fn earliest_notice(&self) -> Option<UnixNanos> {
-        self.notices
-            .values()
-            .filter(|notice| !notice.rest_covered)
-            .map(|notice| notice.ts_event)
-            .min()
+        self.notices.values().map(|notice| notice.ts_event).min()
     }
 
     pub(super) fn is_accepted(&self, client: ClientOrderId, trade: TradeId) -> bool {
@@ -1122,8 +1082,6 @@ impl FillRegistry {
     }
 
     /// A decline or an unverified receipt needs a fresh venue read.
-    ///
-    /// An in-flight `Pending` delivery does not: the owner outcome finishes the retained pass.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn has_retry_obligation(&self) -> bool {
         self.bound.values().any(|row| {
@@ -1132,6 +1090,7 @@ impl FillRegistry {
     }
 
     /// Owned fills that still block `can_complete`. External report rows do not.
+    #[cfg(test)]
     pub(super) fn has_unresolved_owned(&self) -> bool {
         self.bound.values().any(Self::has_bound_debt)
     }
@@ -1424,8 +1383,6 @@ impl FillRegistry {
                 && row.order.is_some_and(|original| original != order)
             {
                 row.conflicting_order.get_or_insert(order);
-                row.rest_covered = false;
-                row.covered_version = None;
             }
             anyhow::bail!("private fill notification identities disagree");
         }
@@ -1460,8 +1417,6 @@ impl FillRegistry {
 
         let version = self.next_notice_version();
         notice.version = version;
-        notice.covered_version = None;
-        notice.rest_covered = false;
         self.notices.insert(trade, notice);
         Ok(Some(version))
     }
@@ -1505,7 +1460,6 @@ impl FillRegistry {
     /// Owner thread: record a scoped positive. Duplicate positives leave `Accepted` in place.
     ///
     /// Scoped publication and Cache observations merge attribution before recording application.
-    /// The first applied proof of an owned row wakes the retained pass.
     pub(super) fn record_positive(
         &mut self,
         client: ClientOrderId,
@@ -1526,11 +1480,7 @@ impl FillRegistry {
                 row.delivery = Delivery::Accepted(source);
             }
             row.lookback = tighten_lookback(row.lookback, lookback);
-            (
-                already,
-                row.owned,
-                row.owned && !row.canonical_evidence_complete(),
-            )
+            (already, row.owned, Self::has_bound_debt(row))
         };
         if !already && blocked {
             self.revoke_ready(true);
@@ -1717,10 +1667,7 @@ impl FillRegistry {
     }
 
     pub(super) fn followed_decline(&self, client: ClientOrderId, trade: TradeId) -> bool {
-        self.bound
-            .get(&(client, trade))
-            .and_then(|row| row.receipt.as_ref())
-            .is_some_and(|receipt| receipt.followed_decline)
+        self.bound.get(&(client, trade)).is_some_and(BoundFill::receipt_needs_source)
     }
 
     pub(super) fn note_recovery_disagreement(
@@ -1748,6 +1695,13 @@ impl FillRegistry {
             .flatten()
             .filter(move |&&trade| !self.followed_decline(client, trade))
             .filter_map(move |&trade| self.accepted_receipt(client, trade))
+    }
+
+    pub(super) fn pending_receipts(&self) -> impl Iterator<Item = &OrderFilled> {
+        self.bound
+            .iter()
+            .filter(|&(&(client, trade), _)| !self.followed_decline(client, trade))
+            .filter_map(|(&(client, trade), _)| self.accepted_receipt(client, trade))
     }
 
     pub(super) fn consume_receipt(&mut self, fill: &OrderFilled) {
@@ -1985,7 +1939,7 @@ impl FillRegistry {
         }
         for notice in self.notices.values() {
             if let Some(position) = notice.instrument.and_then(|id| positions.get_mut(&id)) {
-                position.pending_fill |= notice.sequence <= cutoff && !notice.rest_covered;
+                position.pending_fill |= notice.sequence <= cutoff;
                 position.latest_execution = position
                     .latest_execution
                     .max(notice.contributed.unwrap_or_default());
@@ -2004,6 +1958,7 @@ impl FillRegistry {
             .max(self.summary_source.get(&instrument).copied())
     }
 
+    #[cfg(test)]
     fn notice_contribution(&self, instrument: InstrumentId) -> Option<UnixNanos> {
         self.notices
             .values()
@@ -2051,99 +2006,6 @@ impl FillRegistry {
         }
     }
 
-    /// Cover matched versions, then retire when this caller cannot name the client.
-    ///
-    /// Production finish names the client and uses `cover_validated_for`.
-    /// `version == 0` is not evidence. Unaccepted notices stay uncovered.
-    #[cfg(test)]
-    pub(super) fn cover_validated(
-        &mut self,
-        validated: &[(TradeId, u64, UnixNanos)],
-        position_instruments: &[InstrumentId],
-    ) {
-        self.mark_covered(validated, position_instruments);
-        self.retire_authorized(validated);
-    }
-
-    fn mark_covered(
-        &mut self,
-        validated: &[(TradeId, u64, UnixNanos)],
-        position_instruments: &[InstrumentId],
-    ) {
-        for (trade, version, rest_ts) in validated {
-            if *version == 0 {
-                continue;
-            }
-            let instrument = {
-                let Some(notice) = self.notices.get_mut(trade) else {
-                    continue;
-                };
-                if notice.version != *version || notice.conflicting_order.is_some() {
-                    continue;
-                }
-                notice.rest_covered = true;
-                notice.covered_version = Some(*version);
-                // Position-coverage summary uses the REST time. The notice keeps
-                // its earlier searchable timestamp. A later partial must not lose
-                // that floor when this summary moves forward.
-                notice.instrument
-            };
-            if let Some(instrument) = instrument {
-                // The REST seed stays the summary timestamp when the notice is not
-                // yet Accepted and this pass does not clear the position. A later
-                // order source stays on the notice and is copied onto the summary
-                // so a later read can omit the order plan. Design:117.
-                self.coverage
-                    .entry(instrument)
-                    .and_modify(|timestamp| *timestamp = (*timestamp).max(*rest_ts))
-                    .or_insert(*rest_ts);
-                if let Some(held) = self.notice_contribution(instrument) {
-                    let slot = self.summary_source.entry(instrument).or_insert(held);
-                    *slot = (*slot).max(held);
-                }
-            }
-        }
-        // Clear the position summary and the source times it owns. A surviving
-        // notice keeps only the contribution recorded on itself. Retiring an
-        // Accepted notice afterwards may seed the next summary from that notice.
-        // `stage_notices` already consumed these when it cleared the position
-        // notice. Clearing again is idempotent and still runs for a direct caller.
-        // Design:117.
-        self.consume_position_summaries(position_instruments);
-    }
-
-    /// Cover the same versions, then retire only the named client's Accepted key.
-    pub(super) fn cover_validated_for(
-        &mut self,
-        validated: &[(ClientOrderId, TradeId, u64, UnixNanos)],
-        position_instruments: &[InstrumentId],
-    ) {
-        let trades: Vec<(TradeId, u64, UnixNanos)> = validated
-            .iter()
-            .map(|(_, trade, version, rest_ts)| (*trade, *version, *rest_ts))
-            .collect();
-        self.mark_covered(&trades, position_instruments);
-        self.retire_bound(validated);
-    }
-
-    /// The sole Accepted owner of `trade` whose objections are clear.
-    ///
-    /// Two owners are not a match. This is only the caller that cannot name a client.
-    #[cfg(test)]
-    fn accepted_owner(&self, trade: TradeId) -> Option<ClientOrderId> {
-        let mut owners = self.bound.iter().filter_map(|((client, id), row)| {
-            (*id == trade && self.row_may_retire(row)).then_some(*client)
-        });
-        let first = owners.next()?;
-        owners.next().is_none().then_some(first)
-    }
-
-    #[cfg(test)]
-    fn row_may_retire(&self, row: &BoundFill) -> bool {
-        // Test fixtures can observe delivery separately from private installation.
-        row.state() == ApplicationState::Accepted && !row.verification_due()
-    }
-
     /// Drop coverage summaries for position notices this pass just cleared.
     ///
     /// A time that only the summary held is gone before this lock drops. A later
@@ -2156,89 +2018,33 @@ impl FillRegistry {
         }
     }
 
-    /// Drop coverage that this pass did not just authorize.
+    /// Consume a matched wire notice once the scoped fill delivery owns its evidence.
     ///
-    /// `rest_covered` left by an earlier pass is not a source order, a lookback
-    /// exemption, or a grant. The same pass's staged rows stay covered. Design:101.
-    pub(super) fn restrict_coverage_to(&mut self, authorized: &[(TradeId, u64, UnixNanos)]) {
-        for (trade, notice) in &mut self.notices {
-            let allowed = notice.version != 0
-                && authorized
-                    .iter()
-                    .any(|(id, version, _)| id == trade && *version == notice.version);
-            if !allowed {
-                notice.rest_covered = false;
-                notice.covered_version = None;
-            }
+    /// Application can still be pending. Its canonical obligation and inclusive
+    /// history floor are already held by the bound fill.
+    pub(super) fn match_notice(
+        &mut self,
+        client: ClientOrderId,
+        trade: TradeId,
+        version: u64,
+        rest_ts: UnixNanos,
+        terms: FillTerms,
+    ) {
+        let Some(notice) = self.notices.get(&trade) else {
+            return;
+        };
+        if version == 0
+            || notice.version != version
+            || notice.conflicting_order.is_some()
+            || !self.notice_covered(client, trade, terms)
+        {
+            return;
         }
-    }
-
-    /// A discarded, replaced, or stale pass no longer covers any notice.
-    ///
-    /// The next query can then see the inclusive floor. Retirement does not use
-    /// the flags this clears. Design:101.
-    pub(super) fn expire_coverage_authority(&mut self) {
-        for notice in self.notices.values_mut() {
-            notice.rest_covered = false;
-            notice.covered_version = None;
-        }
-    }
-
-    /// Retire versions this caller names when it cannot name the client.
-    ///
-    /// Production names the client and uses `retire_bound`. A version of zero,
-    /// a notice this pass did not cover, or a row with an open objection stays.
-    #[cfg(test)]
-    pub(super) fn retire_authorized(&mut self, authorized: &[(TradeId, u64, UnixNanos)]) {
-        for &(trade, version, _) in authorized {
-            let Some(notice) = self.notices.get(&trade) else {
-                continue;
-            };
-            if version != 0
-                && notice.version == version
-                && notice.rest_covered
-                && notice.covered_version == Some(version)
-                && let Some(owner) = self.accepted_owner(trade)
-            {
-                self.bound
-                    .get_mut(&(owner, trade))
-                    .unwrap()
-                    .retired_ws_version = Some(version);
-                self.seed_retired_notice(
-                    trade,
-                    notice.instrument,
-                    notice.ts_event,
-                    notice.contributed,
-                );
-            }
-        }
-    }
-
-    /// Retire one Accepted key. A different order's acceptance does not match.
-    pub(super) fn retire_bound(&mut self, authorized: &[(ClientOrderId, TradeId, u64, UnixNanos)]) {
-        for &(client, trade, version, _) in authorized {
-            let Some(notice) = self.notices.get(&trade) else {
-                continue;
-            };
-            if version != 0
-                && notice.version == version
-                && notice.rest_covered
-                && notice.covered_version == Some(version)
-                && self.is_accepted(client, trade)
-                && self.application_proved(client, trade)
-            {
-                self.bound
-                    .get_mut(&(client, trade))
-                    .expect("accepted fill")
-                    .retired_ws_version = Some(version);
-                self.seed_retired_notice(
-                    trade,
-                    notice.instrument,
-                    notice.ts_event,
-                    notice.contributed,
-                );
-            }
-        }
+        let (instrument, contributed) = (notice.instrument, notice.contributed);
+        let bound = self.bound.get_mut(&(client, trade)).expect("matched fill");
+        bound.lookback = tighten_lookback(bound.lookback, notice.ts_event);
+        bound.retired_ws_version = Some(version);
+        self.seed_retired_notice(trade, instrument, rest_ts, contributed);
     }
 
     fn seed_retired_notice(
@@ -2258,6 +2064,39 @@ impl FillRegistry {
             let slot = self.summary_source.entry(instrument).or_insert(own);
             *slot = (*slot).max(own);
         }
+    }
+}
+
+#[cfg(test)]
+impl FillRegistry {
+    pub(super) fn seed_test_notice(&mut self, trade: TradeId, version: u64, time: UnixNanos) {
+        let notice = &self.notices[&trade];
+        let terms = FillTerms {
+            venue_order_id: notice.order.unwrap_or_else(|| "venue-order".into()),
+            instrument_id: notice.instrument.unwrap(),
+            ts_event: time,
+            side: OrderSide::Buy,
+            quantity: Quantity::from("1.00"),
+            price: Price::from("0.50"),
+            commission: Money::zero(Currency::USD()),
+        };
+        let client = self
+            .by_trade
+            .get(&trade)
+            .and_then(|ids| ids.iter().next())
+            .copied()
+            .unwrap_or_else(|| "A".into());
+        self.observe_bound(
+            client,
+            trade,
+            time,
+            true,
+            Some(terms.venue_order_id),
+            Some(terms.instrument_id),
+        );
+        self.integrate(client, trade, Incoming::Scoped(terms));
+        self.record_positive(client, trade, ProofSource::CacheReceipt, time, false);
+        self.match_notice(client, trade, version, time, terms);
     }
 }
 
@@ -2383,7 +2222,7 @@ mod tests {
             "a different explicit net cannot clear the objection"
         );
         assert!(registry.resolves_disagreement(client, trade, first, u64::MAX, Some(zero), zero));
-        registry.resolve_disagreements(&[(client, trade)].into());
+        registry.resolve_disagreement(client, trade);
         assert!(!registry.verification_is_due(client, trade));
         assert!(
             !registry.resolves_disagreement(client, trade, first, u64::MAX, None, zero),
@@ -2516,7 +2355,7 @@ mod tests {
         }
         assert_eq!(registry.owned_report_client(None, trade, first), None);
         assert_eq!(registry.obligation_floor(), None);
-        assert_eq!(registry.finish_debt(&HashSet::new()), (false, false));
+        assert_eq!(registry.recovery_debt(), (false, false));
         assert!(ready.load(Ordering::Acquire));
         assert!(wakes.lock().unwrap().is_empty());
 
@@ -2535,7 +2374,7 @@ mod tests {
                 .open_fill_instruments()
                 .contains(&first.instrument_id)
         );
-        assert_eq!(registry.finish_debt(&HashSet::new()), (true, !accepted));
+        assert_eq!(registry.recovery_debt(), (true, !accepted));
         assert!(!ready.load(Ordering::Acquire));
         assert_eq!(*wakes.lock().unwrap(), [false]);
         assert!(registry.hard_trade_fault().is_none());
@@ -2577,7 +2416,7 @@ mod tests {
         if !owned_on_insert {
             assert!(ready.load(Ordering::Acquire));
             assert!(wakes.try_recv().is_err());
-            assert_eq!(registry.finish_debt(&HashSet::new()), (false, false));
+            assert_eq!(registry.recovery_debt(), (false, false));
             bind(&mut registry, true);
             assert_eq!(wakes.try_recv(), Ok(true));
         }
@@ -2594,7 +2433,7 @@ mod tests {
             registry.state(client, trade),
             Some(ApplicationState::Noticed)
         );
-        assert_eq!(registry.finish_debt(&HashSet::new()), (true, true));
+        assert_eq!(registry.recovery_debt(), (true, true));
         assert_eq!(registry.obligation_floor(), Some(terms.ts_event));
         assert!(
             registry
@@ -2616,7 +2455,7 @@ mod tests {
                 .unwrap()
         );
 
-        assert_eq!(registry.finish_debt(&HashSet::new()), (false, true));
+        assert_eq!(registry.recovery_debt(), (false, true));
         assert!(!registry.record_positive(
             client,
             trade,
@@ -2627,7 +2466,7 @@ mod tests {
         ready.store(true, Ordering::Release);
         bind(&mut registry, true);
         registry.observe_candidate(client, trade, terms);
-        assert_eq!(registry.finish_debt(&HashSet::new()), (false, false));
+        assert_eq!(registry.recovery_debt(), (false, false));
         assert_eq!(registry.obligation_floor(), None);
         assert!(ready.load(Ordering::Acquire));
 
@@ -3209,8 +3048,7 @@ mod tests {
                     ts_event: UnixNanos::from(ts),
                     sequence: 1,
                     version: 0,
-                    covered_version: None,
-                    rest_covered: false,
+
                     malformed_order: false,
                     contributed: None,
                 },
@@ -3271,7 +3109,8 @@ mod tests {
             UnixNanos::from(100),
             "the order source does not raise the searchable floor"
         );
-        registry.cover_validated(&[(trade, version, UnixNanos::from(200))], &[instrument]);
+        registry.consume_position_summaries(&[instrument]);
+        registry.seed_test_notice(trade, version, UnixNanos::from(200));
         assert!(registry.notices().get(&trade).is_none());
         assert_eq!(
             registry.coverage_time(instrument),
@@ -3285,10 +3124,10 @@ mod tests {
     fn unaccepted_position_clear_drops_the_summary_and_keeps_the_searchable_floor() {
         let mut registry = FillRegistry::new();
         let instrument = InstrumentId::from("POS.KALSHI");
-        let (trade, version) = noticed(&mut registry, "T1", 100);
+        let (trade, _) = noticed(&mut registry, "T1", 100);
         let (later, _) = noticed(&mut registry, "T2", 80);
         registry.note_execution_time(instrument, UnixNanos::from(500));
-        registry.cover_validated(&[(trade, version, UnixNanos::from(200))], &[instrument]);
+        registry.consume_position_summaries(&[instrument]);
         assert!(registry.coverage_time(instrument).is_none());
         assert_eq!(registry.notices()[&trade].ts_event, UnixNanos::from(100));
         assert_eq!(
@@ -3297,24 +3136,6 @@ mod tests {
             "a later order source does not raise T2's searchable floor"
         );
         assert_eq!(registry.earliest_notice(), Some(UnixNanos::from(80)));
-        assert_eq!(
-            registry.position_source_time(instrument),
-            Some(UnixNanos::from(500))
-        );
-    }
-
-    #[test]
-    fn first_coverage_without_a_position_clear_keeps_the_rest_seed() {
-        let mut registry = FillRegistry::new();
-        let instrument = InstrumentId::from("POS.KALSHI");
-        let (trade, version) = noticed(&mut registry, "T1", 100);
-        registry.note_execution_time(instrument, UnixNanos::from(500));
-        registry.cover_validated(&[(trade, version, UnixNanos::from(200))], &[]);
-        assert_eq!(
-            registry.coverage_time(instrument),
-            Some(UnixNanos::from(200))
-        );
-        assert_eq!(registry.notices()[&trade].ts_event, UnixNanos::from(100));
         assert_eq!(
             registry.position_source_time(instrument),
             Some(UnixNanos::from(500))
@@ -3346,7 +3167,7 @@ mod tests {
             true,
         ));
         registry.note_execution_time(instrument, UnixNanos::from(6_000));
-        registry.cover_validated(&[(trade, version, UnixNanos::from(200))], &[]);
+        registry.seed_test_notice(trade, version, UnixNanos::from(200));
         assert!(registry.notices().get(&trade).is_none());
         assert_eq!(
             registry.coverage_time(instrument),
@@ -3360,7 +3181,7 @@ mod tests {
             Some(UnixNanos::from(332)),
             "a live notice records the new order, not the summary's 06:00"
         );
-        registry.cover_validated(&[], &[instrument]);
+        registry.consume_position_summaries(&[instrument]);
         assert!(registry.coverage_time(instrument).is_none());
         assert!(registry.notices().contains_key(&later));
         assert_eq!(
@@ -3391,7 +3212,7 @@ mod tests {
             true
         ));
         registry.note_execution_time(instrument, UnixNanos::from(332));
-        registry.cover_validated(&[(replay, replay_version, UnixNanos::from(332))], &[]);
+        registry.seed_test_notice(replay, replay_version, UnixNanos::from(332));
         assert_eq!(
             registry.coverage_time(instrument),
             Some(UnixNanos::from(332)),
@@ -3423,7 +3244,7 @@ mod tests {
             true,
         ));
         registry.note_execution_time(instrument, UnixNanos::from(6_000));
-        registry.cover_validated(&[(trade, version, UnixNanos::from(200))], &[]);
+        registry.seed_test_notice(trade, version, UnixNanos::from(200));
         assert_eq!(
             registry.coverage_time(instrument),
             Some(UnixNanos::from(6_000))
@@ -3450,7 +3271,7 @@ mod tests {
             true
         ));
         registry.note_execution_time(instrument, UnixNanos::from(332));
-        registry.cover_validated(&[(replay, replay_version, UnixNanos::from(332))], &[]);
+        registry.seed_test_notice(replay, replay_version, UnixNanos::from(332));
         assert_eq!(
             registry.coverage_time(instrument),
             Some(UnixNanos::from(332)),

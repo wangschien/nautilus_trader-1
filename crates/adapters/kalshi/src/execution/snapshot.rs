@@ -254,6 +254,7 @@ pub(super) async fn collect_recovery_snapshot(
     external: &HashMap<VenueOrderId, Option<InstrumentId>>,
     intake: Option<&Mutex<FillRegistry>>,
     instrument_ids: &[InstrumentId],
+    scope: Option<&[InstrumentId]>,
 ) -> Result<RecoveryRows, KalshiHttpError> {
     let max_pages = RECOVERY_MAX_PAGES;
     let cutoff = http.get_historical_cutoff().await?;
@@ -262,38 +263,20 @@ pub(super) async fn collect_recovery_snapshot(
             "missing position history coverage".into(),
         ));
     }
-    let mut orders = collect_orders_window(http, account, None, Some(start), max_pages).await?;
-
-    let resting = collect_orders_live(
-        http,
-        &OrdersQuery {
-            status: Some(OrderStatusFilter::Resting),
-            exchange_index: account.exchange_index,
-            subaccount: account.subaccount,
-            ..Default::default()
-        },
-        max_pages,
-    )
-    .await?;
-
-    for order in resting.into_values() {
-        merge(&mut orders, order.order_id.clone(), order)?;
-    }
-
+    let mut orders = HashMap::new();
     let mut query = FillsQuery {
         exchange_index: account.exchange_index,
         subaccount: account.subaccount,
         ..Default::default()
     };
-    let mut reader = collect_fills_with(
+    let mut reader = FillReader {
         http,
-        &query,
-        Some(start),
-        get_atomic_clock_realtime().get_time_ns(),
-        &cutoff,
+        cutoff: &cutoff,
         max_pages,
-        None,
-        |page| {
+        ts_init: get_atomic_clock_realtime().get_time_ns(),
+        requested_end: None,
+        index: FillIndex::default(),
+        on_page: |page: FillPage<'_>| {
             if let Some(intake) = intake {
                 let mut registry = intake.lock().expect("fill registry");
                 for (fill, ts) in page {
@@ -308,8 +291,41 @@ pub(super) async fn collect_recovery_snapshot(
                 }
             }
         },
-    )
-    .await?;
+    };
+    let tickers = scope.map_or_else(
+        || vec![None],
+        |ids| ids.iter().map(|id| Some(id.symbol.as_str())).collect(),
+    );
+    for ticker in &tickers {
+        for (key, order) in
+            collect_orders_window(http, account, *ticker, Some(start), max_pages).await?
+        {
+            if ticker.is_none_or(|ticker| ticker == order.ticker) {
+                merge(&mut orders, key, order)?;
+            }
+        }
+        let resting = collect_orders_live(
+            http,
+            &OrdersQuery {
+                ticker: ticker.map(String::from),
+                status: Some(OrderStatusFilter::Resting),
+                exchange_index: account.exchange_index,
+                subaccount: account.subaccount,
+                ..Default::default()
+            },
+            max_pages,
+        )
+        .await?;
+        for (key, order) in resting {
+            if ticker.is_none_or(|ticker| ticker == order.ticker) {
+                merge(&mut orders, key, order)?;
+            }
+        }
+        query.ticker = ticker.map(String::from);
+        for archived in [false, true] {
+            reader.read(&query, Some(start), archived, None).await?;
+        }
+    }
     let parents = parent_requirements(owned, external, &reader.index)?;
     let identity_mismatch = || KalshiHttpError::Parse("order lookup identity mismatch".into());
     let mut fallbacks = HashSet::new();
@@ -435,8 +451,19 @@ pub(super) async fn collect_recovery_snapshot(
     }
     let (fills, by_order) = reader.index.finish_recovery();
     let orders = retain_orders(orders, &fills, Some(start), Some(&parents))?;
-    let positions =
-        collect_positions_current_scoped(http, account, ticker, max_pages, instrument_ids).await?;
+    let mut positions = Vec::new();
+    for target in tickers {
+        positions.extend(
+            collect_positions_current_scoped(
+                http,
+                account,
+                target.or(ticker),
+                max_pages,
+                scope.unwrap_or(instrument_ids),
+            )
+            .await?,
+        );
+    }
     let mut targets: HashSet<_> = tracked.iter().map(|id| id.symbol.to_string()).collect();
     targets.extend(fills.iter().map(|fill| fill.ticker.clone()));
     for position in &positions {

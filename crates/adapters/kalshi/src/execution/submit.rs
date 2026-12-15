@@ -157,7 +157,11 @@ impl Submission {
                     self.reject(reason.as_deref().unwrap_or("Order rejected"), due_post_only);
                 }
                 CommandFailure::Ambiguous(reason) => {
-                    self.invalidate();
+                    let id = self.order.client_order_id();
+                    let mut state = self.state.lock().expect("private state lock");
+                    state.uncertain_submissions.insert(id);
+                    self.ready.store(false, Ordering::Release);
+                    state.invalidate();
                     log::warn!("Kalshi submission requires recovery: {reason}");
                 }
             }

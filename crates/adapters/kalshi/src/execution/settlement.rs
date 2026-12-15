@@ -114,6 +114,7 @@ struct Seal {
     prepared: bool,
     received: bool,
     released: bool,
+    requested: bool,
 }
 
 impl SettlementBarrier {
@@ -122,7 +123,6 @@ impl SettlementBarrier {
         self.observed = false;
 
         for seal in self.seals.values_mut() {
-            seal.prepared = false;
             seal.received = false;
         }
     }
@@ -186,6 +186,13 @@ impl SettlementBarrier {
             .collect()
     }
 
+    pub(super) fn unprepared(&self) -> impl Iterator<Item = (InstrumentId, Decimal, UnixNanos)> + '_ {
+        self.seals
+            .iter()
+            .filter(|(id, seal)| self.tracked.contains(id) && !seal.released && !seal.prepared)
+            .map(|(id, seal)| (*id, seal.value, seal.timestamp))
+    }
+
     pub(super) fn check_signature(
         &mut self,
         id: InstrumentId,
@@ -220,6 +227,7 @@ impl SettlementBarrier {
             prepared: false,
             received: false,
             released: false,
+            requested: false,
         });
 
         if seal.exposure.is_none() {
@@ -236,6 +244,7 @@ impl SettlementBarrier {
         cache: &Cache,
         account: AccountId,
         open_fills: &HashSet<InstrumentId>,
+        due_cash: Option<nautilus_core::UUID4>,
     ) -> Option<String> {
         for id in &self.tracked {
             if let Some(close) = cache.instrument_close(id) {
@@ -246,6 +255,7 @@ impl SettlementBarrier {
                     prepared: false,
                     received: false,
                     released: true,
+                    requested: false,
                 });
             }
         }
@@ -254,7 +264,9 @@ impl SettlementBarrier {
             Some(AccountAny::Cash(cash))
                 if !cash.base.calculate_account_state && !cash.allow_borrowing =>
             {
-                cash.base.base_last_event().and_then(|event| event.info)
+                cash.base.base_last_event()
+                    .filter(|event| due_cash.is_none_or(|id| event.event_id == id))
+                    .and_then(|event| event.info)
             }
             _ => None,
         };
@@ -332,7 +344,7 @@ impl SettlementBarrier {
         }
     }
 
-    fn request(&mut self, close: InstrumentClose) -> anyhow::Result<bool> {
+    fn request(&mut self, close: InstrumentClose, registry: &FillRegistry) -> anyhow::Result<bool> {
         let seal = self.seals.entry(close.instrument_id).or_insert(Seal {
             value: close.close_price.as_decimal(),
             timestamp: close.ts_event,
@@ -340,16 +352,20 @@ impl SettlementBarrier {
             prepared: false,
             received: false,
             released: false,
+            requested: false,
         });
 
         anyhow::ensure!(
             seal.value == close.close_price.as_decimal() && seal.timestamp == close.ts_event,
             "final close contradicts execution settlement"
         );
-        Ok(!self.blocked
-            && self.observed
-            && (!self.tracked.contains(&close.instrument_id)
-                || (seal.prepared || seal.released) && seal.received))
+        let tracked = self.tracked.contains(&close.instrument_id);
+        if tracked && !seal.prepared && !seal.released && !seal.requested {
+            seal.requested = true;
+            registry.request_evidence();
+        }
+        Ok(!self.blocked && self.observed
+            && (!tracked || (seal.prepared || seal.released) && seal.received))
     }
 }
 
@@ -385,13 +401,14 @@ pub(crate) fn publish_close(
         .map(|(_, registry)| registry.lock().expect("fill registry"))
         .collect();
     let mut allowed = true;
-    for state in &mut barriers {
-        allowed &= state.request(close)?;
+    for (state, registry) in barriers.iter_mut().zip(&registries) {
+        allowed &= state.request(close, registry)?;
     }
     for registry in &registries {
-        if registry
-            .open_fill_instruments()
-            .contains(&close.instrument_id)
+        if registry.has_identity_conflict()
+            || registry
+                .open_fill_instruments()
+                .contains(&close.instrument_id)
         {
             allowed = false;
         }
@@ -493,8 +510,7 @@ mod tests {
         assert!(!barrier.lock().unwrap().sealed(close().instrument_id));
     }
 
-    #[rstest]
-    fn fill_debt_on_the_close_instrument_withholds_publication() {
+    fn assert_observed_close_withheld(trade_id: &str, empty_scope: bool) {
         let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
         let sender: EventSender<_> = sender.into();
         let barrier = Arc::new(Mutex::new(SettlementBarrier::default()));
@@ -503,15 +519,22 @@ mod tests {
         let _registration = Registration::new(sender.clone(), &barrier, &registry);
         registry.lock().unwrap().retain_rest(
             "fill-t2",
-            "fill-t2",
+            trade_id,
             "DEMO",
             "order-a",
             UnixNanos::from(1),
             None,
         );
+        let targets = registry.lock().unwrap().open_fill_instruments();
+        assert_eq!(targets.is_empty(), empty_scope);
         assert!(!publish_close(&sender, close()).unwrap());
         assert!(output.try_recv().is_err());
         assert!(!barrier.lock().unwrap().sealed(close().instrument_id));
+    }
+
+    #[rstest]
+    fn fill_debt_on_the_close_instrument_withholds_publication() {
+        assert_observed_close_withheld("fill-t2", false);
 
         let (other_sender, mut other_output) = tokio::sync::mpsc::unbounded_channel();
         let other_sender: EventSender<_> = other_sender.into();
@@ -559,11 +582,16 @@ mod tests {
     }
 
     #[rstest]
+    fn limited_identity_conflict_withholds_observed_close() {
+        assert_observed_close_withheld("trade-t2", true);
+    }
+
+    #[rstest]
     fn pending_closes_remain_requested_across_invalidations() {
         let mut barrier = SettlementBarrier::default();
         let close = close();
         barrier.track(close.instrument_id);
-        assert!(!barrier.request(close).unwrap());
+        assert!(!barrier.request(close, &FillRegistry::new()).unwrap());
         let expected = vec![(
             close.instrument_id,
             close.close_price.as_decimal(),
@@ -582,9 +610,9 @@ mod tests {
         let mut barrier = SettlementBarrier::default();
         barrier.track(close.instrument_id);
         barrier.invalidate("reconnected");
-        barrier.observe(&cache, "KALSHI-001".into(), &HashSet::new());
+        barrier.observe(&cache, "KALSHI-001".into(), &HashSet::new(), None);
         barrier.observed = true;
-        assert!(barrier.request(close).unwrap());
+        assert!(barrier.request(close, &FillRegistry::new()).unwrap());
         assert_eq!(barrier.requested(), Vec::new());
         assert!(barrier.sealed(close.instrument_id));
         barrier.receipts.insert(
@@ -597,8 +625,8 @@ mod tests {
             },
         );
 
-        barrier.observe(&cache, "KALSHI-001".into(), &HashSet::new());
+        barrier.observe(&cache, "KALSHI-001".into(), &HashSet::new(), None);
         barrier.observed = true;
-        assert!(!barrier.request(close).unwrap());
+        assert!(!barrier.request(close, &FillRegistry::new()).unwrap());
     }
 }

@@ -549,40 +549,26 @@ impl KalshiExecutionClient {
         let account_id = self.core.account_id;
         let private = Arc::clone(&self.private);
         let cache_view = self.cache.clone();
-        let wake = self.refresh.clone();
-        let ws = self.ws_client.clone();
+        let Some(wake) = self.refresh.clone() else { return };
         let handler = TypedHandler::from(move |event: &AccountState| {
-            if event.account_id != account_id {
+            if event.account_id != account_id || wake.is_closed() {
                 return;
             }
             let Ok(cache) = cache_view.try_borrow() else {
                 return;
             };
-            let installed = {
-                // The subscription can outlive a worker installation.
+            {
                 let mut private = private.lock().expect("private state lock");
                 let session = {
                     // Private state, then barrier, then registry
                     let mut barrier = private.barrier.lock().expect("settlement barrier lock");
                     let registry = private.registry.lock().expect("fill registry");
-                    barrier.observe(&cache, account_id, &registry.open_fill_instruments())
+                    barrier.observe(&cache, account_id, &registry.open_fill_instruments(), private.due_cash_event())
                 };
                 private.note_owner_account(session.as_deref(), event);
-                if private.startup_cash.is_some()
-                    && let Some(ws) = &ws
-                {
-                    ws.with_producer_epoch(|epoch| {
-                        if private.opening_cash_observed(epoch) {
-                            private.release_worker_generation();
-                        }
-                    });
-                }
-                private.worker_installed()
-            };
-            drop(cache);
-            if installed && let Some(wake) = &wake {
-                let _ = wake.send(PrivateStreamCommand::AccountObserved);
             }
+            drop(cache);
+            let _ = wake.send(PrivateStreamCommand::AccountObserved);
         });
         let topic = format!("events.account.{account_id}");
         nautilus_common::msgbus::subscribe_account_state(topic.into(), handler.clone(), None);
@@ -1021,9 +1007,10 @@ impl KalshiExecutionClient {
                     recheck: &mut recheck,
                     active,
                 }),
+                false,
             )
         } else {
-            private.admit_reports(&cache, orders, fills, &fill_owners, None)
+            private.admit_reports(&cache, orders, fills, &fill_owners, None, fills.is_empty())
         };
         if result.is_err()
             && private
@@ -1308,6 +1295,7 @@ impl KalshiExecutionClient {
     }
 
     fn stop_session(&mut self) {
+        self.session_tasks.begin_shutdown();
         self.core.set_stopped();
         self.core.set_disconnected();
         self.ready.store(false, Ordering::Release);
@@ -1319,15 +1307,13 @@ impl KalshiExecutionClient {
                 .expect("private state lock is not poisoned");
             state.startup_cash = None;
             state.invalidate();
-            // This installation's release does not apply to the next worker.
-            state.install_worker_generation();
+            state.startup_initialized = None;
         }
 
         if let Some(mut timer) = self.settlement_timer.take() {
             timer.cancel();
         }
 
-        self.session_tasks.begin_shutdown();
         self.command_tasks.begin_shutdown();
         self.refresh.take();
         self.ws_client = None;
@@ -1588,17 +1574,13 @@ impl ExecutionClient for KalshiExecutionClient {
         let ready = Arc::clone(&self.ready);
         let guard = TaskGroupGuard::new(&[&self.session_tasks, &self.command_tasks], move || {
             ready.store(false, Ordering::Release);
-            // Dropped `connect` after spawn skips `stop_session`. Retire this
-            // installation so its account callback cannot release a departed worker.
-            // A guard drop before spawn is not installed and does not
-            // bump. Design:102.
-            private
-                .lock()
-                .expect("private state lock is not poisoned")
-                .retire_installed_worker();
+            let mut state = private.lock().expect("private state lock");
+            state.startup_cash = None;
+            state.startup_initialized = None;
+            state.invalidate();
         });
 
-        let mut stream = PrivateStream {
+        let stream = PrivateStream {
             config: self.config.clone(),
             http: self.http.clone(),
             emitter: self.emitter.clone(),
@@ -1609,7 +1591,6 @@ impl ExecutionClient for KalshiExecutionClient {
             instruments,
             ready: Arc::clone(&self.ready),
             ws_client: ws_client.clone(),
-            spawned_generation: 0,
         };
 
         let cash = StartupCash::new(started_at);
@@ -1619,14 +1600,8 @@ impl ExecutionClient for KalshiExecutionClient {
                 .lock()
                 .expect("private state lock is not poisoned");
             state.startup_cash = Some(cash);
-            // `stop_session` already retired the previous installation. This bump
-            // is the generation the connect loop releases. The worker carries it
-            // from here, so a later cancellation cannot restamp the pass.
-            // Design:102.
-            stream.spawned_generation = state.install_worker_generation();
         }
 
-        let generation = stream.spawned_generation;
         self.install_fill_watch();
         let wake = requests.clone();
         self.private
@@ -1635,13 +1610,8 @@ impl ExecutionClient for KalshiExecutionClient {
             .registry
             .lock()
             .expect("fill registry")
-            .set_wake(Arc::new(move |application| {
-                let command = if application {
-                    PrivateStreamCommand::Application
-                } else {
-                    PrivateStreamCommand::Refresh
-                };
-                let _ = wake.send(command);
+            .set_wake(Arc::new(move |_| {
+                let _ = wake.send(PrivateStreamCommand::Application);
             }));
         self.session_tasks.spawn(stream.run(
             receiver,
@@ -1649,15 +1619,9 @@ impl ExecutionClient for KalshiExecutionClient {
             self.session_tasks.cancellation_token(),
             startup,
         ))?;
-        // The spawned task is the installed worker. Stop already bumped the
-        // generation; a failed spawn never reaches this line. Design:102.
-        self.private
-            .lock()
-            .expect("private state lock is not poisoned")
-            .note_worker_spawned();
         self.refresh = Some(requests);
         self.ws_client = Some(ws_client.clone());
-        // Bind the account subscription to this generation's command sender.
+        // Bind the account subscription to the current command channel.
         self.release_account_watch();
         self.install_account_watch();
         let result = async {
@@ -1670,10 +1634,6 @@ impl ExecutionClient for KalshiExecutionClient {
                     let (completion, observed) = tokio::sync::oneshot::channel();
                     {
                         let mut state = self.private.lock().expect("private state lock");
-                        anyhow::ensure!(
-                            state.retry_collector_current(generation),
-                            "Kalshi bootstrap worker was replaced"
-                        );
                         state
                             .startup_cash
                             .as_mut()
@@ -1690,9 +1650,7 @@ impl ExecutionClient for KalshiExecutionClient {
                     let mut state = self.private.lock().expect("private state lock");
                     ws_client.with_producer_epoch(|epoch| {
                         anyhow::ensure!(
-                            state.retry_collector_current(generation)
-                                && state.bootstrap_released()
-                                && state.opening_cash_observed(epoch),
+                            state.opening_cash_observed(epoch),
                             "Kalshi bootstrap account observation became stale"
                         );
                         self.core.set_started();
@@ -2765,7 +2723,7 @@ impl KalshiExecutionClient {
             });
             (receipt, true)
         };
-        if notice.is_none_or(|notice| notice.rest_covered) && receipt {
+        if notice.is_none() && receipt {
             return Ok(ReportFill::PreviouslyApplied);
         }
 
@@ -3477,9 +3435,6 @@ impl KalshiExecutionClient {
                     terms: None,
                 },
             );
-            // Claim, pass invalidation, and revocation stay under this guard.
-            // An undispatched claim closes admission before dispatch can mask it.
-            state.note_uncovered_mutation();
             self.ready.store(false, Ordering::Release);
 
             order
@@ -3796,7 +3751,7 @@ mod tests {
     }
 
     #[rstest::rstest]
-    fn account_watch_observes_each_current_worker_installation() {
+    fn account_watch_stops_observing_after_the_channel_closes() {
         use nautilus_common::clock::VirtualClock;
         use nautilus_portfolio::{Portfolio, config::PortfolioConfig};
 
@@ -3836,14 +3791,13 @@ mod tests {
 
         let source_time = UnixNanos::from(1_000_000_000);
         for epoch in [1, 2, 3] {
+            if epoch == 3 {
+                commands.close();
+            }
             {
                 let mut state = client.private.lock().unwrap();
                 state.invalidate();
-                state.install_worker_generation();
-                if epoch < 3 {
-                    state.note_worker_spawned();
-                    state.release_worker_generation();
-                }
+
                 state.epoch = Some((epoch, epoch));
                 account::fixtures::seed_total(&mut state.ledger, Decimal::ONE, source_time)
                     .unwrap();
@@ -4887,9 +4841,7 @@ mod tests {
             client.emitter.set_sender(sender);
             {
                 let mut state = client.private.lock().unwrap();
-                state.install_worker_generation();
-                state.note_worker_spawned();
-                state.release_worker_generation();
+
                 state.epoch = Some(epoch);
                 account::fixtures::seed_total(
                     &mut state.ledger,
@@ -5854,8 +5806,7 @@ mod tests {
                 instruments: HashSet::from([instrument_id]),
                 ready: Arc::clone(&client.ready),
                 ws_client: ws_client.clone(),
-                spawned_generation: 0,
-            };
+                };
             // 10s identifies this one recovery decision. The parent used the same bound.
             // Design:64, root 4. The returned outcome is the decision. No return counter.
             // Design:100, Design:148, R2:120, R2:128, Split:63, Split:81.
@@ -5964,7 +5915,7 @@ mod tests {
                         .lookback_of(client_order_id, trade_id)
                         .map(|ts| ts.as_u64())
                         .unwrap_or(0),
-                    debt: registry.has_open_fill_debt(),
+                    debt: registry.recovery_debt() != (false, false),
                     floor: registry.obligation_floor().map(|ts| ts.as_u64()),
                     window: state.start.as_u64(),
                     ready: client.ready.load(Ordering::Acquire),
@@ -6663,8 +6614,7 @@ mod tests {
                 instruments: HashSet::from([instrument_id]),
                 ready: Arc::clone(&client.ready),
                 ws_client: ws_client.clone(),
-                spawned_generation: 0,
-            };
+                };
             // 10s identifies this one recovery decision. The parent used the same bound.
             // Design:64, root 4. The returned outcome is the decision. No return counter.
             // Design:100, Design:148, R2:120, R2:128, Split:63, Split:81.
@@ -6766,7 +6716,7 @@ mod tests {
                         .proof_of(client_order_id, trade_id)
                         .map(|source| format!("{source:?}"))
                         .unwrap_or_default(),
-                    debt: registry.has_open_fill_debt(),
+                    debt: registry.recovery_debt() != (false, false),
                     floor: registry.obligation_floor().map(|ts| ts.as_u64()),
                     ready: client.ready.load(Ordering::Acquire),
                     manager: manager_fills.load(Ordering::SeqCst),

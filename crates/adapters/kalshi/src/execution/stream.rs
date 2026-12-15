@@ -27,10 +27,10 @@ use nautilus_common::{
     live::{dst::time, sender::EventSender},
     messages::DataEvent,
 };
-use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
-    identifiers::{AccountId, InstrumentId, TradeId, VenueOrderId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
     instruments::{BinaryOption, InstrumentAny},
     orders::Order,
     reports::PositionStatusReport,
@@ -43,9 +43,9 @@ use super::{
     account::ReservationId,
     collect_recovery_snapshot,
     context::{
-        CapturedGuard, GuardEvidence, MissingFillDetail, OrderPlan, PassContinuation, PassFinish,
-        PrivateState, RecoveryContextError, RecoveryNotices, RecoveryOutcome, RetryRefused,
-        Settlement, TransportSample, VenueBindings, parse_fill_notice, wire_order_id,
+        CapturedGuard, GuardEvidence, MissingFillDetail, OrderPlan, PrivateState,
+        RecoveryContextError, RecoveryNotices, RecoveryOutcome, Settlement, TransportSample,
+        VenueBindings, parse_fill_notice, wire_order_id,
     },
     fill_registry::FillRegistry,
     load_definition, reports,
@@ -66,13 +66,6 @@ use crate::{
     },
 };
 
-enum LoopWake {
-    Stop,
-    Burst(CommandBurst),
-    Event(Option<ExecutionEvent>),
-    Tick,
-}
-
 enum ParkedWake {
     Command(Option<PrivateStreamCommand>),
     Event(Option<ExecutionEvent>),
@@ -82,45 +75,21 @@ enum ParkedWake {
 pub(super) enum PrivateStreamCommand {
     /// A venue change or an explicit refresh. Recollect.
     Refresh,
-    /// An owner-thread fill outcome. Finish the retained pass before reading REST.
+    /// An owner-thread fill outcome. Recheck locally.
     Application,
     /// The owner observed Cash or released bootstrap. Recheck local completion.
     AccountObserved,
 }
 
-/// Commands already queued behind the one that woke the worker.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct CommandBurst {
-    application: bool,
-    account_observed: bool,
-    refresh: bool,
-}
-
-impl CommandBurst {
-    fn add(&mut self, command: PrivateStreamCommand) {
-        match command {
-            PrivateStreamCommand::Application => self.application = true,
-            PrivateStreamCommand::AccountObserved => self.account_observed = true,
-            PrivateStreamCommand::Refresh => self.refresh = true,
-        }
-    }
-}
-
 impl PrivateStreamCommand {
-    async fn next_burst(
+    async fn next_refresh(
         requests: &mut tokio::sync::mpsc::UnboundedReceiver<Self>,
-    ) -> Option<CommandBurst> {
-        let mut burst = CommandBurst::default();
-        burst.add(requests.recv().await?);
-        // Coalesce only the burst already queued. A later command stays queued.
+    ) -> Option<bool> {
+        let mut refresh = matches!(requests.recv().await?, Self::Refresh);
         for _ in 0..requests.len() {
-            let Ok(command) = requests.try_recv() else {
-                break;
-            };
-            burst.add(command);
+            refresh |= matches!(requests.try_recv(), Ok(Self::Refresh));
         }
-
-        Some(burst)
+        Some(refresh)
     }
 }
 
@@ -147,12 +116,6 @@ pub(super) struct PrivateStream {
     pub(super) instruments: HashSet<InstrumentId>,
     pub(super) ready: Arc<AtomicBool>,
     pub(super) ws_client: KalshiWebSocketClient,
-    /// Generation of this worker, copied from the installation that spawned it.
-    ///
-    /// Retention stamps the pass with this value. A later cancellation advances
-    /// the shared counter and must not change it. Direct recovery leaves zero,
-    /// which still matches an uninstalled counter. Design:102.
-    pub(super) spawned_generation: u64,
 }
 
 /// One pass after preparation and before the stale-plan filter. Design:144, root 3.
@@ -170,6 +133,9 @@ struct PreparedRecovery {
     /// Guard token and membership captured before the first read. Design:64, Design:70.
     captured_guards: Vec<CapturedGuard>,
     objection_cutoff: u64,
+    retries: HashSet<(ClientOrderId, TradeId, UUID4)>,
+    targets: Option<Vec<InstrumentId>>,
+    cancellation: CancellationToken,
 }
 
 impl PrivateStream {
@@ -182,131 +148,182 @@ impl PrivateStream {
     ) {
         {
             let mut state = self.state.lock().expect("private state lock");
-            if state.worker_generation() == self.spawned_generation {
-                state.startup_initialized = Some(startup);
-                state.opening_observations.get_or_insert_with(HashMap::new);
-            }
+            state.startup_initialized = Some(startup);
+            state.opening_observations.get_or_insert_with(HashMap::new);
         }
         let mut opening_retry_used = false;
-
-        let mut interval = time::interval(Duration::from_secs(1));
-        interval.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-        // A refresh consumed while a read is parked. It starts the next pass
-        // after that read returns, instead of replacing the parked read.
-        let mut parked_refresh = false;
-
+        let mut full = false;
+        let mut retry_at = self.reevaluate().then(time::Instant::now);
+        let initial_delay = Duration::from_millis(250);
+        let mut delay = initial_delay;
+        let mut retry_full_epoch = None;
         loop {
-            let recover = if parked_refresh {
-                parked_refresh = false;
-                true
-            } else {
-                // The select borrows `receiver`. Drain and finish after it returns so the
-                // decision can see a fill that was already queued. Design:64, root 4.
-                let wake = tokio::select! {
+            let mut retrying_full = None;
+            let mut notice_wake = false;
+            if !full {
+                full = tokio::select! {
                     biased;
-                    () = cancellation.cancelled() => LoopWake::Stop,
-                    request = PrivateStreamCommand::next_burst(&mut requests) => match request {
-                        Some(burst) => LoopWake::Burst(burst),
-                        None => LoopWake::Stop,
-                    },
-                    event = receiver.recv() => LoopWake::Event(event),
-                    _ = interval.tick() => LoopWake::Tick,
-                };
-                match wake {
-                    LoopWake::Stop => break,
-                    LoopWake::Burst(burst) => self.burst_needs_rest(burst, &mut receiver).await,
-                    LoopWake::Tick => {
-                        self.ws_client.is_active() && self.refresh_needs_rest(&mut receiver).await
-                    }
-                    LoopWake::Event(event) => match event {
+                    () = cancellation.cancelled() => break,
+                    event = receiver.recv() => match event {
+                        None => break,
                         Some(ExecutionEvent::Ready { generation }) => {
-                            log::debug!("Kalshi execution transport ready at generation {generation}");
+                            log::debug!("Kalshi private transport ready at {generation}");
                             self.invalidate();
                             true
                         }
                         Some(ExecutionEvent::Error { generation, message }) => {
+                            retry_full_epoch = None;
                             self.invalidate();
-                            log::warn!("Kalshi private stream requires recovery at generation {generation}: {message}");
-                            false
+                            log::warn!("Kalshi private stream disconnected at {generation}: {message}");
+                            continue;
                         }
                         Some(ExecutionEvent::Notice(notice)) => {
-                            self.notice(notice, None).await.unwrap_or_else(|e| {
-                                log::warn!(
-                                    "Kalshi private notification requires authoritative recovery: {e}"
-                                );
-                                true
-                            })
+                            notice_wake = matches!(notice, ExecutionNotice::Fill(..) | ExecutionNotice::MalformedOrder(_) | ExecutionNotice::Malformed(_));
+                            match self.notice(notice, None).await {
+                                Ok(false) => continue,
+                                Ok(true) => {}
+                                Err(e) => log::warn!("Kalshi private notice requires recovery: {e:#}"),
+                            }
+                            false
                         }
-                        None => break,
                     },
-                }
-            };
-
-            if !recover {
-                continue;
+                    refresh = PrivateStreamCommand::next_refresh(&mut requests) => {
+                        let Some(refresh) = refresh else { break };
+                        let due = self.reevaluate();
+                        if !refresh && (!due || retry_at.is_some()) {
+                            continue;
+                        }
+                        refresh
+                    },
+                    () = time::sleep_until(retry_at.unwrap_or_else(time::Instant::now)), if retry_at.is_some() => {
+                        retry_at = None;
+                        retrying_full = retry_full_epoch.take();
+                        let due = self.reevaluate();
+                        if retrying_full.is_none() && !due {
+                            continue;
+                        }
+                        retrying_full.is_some()
+                    }
+                };
             }
+            let Some(epoch) = self.ws_client.with_producer_epoch(|epoch| epoch) else {
+                retry_full_epoch = None;
+                full = false;
+                continue;
+            };
+            let independent = std::mem::take(&mut full);
+            let targets = if independent {
+                retry_full_epoch = None;
+                if retrying_full.is_some_and(|failed_epoch| failed_epoch != epoch) {
+                    continue;
+                }
+                None
+            } else if let Some(targets) = self.recovery_scope() {
+                Some(targets)
+            } else if notice_wake && self.reevaluate() {
+                None
+            } else {
+                continue;
+            };
 
             let refresh_again = AtomicBool::new(false);
             let result = tokio::select! {
                 biased;
                 () = cancellation.cancelled() => break,
-                result = self.recover(&mut receiver, &mut requests, &refresh_again) => result,
+                result = async {
+                    let prepared = self.prepare_collection(&mut receiver, &mut requests, &refresh_again, targets, cancellation.clone()).await?;
+                    anyhow::ensure!(prepared.epoch == epoch, "private transport changed before recovery");
+                    self.apply_collected(&mut receiver, prepared, &refresh_again).await
+                } => result,
             };
-            parked_refresh = refresh_again.load(Ordering::Acquire);
-
-            match result {
-                Ok(outcome) => {
-                    if let RecoveryOutcome::Incomplete(e) = outcome {
-                        log::debug!(
-                            "Kalshi private recovery applied venue evidence, readiness pending: {e:#}"
-                        );
-                    }
+            full = refresh_again.load(Ordering::Acquire);
+            if let Ok(RecoveryOutcome::Incomplete(e)) = &result {
+                log::debug!("Kalshi private recovery remains incomplete: {e:#}");
+            }
+            let mut failed_full = false;
+            if let Err(e) = result {
+                if self.note_recovery_error(&e) {
+                    break;
                 }
-                Err(e) => {
-                    // Design:97-100, root 4. The opening contradiction is handled in note_pass_error.
-                    let closed = self.note_pass_error(&e);
-                    let context_error = e.downcast_ref::<RecoveryContextError>();
-                    let mut state = self.state.lock().expect("private state lock");
-                    let starting = state.startup_initialized.is_some()
-                        && state.retry_collector_current(self.spawned_generation);
-                    let startup_opening_gap =
-                        starting && matches!(context_error, Some(RecoveryContextError::Position));
-                    if !startup_opening_gap {
-                        log::warn!("Kalshi private recovery remains incomplete: {e}");
+                let mut state = self.state.lock().expect("private state lock");
+                let opening = opening_cycle_conflict(&e);
+                if state.startup_initialized.is_some() && e.is::<RecoveryContextError>() {
+                    if opening && !opening_retry_used {
+                        opening_retry_used = true;
+                        full = true;
+                        continue;
                     }
-
-                    if closed {
-                        break;
-                    }
-
-                    if startup_opening_gap {
-                        if !opening_retry_used {
-                            opening_retry_used = true;
-                            log::warn!("KALSHI_STARTUP_OPENING_GAP pass=1/2 action=recollect");
-                            parked_refresh = true;
-                            continue;
-                        }
-                        log::warn!("KALSHI_STARTUP_OPENING_GAP pass=2/2 action=fail");
-                    }
-
-                    if starting
-                        && context_error.is_some()
-                        && let Some(startup) = state.startup_initialized.take()
-                    {
+                    if let Some(startup) = state.startup_initialized.take() {
                         let _ = startup.send(Err(e));
-                        break;
                     }
+                    break;
                 }
+                let current = self.ws_client.with_producer_epoch(|current| current);
+                let registry = state.registry.lock().expect("fill registry");
+                failed_full = independent
+                    && !full
+                    && current == Some(epoch)
+                    && !registry.has_identity_conflict();
+                log::warn!("Kalshi private recovery remains incomplete: {e:#}");
+            }
+            let due = self.reevaluate();
+            if failed_full && retrying_full.is_none() {
+                retry_full_epoch = Some(epoch);
+                retry_at = Some(time::Instant::now() + initial_delay);
+            } else if failed_full && (!due || self.recovery_scope().is_none()) {
+                if !requests.is_empty()
+                    && PrivateStreamCommand::next_refresh(&mut requests).await == Some(true)
+                {
+                    full = true;
+                    continue;
+                }
+                let message = "Kalshi independent recovery retry exhausted";
+                if let Some(startup) = self
+                    .state
+                    .lock()
+                    .expect("private state lock")
+                    .startup_initialized
+                    .take()
+                {
+                    let _ = startup.send(Err(anyhow::anyhow!(message)));
+                } else {
+                    log::error!("{message}");
+                }
+                break;
+            } else if retry_full_epoch.is_none() {
+                retry_at = due.then(|| time::Instant::now() + delay);
+                delay = if due {
+                    (delay * 2).min(Duration::from_secs(2))
+                } else {
+                    initial_delay
+                };
             }
         }
 
         self.invalidate();
-
+        self.state
+            .lock()
+            .expect("private state lock")
+            .startup_initialized = None;
         if let Err(e) = self.ws_client.stop().await {
             log::warn!("Kalshi private shutdown failed: {e}");
         }
     }
 
+    fn reevaluate(&self) -> bool {
+        let mut state = self.state.lock().expect("private state lock");
+        self.ws_client
+            .with_producer_epoch(|epoch| state.reevaluate(epoch, &self.ready))
+    }
+
+    fn recovery_scope(&self) -> Option<Vec<InstrumentId>> {
+        self.state
+            .lock()
+            .expect("private state lock")
+            .evidence_scope(&self.instrument_ids)
+    }
+
+    #[cfg(test)]
     pub(super) async fn recover(
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
@@ -319,19 +336,38 @@ impl PrivateStream {
             .await
     }
 
-    /// Collect and prepare one pass, stopping before the stale-plan filter.
+    /// Collect and prepare evidence before filtering stale plans.
     ///
     /// Production calls this and [`Self::apply_collected`] with no gap. A test may
     /// change the private order between them. Design:144, root 3.
+    #[cfg(test)]
     async fn prepare_pass(
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
         requests: &mut tokio::sync::mpsc::UnboundedReceiver<PrivateStreamCommand>,
         refresh_again: &AtomicBool,
     ) -> anyhow::Result<PreparedRecovery> {
+        self.prepare_collection(
+            receiver,
+            requests,
+            refresh_again,
+            None,
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    async fn prepare_collection(
+        &self,
+        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+        requests: &mut tokio::sync::mpsc::UnboundedReceiver<PrivateStreamCommand>,
+        refresh_again: &AtomicBool,
+        targets: Option<Vec<InstrumentId>>,
+        cancellation: CancellationToken,
+    ) -> anyhow::Result<PreparedRecovery> {
         // Clear admitted-report state before the first await. Pin the window to retained notices.
         // Design:33, Design:64, Design:66, Design:70, roots 3, 4 and 5.
-        let (captured_guards, objection_cutoff) = {
+        let (captured_guards, objection_cutoff, retries) = {
             let mut state = self
                 .state
                 .lock()
@@ -339,19 +375,11 @@ impl PrivateStream {
             state.reports_admitted = false;
             let captured_guards = state.capture_guards();
             let registry = state.registry.lock().expect("fill registry");
-            let earliest = registry.earliest_notice();
-            let floor = registry.obligation_floor();
             let objection_cutoff = registry.occurrence();
+            let retries = registry.retry_predecessor_ids();
             drop(registry);
-            if let Some(earliest) = earliest {
-                state.rewind_recovery(earliest);
-            }
-            // Missing projections and intake floors lower the query. They do not
-            // raise a notice pin that rewind already recorded.
-            if let Some(floor) = floor {
-                state.start = state.start.min(floor);
-            }
-            (captured_guards, objection_cutoff)
+            state.reserve_declined(&retries)?;
+            (captured_guards, objection_cutoff, retries)
         };
         self.rewind_position_notices();
         let epoch = self
@@ -368,18 +396,25 @@ impl PrivateStream {
             notices_cutoff,
             by_order,
             missing_parents,
+            settlements,
         } = self
-            .collect(receiver, requests, refresh_again, &query, &mut notices)
+            .collect(
+                receiver,
+                requests,
+                refresh_again,
+                &query,
+                &mut notices,
+                targets.as_deref(),
+                epoch,
+            )
             .await?;
 
         let mut gaps = Vec::new();
         let prepared = async {
-            let (settled, session) = self.prepare_settlements(&snapshot).await?;
-            self.load_definitions(&snapshot, &settled, &session, epoch)
-                .await?;
-            let settlements = settled.into_iter().map(|(row, _)| row).collect();
+            let settlements = settlements?;
             // Plans hold cancellations against every notice received so far
-            self.check_preparation(receiver, &mut notices).await?;
+            self.check_preparation(receiver, &mut notices, refresh_again)
+                .await?;
             let orders = self
                 .prepare_orders(&snapshot, &by_order, started_at)
                 .map_err(|(e, missing)| {
@@ -398,15 +433,13 @@ impl PrivateStream {
                     epoch,
                     receiver,
                     &mut notices,
+                    refresh_again,
                 )
                 .await;
                 if !gaps.is_empty() {
                     let mut state = self.state.lock().expect("private state lock");
                     self.ws_client.with_producer_epoch(|current| {
-                        if current == Some(epoch)
-                            && state.retry_collector_current(self.spawned_generation)
-                            && !state.reports_admitted
-                        {
+                        if current == Some(epoch) && !state.reports_admitted {
                             for (source, gap) in &gaps {
                                 if state.source_order(source).is_ok() {
                                     state.retain_fill_gap(gap);
@@ -432,46 +465,53 @@ impl PrivateStream {
             holds,
             captured_guards,
             objection_cutoff,
+            retries,
+            targets,
+            cancellation,
         })
     }
 
-    /// Intake, drop stale plans, dispatch, and `finish(P)`.
-    ///
-    /// Design:33 records the row before the stale-plan filter. Design:64, root 4.
     async fn apply_collected(
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
         mut prepared: PreparedRecovery,
         refresh_again: &AtomicBool,
     ) -> anyhow::Result<RecoveryOutcome> {
-        if let Some(outcome) = self.retain_collected(&mut prepared)? {
-            return Ok(outcome);
-        }
-        // The claim hook runs after P is addressable and before the decision.
-        // It is absent unless a test armed it. Production does not yield here.
         #[cfg(test)]
-        self.fire_commit_gap();
-        let (decision, venue_refresh) = self
-            .commit_pass(
-                receiver,
-                Some(GuardEvidence {
-                    orders: &prepared.snapshot.orders,
-                    fills: &prepared.snapshot.fills,
-                    holds: &prepared.holds,
-                    objection_cutoff: prepared.objection_cutoff,
-                }),
-            )
-            .await?;
-        if venue_refresh {
-            refresh_again.store(true, Ordering::Release);
+        {
+            let hooks = {
+                let mut state = self.state.lock().expect("private state lock");
+                [state.take_prepare_gap(), state.take_notice_gap()]
+            };
+            for hook in hooks.into_iter().flatten() {
+                hook();
+            }
         }
-        Ok(decision.outcome)
+        self.check_preparation(receiver, &mut prepared.notices, refresh_again)
+            .await?;
+        let mut state = self.state.lock().expect("private state lock");
+        anyhow::ensure!(
+            !state.reports_admitted,
+            "execution reports were admitted during recovery"
+        );
+        self.ws_client.with_held_epoch(|sample| {
+            if receiver.is_closed() || !receiver.is_empty() {
+                self.ready.store(false, Ordering::Release);
+                state.invalidate();
+                return Ok(RecoveryOutcome::Incomplete(anyhow::anyhow!(
+                    "private notices arrived during validation"
+                )));
+            }
+            self.apply_snapshot(&mut state, prepared, sample)
+        })
     }
 
-    fn retain_collected(
+    fn apply_snapshot(
         &self,
-        prepared: &mut PreparedRecovery,
-    ) -> anyhow::Result<Option<RecoveryOutcome>> {
+        state: &mut PrivateState,
+        prepared: PreparedRecovery,
+        active_epoch: &dyn Fn() -> Option<(u64, u64)>,
+    ) -> anyhow::Result<RecoveryOutcome> {
         let PreparedRecovery {
             epoch,
             snapshot,
@@ -479,17 +519,18 @@ impl PrivateStream {
             notices_cutoff,
             notices,
             settlements,
-            plans,
+            mut plans,
             missing_parents,
             missing_details,
             holds,
             captured_guards,
             objection_cutoff,
+            retries,
+            targets,
+            cancellation,
         } = prepared;
-        let mut plans = std::mem::take(plans);
-        let settlements = std::mem::take(settlements);
-        let mut external_leaves = HashMap::new();
-
+        let mut external_leaves = state.external_leaves.clone();
+        external_leaves.retain(|(id, _), _| targets.as_ref().is_some_and(|ids| !ids.contains(id)));
         for source in &snapshot.orders {
             let venue_id = VenueOrderId::new_checked(&source.order_id)?;
             if holds.contains_key(&ReservationId::Venue(venue_id)) {
@@ -503,64 +544,35 @@ impl PrivateStream {
             }
         }
 
+        let sample = &|| (!cancellation.is_cancelled()).then(active_epoch).flatten();
         anyhow::ensure!(
-            self.ws_client.connection_epoch() == Some(*epoch),
+            sample() == Some(epoch),
             "private connection changed during recovery"
         );
-        // The production build does not yield. A test may cancel the connect
-        // here, after preparation and before the pass is retained. Design:102.
-        #[cfg(test)]
-        self.fire_prepare_gap();
-        let mut state = self
-            .state
-            .lock()
-            .expect("private state lock is not poisoned");
-        // REST reads can predate admitted reports; settling or advancing past them is unsafe
-        anyhow::ensure!(
-            !state.reports_admitted,
-            "execution reports were admitted during recovery"
-        );
-
         for source in &snapshot.orders {
             state.source_order(source)?;
         }
 
-        // Intake before the stale-plan filter, so a dropped plan is not the first observation.
-        // Design:33, root 3.
-        state.intake_snapshot_fills(snapshot);
+        let original_count = plans.len();
         plans.retain(|plan| state.plan_is_current(plan));
         let partial = !missing_parents.is_empty() || !missing_details.is_empty();
-        for gap in missing_details.iter() {
+        for gap in &missing_details {
             state.retain_fill_gap(gap);
+        }
+        for parent in &missing_parents {
+            state.note_missing_parent(parent);
         }
         let startup = state.startup_cash.is_some() || state.opening_observations.is_some();
         // REST can lack notices received after its reads began; those wait for the next pass
-        let (coverage, pending) = match state.check_notices(snapshot, &plans, notices, u64::MAX) {
-            Ok(()) => (Ok(u64::MAX), None),
+        let (coverage, pending) = match state.check_notices(&snapshot, &plans, &notices, u64::MAX) {
+            Ok(matches) => (Ok((u64::MAX, matches)), None),
             Err(e) => (
                 state
-                    .check_notices(snapshot, &plans, notices, *notices_cutoff)
-                    .map(|()| *notices_cutoff),
+                    .check_notices(&snapshot, &plans, &notices, notices_cutoff)
+                    .map(|matches| (notices_cutoff, matches)),
                 Some(e.context("REST lacks notices received after its reads began")),
             ),
         };
-        // Validation has finished and the registry lock is not held. A producer
-        // can record a later partial here. Retirement below covers only the
-        // versions this check matched. The production build has no yield.
-        #[cfg(test)]
-        if coverage.is_ok() {
-            let hook = state.take_notice_gap();
-            if let Some(hook) = hook {
-                hook();
-            }
-        }
-
-        holds.extend(pending_holds(&state, snapshot)?);
-        let collector_current = state.retry_collector_current(self.spawned_generation);
-        anyhow::ensure!(
-            state.opening_observations.is_none() || collector_current,
-            "startup collector was replaced"
-        );
         let (openings, positions, exposure_changed) = if partial {
             let mut barrier = state.barrier.lock().expect("settlement barrier lock");
             for settlement in &settlements {
@@ -579,12 +591,11 @@ impl PrivateStream {
             }
             state.check_settlements(&plans, &settlements)?;
             let projected = state.preview(&plans, &openings, &settlements)?;
-            let positions = self.prepare_positions(snapshot, &projected)?;
+            let positions = self.prepare_positions(&snapshot, &projected, targets.as_deref())?;
             let changed = projected != state.positions || external_leaves != state.external_leaves;
             (Some(openings), positions, changed)
         };
         let amendments = state.check_amendments(&plans);
-        let mapped = plans.iter().all(|plan| plan.mapped);
 
         // The pass's own invalidation below replaces the session. Compare the
         // planning session to this snapshot, not to the session that invalidation
@@ -604,93 +615,107 @@ impl PrivateStream {
         if let Some(openings) = openings {
             let registry = registry_handle.lock().expect("fill registry");
             let installed = installed_reservations(
-                &state,
-                holds,
-                snapshot,
+                state,
+                &holds,
+                &snapshot,
                 &registry,
                 coverage.is_ok() && pending.is_none(),
             )?;
             state.ledger.install_reservations(installed)?;
             state.positions = openings;
         }
-        // The producer guard stays held through the nonblocking offer.
-        let dispatched = self.ws_client.with_held_epoch(|sample| {
-            let admit = collector_current && sample() == Some(*epoch);
-            anyhow::ensure!(!partial || admit, "partial recovery collector changed");
-            for plan in &mut plans {
-                plan.admit_retries(&session_before, admit, state.retry_frozen.as_ref());
-            }
-            // Same-pass reading of the children this dispatch actually admitted.
-            // An empty plan set stays empty. This is not a production field.
-            // It is recorded before the final transport sample and is not the FIFO.
-            #[cfg(test)]
-            {
-                let clients = plans.iter().filter_map(OrderPlan::covered_client).collect();
-                let offers = plans.iter().map(OrderPlan::admitted_retries).sum();
-                state.note_dispatch(clients, offers);
-            }
-            state.dispatch_plans(
-                plans,
-                &self.emitter,
-                Some(TransportSample {
-                    epoch: *epoch,
-                    sample,
-                }),
-                *objection_cutoff,
-            )
-        });
-        if let Err(error) = &dispatched
-            && error.downcast_ref::<RetryRefused>().is_some()
-        {
-            // The producer guard is already released. Private state is still held.
-            // Discard this invocation before staging or retention. A channel error
-            // is not this arm and keeps its real result.
-            self.ready.store(false, Ordering::Release);
-            state.clear_retained();
-            state.publish_balance(&self.emitter, false, false)?;
-            return Ok(Some(RecoveryOutcome::Incomplete(anyhow::anyhow!(
-                "retry refused"
-            ))));
+        let matches = coverage
+            .as_ref()
+            .map_or(&[][..], |(_, matches)| matches.as_slice());
+        for plan in &mut plans {
+            plan.admit_retries(&session_before, &retries);
         }
-        let dispatched = dispatched?;
+        #[cfg(test)]
+        {
+            let clients = plans.iter().filter_map(OrderPlan::covered_client).collect();
+            let offers = plans.iter().map(OrderPlan::admitted_retries).sum();
+            state.note_dispatch(clients, offers);
+        }
+        let dispatched = match state.dispatch_plans(
+            plans,
+            &self.emitter,
+            Some(TransportSample { epoch, sample }),
+            objection_cutoff,
+            matches,
+        ) {
+            Err(e) if e.is::<super::context::RetryRefused>() => {
+                self.ready.store(false, Ordering::Release);
+                state.invalidate();
+                state.publish_balance(&self.emitter, false, false)?;
+                return Ok(RecoveryOutcome::Incomplete(e));
+            }
+            result => result?,
+        };
         if partial {
             if !startup {
                 state.publish_balance(&self.emitter, false, false)?;
             }
-            return Ok(Some(RecoveryOutcome::Incomplete(anyhow::anyhow!(
+            return Ok(RecoveryOutcome::Incomplete(anyhow::anyhow!(
                 "{missing_parents:?} {missing_details:?}"
-            ))));
+            )));
         }
-        let mapped = {
+        let installed = {
             let mut registry = registry_handle.lock().expect("fill registry");
-            let current = mapped && dispatched.sources_installed(&registry, None);
-            if current && let Ok(covered) = coverage {
-                state.stage_notices(covered, &mut registry);
-                state.bind_staged_coverage(&dispatched.mapped_children);
-            } else {
-                state.drop_staged_coverage();
+            let installed = dispatched.mapped_children.len() == original_count
+                && dispatched.sources_installed(&registry, None);
+            if installed && amendments.is_ok() && coverage.is_ok() && pending.is_none() {
+                for (&(client, trade), &terms) in &dispatched.fill_sources {
+                    let id = terms.instrument_id;
+                    let reported = settlements
+                        .iter()
+                        .find(|row| row.instrument_id == id && row.ts_event >= terms.ts_event)
+                        .and_then(|row| row.net)
+                        .or_else(|| {
+                            positions.iter()
+                                .find(|row| row.instrument_id == id && row.ts_last >= terms.ts_event)
+                                .map(|row| row.signed_decimal_qty)
+                        });
+                    if dispatched.exposure.get(&id).is_some_and(|&exposure| {
+                        registry.resolves_disagreement(
+                            client, trade, terms, objection_cutoff, reported, exposure,
+                        )
+                    }) {
+                        registry.resolve_disagreement(client, trade);
+                    }
+                }
             }
-            current
+
+            if let Ok((cutoff, matches)) = &coverage
+                && installed && amendments.is_ok()
+            {
+                state.clear_position_and_order_notices(*cutoff, &mut registry);
+                for &(trade, version, rest_ts, venue) in matches {
+                    if let Some(client) = state.bindings.get(&venue)
+                        && let Some(&terms) = dispatched.fill_sources.get(&(client, trade))
+                    {
+                        registry.match_notice(client, trade, version, rest_ts, terms);
+                    }
+                }
+            }
+
+            state.release_proved_guards(
+                &captured_guards,
+                &GuardEvidence {
+                    orders: &snapshot.orders,
+                    fills: &snapshot.fills,
+                    holds: &holds,
+                    objection_cutoff,
+                },
+                &dispatched.mapped_children,
+                &registry,
+            );
+            installed
         };
 
-        // Opening facts are frozen with this collection. A later settle flattens
-        // the live net, so the pre-settlement exposure is the installed side of
-        // a validated count. A current row that does not parse is not a witness.
-        let exposure_before_settlement = dispatched.exposure.clone();
-        let mut current_openings = HashMap::new();
-        for position in &snapshot.positions {
-            let Ok(id) = crate::common::parse::parse_instrument_id(&position.ticker) else {
-                continue;
-            };
-            current_openings.insert(id, position.position_fp.0);
-        }
-        let mut settlement_openings = HashMap::new();
-        for settlement in &settlements {
-            if let Some(net) = settlement.net {
-                settlement_openings.insert(settlement.instrument_id, net);
-            }
-        }
-
+        anyhow::ensure!(
+            sample() == Some(epoch),
+            "private transport changed during dispatch"
+        );
         for Settlement {
             instrument_id: id,
             value,
@@ -721,304 +746,43 @@ impl PrivateStream {
         {
             let registry = registry_handle.lock().expect("fill registry");
             dispatched.dispatch_positions(
-                &mut state,
+                state,
                 &registry,
                 positions,
                 external_leaves,
                 &self.emitter,
             )?;
         }
-        if let Err(e) = coverage {
-            state.clear_retained();
-            state.publish_balance(&self.emitter, false, false)?;
-            return Ok(Some(RecoveryOutcome::Incomplete(e)));
-        }
-
-        if let Some(e) = pending {
-            state.clear_retained();
-            state.publish_balance(&self.emitter, false, false)?;
-            return Ok(Some(RecoveryOutcome::Incomplete(e)));
-        }
-        if state
-            .opening_observations
-            .as_ref()
-            .is_some_and(|observations| !observations.is_empty())
-        {
-            state.clear_retained();
-            return Ok(Some(RecoveryOutcome::Incomplete(anyhow::anyhow!(
-                "startup opening proof was not installed"
-            ))));
-        }
-        state.epoch = Some(*epoch);
-        state.publish_balance(&self.emitter, false, true)?;
-        // The replacement balance closes any older grant before the owner applies it.
-        // An observed older balance in this session does not satisfy it. Frozen clause 1.
+        let arm_cash = coverage.is_ok() && !startup;
+        let failure = coverage.err().or(amendments.err()).or_else(|| {
+            (!installed
+                || state.opening_observations.as_ref().is_some_and(|rows| !rows.is_empty()))
+                .then(|| anyhow::anyhow!("execution evidence incomplete"))
+        });
         self.ready.store(false, Ordering::Release);
-
-        if let Err(e) = &amendments {
-            log::debug!("Kalshi command admission remains blocked: {e}");
+        if let Some(e) = failure {
+            state.invalidate();
+            state.publish_balance(&self.emitter, false, arm_cash)?;
+            return Ok(RecoveryOutcome::Incomplete(e));
         }
-
-        // P is addressable before the lock is released. A claim in the gap hits this pass.
-        let seen_commands = state.seen_mutation_commands();
-        let order_evidence = state.order_evidence_snapshot();
-        let mutation_revision = state.mutation_revision();
-        state.retain_pass(
-            *epoch,
-            *started_at,
-            mapped,
-            amendments.is_err(),
-            std::mem::take(captured_guards),
-            dispatched.mapped_children,
-            dispatched.fill_sources,
-            seen_commands,
-            order_evidence,
-            mutation_revision,
-            self.spawned_generation,
-            *objection_cutoff,
-            current_openings,
-            settlement_openings,
-            exposure_before_settlement,
-        );
-        Ok(None)
-    }
-
-    /// A test pause runs after the epoch check and before private state is taken.
-    #[cfg(test)]
-    fn fire_prepare_gap(&self) {
-        let hook = self
-            .state
-            .lock()
-            .expect("private state lock is not poisoned")
-            .take_prepare_gap();
-        if let Some(hook) = hook {
-            hook();
+        state.epoch = Some(epoch);
+        state.publish_balance(&self.emitter, false, true)?;
+        if targets.is_none() {
+            state.history_through = Some(started_at);
         }
-    }
-
-    /// A test claim runs after the private guard is dropped, then locks it again.
-    #[cfg(test)]
-    fn fire_commit_gap(&self) {
-        let hook = self
-            .state
-            .lock()
-            .expect("private state lock is not poisoned")
-            .take_commit_gap();
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-
-    /// One decision for ordinary recovery and a retained wake.
-    ///
-    /// Lock order is private state, then the producer guard, then `finish` takes
-    /// the barrier and the registry. `try_recv` and the ready store both run
-    /// before that producer guard drops. Only `Empty` can succeed. Return any
-    /// refresh requested by venue evidence dequeued during the decision.
-    async fn commit_pass(
-        &self,
-        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
-        evidence: Option<GuardEvidence<'_>>,
-    ) -> anyhow::Result<(PassFinish, bool)> {
-        // The producer guard must cover `try_recv` and `finish` together. Releasing
-        // it between them lets a fill record revoke ready and then lose to this store.
-        enum Step {
-            Done(PassFinish, bool),
-            Ingest(ExecutionNotice),
-            Again,
-        }
-
-        loop {
-            let step = {
-                let mut state = self
-                    .state
-                    .lock()
-                    .expect("private state lock is not poisoned");
-                if !state.has_retained_pass() {
-                    return Ok((
-                        PassFinish {
-                            outcome: RecoveryOutcome::Incomplete(anyhow::anyhow!(
-                                "no retained pass"
-                            )),
-                            continuation: PassContinuation::Absent,
-                        },
-                        false,
-                    ));
-                }
-                let ready = &self.ready;
-                self.ws_client
-                    .with_producer_epoch(|epoch| match receiver.try_recv() {
-                        Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                            let decision = state.finish(epoch, evidence.as_ref(), ready);
-                            Step::Done(decision, false)
-                        }
-                        Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                            state.clear_retained();
-                            ready.store(false, Ordering::Release);
-                            Step::Done(
-                                PassFinish {
-                                    outcome: RecoveryOutcome::Incomplete(anyhow::anyhow!(
-                                        "receiver is not connected and empty"
-                                    )),
-                                    continuation: PassContinuation::Stale,
-                                },
-                                false,
-                            )
-                        }
-                        Ok(ExecutionEvent::Notice(ExecutionNotice::Ignored)) => Step::Again,
-                        Ok(ExecutionEvent::Notice(notice)) => Step::Ingest(notice),
-                        Ok(
-                            event @ (ExecutionEvent::Ready { .. } | ExecutionEvent::Error { .. }),
-                        ) => {
-                            ready.store(false, Ordering::Release);
-                            state.invalidate();
-                            Step::Done(
-                                PassFinish {
-                                    outcome: RecoveryOutcome::Incomplete(anyhow::anyhow!(
-                                        "retained pass is stale"
-                                    )),
-                                    continuation: PassContinuation::Stale,
-                                },
-                                matches!(event, ExecutionEvent::Ready { .. }),
-                            )
-                        }
-                    })
-            };
-            match step {
-                Step::Done(decision, venue_refresh) => return Ok((decision, venue_refresh)),
-                Step::Ingest(notice) => {
-                    if !self.notice(notice, None).await? {
-                        continue;
-                    }
-                    return Ok((
-                        PassFinish {
-                            outcome: RecoveryOutcome::Incomplete(anyhow::anyhow!(
-                                "recovery admission remains closed"
-                            )),
-                            continuation: PassContinuation::Stale,
-                        },
-                        true,
-                    ));
-                }
-                Step::Again => {}
-            }
-        }
-    }
-
-    /// A refresh re-reads only when no current pass can finish in place.
-    ///
-    /// A pass waiting on an in-flight application stays put. A decline, an unverified
-    /// receipt, a stale snapshot, or no retained pass still reads REST. This is the
-    /// design rule that a timer or coalesced refresh re-evaluates the retained pass
-    /// before recollecting.
-    async fn refresh_needs_rest(
-        &self,
-        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
-    ) -> bool {
-        let (decision, _) = self.recheck_retained(receiver).await;
-        // Scheduling only. Complete is the admission decision and needs no extra read.
-        // Design:100, root 7.
-        match decision.continuation {
-            PassContinuation::Settled | PassContinuation::Waiting => false,
-            PassContinuation::Absent | PassContinuation::NeedsVenue | PassContinuation::Stale => {
-                true
-            }
-        }
-    }
-
-    /// Finish a retained pass before deciding whether this burst reads REST.
-    ///
-    /// A still-due explicit Refresh is one covering read after that finish, including
-    /// when the retained pass completes or stays waiting. Account observation makes
-    /// no request for venue evidence. Design:100, root 7.
-    async fn burst_needs_rest(
-        &self,
-        burst: CommandBurst,
-        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
-    ) -> bool {
-        if !burst.application && !burst.account_observed {
-            return burst.refresh;
-        }
-
-        let (finish, venue_refresh) = self.recheck_retained(receiver).await;
-        burst.refresh
-            || venue_refresh
-            || (burst.application
-                && matches!(
-                    finish.continuation,
-                    PassContinuation::NeedsVenue | PassContinuation::Stale
-                ))
-    }
-
-    /// An owner wake arrived while REST collection is still in flight.
-    ///
-    /// Finish the retained pass now. The collection keeps running; admission
-    /// must not wait for a cutoff the caller releases only after it opens.
-    /// A refresh seen here is remembered and starts one follow-up after this
-    /// read returns. It does not replace the parked read. Design:100, root 7.
-    async fn on_inflight_command(
-        &self,
-        command: PrivateStreamCommand,
-        refresh_again: &AtomicBool,
-        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
-    ) {
-        match command {
-            PrivateStreamCommand::Application | PrivateStreamCommand::AccountObserved => {
-                // Finish the retained pass now. The parked read does not replace it.
-                // Design:100, root 7.
-                let (finish, venue_refresh) = self.recheck_retained(receiver).await;
-                if venue_refresh {
-                    refresh_again.store(true, Ordering::Release);
-                }
-                #[cfg(test)]
-                {
-                    let text = match &finish.outcome {
-                        RecoveryOutcome::Complete => "complete".to_string(),
-                        RecoveryOutcome::Incomplete(error) => error.to_string(),
-                    };
-                    self.state
-                        .lock()
-                        .expect("private state lock is not poisoned")
-                        .note_inflight(super::context::InflightFinish {
-                            text,
-                            continuation: finish.continuation,
-                            complete: matches!(finish.outcome, RecoveryOutcome::Complete),
-                        });
-                }
-                #[cfg(not(test))]
-                {
-                    let _ = finish;
-                }
-            }
-            PrivateStreamCommand::Refresh => refresh_again.store(true, Ordering::Release),
-        }
-    }
-
-    /// Recheck the pass and preserve any independent request from a queued venue event.
-    async fn recheck_retained(
-        &self,
-        receiver: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
-    ) -> (PassFinish, bool) {
-        // Same decision as ordinary recovery. No fresh snapshot, so a child is not
-        // covered by absence. Design:64, Design:72, root 4 and root 5.
-        self.commit_pass(receiver, None)
-            .await
-            .unwrap_or_else(|error| {
-                self.ready.store(false, Ordering::Release);
-                (
-                    PassFinish {
-                        outcome: RecoveryOutcome::Incomplete(error),
-                        continuation: PassContinuation::Stale,
-                    },
-                    true,
-                )
-            })
+        state.reevaluate(sample(), &self.ready);
+        Ok(match pending {
+            Some(e) => RecoveryOutcome::Incomplete(e),
+            None if self.ready.load(Ordering::Acquire) => RecoveryOutcome::Complete,
+            None => RecoveryOutcome::Incomplete(anyhow::anyhow!("execution admission pending")),
+        })
     }
 
     fn prepare_positions(
         &self,
         snapshot: &KalshiExecutionSnapshot,
         projected: &HashMap<InstrumentId, Decimal>,
+        targets: Option<&[InstrumentId]>,
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
         let mut positions = Vec::new();
 
@@ -1042,7 +806,9 @@ impl PrivateStream {
 
         for (id, net) in projected {
             anyhow::ensure!(
-                net.is_zero() || positions.iter().any(|report| report.instrument_id == *id),
+                net.is_zero()
+                    || targets.is_some_and(|targets| !targets.contains(id))
+                    || positions.iter().any(|report| report.instrument_id == *id),
                 "open position lacks current venue evidence"
             );
         }
@@ -1056,8 +822,11 @@ impl PrivateStream {
         epoch: (u64, u64),
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
         notices: &mut RecoveryNotices,
+        refresh_again: &AtomicBool,
     ) {
-        let _ = self.check_preparation(receiver, notices).await;
+        let _ = self
+            .check_preparation(receiver, notices, refresh_again)
+            .await;
 
         if self.ws_client.connection_epoch() != Some(epoch) {
             return;
@@ -1114,9 +883,9 @@ impl PrivateStream {
         }
         let notice = if let ExecutionNotice::VerifyPosition(id, value) = notice {
             let epoch = self.ws_client.connection_epoch();
-            let (session, retained) = {
+            let session = {
                 let state = self.state.lock().expect("private state lock");
-                (state.session.clone(), state.has_retained_pass())
+                state.session.clone()
             };
             let market = crate::providers::KalshiInstrumentProvider::load_market(
                 &self.http,
@@ -1126,11 +895,8 @@ impl PrivateStream {
             let mut state = self.state.lock().expect("private state lock");
             return self.ws_client.with_producer_epoch(|current| {
                 anyhow::ensure!(
-                    current == epoch
-                        && state.session == session
-                        && state.has_retained_pass() == retained
-                        && state.retry_collector_current(self.spawned_generation),
-                    "private transport or pass changed during position verification"
+                    current == epoch && state.session == session,
+                    "private transport changed during position verification"
                 );
                 let result = market.and_then(|market| {
                     anyhow::ensure!(
@@ -1179,7 +945,6 @@ impl PrivateStream {
             }
             ExecutionNotice::MalformedOrder(value) => {
                 state.notice_order(None, &value, recovery.is_some())?;
-                anyhow::bail!("private order notification lacks market identity");
             }
             ExecutionNotice::Position(id, value) => {
                 state.notice_position(id, &value)?;
@@ -1197,12 +962,17 @@ impl PrivateStream {
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
         notices: &mut RecoveryNotices,
+        refresh_again: &AtomicBool,
     ) -> anyhow::Result<()> {
         let mut coverage = Ok(());
 
         while let Ok(event) = receiver.try_recv() {
             match event {
-                ExecutionEvent::Ready { .. } | ExecutionEvent::Error { .. } => {
+                event @ (ExecutionEvent::Ready { .. } | ExecutionEvent::Error { .. }) => {
+                    refresh_again.fetch_or(
+                        matches!(event, ExecutionEvent::Ready { .. }),
+                        Ordering::Release,
+                    );
                     self.invalidate();
                     anyhow::bail!("private connection changed during preparation")
                 }
@@ -1230,10 +1000,9 @@ impl PrivateStream {
     ///
     /// Design:97-100, root 4. `recover` itself leaves the previous grant in place so this
     /// arm is the one the loop calls on failure.
-    fn note_pass_error(&self, error: &anyhow::Error) -> bool {
+    fn note_recovery_error(&self, error: &anyhow::Error) -> bool {
         let closed = error.downcast_ref::<CommandChannelClosed>().is_some();
-        let opening = opening_cycle_conflict(error);
-        if opening || !closed {
+        if !closed {
             self.invalidate();
         }
         closed
@@ -1246,6 +1015,8 @@ impl PrivateStream {
         refresh_again: &AtomicBool,
         query: &AccountQuery,
         notices: &mut RecoveryNotices,
+        targets: Option<&[InstrumentId]>,
+        epoch: (u64, u64),
     ) -> anyhow::Result<CollectedRecovery> {
         let http = self.http.clone();
         let collection = async {
@@ -1264,7 +1035,6 @@ impl PrivateStream {
                     .lock()
                     .expect("private state lock is not poisoned");
                 let cutoff = state.begin_recovery();
-                state.reserve_declined()?;
                 // Lower only the effective start. Keep the original notice cutoff.
                 let floor = state
                     .registry
@@ -1275,17 +1045,28 @@ impl PrivateStream {
                     state.start = state.start.min(floor);
                 }
 
+                let selected = |id: &InstrumentId| targets.is_none_or(|ids| ids.contains(id));
                 (
                     cutoff,
                     state.start,
-                    state.recovery_targets(),
+                    state
+                        .recovery_targets()
+                        .into_iter()
+                        .filter(selected)
+                        .collect(),
                     state
                         .orders
                         .values()
-                        .filter(|context| !context.order.is_closed())
+                        .filter(|context| {
+                            !context.order.is_closed() && selected(&context.order.instrument_id())
+                        })
                         .map(|context| context.order.clone())
                         .collect(),
-                    state.external_order_requirements(),
+                    state
+                        .external_order_requirements()
+                        .into_iter()
+                        .filter(|(_, id)| id.as_ref().is_none_or(selected))
+                        .collect(),
                     Arc::clone(&state.registry),
                 )
             };
@@ -1299,20 +1080,34 @@ impl PrivateStream {
                 &external,
                 Some(&registry),
                 &self.instrument_ids,
+                targets,
             )
             .await?;
 
-            self.state
-                .lock()
-                .expect("private state lock")
-                .record_startup_fills(self.spawned_generation, &snapshot.fills)?;
-
+            {
+                let mut state = self.state.lock().expect("private state lock");
+                self.ws_client.with_producer_epoch(|current| {
+                    anyhow::ensure!(
+                        current == Some(epoch),
+                        "private transport changed during collection"
+                    );
+                    state.record_startup_fills(&snapshot.fills)
+                })?;
+            }
+            let settlements = async {
+                let (settled, session) = self.prepare_settlements(&snapshot, targets).await?;
+                self.load_definitions(&snapshot, &settled, &session, epoch)
+                    .await?;
+                Ok(settled.into_iter().map(|(row, _)| row).collect())
+            }
+            .await;
             Ok(CollectedRecovery {
                 snapshot,
                 started_at,
                 notices_cutoff,
                 by_order,
                 missing_parents,
+                settlements,
             })
         };
 
@@ -1324,23 +1119,26 @@ impl PrivateStream {
                 // The owner event can finish the previous pass while this
                 // read is parked. Dropping it until the read returns never opens
                 // admission, because the caller releases the park only after that.
-                command = requests.recv() => ParkedWake::Command(command),
                 event = receiver.recv() => ParkedWake::Event(event),
+                command = requests.recv() => ParkedWake::Command(command),
                 result = &mut collection => ParkedWake::Done(result),
             };
             match incoming {
-                ParkedWake::Command(Some(command)) => {
-                    self.on_inflight_command(command, refresh_again, receiver)
-                        .await;
-                    while let Ok(next) = requests.try_recv() {
-                        self.on_inflight_command(next, refresh_again, receiver)
-                            .await;
-                    }
+                ParkedWake::Command(Some(PrivateStreamCommand::Refresh)) => {
+                    refresh_again.store(true, Ordering::Release);
+                }
+                ParkedWake::Command(Some(_)) => {
+                    self.reevaluate();
                 }
                 ParkedWake::Command(None) => return Err(CommandChannelClosed.into()),
                 ParkedWake::Event(
-                    Some(ExecutionEvent::Error { .. } | ExecutionEvent::Ready { .. }) | None,
+                    event @ (Some(ExecutionEvent::Error { .. } | ExecutionEvent::Ready { .. })
+                    | None),
                 ) => {
+                    refresh_again.fetch_or(
+                        matches!(event, Some(ExecutionEvent::Ready { .. })),
+                        Ordering::Release,
+                    );
                     anyhow::bail!("private transport changed during recovery");
                 }
                 ParkedWake::Event(Some(ExecutionEvent::Notice(notice))) => {
@@ -1354,6 +1152,7 @@ impl PrivateStream {
     async fn prepare_settlements(
         &self,
         snapshot: &KalshiExecutionSnapshot,
+        scope: Option<&[InstrumentId]>,
     ) -> anyhow::Result<(Vec<(Settlement, Market)>, String)> {
         let (targets, session, barrier) = {
             let state = self.state.lock().expect("private state lock");
@@ -1362,6 +1161,7 @@ impl PrivateStream {
                 .keys()
                 .copied()
                 .chain(state.recovery_targets())
+                .filter(|id| scope.is_none_or(|scope| scope.contains(id)))
                 .map(|id| id.symbol.inner().as_str())
                 .chain(snapshot.fills.iter().map(|fill| fill.ticker.as_str()))
                 .collect();
@@ -1442,10 +1242,15 @@ impl PrivateStream {
             settlements.push((settlement, market));
         }
 
-        let requests = barrier.lock().expect("settlement barrier lock").requested();
+        let requests = barrier
+            .lock()
+            .expect("settlement barrier lock")
+            .unprepared()
+            .collect::<Vec<_>>();
 
         for (id, value, ts_event) in requests {
-            if settlements.iter().any(|(row, _)| row.instrument_id == id)
+            if scope.is_some_and(|scope| !scope.contains(&id))
+                || settlements.iter().any(|(row, _)| row.instrument_id == id)
                 || self
                     .state
                     .lock()
@@ -1455,19 +1260,22 @@ impl PrivateStream {
                 continue;
             }
 
-            let market = crate::providers::KalshiInstrumentProvider::load_market(
+            let Ok(market) = crate::providers::KalshiInstrumentProvider::load_market(
                 &self.http,
                 id.symbol.as_str(),
             )
-            .await?;
-            anyhow::ensure!(
-                market.ticker == id.symbol.as_str()
-                    && market.status == MarketStatus::Finalized
-                    && matches!(market.exchange_index, Field::Value(shard) if i64::from(shard) == i64::from(self.config.exchange_index))
-                    && matches!(market.settlement_value_dollars, Field::Value(actual) if actual.0 == value)
-                    && timestamp(&market.settlement_ts)? == ts_event,
-                "final close lacks authoritative settlement metadata"
-            );
+            .await
+            else {
+                continue;
+            };
+            if market.ticker != id.symbol.as_str()
+                || market.status != MarketStatus::Finalized
+                || !matches!(market.exchange_index, Field::Value(shard) if i64::from(shard) == i64::from(self.config.exchange_index))
+                || !matches!(market.settlement_value_dollars, Field::Value(actual) if actual.0 == value)
+                || timestamp(&market.settlement_ts).ok() != Some(ts_event)
+            {
+                continue;
+            }
             let settlement = Settlement {
                 instrument_id: id,
                 value,
@@ -1747,15 +1555,15 @@ struct CollectedRecovery {
     snapshot: KalshiExecutionSnapshot,
     started_at: UnixNanos,
     notices_cutoff: u64,
+    settlements: anyhow::Result<Vec<Settlement>>,
 }
 
 /// A later pass could not prove an opening against the cycle the previous pass kept.
 fn opening_cycle_conflict(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause
-            .to_string()
-            .contains("position cycle lacks cached opening authority")
-    })
+    matches!(
+        error.downcast_ref(),
+        Some(RecoveryContextError::Position | RecoveryContextError::CachedPosition)
+    )
 }
 
 /// Reservations of orders already installed, plus external venue holds.
@@ -1822,42 +1630,6 @@ fn installed_reservations(
     Ok(installed)
 }
 
-// Read under the recovery lock so orders admitted during the pass keep their holds
-fn pending_holds(
-    state: &PrivateState,
-    snapshot: &KalshiExecutionSnapshot,
-) -> anyhow::Result<Vec<(ReservationId, Decimal)>> {
-    let mut holds = Vec::new();
-
-    for order in state
-        .orders
-        .values()
-        .map(|context| &context.order)
-        .filter(|order| !order.is_closed())
-    {
-        let reported = snapshot.orders.iter().any(|source| {
-            source.client_order_id == order.client_order_id().as_str()
-                || order
-                    .venue_order_id()
-                    .is_some_and(|id| id.as_str() == source.order_id)
-        });
-
-        if reported {
-            continue;
-        }
-
-        let price = order.price().context("pending order lacks price")?;
-        let hold = super::account::hold(
-            order.order_side(),
-            order.leaves_qty().as_decimal(),
-            price.as_decimal(),
-        )?;
-        holds.push((ReservationId::Client(order.client_order_id()), hold));
-    }
-
-    Ok(holds)
-}
-
 /// Private delivery. A fill carries only a reference to evidence recorded at intake.
 #[derive(Debug)]
 pub(crate) enum ExecutionNotice {
@@ -1891,9 +1663,18 @@ impl ScopedIntake {
             _ => return Ignored,
         };
         let value = data.msg;
+        let venue = wire_order_id(&value);
+        let binding = || venue.0.and_then(|id| self.bindings.proven(id, self.account));
         let instrument = value[ticker]
             .as_str()
-            .and_then(|ticker| parse_instrument_id(ticker).ok());
+            .and_then(|ticker| parse_instrument_id(ticker).ok())
+            .or_else(|| {
+                value[ticker]
+                    .is_null()
+                    .then(binding)
+                    .flatten()
+                    .map(|row| row.instrument_id)
+            });
         if instrument
             .is_some_and(|id| !self.instruments.is_empty() && !self.instruments.contains(&id))
         {
@@ -1916,7 +1697,6 @@ impl ScopedIntake {
                         .expect("instrument definitions")
                         .contains_key(&id)
             });
-        let venue = wire_order_id(&value);
         let mut annotations = ["subaccount", "subaccount_number"]
             .iter()
             .filter_map(|key| value.get(key))
@@ -1926,17 +1706,14 @@ impl ScopedIntake {
                 .all(|annotation| annotation.as_u64() == Some(u64::from(self.scope.subaccount)))
         } else {
             !is_position
-                && venue
-                    .0
-                    .and_then(|venue| self.bindings.proven(venue, self.account))
-                    .is_some_and(|binding| {
-                        Some(binding.instrument_id) == instrument
-                            && value.get("client_order_id").is_none_or(|wire| {
-                                wire.as_str().is_some_and(|wire| {
-                                    wire.is_empty() || wire == binding.client_order_id.as_str()
-                                })
+                && binding().is_some_and(|binding| {
+                    Some(binding.instrument_id) == instrument
+                        && value.get("client_order_id").is_none_or(|wire| {
+                            wire.as_str().is_some_and(|wire| {
+                                wire.is_empty() || wire == binding.client_order_id.as_str()
                             })
-                    })
+                        })
+                })
         };
         if !owns {
             return Ignored;
@@ -1978,15 +1755,25 @@ impl ScopedIntake {
 
 #[cfg(test)]
 impl PrivateStream {
-    fn finish_retained(
+    fn observe_recovery(
         &self,
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
-    ) -> PassFinish {
+    ) -> RecoveryOutcome {
         use futures_util::FutureExt;
-        self.recheck_retained(receiver)
+        let checked = self
+            .check_preparation(
+                receiver,
+                &mut RecoveryNotices::default(),
+                &AtomicBool::new(false),
+            )
             .now_or_never()
-            .expect("fixture has no position metadata read")
-            .0
+            .expect("fixture has no position metadata read");
+        self.reevaluate();
+        match checked {
+            Ok(()) if self.ready.load(Ordering::Acquire) => RecoveryOutcome::Complete,
+            Ok(()) => RecoveryOutcome::Incomplete(anyhow::anyhow!("admission closed")),
+            Err(e) => RecoveryOutcome::Incomplete(e),
+        }
     }
 
     fn test_intake(&self) -> crate::websocket::client::ExecutionIntake {
@@ -2102,86 +1889,18 @@ mod tests {
     #[tokio::test]
     async fn refresh_requests_coalesce_only_the_queued_burst() {
         let (sender, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        sender.send(PrivateStreamCommand::AccountObserved).unwrap();
+        assert_eq!(PrivateStreamCommand::next_refresh(&mut requests).await, Some(false));
         for _ in 0..8 {
             sender.send(PrivateStreamCommand::Refresh).unwrap();
+            sender.send(PrivateStreamCommand::Application).unwrap();
         }
-
-        assert_eq!(
-            PrivateStreamCommand::next_burst(&mut requests).await,
-            Some(CommandBurst {
-                refresh: true,
-                ..Default::default()
-            })
-        );
+        assert_eq!(PrivateStreamCommand::next_refresh(&mut requests).await, Some(true));
         assert!(requests.is_empty());
-
-        let private = stream(&KalshiDataClientConfig::default());
-        let (_socket, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-        sender.send(PrivateStreamCommand::AccountObserved).unwrap();
-        let cash = PrivateStreamCommand::next_burst(&mut requests)
-            .await
-            .unwrap();
-        assert!(!private.burst_needs_rest(cash, &mut receiver).await);
-
-        sender.send(PrivateStreamCommand::Application).unwrap();
-        sender.send(PrivateStreamCommand::Refresh).unwrap();
-        assert_eq!(
-            PrivateStreamCommand::next_burst(&mut requests).await,
-            Some(CommandBurst {
-                application: true,
-                refresh: true,
-                ..Default::default()
-            })
-        );
-        assert!(requests.is_empty());
-
-        for commands in [
-            [
-                PrivateStreamCommand::AccountObserved,
-                PrivateStreamCommand::Refresh,
-            ],
-            [
-                PrivateStreamCommand::Refresh,
-                PrivateStreamCommand::AccountObserved,
-            ],
-        ] {
-            for command in commands {
-                sender.send(command).unwrap();
-            }
-            let burst = PrivateStreamCommand::next_burst(&mut requests)
-                .await
-                .unwrap();
-            assert_eq!(
-                burst,
-                CommandBurst {
-                    account_observed: true,
-                    refresh: true,
-                    ..Default::default()
-                }
-            );
-            sender.send(PrivateStreamCommand::Refresh).unwrap();
-            assert!(private.burst_needs_rest(burst, &mut receiver).await);
-            let later = PrivateStreamCommand::next_burst(&mut requests)
-                .await
-                .unwrap();
-            assert!(private.burst_needs_rest(later, &mut receiver).await);
-            assert!(requests.is_empty());
-        }
-
         sender.send(PrivateStreamCommand::Refresh).unwrap();
         drop(sender);
-        assert_eq!(
-            PrivateStreamCommand::next_burst(&mut requests).await,
-            Some(CommandBurst {
-                refresh: true,
-                ..Default::default()
-            })
-        );
-        assert!(
-            PrivateStreamCommand::next_burst(&mut requests)
-                .await
-                .is_none()
-        );
+        assert_eq!(PrivateStreamCommand::next_refresh(&mut requests).await, Some(true));
+        assert_eq!(PrivateStreamCommand::next_refresh(&mut requests).await, None);
     }
 
     #[rstest]
@@ -2453,7 +2172,11 @@ mod tests {
         sender.send(event).unwrap();
         assert_eq!(
             stream
-                .check_preparation(&mut receiver, &mut RecoveryNotices::default())
+                .check_preparation(
+                    &mut receiver,
+                    &mut RecoveryNotices::default(),
+                    &AtomicBool::new(false)
+                )
                 .await
                 .unwrap_err()
                 .to_string(),
@@ -2512,7 +2235,13 @@ mod tests {
         let mut notices = RecoveryNotices::default();
 
         private
-            .confirm_orders_after_failed_preparation(&snapshot, (0, 0), &mut receiver, &mut notices)
+            .confirm_orders_after_failed_preparation(
+                &snapshot,
+                (0, 0),
+                &mut receiver,
+                &mut notices,
+                &AtomicBool::new(false),
+            )
             .await;
 
         assert!(receiver.is_empty());
@@ -2537,7 +2266,7 @@ mod tests {
         let session = {
             let mut barrier = state.barrier.lock().unwrap();
             let registry = state.registry.lock().unwrap();
-            barrier.observe(cache, account.account_id, &registry.open_fill_instruments())
+            barrier.observe(cache, account.account_id, &registry.open_fill_instruments(), state.due_cash_event())
         };
         state.note_owner_account(session.as_deref(), account);
     }
@@ -2568,7 +2297,6 @@ mod tests {
             instruments: HashSet::new(),
             ready: Arc::clone(&ready),
             ws_client,
-            spawned_generation: 0,
         }
     }
 
@@ -2901,7 +2629,7 @@ mod tests {
             ts_init: UnixNanos::from(u64::MAX - 1000),
         };
 
-        let result = stream.prepare_settlements(&snapshot).await;
+        let result = stream.prepare_settlements(&snapshot, None).await;
         server.await.unwrap();
 
         if final_market {
@@ -3055,6 +2783,7 @@ mod tests {
                 &HashMap::new(),
                 None,
                 &[],
+                None,
             )
             .await
             .unwrap();
@@ -3487,7 +3216,7 @@ mod tests {
 
         let result = tokio::time::timeout(
             Duration::from_secs(5),
-            private.prepare_settlements(&snapshot),
+            private.prepare_settlements(&snapshot, None),
         )
         .await;
         server.abort();
@@ -3651,7 +3380,7 @@ mod tests {
                 ws_client.stop().await.unwrap();
                 ws_client.connect().await.unwrap();
                 assert_ne!(ws_client.connection_epoch(), Some(epoch));
-                "private connection changed during recovery".to_owned()
+                "private transport changed during collection".to_owned()
             };
 
             resume.notify_one();
@@ -3815,9 +3544,9 @@ mod tests {
                     .add_account(AccountAny::from(state.clone()))
                     .expect("due account");
                 observe_delivered_account(&mut private.state.lock().unwrap(), &cache, &state);
-                let opened = private.finish_retained(&mut receiver);
+                let opened = private.observe_recovery(&mut receiver);
                 assert!(
-                    matches!(opened.outcome, RecoveryOutcome::Complete),
+                    matches!(opened, RecoveryOutcome::Complete),
                     "observing the due account opens the sealed pass: {opened:?}"
                 );
                 assert!(private.state.lock().unwrap().barrier.lock().unwrap().sealed(id));
@@ -3891,7 +3620,7 @@ mod tests {
             barrier
                 .lock()
                 .unwrap()
-                .observe(&cache, stream.emitter.account_id(), &HashSet::new());
+                .observe(&cache, stream.emitter.account_id(), &HashSet::new(), None);
             let fixtures: serde_json::Value =
                 serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
 
@@ -3909,7 +3638,7 @@ mod tests {
 
             for _ in 0..3 {
                 barrier.lock().unwrap().invalidate("next session");
-                batches.push(stream.prepare_settlements(&snapshot).await.unwrap().0);
+                batches.push(stream.prepare_settlements(&snapshot, None).await.unwrap().0);
             }
 
             server.abort();
@@ -4109,6 +3838,7 @@ mod tests {
                 &HashMap::new(),
                 None,
                 &[],
+                None,
             )
             .await
             .unwrap();
@@ -4145,7 +3875,7 @@ mod tests {
     }
 
     // Design:144-148. The populated-pass driver lives in this module so it can call
-    // `recover` and `finish_retained` and read the registry. A public poll is not a proof.
+    // `recover` and `observe_recovery` and read the registry. A public poll is not a proof.
     #[cfg(not(all(feature = "simulation", madsim)))]
     include!("proof_tests.rs");
 
@@ -4160,7 +3890,7 @@ mod tests {
     ) {
         use serde_json::json;
 
-        let peer = ProofPeer::open().await;
+        let mut peer = ProofPeer::open_fill_socket().await;
         let (cutoff, arrived) = tokio::sync::mpsc::unbounded_channel();
         let venue = ScopedProofVenue::open_with_cutoff(Some(cutoff)).await;
         let mut cutoffs = ProofCutoffs {
@@ -4228,6 +3958,13 @@ mod tests {
                 arrival.release();
             }
         };
+        loop {
+            let event = peer.ws_events.recv().await.unwrap();
+            if matches!(event, ExecutionEvent::Ready { .. }) {
+                peer.event_sender.send(event).unwrap();
+                break;
+            }
+        }
         let worker = private.run(
             peer.receiver,
             peer.requests,
@@ -4331,7 +4068,7 @@ mod tests {
 
         use super::super::settlement::{Registration, publish_close};
 
-        let mut peer = ProofPeer::open().await;
+        let mut peer = ProofPeer::open_fill_socket().await;
         let id = peer.instrument_id;
         let now = jiff::Timestamp::now();
         let settled_at = now
@@ -4373,12 +4110,6 @@ mod tests {
             Registration::new(data.clone(), &state.barrier, &state.registry)
         };
         peer.private.state = Arc::clone(&state);
-        {
-            let mut state = state.lock().unwrap();
-            peer.private.spawned_generation = state.install_worker_generation();
-            state.note_worker_spawned();
-            state.release_worker_generation();
-        }
         let owner = Owner::new(&peer, &Counts::new(), false);
         owner
             .cache
@@ -4658,7 +4389,7 @@ mod tests {
         };
         let worker = peer
             .private
-            .run(peer.receiver, peer.requests, cancel.clone(), startup);
+            .run(peer.ws_events, peer.requests, cancel.clone(), startup);
         let (_, result) = tokio::time::timeout(Duration::from_secs(9), async {
             tokio::join!(worker, drive)
         })
@@ -4770,7 +4501,7 @@ mod tests {
         peer.ws_task.abort();
     }
 
-    // Piece 6 proofs call the same private `finish_retained`. The stream body is unchanged.
+    // Piece 6 proofs call the same private `observe_recovery`. The stream body is unchanged.
     #[cfg(not(all(feature = "simulation", madsim)))]
     include!("piece6_tests.rs");
 }

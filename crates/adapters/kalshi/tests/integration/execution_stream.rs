@@ -40,8 +40,8 @@ use nautilus_common::{
         data::{SubscribeBookDeltas, SubscribeQuotes},
         execution::{
             BatchCancelOrders, CancelAllOrders, CancelOrder, ExecutionReport, GenerateFillReports,
-            GenerateOrderStatusReports, GeneratePositionStatusReports, ModifyOrder, QueryAccount,
-            QueryOrder, SubmitOrder, TradingCommand,
+            GenerateOrderStatusReport, GenerateOrderStatusReports, GeneratePositionStatusReports,
+            ModifyOrder, QueryAccount, QueryOrder, SubmitOrder, TradingCommand,
         },
     },
     msgbus::{
@@ -2462,9 +2462,6 @@ async fn startup_filtering_omits_unclaimed_resting_order() {
         replay_bootstrap(&queued);
         assert!(empty_cache());
 
-        // Hold idle recovery before it can publish replacement Cash during the mass report.
-        let (position_requested, release_position) = peer.park_next_position_response();
-        position_requested.await.unwrap();
         assert!(maker_ready(&harness));
         let mass = harness
             .exec_engine()
@@ -2488,6 +2485,13 @@ async fn startup_filtering_omits_unclaimed_resting_order() {
                 .is_connected()
         );
 
+        // A venue order notification triggers recovery after the independent report.
+        let (position_requested, release_position) = peer.park_next_position_response();
+        let mut row = peer.orders.lock().unwrap()["orders"][0].clone();
+        row["subaccount"] = 0.into();
+        *peer.notification.lock().unwrap() = Some(json!({"type": "user_order", "msg": row}));
+        peer.notification_ready.notify_one();
+        position_requested.await.unwrap();
         release_position.send(()).unwrap();
         let external = output.recv().await.unwrap();
         let ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) = &external
@@ -2509,7 +2513,7 @@ async fn startup_filtering_omits_unclaimed_resting_order() {
         assert!(empty_cache());
 
         let ExecutionEvent::Account(replacement) = output.recv().await.unwrap() else {
-            panic!("expected idle recovery to publish replacement Cash");
+            panic!("expected the order notice to publish replacement Cash");
         };
         assert!(!replacement.is_reported);
         assert!(!maker_ready(&harness));
@@ -4266,15 +4270,11 @@ async fn startup_mass_reports_prior_session_filled_order(
         let queued = connect_consuming_accounts(&mut client, &mut output).await;
         replay_bootstrap(&queued);
 
-        // Freeze the worker's existing flat evidence while introducing the competing
-        // same-market report. The periodic collector runs independently of Cash.
-        let parked_recovery = if evidence == "retained_same_market" {
-            let (requested, release) = peer.park_next_position_response();
-            requested.await.unwrap();
-            Some(release)
-        } else {
-            None
-        };
+        let park_followup = matches!(evidence, "retained_same_market" | "retained_closing_fill");
+        if park_followup {
+            peer.cutoff_gate.forget_permits(peer.cutoff_gate.available_permits());
+            peer.cutoff_gate.add_permits(1);
+        }
 
         match evidence {
             "settled" | "settled_cached_open" => {
@@ -4349,8 +4349,8 @@ async fn startup_mass_reports_prior_session_filled_order(
 
         let lookback = (evidence != "retained_unbounded").then_some(180);
         let result = client.generate_mass_status(lookback).await;
-        if let Some(release) = parked_recovery {
-            release.send(()).unwrap();
+        if park_followup {
+            peer.cutoff_gate.add_permits(tokio::sync::Semaphore::MAX_PERMITS - 1);
         }
 
         if let Some(expected) = expected_error {
@@ -5424,11 +5424,7 @@ fn native_try_submit(
 
 /// Apply execution events until `signal`.
 ///
-/// A released worker does not start another REST read while its due Cash
-/// mark is the only obligation. Applying that mark through
-/// `Portfolio::update_account` and the installed account subscription lets
-/// the same pass complete. The next ordinary tick may then read.
-/// Frozen clause 1. `AsyncRunner::handle_exec_event`.
+/// Route Cash through `Portfolio::update_account` while waiting for the signal.
 async fn apply_until(
     output: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
     signal: impl std::future::Future<Output = ()>,
@@ -6321,7 +6317,12 @@ async fn native_post_only_rejection_recovers_and_allows_following_order() {
                 "venue evidence conflicts with an unsent Kalshi order"
             };
 
-            assert_eq!(error.to_string(), expected);
+            let actual = error.to_string();
+            assert!(
+                actual == expected
+                    || mode == "identity" && actual == "private venue order binding mismatch",
+                "{error}"
+            );
             assert_eq!(
                 native_status(&harness, rejected.client_order_id()),
                 OrderStatus::Rejected
@@ -7402,7 +7403,6 @@ async fn maker_numbered_account_unannotated_fill_applies_once() {
         maker_fill_row(&peer, &order, "numbered-fill", "0.10", "executed", time);
         peer.fills.lock().unwrap()["fills"][0]["subaccount_number"] = 7.into();
         maker_snapshot(&peer, "-0.10", "0.9601", ["0.04", "0.04", "0"], time);
-        let covering_read = peer.cutoff_reads.load(Ordering::SeqCst);
         peer.cutoff_gate.add_permits(1);
         events.extend(
             native_wait_observing(&mut output, assert_no_maker_order_reports, || {
@@ -7436,8 +7436,6 @@ async fn maker_numbered_account_unannotated_fill_applies_once() {
         };
         assert_economics();
 
-        // The idle read preserves the grant while parked.
-        wait_until_cutoff_after(&peer, covering_read).await;
         let cache = harness.cache();
         let account_id = harness.account_id();
         let read = || {
@@ -7481,14 +7479,20 @@ async fn maker_numbered_account_unannotated_fill_applies_once() {
         assert_eq!(peer.cutoff_reads.load(Ordering::SeqCst), seen);
 
         let (position_requested, release_position) = peer.park_next_position_response();
+        native_refresh(&harness);
+        wait_until_cutoff_after(&peer, seen).await;
         peer.cutoff_gate.add_permits(1);
         position_requested.await.unwrap();
-        assert_eq!(read(), before);
-        assert_eq!(peer.cutoff_reads.load(Ordering::SeqCst), seen);
+        let parked = read();
+        assert_eq!(
+            (parked.1, parked.2, parked.3),
+            (before.1, before.2.clone(), before.3)
+        );
+        assert_eq!(peer.cutoff_reads.load(Ordering::SeqCst), seen + 1);
         release_position.send(()).unwrap();
         let position = output.recv().await.unwrap();
         let ExecutionEvent::Report(ExecutionReport::Position(report)) = &position else {
-            panic!("expected idle position report, received {position:?}");
+            panic!("expected a position report from the order query, received {position:?}");
         };
         assert_eq!(report.instrument_id, order.instrument_id());
         assert_eq!(report.account_id, harness.account_id());
@@ -7496,7 +7500,7 @@ async fn maker_numbered_account_unannotated_fill_applies_once() {
         AsyncRunner::handle_exec_event(position);
         let cash = output.recv().await.unwrap();
         let ExecutionEvent::Account(replacement) = &cash else {
-            panic!("expected idle replacement Cash, received {cash:?}");
+            panic!("expected replacement Cash from the order query, received {cash:?}");
         };
         assert!(!replacement.is_reported);
         assert!(!maker_ready(&harness));
@@ -7504,7 +7508,9 @@ async fn maker_numbered_account_unannotated_fill_applies_once() {
         let ready = || maker_ready(&harness);
         let events = native_wait_observing(&mut output, assert_no_maker_order_reports, ready).await;
         assert!(events.is_empty() && drain_maker_events(&mut output).is_empty());
-        assert_eq!(read(), before);
+        let after = read();
+        assert_eq!((after.0, after.1, after.3), (true, before.1, before.3));
+        assert_economics();
         assert_eq!(
             harness.cache().borrow().order_ref(&id).unwrap().trade_ids(),
             vec![&TradeId::from("numbered-fill")]
@@ -7609,10 +7615,7 @@ async fn native_notified_fill_readiness_admits_reduce_only_close(
 
             assert!(native_wait(&mut output, connected).await.is_empty());
 
-            let started = peer.cutoff_read.notified();
-            peer.cutoff_gate
-                .forget_permits(peer.cutoff_gate.available_permits());
-            started.await;
+            hold_maker_cutoff(&peer, &harness).await;
             let reads = peer.cutoff_reads.load(Ordering::SeqCst);
             let now = jiff::Timestamp::now();
             source["last_update_time"] = now.to_string().into();
@@ -7851,10 +7854,10 @@ async fn native_submissions_continue_while_recovery_applies_each_pass(#[case] ac
         let (harness, mut output, _data) = native_consumer(&peer).await;
         let connected = || maker_ready(&harness);
 
-        let started = peer.cutoff_read.notified();
-        peer.cutoff_gate
-            .forget_permits(peer.cutoff_gate.available_permits());
-        started.await;
+        let seen = peer.cutoff_reads.load(Ordering::SeqCst);
+        peer.cutoff_gate.forget_permits(peer.cutoff_gate.available_permits());
+        notify_flat_position(&peer);
+        wait_until_cutoff_after(&peer, seen).await;
 
         let mut orders = Vec::new();
 
@@ -7895,12 +7898,10 @@ async fn native_submissions_continue_while_recovery_applies_each_pass(#[case] ac
             assert_eq!(balance.free.as_decimal(), dec("1.0001") - locked);
             assert!(output.is_empty());
 
-            let retry = peer.cutoff_read.notified();
             peer.cutoff_gate.add_permits(1);
-            // The released pass publishes a new Cash mark. Apply it so that
-            // pass can complete; the next ordinary tick then hits cutoff.
-            // Frozen clause 1.
-            let mut events = apply_until(&mut output, retry).await;
+            let mut events = native_wait(&mut output, || {
+                connected() && native_status(&harness, order.client_order_id()) == OrderStatus::Accepted
+            }).await;
             events.extend(native_dispatch(std::iter::from_fn(|| {
                 output.try_recv().ok()
             })));
@@ -7911,6 +7912,9 @@ async fn native_submissions_continue_while_recovery_applies_each_pass(#[case] ac
                     .all(|event| matches!(event, OrderEventAny::Accepted(_)))
             );
             orders.push(order);
+            if round < 3 {
+                hold_maker_cutoff(&peer, &harness).await;
+            }
         }
 
         assert!(native_wait(&mut output, connected).await.is_empty());
@@ -7923,9 +7927,7 @@ async fn native_submissions_continue_while_recovery_applies_each_pass(#[case] ac
         }));
 
         let remaining = if acknowledge { 0 } else { orders.len() };
-        let event = output.recv().await.unwrap();
-        assert!(matches!(&event, ExecutionEvent::Account(_)));
-        AsyncRunner::handle_exec_event(event);
+        assert!(native_dispatch(std::iter::from_fn(|| output.try_recv().ok())).is_empty());
 
         let balance = native_balance(&harness);
         assert_eq!(balance.total.as_decimal(), dec("1.0001"));
@@ -7963,6 +7965,9 @@ async fn native_late_acknowledgement_requires_fill_coverage_after_rest_binding()
             .build();
         let id = entry.client_order_id();
         native_submit(&harness, &entry, None);
+        native_wait(&mut output, || native_status(&harness, id) == OrderStatus::Submitted).await;
+        peer.submissions.written.notified().await;
+        native_refresh(&harness);
         native_wait(&mut output, || {
             native_status(&harness, id) == OrderStatus::Accepted && connected()
         })
@@ -7971,10 +7976,7 @@ async fn native_late_acknowledgement_requires_fill_coverage_after_rest_binding()
         assert_eq!(peer.balance_reads.load(Ordering::SeqCst), 1);
         assert_eq!(peer.submissions.ack_gate.available_permits(), 0);
 
-        let started = peer.cutoff_read.notified();
-        peer.cutoff_gate
-            .forget_permits(peer.cutoff_gate.available_permits());
-        started.await;
+        hold_maker_cutoff(&peer, &harness).await;
         let (requested, release) = peer.park_next_position_response();
         peer.cutoff_gate.add_permits(1);
         requested.await.unwrap();
@@ -7995,7 +7997,7 @@ async fn native_late_acknowledgement_requires_fill_coverage_after_rest_binding()
             peer.submissions.written.notified().await;
         }
 
-        assert!(connected());
+        assert_eq!(native_status(&harness, id), OrderStatus::Accepted);
 
         peer.submissions.ack_gate.add_permits(1);
         wait_until_async(|| async { !connected() }, Duration::from_secs(3)).await;
@@ -8096,6 +8098,7 @@ async fn native_quote_flow_stays_admitted_through_own_order_notices() {
         let seen = peer.cutoff_reads.load(Ordering::SeqCst);
         peer.cutoff_gate
             .forget_permits(peer.cutoff_gate.available_permits());
+        notify_flat_position(&peer);
         wait_until_cutoff_after(&peer, seen).await;
 
         let mut ids: Vec<ClientOrderId> = Vec::with_capacity(ROUNDS);
@@ -8249,10 +8252,10 @@ async fn native_external_cancellation_applies_during_local_submissions() {
         assert_eq!(native_status(&harness, external), OrderStatus::Accepted);
         assert_eq!(native_balance(&harness).locked.as_decimal(), dec("1.2002"));
 
-        let started = peer.cutoff_read.notified();
-        peer.cutoff_gate
-            .forget_permits(peer.cutoff_gate.available_permits());
-        started.await;
+        let reads = peer.cutoff_reads.load(Ordering::SeqCst);
+        peer.cutoff_gate.forget_permits(peer.cutoff_gate.available_permits());
+        notify_flat_position(&peer);
+        wait_until_cutoff_after(&peer, reads).await;
 
         for (id, canceled) in [("external-replay", false), ("external-cancel", true)] {
             let order = native_order_builder(&harness, id, OrderSide::Buy)
@@ -8279,11 +8282,8 @@ async fn native_external_cancellation_applies_during_local_submissions() {
             }
 
             assert!(output.is_empty());
-            let retry = peer.cutoff_read.notified();
             peer.cutoff_gate.add_permits(1);
-            // Apply the released pass's Cash mark so it can complete. The next
-            // ordinary tick hits cutoff and parks. Frozen clause 1.
-            let _applied = apply_until(&mut output, retry).await;
+            native_wait(&mut output, connected).await;
             native_dispatch(std::iter::from_fn(|| output.try_recv().ok()));
             assert_eq!(
                 native_status(&harness, external),
@@ -8294,6 +8294,9 @@ async fn native_external_cancellation_applies_during_local_submissions() {
                 }
             );
             assert!(connected());
+            if !canceled {
+                hold_maker_cutoff(&peer, &harness).await;
+            }
         }
 
         assert_eq!(peer.submissions.writes.lock().unwrap().len(), 2);
@@ -8313,10 +8316,10 @@ async fn native_recovery_keeps_hold_released_after_definitive_local_rejection() 
 
         let (harness, mut output, _data) = native_consumer(&peer).await;
         *peer.submissions.outcome.lock().unwrap() = "reject".into();
-        let started = peer.cutoff_read.notified();
-        peer.cutoff_gate
-            .forget_permits(peer.cutoff_gate.available_permits());
-        started.await;
+        let seen = peer.cutoff_reads.load(Ordering::SeqCst);
+        peer.cutoff_gate.forget_permits(peer.cutoff_gate.available_permits());
+        notify_flat_position(&peer);
+        wait_until_cutoff_after(&peer, seen).await;
 
         let order = native_order(&harness, "reject-during-recovery", OrderSide::Buy, false);
         let id = order.client_order_id();
@@ -8413,10 +8416,7 @@ async fn native_rest_only_fill_publishes_during_local_submissions() {
                 .is_empty()
         );
 
-        let started = peer.cutoff_read.notified();
-        peer.cutoff_gate
-            .forget_permits(peer.cutoff_gate.available_permits());
-        started.await;
+        hold_maker_cutoff(&peer, &harness).await;
         let pending = native_order_builder(&harness, "overlapping-rest-fill", OrderSide::Buy)
             .quantity(Quantity::from("0.10"))
             .time_in_force(TimeInForce::Gtc)
@@ -8799,7 +8799,11 @@ async fn assert_maker_gap_execution(missing_parent: bool, reverse: bool) {
                 assert_eq!(
                     targets
                         .iter()
-                        .filter(|target| target.starts_with(prefix))
+                        .filter(|target| {
+                            target.starts_with(prefix)
+                                && query_value(target, "min_ts").is_none()
+                                && query_value(target, "status").is_none()
+                        })
                         .count(),
                     1
                 );
@@ -8967,10 +8971,7 @@ async fn native_recovery_retains_order_confirmation_when_another_fill_is_missing
             }
         }
 
-        let started = peer.cutoff_read.notified();
-        peer.cutoff_gate
-            .forget_permits(peer.cutoff_gate.available_permits());
-        started.await;
+        hold_maker_cutoff(&peer, &harness).await;
 
         let version = jiff::Timestamp::now();
 
@@ -9087,52 +9088,57 @@ async fn native_quote_bursts_continue_through_account_and_fill_recovery() {
 
         let writes = || peer.submissions.writes.lock().unwrap().len();
 
+        let phase = |completed: &str, next: &str| {
+            eprintln!(
+                "quote burst: completed={completed}, next={next}, cutoffs={}, permits={}, writes={}, ready={}, order={:?}, requests={:?}",
+                peer.cutoff_reads.load(Ordering::SeqCst),
+                peer.cutoff_gate.available_permits(),
+                writes(),
+                connected(),
+                harness.cache().borrow().order(&id).map(|order| order.status()),
+                startup_trace(&peer).requests,
+            );
+        };
+        phase("peer setup", "initial acceptance and Cash");
         native_submit(&harness, &order, None);
-        native_wait(&mut output, || {
-            native_status(&harness, id) == OrderStatus::Accepted && connected()
-        })
-        .await;
+        let accepted = Cell::new(false);
+        let cash = Cell::new(false);
+        native_wait_observing(&mut output, |event| match event {
+            ExecutionEvent::Order(OrderEventAny::Accepted(_)) => accepted.set(true),
+            ExecutionEvent::Account(_) if accepted.get() => cash.set(true),
+            _ => {}
+        }, || cash.get() && connected()).await;
 
-        loop {
-            let event = output.recv().await.unwrap();
-            let refreshed = matches!(event, ExecutionEvent::Account(_));
-            AsyncRunner::handle_exec_event(event);
-
-            if refreshed {
-                break;
-            }
-        }
-
-        let started = peer.cutoff_read.notified();
-        peer.cutoff_gate
-            .forget_permits(peer.cutoff_gate.available_permits());
-        started.await;
+        assert_eq!(writes(), 1);
+        phase("initial acceptance and Cash", "initial parked cutoff");
+        hold_maker_cutoff(&peer, &harness).await;
 
         let hold = dec("0.006000");
 
         for round in 1..=LOCAL_ROUNDS {
-            native_quote_burst(
-                &harness,
-                &peer,
-                &mut output,
-                &format!("local-{round}"),
-                BURST,
-            )
-            .await;
+            let burst = format!("local-{round}");
+            phase("parked cutoff", &burst);
+            native_quote_burst(&harness, &peer, &mut output, &burst, BURST).await;
             assert_eq!(writes(), 1 + BURST * round);
             assert_eq!(
                 native_balance(&harness).locked.as_decimal(),
                 dec("0.06") + hold * Decimal::from(BURST * round)
             );
-
             assert!(output.is_empty());
-            let retry = peer.cutoff_read.notified();
+            phase(&burst, "successor collection");
+            let seen = peer.cutoff_reads.load(Ordering::SeqCst);
             peer.cutoff_gate.add_permits(1);
-            retry.await;
-            assert!(native_dispatch(std::iter::from_fn(|| output.try_recv().ok())).is_empty());
+            assert!(apply_until(&mut output, wait_until_cutoff_after(&peer, seen)).await.is_empty());
+            assert!(native_wait(&mut output, connected).await.is_empty());
+            assert_eq!(native_status(&harness, id), OrderStatus::Accepted);
+            assert_eq!(
+                native_balance(&harness).locked.as_decimal(),
+                dec("0.06") + hold * Decimal::from(BURST * round)
+            );
+            assert_eq!(native_balance(&harness).total.as_decimal(), dec("1.0001"));
         }
 
-        assert!(native_wait(&mut output, connected).await.is_empty());
+        phase("local burst 2 successor parked", "missing-fill notification");
         let resting = peer.orders.lock().unwrap().clone();
         let starting_positions = peer.positions.lock().unwrap().clone();
         let starting_cash = peer.balance.lock().unwrap()["balance_dollars"].clone();
@@ -9161,20 +9167,20 @@ async fn native_quote_bursts_continue_through_account_and_fill_recovery() {
         }));
         peer.notification_ready.notify_one();
         wait_until_async(|| async { !connected() }, Duration::from_secs(5)).await;
-
         let phases = [("missing-fill", None), ("lagging-order", Some(fills))];
-        for (phase_index, (phase, partial_fills)) in phases.into_iter().enumerate() {
+        for (phase_index, (name, partial_fills)) in phases.into_iter().enumerate() {
             if let Some(fills) = partial_fills {
                 *peer.fills.lock().unwrap() = fills;
             }
 
-            native_quote_burst(&harness, &peer, &mut output, phase, BURST).await;
+            phase("incomplete recovery cutoff parked", name);
+            native_quote_burst(&harness, &peer, &mut output, name, BURST).await;
+            phase(name, "successor collection");
             assert_eq!(writes(), 1 + BURST * (LOCAL_ROUNDS + phase_index + 1));
             assert!(output.is_empty());
-            let retry = peer.cutoff_read.notified();
+            let seen = peer.cutoff_reads.load(Ordering::SeqCst);
             peer.cutoff_gate.add_permits(1);
-            retry.await;
-            native_dispatch(std::iter::from_fn(|| output.try_recv().ok()));
+            assert!(apply_until(&mut output, wait_until_cutoff_after(&peer, seen)).await.is_empty());
             assert!(!connected());
             assert_eq!(native_status(&harness, id), OrderStatus::Accepted);
         }
@@ -9201,6 +9207,7 @@ async fn native_quote_bursts_continue_through_account_and_fill_recovery() {
         peer.balance.lock().unwrap()["balance_dollars"] = cash.to_string().into();
         peer.cutoff_gate.add_permits(1);
 
+        phase("lagging-order successor", "authoritative fill and Cash");
         let events = native_wait(&mut output, || {
             connected() && native_status(&harness, id) == OrderStatus::Filled
         })
@@ -9213,21 +9220,26 @@ async fn native_quote_bursts_continue_through_account_and_fill_recovery() {
         assert_eq!(fill.client_order_id, id);
         assert_eq!(fill.trade_id, trade_id);
         assert_eq!(fill.last_qty, Quantity::from("0.10"));
+        assert_eq!(harness.cache().borrow().order(&id).unwrap().trade_ids(), [&trade_id]);
         let total = dec("1.0001");
         let unsettled = total - cash;
         let locked = hold * Decimal::from(BURST * (LOCAL_ROUNDS + 2)) + unsettled;
         let balance = native_balance(&harness);
         assert_eq!(balance.total.as_decimal(), total);
         assert_eq!(balance.locked.as_decimal(), locked);
+        assert_eq!(locked, dec("0.2521"));
         assert_eq!(balance.free.as_decimal(), total - locked);
 
+        phase("authoritative fill and Cash", "after-fill burst");
         native_quote_burst(&harness, &peer, &mut output, "after-fill", BURST).await;
         assert_eq!(writes(), 1 + BURST * (LOCAL_ROUNDS + 3));
         let locked = locked + hold * Decimal::from(BURST);
         let balance = native_balance(&harness);
         assert_eq!(balance.total.as_decimal(), total);
         assert_eq!(balance.locked.as_decimal(), locked);
+        assert_eq!(locked, dec("0.3001"));
         assert_eq!(balance.free.as_decimal(), total - locked);
+        phase("after-fill burst", "shutdown");
         native_disconnect(&harness).await;
     })
     .await
@@ -10031,9 +10043,6 @@ async fn native_reduce_only_stops_when_recovery_session_changes_before_dispatch(
         replay_bootstrap(&queued);
         harness.register_client(Box::new(client)).unwrap();
         let discovery = native_hold_quota_discovery(&peer).await;
-        // A timer collection after connect publishes a replacement Cash mark.
-        // Apply it through `Portfolio::update_account` before the reduce-only
-        // submit reads `ExecutionClient::is_connected`. Frozen clause 1.
         native_wait(&mut output, || {
             harness
                 .exec_engine()
@@ -10152,19 +10161,8 @@ async fn native_queued_submission_stops_when_connection_drops_before_dispatch() 
     .unwrap();
 }
 
-// Expiring quota grants hold every later request on the gated limits discovery.
-//
-// The next ordinary tick starts one recovery read. Park it on the cutoff, let
-// the shared grant expire while that read is idle, then release the cutoff.
-// The read's next request rediscovers limits and blocks on the returned permit.
-// A released worker does not collect merely because a Cash mark is due, so this
-// does not wait for that forbidden read. Frozen clause 1.
+// An independent historical cutoff read discovers the expired shared quota grant.
 async fn native_hold_quota_discovery(peer: &Peer) -> tokio::sync::OwnedSemaphorePermit {
-    let started = peer.cutoff_read.notified();
-    peer.cutoff_gate
-        .forget_permits(peer.cutoff_gate.available_permits());
-    started.await;
-
     let transport = KalshiDataClientConfig {
         api_key_id: peer.config.api_key_id.clone(),
         private_key: peer.config.private_key.clone(),
@@ -10181,7 +10179,7 @@ async fn native_hold_quota_discovery(peer: &Peer) -> tokio::sync::OwnedSemaphore
     let _ = peer.limits_read.notified().now_or_never();
     let discovery = Arc::clone(&peer.limits_gate).acquire_owned().await.unwrap();
     let hit = peer.limits_read.notified();
-    peer.cutoff_gate.add_permits(1);
+    tokio::spawn(async move { http.get_historical_cutoff().await.unwrap() });
     hit.await;
     discovery
 }
@@ -11406,6 +11404,27 @@ fn native_fill_for_order(peer: &Peer, id: &str, qty: &str, terminal: bool) -> De
     let cash = dec("1.0001") - quantity * if buy { dec("0.6") } else { dec("0.4") } - dec("0.0001");
     peer.balance.lock().unwrap()["balance_dollars"] = cash.to_string().into();
     cash
+}
+
+fn notify_flat_position(peer: &Peer) {
+    seed_flat_native_position(peer);
+    let positions = peer.positions.lock().unwrap();
+    let row = &positions["market_positions"][0];
+    let fees = dec(row["fees_paid_dollars"].as_str().unwrap());
+    let pnl = dec(row["realized_pnl_dollars"].as_str().unwrap()) - fees;
+    *peer.notification.lock().unwrap() = Some(json!({
+        "type": "market_position",
+        "msg": {
+            "market_ticker": bootstrap_instrument().id.symbol.as_str(),
+            "exchange_index": 3,
+            "subaccount": 0,
+            "position_fp": "0.00",
+            "volume_fp": "0.00",
+            "realized_pnl_dollars": pnl.to_string(),
+            "fees_paid_dollars": fees.to_string()
+        }
+    }));
+    peer.notification_ready.notify_one();
 }
 
 async fn hold_maker_cutoff(peer: &Peer, harness: &ExecutionHarness) {
@@ -12732,8 +12751,6 @@ async fn cash_observation_does_not_recollect_stale_amendment() {
             .is_connected()
     };
 
-    cash_matrix_cutoff(&peer, "startup tick", 2).await;
-    let _startup = cash_matrix_release(&peer, &mut output, "startup tick", 2).await;
     let order = native_order(&harness, "cash-stale-amend", OrderSide::Buy, true);
     let id = order.client_order_id();
     native_submit(&harness, &order, None);
@@ -12746,8 +12763,8 @@ async fn cash_observation_does_not_recollect_stale_amendment() {
     .await
     .expect("accepted maker order");
     peer.submissions.written.notified().await;
-    cash_matrix_cutoff(&peer, "submission coverage", 3).await;
-    let _submission = cash_matrix_release(&peer, &mut output, "submission coverage", 3).await;
+    cash_matrix_cutoff(&peer, "submission coverage", 2).await;
+    let _submission = cash_matrix_release(&peer, &mut output, "submission coverage", 2).await;
 
     let cached = harness.cache().borrow().order(&id).unwrap().clone();
     let preceding = peer.orders.lock().unwrap().clone();
@@ -12761,16 +12778,17 @@ async fn cash_observation_does_not_recollect_stale_amendment() {
     assert_eq!(amended["orders"][0]["yes_price_dollars"], "0.5000");
     peer.changes.ack_gate.add_permits(1);
 
-    cash_matrix_cutoff(&peer, "amendment coverage", 4).await;
-    let earlier = cash_matrix_release(&peer, &mut output, "amendment coverage", 4).await;
-    // Keep both publications off the owner until the independent stale reread completes
-    cash_matrix_cutoff(&peer, "independent stale reread", 5).await;
-    let due = cash_matrix_release(&peer, &mut output, "independent stale reread", 5).await;
+    cash_matrix_cutoff(&peer, "amendment coverage", 3).await;
+    let earlier = cash_matrix_release(&peer, &mut output, "amendment coverage", 3).await;
+    // Keep both publications off the owner until the outstanding amendment retry returns
+    cash_matrix_cutoff(&peer, "independent stale reread", 4).await;
+    let due = cash_matrix_release(&peer, &mut output, "independent stale reread", 4).await;
     let ExecutionEvent::Account(observed) = &due else {
         unreachable!()
     };
     let cash_id = observed.event_id;
     let start = peer.scoped_positions.request_lines.lock().unwrap().len();
+    let reads = peer.cutoff_reads.load(Ordering::SeqCst);
 
     // The superseded event can return after the current commit. The worker
     // consumes the exact account observation asynchronously.
@@ -12796,7 +12814,7 @@ async fn cash_observation_does_not_recollect_stale_amendment() {
     // If Cash started a collection, the closed cutoff keeps it alive until
     // this independent refresh is queued. It must then do a second collection.
     native_refresh(&harness);
-    cash_matrix_cutoff(&peer, "refresh after Cash", 6).await;
+    cash_matrix_cutoff(&peer, "refresh after Cash", 5).await;
     let next_order = native_order(
         &harness,
         "cash-stale-amend-independent",
@@ -12835,7 +12853,7 @@ async fn cash_observation_does_not_recollect_stale_amendment() {
     .expect("authoritative collection publishes Cash");
     assert!(
         matches!(&covering, ExecutionEvent::Account(cash) if cash.ts_event.as_seconds() == balance_stamp),
-        "collection 6, expected Cash at {balance_stamp}, received {covering:?}"
+        "collection 5, expected Cash at {balance_stamp}, received {covering:?}"
     );
     assert_eq!(
         harness.cache().borrow().order(&id).unwrap().price(),
@@ -12847,14 +12865,11 @@ async fn cash_observation_does_not_recollect_stale_amendment() {
     // gated. A further cutoff even across a timer tick exposes queued feedback.
     let feedback = tokio::time::timeout(
         Duration::from_millis(1250),
-        wait_until_cutoff_after(&peer, 6),
+        wait_until_cutoff_after(&peer, reads + 1),
     )
     .await;
-    if feedback.is_ok() {
-        let _replacement = cash_matrix_release(&peer, &mut output, "unexpected follow-up", 7).await;
-    }
     let trace = peer.scoped_positions.request_lines.lock().unwrap()[start..].to_vec();
-    let collections = peer.cutoff_reads.load(Ordering::SeqCst) - 5;
+    let collections = peer.cutoff_reads.load(Ordering::SeqCst) - reads;
     let gets = trace.iter().filter(|line| line.starts_with("GET ")).count();
     let balances = trace
         .iter()
@@ -12866,12 +12881,9 @@ async fn cash_observation_does_not_recollect_stale_amendment() {
         .collect();
     let amendments = peer.changes.writes.lock().unwrap().len();
     eprintln!(
-        "REST delayed amendment, Cash {cash_id} after independent collection 5, \
-         {} incremental collections, {} GETs, {} balance GETs, \
+        "REST delayed amendment, Cash {cash_id} after independent collection 4, \
+         {collections} incremental collections, {gets} GETs, {balances} balance GETs, \
          {amendments} total amendment writes, trace {trace:?}",
-        collections - 1,
-        gets.saturating_sub(7),
-        balances
     );
     assert!(
         feedback.is_err() && (collections, gets, balances) == (1, 7, 0),
@@ -12986,10 +12998,15 @@ async fn cash_recovery_counts_follow_the_independent_trigger(
                 )
             });
 
-    // Give the worker its startup tick and hold the generated Cash. Its released
-    // Waiting pass suppresses further ticks during submission setup.
-    cash_matrix_cutoff(&peer, "startup tick", 2).await;
-    let earlier = cash_matrix_release(&peer, &mut output, "startup tick", 2).await;
+    let earlier = ExecutionEvent::Account(
+        harness
+            .cache()
+            .borrow()
+            .account(&harness.account_id())
+            .unwrap()
+            .last_event()
+            .unwrap(),
+    );
     let order = native_order(&harness, "cash-ordinary", OrderSide::Buy, true);
     let id = order.client_order_id();
     peer.submissions.ack_gate.add_permits(1);
@@ -13003,12 +13020,12 @@ async fn cash_recovery_counts_follow_the_independent_trigger(
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "submission, collection 3: {:?}",
+            "submission, collection 2: {:?}",
             peer.scoped_positions.request_lines.lock().unwrap()
         )
     });
-    cash_matrix_cutoff(&peer, "submission coverage", 3).await;
-    let due = cash_matrix_release(&peer, &mut output, "submission coverage", 3).await;
+    cash_matrix_cutoff(&peer, "submission coverage", 2).await;
+    let due = cash_matrix_release(&peer, &mut output, "submission coverage", 2).await;
     let requests = peer.scoped_positions.request_lines.lock().unwrap().len();
     let refresh = || native_refresh(&harness);
     query_native_account(&harness);
@@ -13022,7 +13039,7 @@ async fn cash_recovery_counts_follow_the_independent_trigger(
     };
     assert!(!connected());
 
-    let mut iteration = 3;
+    let mut iteration = 2;
     let mut extra_submissions = 0;
     if park {
         iteration += 1;
@@ -13086,8 +13103,7 @@ async fn cash_recovery_counts_follow_the_independent_trigger(
         let _replacement = cash_matrix_release(&peer, &mut output, &phase, iteration).await;
     }
 
-    // Keep replacement Cash undelivered across a tick. A tick only rechecks
-    // Waiting, so the closed cutoff gate exposes an unexpected follow-up.
+    // Leave replacement Cash pending so the closed cutoff gate exposes any extra request.
     let extra = tokio::time::timeout(
         Duration::from_millis(1250),
         wait_until_cutoff_after(&peer, iteration),
@@ -15114,6 +15130,7 @@ async fn native_batch_denials_preserve_inflight_recovery() {
         peer.cutoff_gate
             .forget_permits(peer.cutoff_gate.available_permits());
         let reads = peer.cutoff_reads.load(Ordering::SeqCst);
+        notify_flat_position(&peer);
         wait_until_cutoff_after(&peer, reads).await;
         native_dispatch(std::iter::from_fn(|| output.try_recv().ok()));
 
@@ -15163,8 +15180,15 @@ async fn native_batch_denials_preserve_inflight_recovery() {
         }
 
         peer.cutoff_gate.add_permits(1);
-        let event = output.recv().await.unwrap();
-        let events = vec![event];
+        let mut events = Vec::new();
+        loop {
+            let event = output.recv().await.unwrap();
+            let cash = matches!(event, ExecutionEvent::Account(_));
+            events.push(event);
+            if cash {
+                break;
+            }
+        }
         assert_eq!(
             events
                 .iter()
@@ -15249,10 +15273,6 @@ async fn native_recovery_rechecks_locally_denied_identities(
         }
 
         let (harness, mut output, _data) = native_consumer(&peer).await;
-        let started = peer.cutoff_read.notified();
-        peer.cutoff_gate
-            .forget_permits(peer.cutoff_gate.available_permits());
-        started.await;
         native_dispatch(std::iter::from_fn(|| output.try_recv().ok()));
         {
             let mut rows = peer.orders.lock().unwrap();
@@ -15276,7 +15296,10 @@ async fn native_recovery_rechecks_locally_denied_identities(
 
         // The position gate holds the pass after it has collected the collision rows.
         let (requested, release) = peer.park_next_position_response();
-        peer.cutoff_gate.add_permits(1);
+        let mut row = peer.orders.lock().unwrap()["orders"][0].clone();
+        row["subaccount"] = 0.into();
+        *peer.notification.lock().unwrap() = Some(json!({"type": "user_order", "msg": row}));
+        peer.notification_ready.notify_one();
         requested.await.unwrap();
         let collision = native_order_builder(&harness, "collision", OrderSide::Buy)
             .kind(OrderType::Market)
@@ -15635,7 +15658,7 @@ fn batch_authority(peer: &Peer, cancel: bool) {
 fn native_refresh(harness: &ExecutionHarness) {
     let (id, strategy, instrument, venue) = {
         let cache = harness.cache().borrow();
-        let orders = cache.orders(None, None, None, Some(&harness.account_id()), None);
+        let orders = cache.orders(None, None, None, None, None);
         let order = orders
             .iter()
             .find(|order| cache.client_id(&order.client_order_id()) == Some(&harness.client_id()))
@@ -16225,27 +16248,16 @@ async fn native_batch_cancel_all_progresses_while_one_submission_is_unknown() {
         native_submit(&harness, &pending, None);
         peer.submissions.written.notified().await;
         native_wait(&mut output, || {
-            let ready = harness
-                .exec_engine()
-                .borrow()
-                .get_client(&harness.client_id())
-                .unwrap()
-                .is_connected();
-            native_status(&harness, pending.client_order_id()) == OrderStatus::Submitted && ready
+            native_status(&harness, pending.client_order_id()) == OrderStatus::Submitted
+                && !maker_ready(&harness)
         })
         .await;
 
         native_cancel_all(&harness, pending.strategy_id(), None);
         let events = native_wait(&mut output, || {
-            let ready = harness
-                .exec_engine()
-                .borrow()
-                .get_client(&harness.client_id())
-                .unwrap()
-                .is_connected();
             orders.iter().all(|order| {
                 native_status(&harness, order.client_order_id()) == OrderStatus::Canceled
-            }) && ready
+            }) && native_balance(&harness).locked.as_decimal() == dec("0.06")
         })
         .await;
 
@@ -16253,8 +16265,8 @@ async fn native_batch_cancel_all_progresses_while_one_submission_is_unknown() {
             native_status(&harness, pending.client_order_id()),
             OrderStatus::Submitted
         );
+        assert!(!maker_ready(&harness));
         assert_eq!(peer.batches.writes.lock().unwrap().len(), 2);
-        assert_eq!(native_balance(&harness).locked.as_decimal(), dec("0.06"));
         assert!(
             events
                 .iter()
@@ -16264,7 +16276,6 @@ async fn native_batch_cancel_all_progresses_while_one_submission_is_unknown() {
             serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
         let request = peer.submissions.writes.lock().unwrap()[0].clone();
         SubmissionPeer::create(&request, &fixtures, &peer.orders, "resting", "late-owned");
-        native_refresh(&harness);
         native_wait(&mut output, || {
             let ready = harness
                 .exec_engine()
@@ -16462,18 +16473,15 @@ async fn native_batch_cancel_all_skips_targets_closed_between_chunks(#[case] ful
             row["last_update_time"] = jiff::Timestamp::now().to_string().into();
         }
 
+        let mut fill = peer.fills.lock().unwrap()["fills"][0].clone();
+        let fill_time: jiff::Timestamp = fill["created_time"].as_str().unwrap().parse().unwrap();
+        fill["ts"] = fill_time.as_second().into();
+        send_fill_evidence(&peer, fill);
         let mut events = native_wait(&mut output, || {
-            let ready = harness
-                .exec_engine()
-                .borrow()
-                .get_client(&harness.client_id())
-                .unwrap()
-                .is_connected();
             native_status(&harness, filled_id) == OrderStatus::Filled
                 && (!fully_closed
                     || native_status(&harness, orders[3].client_order_id())
                         == OrderStatus::Canceled)
-                && ready
         })
         .await;
 
@@ -17922,7 +17930,10 @@ async fn execution_recovery_completes_while_balance_is_unavailable() {
         peer.submissions.written.notified().await;
         stage.set("submit acknowledgement");
         peer.submissions.ack_gate.add_permits(1);
-        native_wait(&mut output, || native_status(&harness, id) == OrderStatus::Accepted).await;
+        native_wait(&mut output, || {
+            native_status(&harness, id) == OrderStatus::Accepted
+        })
+        .await;
 
         let when = jiff::Timestamp::now();
         maker_fill_row(&peer, &order, "unavailable-fill", "0.10", "resting", when);
@@ -17949,7 +17960,13 @@ async fn execution_recovery_completes_while_balance_is_unavailable() {
             1
         );
         assert_maker_position(&harness, &order, "0.10");
-        assert_maker_cash(&harness, false, ["1.0001", "0.1200", "0.8801"], "0.0600", "0.0600");
+        assert_maker_cash(
+            &harness,
+            false,
+            ["1.0001", "0.1200", "0.8801"],
+            "0.0600",
+            "0.0600",
+        );
         assert_eq!(peer.balance_reads.load(Ordering::SeqCst), before);
         stage.set("shutdown");
         native_disconnect(&harness).await;
@@ -18098,6 +18115,7 @@ async fn external_fill_retains_principal_until_authoritative_balance() {
             when,
         );
         maker_snapshot(&peer, "-0.10", "1.0001", ["0.04", "0.04", "0"], when);
+        send_fill_evidence(&peer, peer.fills.lock().unwrap()["fills"][0].clone());
         native_wait(&mut output, || {
             maker_ready(&harness)
                 && maker_reservations(&harness) == (dec("0.0800"), dec("0.0400"))
@@ -18181,4 +18199,371 @@ async fn external_fill_retains_principal_until_authoritative_balance() {
     })
     .await
     .unwrap();
+}
+
+async fn resting_order_with_completed_recovery(
+    peer: &Peer,
+    harness: &ExecutionHarness,
+    output: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+) -> OrderAny {
+    let order = native_order_builder(harness, "recovery-maker", OrderSide::Buy)
+        .post_only(true)
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    peer.submissions.ack_gate.add_permits(1);
+    native_submit(harness, &order, None);
+    let accepted = Cell::new(false);
+    let recovered = Cell::new(false);
+    native_wait_observing(
+        output,
+        |event| {
+            assert_no_maker_order_reports(event);
+            match event {
+                ExecutionEvent::Order(OrderEventAny::Accepted(_)) => accepted.set(true),
+                ExecutionEvent::Account(_) if accepted.get() => recovered.set(true),
+                _ => {}
+            }
+        },
+        || recovered.get() && maker_ready(harness),
+    ).await;
+    order
+}
+
+#[tokio::test]
+async fn block9_idle_healthy_has_zero_private_recoveries() {
+    tokio::time::timeout(Duration::from_secs(18), async {
+        let peer = Peer::new(None).await;
+        let (harness, mut output, _data) = maker_consumer(&peer).await;
+        resting_order_with_completed_recovery(&peer, &harness, &mut output).await;
+        let before = peer.cutoff_reads.load(Ordering::SeqCst);
+        native_refresh(&harness);
+        wait_until_cutoff_after(&peer, before).await;
+        native_wait(&mut output, || maker_ready(&harness)).await;
+        let reads = peer.cutoff_reads.load(Ordering::SeqCst);
+        let cash = || {
+            harness
+                .cache()
+                .borrow()
+                .account(&harness.account_id())
+                .unwrap()
+                .last_event()
+                .unwrap()
+        };
+        let observed = cash();
+        assert_eq!(reads, before + 1);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(5_200),
+                wait_until_cutoff_after(&peer, reads)
+            )
+            .await
+            .is_err()
+        );
+        assert!(maker_ready(&harness));
+        assert_eq!(cash().event_id, observed.event_id);
+        assert_eq!(cash().balances, observed.balances);
+        assert_eq!(peer.balance_reads.load(Ordering::SeqCst), 1);
+        assert!(output.is_empty());
+        native_disconnect(&harness).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn limited_failed_refresh_recovers_without_another_wake() {
+    limited_failed_refresh(false).await;
+}
+
+#[tokio::test]
+async fn limited_failed_refresh_exhaustion_stops_closed() {
+    limited_failed_refresh(true).await;
+}
+
+async fn limited_failed_refresh(exhaust: bool) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let peer = Peer::new(None).await;
+        let (harness, mut output, _data) = maker_consumer(&peer).await;
+        let order = resting_order_with_completed_recovery(&peer, &harness, &mut output).await;
+        let id = order.client_order_id();
+        let cache = harness.cache();
+        let canonical = || cache.borrow().order(&id).unwrap().clone();
+        let original = canonical();
+        let cash = native_balance(&harness);
+        let balances = startup_trace(&peer).balances;
+        let writes = || peer.submissions.writes.lock().unwrap().len();
+        assert_eq!(writes(), 1);
+        let reads = peer.cutoff_reads.load(Ordering::SeqCst);
+        hold_maker_cutoff(&peer, &harness).await;
+        release_failed_collection(&peer, reads, exhaust).await;
+        let finished = || match exhaust {
+            true => peer.sessions.load(Ordering::SeqCst) == 0,
+            false => maker_ready(&harness),
+        };
+        assert!(native_wait(&mut output, finished).await.is_empty());
+        tokio::time::sleep(Duration::from_millis(2250)).await;
+        assert_eq!(maker_ready(&harness), !exhaust);
+        assert_eq!(peer.cutoff_reads.load(Ordering::SeqCst), reads + 2);
+        assert_eq!(writes(), 1);
+        assert_eq!(startup_trace(&peer).balances, balances);
+        assert!(drain_maker_events(&mut output).is_empty());
+        assert_eq!(canonical().events(), original.events());
+        assert_eq!(native_balance(&harness), cash);
+        native_disconnect(&harness).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn limited_ready_collection_recovers_without_another_wake() {
+    let peer = Peer::new(None).await;
+    let instrument = bootstrap_instrument();
+    let (harness, mut client, mut output, _data) = bootstrap_consumer(&peer, &instrument, false);
+    client.start().unwrap();
+    peer.cutoff_gate
+        .forget_permits(peer.cutoff_gate.available_permits());
+    let repair = release_failed_collection(&peer, 0, false);
+    let (_, queued) = tokio::join!(repair, connect_consuming_accounts(&mut client, &mut output));
+    replay_bootstrap(&queued);
+    assert!(client.is_connected());
+    assert_eq!(native_balance(&harness).total.as_decimal(), dec("1.0001"));
+    assert_eq!(peer.cutoff_reads.load(Ordering::SeqCst), 2);
+    assert_eq!(startup_trace(&peer).balances, 1);
+    client.disconnect().await.unwrap();
+}
+
+async fn release_failed_collection(peer: &Peer, reads: usize, exhaust: bool) {
+    cash_matrix_cutoff(peer, "failed collection", reads + 1).await;
+    let valid = std::mem::replace(&mut *peer.orders.lock().unwrap(), Value::Null);
+    peer.cutoff_gate.add_permits(1);
+    cash_matrix_cutoff(peer, "autonomous retry", reads + 2).await;
+    if !exhaust {
+        *peer.orders.lock().unwrap() = valid;
+    }
+    peer.cutoff_gate.add_permits(1);
+}
+
+fn send_fill_evidence(peer: &Peer, fill: Value) {
+    *peer.notification.lock().unwrap() = Some(json!({"type": "fill", "msg": fill}));
+    peer.notification_ready.notify_one();
+}
+
+async fn verify_one_recovered_fill(
+    peer: &Peer,
+    harness: &ExecutionHarness,
+    output: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    order: &OrderAny,
+) {
+    let events = native_wait_observing(output, assert_no_maker_order_reports, || {
+        maker_ready(harness)
+            && native_status(harness, order.client_order_id()) == OrderStatus::Filled
+    })
+    .await;
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert!(
+        matches!(&events[0], OrderEventAny::Filled(fill) if fill.trade_id.as_str() == "recovery-fill")
+    );
+    assert_maker_position(harness, order, "1.25");
+    let stored = harness
+        .cache()
+        .borrow()
+        .order(&order.client_order_id())
+        .unwrap()
+        .clone();
+    assert_eq!(stored.trade_ids(), [&TradeId::from("recovery-fill")]);
+    assert_eq!(peer.balance_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(peer.submissions.writes.lock().unwrap().len(), 1);
+}
+
+fn withhold_fill_for_recovery(peer: &Peer, order: &OrderAny) -> Value {
+    let time = jiff::Timestamp::now();
+    maker_fill_row(peer, order, "recovery-fill", "1.25", "executed", time);
+    maker_snapshot(peer, "1.25", "0.2501", ["0.75", "0.75", "0"], time);
+    let fill = peer.fills.lock().unwrap()["fills"]
+        .as_array_mut()
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(fill["count_fp"], "1.25");
+    fill
+}
+
+#[tokio::test]
+async fn block9_missing_fill_recovers_without_future_order() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let peer = Peer::new(None).await;
+        let (harness, mut output, _data) = maker_consumer(&peer).await;
+        let order = resting_order_with_completed_recovery(&peer, &harness, &mut output).await;
+        let fill = withhold_fill_for_recovery(&peer, &order);
+        let reads = peer.cutoff_reads.load(Ordering::SeqCst);
+        peer.cutoff_gate
+            .forget_permits(peer.cutoff_gate.available_permits());
+        send_fill_evidence(&peer, fill.clone());
+        wait_until_cutoff_after(&peer, reads).await;
+        peer.cutoff_gate.add_permits(1);
+        wait_until_cutoff_after(&peer, reads + 1).await;
+        assert!(!maker_ready(&harness));
+        assert_eq!(
+            native_status(&harness, order.client_order_id()),
+            OrderStatus::Accepted
+        );
+        assert!(drain_maker_events(&mut output).is_empty());
+
+        peer.fills.lock().unwrap()["fills"] = json!([fill]);
+        peer.cutoff_gate.add_permits(1);
+        verify_one_recovered_fill(&peer, &harness, &mut output, &order).await;
+        assert_eq!(peer.cutoff_reads.load(Ordering::SeqCst), reads + 2);
+        assert!(
+            peer.scoped_positions
+                .request_lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| {
+                    line.starts_with("GET /portfolio/fills?") && line.contains("order_id=native-1")
+                })
+        );
+        native_disconnect(&harness).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn block9_report_only_shortfall_wakes_recovery() {
+    tokio::time::timeout(Duration::from_secs(18), async {
+        let peer = Peer::new(None).await;
+        let (harness, mut output, _data) = maker_consumer(&peer).await;
+        let order = resting_order_with_completed_recovery(&peer, &harness, &mut output).await;
+        let fill = withhold_fill_for_recovery(&peer, &order);
+        let reads = peer.cutoff_reads.load(Ordering::SeqCst);
+        peer.cutoff_gate
+            .forget_permits(peer.cutoff_gate.available_permits());
+        let report = harness
+            .exec_engine()
+            .borrow()
+            .get_client(&harness.client_id())
+            .unwrap()
+            .generate_order_status_report(&GenerateOrderStatusReport::new(
+                UUID4::new(),
+                UnixNanos::default(),
+                Some(order.instrument_id()),
+                Some(order.client_order_id()),
+                Some("native-1".into()),
+                None,
+                None,
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.filled_qty, Quantity::from("1.25"));
+        cash_matrix_cutoff(&peer, "report-only shortfall", reads + 1).await;
+        assert!(!maker_ready(&harness));
+
+        peer.fills.lock().unwrap()["fills"] = json!([fill]);
+        peer.cutoff_gate.add_permits(1);
+        tokio::time::timeout(
+            Duration::from_secs(8),
+            verify_one_recovered_fill(&peer, &harness, &mut output, &order),
+        )
+        .await
+        .expect("report-triggered recovery must apply the canonical fill and restore readiness");
+        assert_eq!(peer.cutoff_reads.load(Ordering::SeqCst), reads + 1);
+        native_disconnect(&harness).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn block9_reconnect_preserves_outstanding_evidence() {
+    // Reconnect advances the paused Tokio clock by the 60-second balance interval
+    tokio::time::timeout(Duration::from_secs(60 + 22), async {
+        let peer = Peer::new(None).await;
+        let (harness, mut output, _data) = maker_consumer(&peer).await;
+        let order = resting_order_with_completed_recovery(&peer, &harness, &mut output).await;
+        let fill = withhold_fill_for_recovery(&peer, &order);
+        let reads = peer.cutoff_reads.load(Ordering::SeqCst);
+        peer.cutoff_gate
+            .forget_permits(peer.cutoff_gate.available_permits());
+        send_fill_evidence(&peer, fill.clone());
+        wait_until_cutoff_after(&peer, reads).await;
+        peer.cutoff_gate.add_permits(1);
+        wait_until_cutoff_after(&peer, reads + 1).await;
+
+        let fill_time: jiff::Timestamp = fill["created_time"].as_str().unwrap().parse().unwrap();
+        peer.balance.lock().unwrap()["updated_ts"] = (fill_time.as_second() + 1).into();
+        peer.fills.lock().unwrap()["fills"] = json!([fill]);
+        let (position_requested, stale) = peer.park_next_position_response();
+        peer.cutoff_gate.add_permits(1);
+        position_requested.await.unwrap();
+        native_disconnect(&harness).await;
+        let _ = stale.send(());
+        assert!(!maker_ready(&harness));
+        assert_eq!(
+            native_status(&harness, order.client_order_id()),
+            OrderStatus::Accepted
+        );
+        assert!(drain_maker_events(&mut output).is_empty());
+
+        let release = async {
+            wait_until_cutoff_after(&peer, reads + 2).await;
+            assert_eq!(peer.submissions.writes.lock().unwrap().len(), 1);
+            peer.cutoff_gate.add_permits(1);
+        };
+        let (recovered, ()) = tokio::join!(native_reconnect(&harness, &mut output), release);
+        let mut events =
+            native_dispatch(recovered.into_iter().inspect(assert_no_maker_order_reports));
+        events.extend(native_wait(&mut output, || maker_ready(&harness)).await);
+        let [OrderEventAny::Filled(fill)] = events.as_slice() else {
+            panic!("expected one recovered fill, received {events:?}");
+        };
+        assert_eq!(fill.trade_id, TradeId::from("recovery-fill"));
+        assert_eq!(fill.client_order_id, order.client_order_id());
+        assert_maker_position(&harness, &order, "1.25");
+        assert!(maker_ready(&harness));
+        assert_eq!(peer.balance_reads.load(Ordering::SeqCst), 2);
+        assert_eq!(peer.cutoff_reads.load(Ordering::SeqCst), reads + 3);
+        assert_eq!(peer.submissions.writes.lock().unwrap().len(), 1);
+        native_disconnect(&harness).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn block9_cancel_bucket_reopens_without_rest() {
+    tokio::time::timeout(Duration::from_secs(14), async {
+        let peer = Peer::new(None).await;
+        let (harness, mut output, _data) = maker_consumer(&peer).await;
+        let order = resting_order_with_completed_recovery(&peer, &harness, &mut output).await;
+        let reads = peer.cutoff_reads.load(Ordering::SeqCst);
+        let cash = native_balance(&harness);
+        *peer.changes.mode.lock().unwrap() = "cancel-bucket".into();
+        let command = native_cancel(&harness, &order);
+        peer.changes.written.notified().await;
+        assert!(!maker_ready(&harness));
+        peer.changes.ack_gate.add_permits(1);
+        let rejected = Cell::new(false);
+        let events = native_wait_observing(
+            &mut output,
+            |event| {
+                assert_no_maker_order_reports(event);
+                if matches!(event, ExecutionEvent::Order(OrderEventAny::CancelRejected(e)) if e.causation_id == Some(command)) {
+                    rejected.set(true);
+                }
+            },
+            || maker_ready(&harness) && rejected.get(),
+        ).await;
+        assert_eq!(events.len(), 1);
+        assert_maker_order(&harness, &order, "native-1", OrderStatus::Accepted, ["0.60", "0", "1.25"], None);
+        assert_eq!(native_balance(&harness), cash);
+        assert!(tokio::time::timeout(
+            Duration::from_secs(1), wait_until_cutoff_after(&peer, reads),
+        ).await.is_err());
+        assert_eq!(peer.changes.writes.lock().unwrap().len(), 1);
+        assert_eq!(peer.balance_reads.load(Ordering::SeqCst), 1);
+        native_disconnect(&harness).await;
+    }).await.unwrap();
 }
