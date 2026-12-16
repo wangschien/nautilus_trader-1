@@ -369,6 +369,30 @@ impl HttpClient {
             .await
     }
 
+    /// Sends a GET with at most one wire attempt and rejects redirect following.
+    /// Applies the client timeout and buffered response handling. Callers own quota admission.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the request fails or times out, or if the body cannot be read or decoded.
+    pub async fn get_without_replay(
+        &self,
+        url: &str,
+        headers: Option<HashMap<String, String>>,
+    ) -> Result<HttpResponse, HttpClientError> {
+        self.client
+            .send_request_internal(
+                Method::GET,
+                url,
+                None::<&()>,
+                headers,
+                None,
+                None,
+                RequestReplay::Disabled,
+            )
+            .await
+    }
+
     /// Sends a GET request with query parameters and optional request headers.
     ///
     /// Calls `on_headers` with the final response status and headers before reading the body.
@@ -388,7 +412,15 @@ impl HttpClient {
         let headers = self.client.buffered_request_headers(headers);
         let stream = self
             .client
-            .send_stream_internal(Method::GET, url, Some(params), Some(headers), None, None)
+            .send_stream_internal(
+                Method::GET,
+                url,
+                Some(params),
+                Some(headers),
+                None,
+                None,
+                RequestReplay::Default,
+            )
             .await?;
         on_headers(stream.status(), stream.headers());
         self.client.consume_stream(stream, false).await
@@ -417,6 +449,7 @@ impl HttpClient {
                 Some(headers),
                 body.map(RequestBody::Plain),
                 None,
+                RequestReplay::Default,
             )
             .await?;
 
@@ -452,6 +485,7 @@ impl HttpClient {
                 None,
                 None,
                 None,
+                RequestReplay::Default,
             )
             .await
     }
@@ -672,6 +706,7 @@ impl InnerHttpClient {
             headers,
             body,
             timeout_secs,
+            RequestReplay::Default,
         )
         .await
     }
@@ -700,6 +735,7 @@ impl InnerHttpClient {
             headers,
             body.map(RequestBody::Plain),
             timeout_secs,
+            RequestReplay::Default,
         )
         .await
     }
@@ -709,6 +745,7 @@ impl InnerHttpClient {
     /// # Errors
     ///
     /// Returns an error if unable to send request or times out.
+    #[expect(clippy::too_many_arguments)]
     async fn send_request_internal<Q: serde::Serialize>(
         &self,
         method: Method,
@@ -717,11 +754,20 @@ impl InnerHttpClient {
         headers: Option<HashMap<String, String>>,
         body: Option<RequestBody>,
         timeout_secs: Option<u64>,
+        replay: RequestReplay,
     ) -> Result<HttpResponse, HttpClientError> {
         let headers = self.buffered_request_headers(headers);
         let is_head = method == Method::HEAD;
         let stream = self
-            .send_stream_internal(method, url, query, Some(headers), body, timeout_secs)
+            .send_stream_internal(
+                method,
+                url,
+                query,
+                Some(headers),
+                body,
+                timeout_secs,
+                replay,
+            )
             .await?;
         self.consume_stream(stream, is_head).await
     }
@@ -743,6 +789,7 @@ impl InnerHttpClient {
         headers
     }
 
+    #[expect(clippy::too_many_arguments)]
     async fn send_stream_internal<Q: serde::Serialize>(
         &self,
         method: Method,
@@ -751,6 +798,7 @@ impl InnerHttpClient {
         headers: Option<HashMap<String, String>>,
         body: Option<RequestBody>,
         timeout_secs: Option<u64>,
+        replay: RequestReplay,
     ) -> Result<HttpResponseStream, HttpClientError> {
         let mut url =
             Url::parse(url).map_err(|e| HttpClientError::Error(format!("URL parse error: {e}")))?;
@@ -820,9 +868,16 @@ impl InnerHttpClient {
 
         let operation = async {
             #[cfg(all(feature = "simulation", madsim))]
-            let (response, connection) = self.simulation.send(request, &url).await?;
+            let (response, connection) = {
+                // The simulated transport already sends once and does not follow redirects
+                let _ = replay;
+                self.simulation.send(request, &url).await?
+            };
             #[cfg(not(all(feature = "simulation", madsim)))]
-            let response = self.client.send(request, self.redirect_policy).await?;
+            let response = match replay {
+                RequestReplay::Default => self.client.send(request, self.redirect_policy).await?,
+                RequestReplay::Disabled => self.client.send_once(request).await?,
+            };
             Ok(HttpResponseStream {
                 response,
                 deadline,
@@ -934,6 +989,11 @@ impl InnerHttpClient {
         }
         headers
     }
+}
+
+enum RequestReplay {
+    Default,
+    Disabled,
 }
 
 enum RequestBody {

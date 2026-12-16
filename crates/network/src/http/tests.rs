@@ -910,16 +910,22 @@ fn platform_tls_http2_and_protocol_retries() {
         .unwrap()
         .block_on(async {
             {
-                for (reason, refused, expected_requests, success) in [
-                    (h2::Reason::REFUSED_STREAM, 2, 3, true),
-                    (h2::Reason::REFUSED_STREAM, 3, 3, false),
-                    (h2::Reason::INTERNAL_ERROR, 1, 1, false),
+                for (reason, refused, expected_requests, success, no_replay) in [
+                    (h2::Reason::REFUSED_STREAM, 2, 3, true, false),
+                    (h2::Reason::REFUSED_STREAM, 3, 3, false, false),
+                    (h2::Reason::INTERNAL_ERROR, 1, 1, false, false),
+                    (h2::Reason::REFUSED_STREAM, 1, 1, false, true),
                 ] {
                     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                     let addr = listener.local_addr().unwrap();
                     let attempts = Arc::new(AtomicUsize::new(0));
                     let count = Arc::clone(&attempts);
                     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&config));
+                    let path = if no_replay {
+                        "/portfolio/balance"
+                    } else {
+                        "/order"
+                    };
 
                     let peer = tokio::spawn(async move {
                         let (stream, _) = listener.accept().await.unwrap();
@@ -928,8 +934,9 @@ fn platform_tls_http2_and_protocol_retries() {
                         let mut connection = h2::server::handshake(stream).await.unwrap();
                         while let Some(request) = connection.accept().await {
                             let (request, mut respond) = request.unwrap();
-                            assert_eq!(request.method(), Method::POST);
-                            assert_eq!(request.uri().path(), "/order");
+                            let method = if no_replay { Method::GET } else { Method::POST };
+                            assert_eq!(request.method(), method);
+                            assert_eq!(request.uri().path(), path);
 
                             if count.fetch_add(1, Ordering::SeqCst) < refused {
                                 respond.send_reset(reason);
@@ -952,13 +959,12 @@ fn platform_tls_http2_and_protocol_retries() {
                         .timeout_secs(3)
                         .build()
                         .unwrap();
-                    let result = send(
-                        &client,
-                        Method::POST,
-                        format!("https://localhost:{}/order", addr.port()),
-                        Some(b"order-83".to_vec()),
-                    )
-                    .await;
+                    let url = format!("https://localhost:{}{path}", addr.port());
+                    let result = if no_replay {
+                        client.get_without_replay(&url, None).await
+                    } else {
+                        send(&client, Method::POST, url, Some(b"order-83".to_vec())).await
+                    };
                     assert_eq!(
                         attempts.load(Ordering::SeqCst),
                         expected_requests,
@@ -980,6 +986,95 @@ fn platform_tls_http2_and_protocol_retries() {
                     peer.abort();
                     assert!(peer.await.unwrap_err().is_cancelled());
                 }
+            }
+        });
+}
+
+#[cfg(all(unix, not(target_os = "android"), not(target_vendor = "apple")))]
+#[rstest]
+fn platform_tls_http2_goaway_replay_is_request_scoped() {
+    let Some(config) = tls_server_config() else {
+        run_tls_child(
+            "http::tests::platform_tls_http2_goaway_replay_is_request_scoped",
+            &[],
+        );
+        return;
+    };
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let client = HttpClient::builder()
+                .use_system_proxy(false)
+                .timeout_secs(3)
+                .build()
+                .unwrap();
+
+            for (no_replay, expected_requests) in [(true, 1), (false, 3)] {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let url = format!(
+                    "https://localhost:{}/portfolio/balance",
+                    listener.local_addr().unwrap().port()
+                );
+                let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&config));
+                let (done, mut completed) = tokio::sync::oneshot::channel();
+                let peer = tokio::spawn(async move {
+                    let mut attempts = 0;
+                    loop {
+                        let (stream, _) = tokio::select! {
+                            biased;
+                            connection = listener.accept() => connection.unwrap(),
+                            result = &mut completed => {
+                                result.unwrap();
+                                return attempts;
+                            }
+                        };
+                        let mut stream = acceptor.accept(stream).await.unwrap();
+                        assert_eq!(stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+                        let mut preface = [0; 24];
+                        stream.read_exact(&mut preface).await.unwrap();
+                        assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+                        stream
+                            .write_all(&[0, 0, 0, 0x4, 0, 0, 0, 0, 0])
+                            .await
+                            .unwrap();
+
+                        loop {
+                            let mut header = [0; 9];
+                            stream.read_exact(&mut header).await.unwrap();
+                            let length = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+                            let mut payload = vec![0; length as usize];
+                            stream.read_exact(&mut payload).await.unwrap();
+                            if header[3] == 0x1 {
+                                assert_eq!(&header[5..9], &[0, 0, 0, 1]);
+                                assert_eq!(header[4] & 0x4, 0x4);
+                                attempts += 1;
+                                break;
+                            }
+                        }
+
+                        // GOAWAY with last stream ID zero and NO_ERROR permits replay of stream 1
+                        stream
+                            .write_all(&[0, 0, 8, 0x7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+                            .await
+                            .unwrap();
+                        stream.shutdown().await.unwrap();
+                    }
+                });
+
+                let result = if no_replay {
+                    client.get_without_replay(&url, None).await
+                } else {
+                    send(&client, Method::GET, url, None).await
+                };
+                done.send(()).unwrap();
+                assert_eq!(peer.await.unwrap(), expected_requests, "{result:?}");
+                assert!(
+                    matches!(result, Err(HttpClientError::TransportError(_))),
+                    "{result:?}"
+                );
             }
         });
 }

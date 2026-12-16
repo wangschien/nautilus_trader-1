@@ -34,7 +34,9 @@ use nautilus_model::{
 
 use crate::{
     common::consts::{KALSHI, KALSHI_VENUE},
-    config::{KalshiDataClientConfig, KalshiExecutionClientConfig},
+    config::{
+        KalshiDataClientConfig, KalshiExecutionClientConfig, ScopedKalshiExecutionClientConfig,
+    },
     data::KalshiDataClient,
     execution::KalshiExecutionClient,
 };
@@ -46,6 +48,12 @@ impl ClientConfig for KalshiDataClientConfig {
 }
 
 impl ClientConfig for KalshiExecutionClientConfig {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+impl ClientConfig for ScopedKalshiExecutionClientConfig {
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -152,15 +160,6 @@ impl ExecutionClientFactory for KalshiExecutionClientFactory {
         cache: CacheView,
         clock: Rc<RefCell<dyn Clock>>,
     ) -> anyhow::Result<Box<dyn ExecutionClient>> {
-        let config = config
-            .as_any()
-            .downcast_ref::<KalshiExecutionClientConfig>()
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Invalid config type for KalshiExecutionClientFactory. Expected KalshiExecutionClientConfig, was {config:?}"
-                )
-            })?;
-
         Ok(Box::new(Self::build(
             trader_id, name, config, cache, clock,
         )?))
@@ -176,27 +175,47 @@ impl ExecutionClientFactory for KalshiExecutionClientFactory {
 }
 
 impl KalshiExecutionClientFactory {
-    fn build(
+    /// Builds a concrete Kalshi execution client from a base or scoped configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configuration type, account settings, or credentials are invalid,
+    /// or if transport setup fails.
+    pub fn build(
         trader_id: TraderId,
         name: &str,
-        config: &KalshiExecutionClientConfig,
+        config: &dyn ClientConfig,
         cache: CacheView,
         _clock: Rc<RefCell<dyn Clock>>,
     ) -> anyhow::Result<KalshiExecutionClient> {
-        config.validate()?;
-
+        let scoped = if let Some(config) = config
+            .as_any()
+            .downcast_ref::<ScopedKalshiExecutionClientConfig>()
+        {
+            config.clone()
+        } else if let Some(config) = config
+            .as_any()
+            .downcast_ref::<KalshiExecutionClientConfig>()
+        {
+            config.clone().with_instrument_ids(Vec::new())
+        } else {
+            anyhow::bail!(
+                "Invalid config type for KalshiExecutionClientFactory. Expected KalshiExecutionClientConfig or ScopedKalshiExecutionClientConfig, was {config:?}"
+            );
+        };
         let core = ExecutionClientCore::new(
             trader_id,
             ClientId::from(name),
             *KALSHI_VENUE,
             OmsType::Netting,
-            config.account_id,
+            scoped.account_id(),
             AccountType::Cash,
             Some(Currency::USD()),
-            cache,
+            // Same CacheView the owner paths borrow. Design:29, Design:173.
+            cache.clone(),
         );
 
-        KalshiExecutionClient::new(core, config.clone())
+        KalshiExecutionClient::new_scoped(core, scoped, cache)
     }
 }
 
@@ -278,6 +297,30 @@ mod tests {
             quota_tier_override: None,
             transport_backend: TransportBackend::Sockudo,
         }
+    }
+
+    #[rstest]
+    #[case::invalid_ticker(vec![InstrumentId::from("BAD_TICKER.KALSHI")])]
+    #[case::foreign_venue(vec![InstrumentId::from("KXBTC15M-26DEC131545.OTHER")])]
+    #[case::duplicate(vec![InstrumentId::from("KXBTC15M-26DEC131545.KALSHI"); 2])]
+    fn execution_factory_rejects_invalid_position_scope(#[case] ids: Vec<InstrumentId>) {
+        let config = exec_config().with_instrument_ids(ids);
+        let error = KalshiExecutionClientFactory::new()
+            .create(
+                TraderId::from("TRADER-001"),
+                "KALSHI",
+                &config,
+                Rc::new(RefCell::new(Cache::default())).into(),
+                Rc::new(RefCell::new(VirtualClock::new())),
+            )
+            .err()
+            .expect("invalid execution scope");
+        assert!(
+            error
+                .downcast_ref::<nautilus_common::config::ConfigError>()
+                .is_some()
+        );
+        assert!(error.to_string().contains("instrument_ids"), "{error:#}");
     }
 
     fn live_binary_option() -> BinaryOption {

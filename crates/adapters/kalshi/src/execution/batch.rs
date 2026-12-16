@@ -20,12 +20,14 @@ use std::{
 };
 
 use anyhow::Context;
+use nautilus_core::UUID4;
 use nautilus_live::execution::failure::CommandFailure;
-use nautilus_model::{enums::OrderStatus, orders::Order};
+use nautilus_model::{enums::OrderStatus, identifiers::ClientOrderId, orders::Order};
 use nautilus_network::http::Method;
 use rust_decimal::Decimal;
 
 use super::{
+    context::VenueWrite,
     mutation::Mutation,
     stream::PrivateStreamCommand,
     submit::{self, Submission},
@@ -43,10 +45,17 @@ const RECOVERY_POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 pub(super) struct SubmissionBatch {
     pub(super) submissions: Vec<Submission>,
+    /// Originating `SubmitOrderList.command_id`, passed by value. Finding 1.
+    pub(super) command: UUID4,
 }
 
 impl SubmissionBatch {
     pub(super) async fn run(mut self) {
+        // The token is the SubmitOrderList UUID the caller passed. Do not pop a
+        // shared queue: an empty CancelAllOrders or a denied list would mislabel
+        // this chunk. Design:70. Finding 1. Nautilus structure section 5.
+        let command = self.command;
+
         let epoch = self.submissions[0].ws_client.connection_epoch();
         let cancellation = self.submissions[0].cancellation.clone();
         let prepared = tokio::select! {
@@ -69,7 +78,7 @@ impl SubmissionBatch {
         }
 
         let mut blocked = false;
-        for chunk in self.submissions.chunks(size) {
+        for (ordinal, chunk) in self.submissions.chunks(size).enumerate() {
             if blocked {
                 for child in chunk {
                     child.reject(submit::NOT_SENT_REASON, false);
@@ -78,7 +87,7 @@ impl SubmissionBatch {
                 continue;
             }
 
-            blocked = !submit_orders(chunk, epoch).await;
+            blocked = !submit_orders(chunk, epoch, ordinal as u32, command).await;
         }
     }
 
@@ -229,7 +238,12 @@ impl CancellationBatch {
     }
 }
 
-async fn submit_orders(chunk: &[Submission], epoch: Option<(u64, u64)>) -> bool {
+async fn submit_orders(
+    chunk: &[Submission],
+    epoch: Option<(u64, u64)>,
+    ordinal: u32,
+    command: UUID4,
+) -> bool {
     let first = &chunk[0];
 
     let current = epoch.is_some() && first.ws_client.connection_epoch() == epoch;
@@ -238,87 +252,108 @@ async fn submit_orders(chunk: &[Submission], epoch: Option<(u64, u64)>) -> bool 
         return false;
     }
 
-    // Close reduce-only admission independently of the recovery state
-    let admission = BatchAdmissionBlock::new(first);
+    // Membership is every child of this HTTP chunk. Insertion revokes ready.
+    // Design:70, root 5.
+    let admission = BatchAdmissionBlock::new(chunk, ordinal, command);
 
     let request = BatchCreateRequest {
         orders: chunk.iter().map(|child| child.request.clone()).collect(),
     };
 
+    let reductions = chunk.iter().map(Submission::reduction_gate).collect();
     let http = submit::transport(
         &first.http,
         &first.state,
         &first.ws_client,
         &first.cancellation,
         epoch,
-        None,
+        VenueWrite::Create,
+        reductions,
     );
 
     let result = http.create_batch(&request, false).await;
     resolve_submissions(chunk, result, &admission)
 }
 
-struct BatchAdmissionBlock<'a>(&'a Submission);
+pub(super) struct BatchAdmissionBlock<'a> {
+    first: &'a Submission,
+    command: UUID4,
+    ordinal: u32,
+}
 
 impl<'a> BatchAdmissionBlock<'a> {
-    fn new(first: &'a Submission) -> Self {
+    /// `command` is the batch command UUID, not a freshly generated id. Design:70.
+    pub(super) fn new(chunk: &'a [Submission], ordinal: u32, command: UUID4) -> Self {
+        let first = &chunk[0];
+        let children = chunk
+            .iter()
+            .map(|child| child.order.client_order_id())
+            .collect();
         first
             .state
             .lock()
             .expect("private state lock is not poisoned")
-            .batches_blocking_admission
-            .insert(first.order.client_order_id());
-        Self(first)
+            .insert_batch_guard(command, ordinal, children);
+        // Insertion revokes ready under the decision lock. Design:70, root 5.
+        first.ready.store(false, Ordering::Release);
+        Self {
+            first,
+            command,
+            ordinal,
+        }
     }
 
-    fn defer_to_recovery(&self) {
-        let first = self.0;
-        let state = first
+    fn resolve_child(&self, child: ClientOrderId) {
+        self.first
             .state
             .lock()
-            .expect("private state lock is not poisoned");
-
-        // A completed recovery may already have superseded this batch's admission block
-        if state
-            .batches_blocking_admission
-            .contains(&first.order.client_order_id())
-        {
-            first.ready.store(false, Ordering::Release);
-        }
+            .expect("private state lock is not poisoned")
+            .resolve_guard_child(self.command, self.ordinal, child);
     }
 }
 
 impl Drop for BatchAdmissionBlock<'_> {
     fn drop(&mut self) {
-        let first = self.0;
-        first
-            .state
-            .lock()
-            .expect("private state lock is not poisoned")
-            .batches_blocking_admission
-            .remove(&first.order.client_order_id());
+        // The response and its destructor never open admission and never drop membership.
+        // Design:72, root 5. The worker releases a guard only after it proves the children.
+        let registry = Arc::clone(
+            &self
+                .first
+                .state
+                .lock()
+                .expect("private state lock is not poisoned")
+                .registry,
+        );
+        registry.lock().expect("fill registry").wake_application();
     }
 }
 
-fn resolve_submissions(
+pub(super) fn resolve_submissions(
     chunk: &[Submission],
     result: Result<BatchCreateResponse, KalshiHttpError>,
     admission: &BatchAdmissionBlock<'_>,
 ) -> bool {
     let first = &chunk[0];
     if result.as_ref().is_err_and(submit::is_rate_limited) {
-        reject_submissions(chunk, submit::RATE_LIMITED_REASON);
-        return true;
+        // HTTP 429 on a write is an unknown outcome. Do not emit OrderRejected, do not
+        // release holds, and do not resolve any child. KNOWLEDGE sections 2 and 4.
+        // Design:72, root 5. Later chunks that were never sent are local NOT_SENT.
+        log::warn!("Kalshi batch submission rate limited; children stay outstanding");
+        return false;
     }
-
-    admission.defer_to_recovery();
 
     let response = match result {
         Ok(response) => response,
         Err(e) => {
             if matches!(submit::classify_failure(&e), CommandFailure::NotSent(_)) {
                 let reason = submit::rejection_reason(&e);
-                reject_submissions(chunk, &reason);
+                for child in chunk {
+                    // Resolve only when `OrderRejected` was enqueued and the hold
+                    // released. A pre-enqueue failure keeps the member. Finding 6.
+                    if install_rejection(child, &reason, false) {
+                        admission.resolve_child(child.order.client_order_id());
+                    }
+                }
             } else {
                 first.invalidate();
                 log::warn!("Kalshi batch submission requires recovery: {e}");
@@ -352,7 +387,14 @@ fn resolve_submissions(
         let unique = matches!(&item.order_id, Field::Value(id)
             if venue_ids.get(id.as_str()).copied().flatten().is_some());
 
-        complete &= resolve_submission(child, item, unique);
+        let resolved = resolve_submission(child, item, unique);
+        // A definitive local rejection is not an open venue obligation.
+        // A successful accept stays outstanding until recovery proves the child.
+        // Design:72, root 5.
+        if resolved && matches!(&item.error, Field::Value(_)) {
+            admission.resolve_child(child.order.client_order_id());
+        }
+        complete &= resolved;
     }
 
     if !complete {
@@ -395,8 +437,9 @@ fn resolve_submission(child: &Submission, item: &BatchCreateOrder, unique: bool)
             return false;
         };
 
-        child.reject(reason, due_post_only);
-        return true;
+        // `PrivateState::reject_submission` is fallible. Recognition of the
+        // venue reason is not a local release. Finding 6. Design:72.
+        return install_rejection(child, reason, due_post_only);
     }
 
     if !unique {
@@ -471,7 +514,8 @@ async fn cancel_orders(chunk: &[Mutation], epoch: Option<(u64, u64)>) -> bool {
         &first.ws_client,
         &first.cancellation,
         epoch,
-        None,
+        VenueWrite::DecreaseOrCancel,
+        Vec::new(),
     );
 
     let result = http.cancel_batch(&request, false).await;
@@ -663,6 +707,31 @@ fn acknowledgement(result: &BatchCreateOrder) -> anyhow::Result<CreateOrderRespo
     })
 }
 
+/// Install `OrderRejected` for this child. False means the enqueue failed
+/// before the rejected order and the hold release, so the member stays.
+///
+/// `OrderRejected` is applied by `ExecutionEngine::process` and handled by
+/// `OrderManager::handle_order_rejected`. Finding 6.
+fn install_rejection(child: &Submission, reason: &str, due_post_only: bool) -> bool {
+    let result = child
+        .state
+        .lock()
+        .expect("private state lock is not poisoned")
+        .reject_submission(
+            child.order.client_order_id(),
+            reason,
+            due_post_only,
+            &child.emitter,
+        );
+    match result {
+        Ok(()) => true,
+        Err(error) => {
+            log::warn!("Kalshi submission retains venue evidence: {error}");
+            false
+        }
+    }
+}
+
 fn correlate<'a, T>(
     items: &'a [T],
     identity: impl Fn(&'a T) -> Option<&'a str>,
@@ -682,8 +751,6 @@ fn correlate<'a, T>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
-
     use nautilus_common::messages::ExecutionEvent;
     use nautilus_model::events::OrderEventAny;
     use rstest::rstest;
@@ -723,7 +790,9 @@ mod tests {
         };
 
         let chunk = [submission];
-        let admission = BatchAdmissionBlock::new(&chunk[0]);
+        let command = UUID4::new();
+        chunk[0].state.lock().unwrap().batches.insert(command);
+        let admission = BatchAdmissionBlock::new(&chunk, 0, command);
 
         let complete = resolve_submissions(&chunk, response, &admission);
         drop(admission);
@@ -738,7 +807,7 @@ mod tests {
     #[case::healthy(true, true)]
     #[case::amendment_blocks_readiness(false, true)]
     #[case::invalidated(false, false)]
-    fn whole_batch_429_rejects_every_child_and_skips_refresh(
+    fn whole_batch_429_keeps_every_child_outstanding_and_skips_refresh(
         #[case] ready: bool,
         #[case] recovered: bool,
     ) {
@@ -760,18 +829,28 @@ mod tests {
 
         let chunk = [first, second];
         chunk[0].ready.store(true, Ordering::Release);
-        let admission = BatchAdmissionBlock::new(&chunk[0]);
+        let command = UUID4::new();
+        let other_command = UUID4::new();
+        {
+            let mut state = chunk[0].state.lock().unwrap();
+            assert!(state.batches.insert(command));
+            assert!(state.batches.insert(other_command));
+        }
+        let admission = BatchAdmissionBlock::new(&chunk, 0, command);
+        assert!(!chunk[0].ready.load(Ordering::Acquire));
         let (mut other, _other_output, _other_refresh) = pending_with_id("overlapping-batch");
         other.state = Arc::clone(&chunk[0].state);
         other.ready = Arc::clone(&chunk[0].ready);
-        let other_admission = BatchAdmissionBlock::new(&other);
+        let other_admission =
+            BatchAdmissionBlock::new(std::slice::from_ref(&other), 1, other_command);
 
-        // A concurrent amendment can clear readiness without changing the epoch
+        // A concurrent amendment can clear readiness without changing the epoch.
+        // It cannot reopen admission while either guard is outstanding. Design:70, root 5.
         chunk[0].ready.store(ready, Ordering::Release);
         let epoch = recovered.then_some(chunk[0].epoch);
         chunk[0].state.lock().unwrap().epoch = epoch;
 
-        assert!(resolve_submissions(
+        assert!(!resolve_submissions(
             &chunk,
             Err(KalshiHttpError::Status(429)),
             &admission,
@@ -779,25 +858,31 @@ mod tests {
         drop(admission);
 
         assert!(first_refresh.try_recv().is_err());
+        // 429 does not change readiness and does not open admission. Design:72, root 5.
         assert_eq!(chunk[0].ready.load(Ordering::Acquire), ready);
 
         {
             let state = chunk[0].state.lock().unwrap();
             assert_eq!(state.epoch, epoch);
-            assert_eq!(
-                state.batches_blocking_admission,
-                HashSet::from([other.order.client_order_id()])
-            );
+            assert_eq!(state.batches_blocking_admission.len(), 2);
+            let guard = state
+                .batches_blocking_admission
+                .iter()
+                .find(|guard| guard.command == command && guard.ordinal == 0)
+                .expect("429 chunk keeps its token");
+            assert_eq!(guard.outstanding.len(), 2);
+            assert_eq!(guard.children.len(), 2);
         }
 
         drop(other_admission);
-        assert!(
+        assert_eq!(
             chunk[0]
                 .state
                 .lock()
                 .unwrap()
                 .batches_blocking_admission
-                .is_empty()
+                .len(),
+            2
         );
 
         for (submission, output) in [
@@ -806,10 +891,10 @@ mod tests {
         ] {
             let id = submission.order.client_order_id();
             let state = submission.state.lock().unwrap();
-            assert_eq!(state.orders[&id].order.status(), OrderStatus::Rejected);
+            assert_eq!(state.orders[&id].order.status(), OrderStatus::Submitted);
             assert_eq!(
                 state.ledger.balance().unwrap().locked.as_decimal(),
-                Decimal::ZERO
+                Decimal::new(75, 2)
             );
 
             let rejected: Vec<_> = std::iter::from_fn(|| output.try_recv().ok())
@@ -819,10 +904,144 @@ mod tests {
                 })
                 .collect();
 
-            assert_eq!(rejected.len(), 1);
-            assert_eq!(rejected[0].client_order_id, id);
-            assert_eq!(rejected[0].reason.as_str(), "rate limited (HTTP 429)");
-            assert!(!rejected[0].due_post_only);
+            assert!(rejected.is_empty(), "HTTP 429 must not emit OrderRejected");
         }
+    }
+
+    fn rejected_item(client_order_id: &str) -> BatchCreateOrder {
+        BatchCreateOrder {
+            order_id: Field::Missing,
+            client_order_id: Field::Value(client_order_id.to_string()),
+            fill_count: Field::Missing,
+            remaining_count: Field::Missing,
+            average_fill_price: Field::Missing,
+            average_fee_paid: Field::Missing,
+            ts_ms: Field::Missing,
+            error: Field::Value(crate::http::models::VenueError {
+                code: Field::Value("market_closed".into()),
+                message: Field::Missing,
+                details: Field::Missing,
+            }),
+        }
+    }
+
+    fn submitted(
+        client_order_id: &str,
+    ) -> (
+        Submission,
+        tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    ) {
+        let (mut child, output, _refresh) = pending_with_id(client_order_id);
+        child
+            .state
+            .lock()
+            .unwrap()
+            .submit(&mut child.order, Decimal::new(75, 2), None, &child.emitter)
+            .unwrap();
+        (child, output)
+    }
+
+    /// Finding 6. `ExecutionEventEmitter::try_send_order_event` fails before
+    /// `PrivateState::reject_submission` installs `OrderRejected` or releases the
+    /// hold. The child stays outstanding and the guard stays. Design:72.
+    #[rstest]
+    fn rejection_enqueue_failure_keeps_the_child_and_the_guard() {
+        let (child, output) = submitted("enqueue-a");
+        let id = child.order.client_order_id();
+        let command = UUID4::new();
+        child.state.lock().unwrap().batches.insert(command);
+        let chunk = [child];
+        let admission = BatchAdmissionBlock::new(&chunk, 0, command);
+        drop(output);
+
+        let response = BatchCreateResponse {
+            orders: vec![rejected_item(id.as_str())],
+        };
+        assert!(!resolve_submissions(&chunk, Ok(response), &admission));
+        drop(admission);
+
+        let state = chunk[0].state.lock().unwrap();
+        assert_eq!(state.orders[&id].order.status(), OrderStatus::Submitted);
+        assert!(state.ledger.holds_client(id));
+        let guard = state
+            .batches_blocking_admission
+            .iter()
+            .find(|guard| guard.command == command && guard.ordinal == 0)
+            .expect("pre-enqueue failure keeps the guard");
+        assert_eq!(guard.children, vec![id]);
+        assert_eq!(guard.outstanding, vec![id]);
+    }
+
+    /// Finding 6 success control. A delivered `OrderRejected` resolves only that
+    /// child. The sibling whose enqueue failed stays outstanding.
+    /// `OrderManager::handle_order_rejected` handles the event after
+    /// `ExecutionEngine::process`.
+    #[rstest]
+    fn enqueued_rejection_resolves_only_that_child() {
+        let (mut kept, kept_output, _kept_refresh) = pending_with_id("enqueue-keep");
+        let (mut released, mut released_output, _released_refresh) =
+            pending_with_id("enqueue-release");
+        released.state = Arc::clone(&kept.state);
+        released.ready = Arc::clone(&kept.ready);
+        {
+            let mut state = kept.state.lock().unwrap();
+            state
+                .submit(&mut kept.order, Decimal::new(75, 2), None, &kept.emitter)
+                .unwrap();
+            state
+                .submit(
+                    &mut released.order,
+                    Decimal::new(75, 2),
+                    None,
+                    &released.emitter,
+                )
+                .unwrap();
+        }
+        let kept_id = kept.order.client_order_id();
+        let released_id = released.order.client_order_id();
+        let command = UUID4::new();
+        kept.state.lock().unwrap().batches.insert(command);
+        let chunk = [kept, released];
+        let admission = BatchAdmissionBlock::new(&chunk, 0, command);
+        // Close only the kept child's sender before the venue rejection is handled.
+        drop(kept_output);
+        let response = BatchCreateResponse {
+            orders: vec![
+                rejected_item(kept_id.as_str()),
+                rejected_item(released_id.as_str()),
+            ],
+        };
+
+        assert!(!resolve_submissions(&chunk, Ok(response), &admission));
+        drop(admission);
+
+        let state = chunk[0].state.lock().unwrap();
+        assert_eq!(
+            state.orders[&kept_id].order.status(),
+            OrderStatus::Submitted
+        );
+        assert!(state.ledger.holds_client(kept_id));
+        assert_eq!(
+            state.orders[&released_id].order.status(),
+            OrderStatus::Rejected
+        );
+        assert!(!state.ledger.holds_client(released_id));
+        let guard = state
+            .batches_blocking_admission
+            .iter()
+            .find(|guard| guard.command == command)
+            .expect("the unresolved sibling keeps the guard");
+        assert_eq!(guard.children, vec![kept_id, released_id]);
+        assert_eq!(guard.outstanding, vec![kept_id]);
+        drop(state);
+
+        let rejected: Vec<_> = std::iter::from_fn(|| released_output.try_recv().ok())
+            .filter_map(|event| match event {
+                ExecutionEvent::Order(OrderEventAny::Rejected(event)) => Some(event),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].client_order_id, released_id);
     }
 }

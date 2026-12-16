@@ -120,6 +120,29 @@ impl Client {
             .call(request)
             .await
     }
+
+    pub(super) async fn send_once(
+        &self,
+        mut request: Request<Full<Bytes>>,
+    ) -> Result<Response<Incoming>, HttpClientError> {
+        self.apply_proxy_auth(&mut request);
+        self.client
+            .request(request)
+            .await
+            .map_err(|e| transport_error(&e))
+    }
+
+    fn apply_proxy_auth(&self, request: &mut Request<Full<Bytes>>) {
+        if request.uri().scheme_str() == Some("http")
+            && !request.headers().contains_key(PROXY_AUTHORIZATION)
+            && let Some(proxy) = self.proxies.intercept(request.uri())
+            && let Some(auth) = proxy.basic_auth()
+        {
+            request
+                .headers_mut()
+                .insert(PROXY_AUTHORIZATION, auth.clone());
+        }
+    }
 }
 
 impl Service<Request<Full<Bytes>>> for Client {
@@ -132,16 +155,7 @@ impl Service<Request<Full<Bytes>>> for Client {
     }
 
     fn call(&mut self, mut request: Request<Full<Bytes>>) -> Self::Future {
-        if request.uri().scheme_str() == Some("http")
-            && !request.headers().contains_key(PROXY_AUTHORIZATION)
-            && let Some(proxy) = self.proxies.intercept(request.uri())
-            && let Some(auth) = proxy.basic_auth()
-        {
-            request
-                .headers_mut()
-                .insert(PROXY_AUTHORIZATION, auth.clone());
-        }
-
+        self.apply_proxy_auth(&mut request);
         let client = self.client.clone();
         Box::pin(async move {
             let mut retries = 0;

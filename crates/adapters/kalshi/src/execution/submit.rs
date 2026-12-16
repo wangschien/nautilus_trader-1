@@ -31,7 +31,11 @@ use nautilus_model::{
 use rust_decimal::Decimal;
 use tokio_util::sync::CancellationToken;
 
-use super::{account, context::PrivateState, stream::PrivateStreamCommand};
+use super::{
+    account,
+    context::{PrivateState, ReductionGate, VenueWrite},
+    stream::PrivateStreamCommand,
+};
 use crate::{
     common::parse::KalshiPriceGrid,
     http::{
@@ -60,7 +64,8 @@ pub(super) struct Submission {
     pub(super) ws_client: KalshiWebSocketClient,
     pub(super) epoch: (u64, u64),
     pub(super) refresh: tokio::sync::mpsc::UnboundedSender<PrivateStreamCommand>,
-    pub(super) session: String,
+    /// Accounting base captured with the canonical position. Not a recovery session.
+    pub(super) accounting_base: u64,
     pub(super) cancellation: CancellationToken,
 }
 
@@ -89,14 +94,15 @@ impl Submission {
             return;
         }
 
-        let session = self.order.is_reduce_only().then(|| self.session.clone());
+        let gate = self.reduction_gate();
         self.http = transport(
             &self.http,
             &self.state,
             &self.ws_client,
             &self.cancellation,
             Some(self.epoch),
-            session,
+            VenueWrite::Create,
+            vec![gate],
         );
         let result = self.http.submit_order(&self.request).await;
 
@@ -108,23 +114,10 @@ impl Submission {
             self.ws_client.connection_epoch() == Some(self.epoch),
             "Kalshi submission requires an active execution connection"
         );
-        anyhow::ensure!(
-            !state
-                .barrier
-                .lock()
-                .expect("settlement barrier lock")
-                .is_blocked(),
-            "Kalshi submission is blocked by settlement authority"
-        );
-        // Reduce-only capacity reads recovered positions and the cached strategy position
-        anyhow::ensure!(
-            !self.order.is_reduce_only()
-                || self.ready.load(Ordering::Acquire)
-                    && state.batches_blocking_admission.is_empty()
-                    && state.session == self.session
-                    && state.epoch == Some(self.epoch),
-            "Kalshi submission requires current-session readiness"
-        );
+        let gate = self.reduction_gate();
+        if let Some(block) = state.command_block(VenueWrite::Create, std::slice::from_ref(&gate)) {
+            anyhow::bail!(block.for_create());
+        }
         expiry(
             &self.order,
             nautilus_core::time::get_atomic_clock_realtime().get_time_ns(),
@@ -164,7 +157,11 @@ impl Submission {
                     self.reject(reason.as_deref().unwrap_or("Order rejected"), due_post_only);
                 }
                 CommandFailure::Ambiguous(reason) => {
-                    self.invalidate();
+                    let id = self.order.client_order_id();
+                    let mut state = self.state.lock().expect("private state lock");
+                    state.uncertain_submissions.insert(id);
+                    self.ready.store(false, Ordering::Release);
+                    state.invalidate();
                     log::warn!("Kalshi submission requires recovery: {reason}");
                 }
             }
@@ -216,6 +213,10 @@ impl Submission {
         }
     }
 
+    pub(super) fn reduction_gate(&self) -> ReductionGate {
+        ReductionGate::from_order(&self.order, self.position_qty, self.accounting_base)
+    }
+
     fn acknowledge(&self, ack: &CreateOrderResponse) -> anyhow::Result<()> {
         anyhow::ensure!(
             ack.client_order_id == Field::Value(self.order.client_order_id().to_string()),
@@ -264,32 +265,29 @@ impl Drop for Submission {
     }
 }
 
-// A session also requires the recovered state that admitted the command to remain current
+/// Post-quota check. Reads the live fault and reduction inputs. A saved authorization is not reused.
 pub(super) fn transport(
     http: &KalshiHttpClient,
     state: &Arc<Mutex<PrivateState>>,
     ws_client: &KalshiWebSocketClient,
     cancellation: &CancellationToken,
     epoch: Option<(u64, u64)>,
-    session: Option<String>,
+    kind: VenueWrite,
+    reductions: Vec<ReductionGate>,
 ) -> KalshiHttpClient {
     let state = Arc::clone(state);
     let ws_client = ws_client.clone();
     let cancellation = cancellation.clone();
     http.clone()
         .with_dispatch_check(cancellation.clone(), move || {
+            if cancellation.is_cancelled()
+                || epoch.is_none()
+                || ws_client.connection_epoch() != epoch
+            {
+                return false;
+            }
             let state = state.lock().expect("private state lock is not poisoned");
-            !cancellation.is_cancelled()
-                && epoch.is_some()
-                && ws_client.connection_epoch() == epoch
-                && session
-                    .as_ref()
-                    .is_none_or(|session| state.session == *session && state.epoch == epoch)
-                && !state
-                    .barrier
-                    .lock()
-                    .expect("settlement barrier lock")
-                    .is_blocked()
+            state.command_allows(kind, &reductions)
         })
 }
 
@@ -634,7 +632,7 @@ pub(super) mod tests {
 
         emitter.set_sender(sender);
         let state = Arc::new(Mutex::new(PrivateState::new()));
-        let session = state.lock().unwrap().session.clone();
+        let accounting_base = state.lock().unwrap().accounting_base();
         let (refresh, refresh_rx) = tokio::sync::mpsc::unbounded_channel();
 
         (
@@ -650,7 +648,7 @@ pub(super) mod tests {
                 ws_client,
                 epoch: (0, 0),
                 refresh,
-                session,
+                accounting_base,
                 cancellation: CancellationToken::new(),
             },
             output,

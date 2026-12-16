@@ -19,9 +19,13 @@ use nautilus_common::{
     config::{ConfigError, ConfigResult, check_unique_values},
     live::dst::time::{Duration, Instant},
 };
-use nautilus_core::string::secret::SecretString;
+use nautilus_core::{UnixNanos, string::secret::SecretString};
 use nautilus_live::book::DEFAULT_BOOK_SNAPSHOT_TIMEOUT_SECS;
-use nautilus_model::identifiers::{AccountId, InstrumentId};
+use nautilus_model::{
+    identifiers::{AccountId, InstrumentId},
+    instruments::BinaryOption,
+    types::Currency,
+};
 use nautilus_network::websocket::TransportBackend;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -30,10 +34,11 @@ use crate::{
     common::{
         consts::MAX_SUBACCOUNT,
         credential::validate_credentials,
-        enums::{ApiUsageTier, KalshiEnvironment},
-        parse::parse_ticker,
+        enums::{ApiUsageTier, KalshiEnvironment, MarketType},
+        parse::{parse_instrument_id, parse_ticker},
         urls::{kalshi_http_base_url, kalshi_ws_url},
     },
+    execution::validate_definition,
     http::query::AccountQuery,
 };
 
@@ -240,6 +245,164 @@ pub struct KalshiExecutionClientConfig {
     pub quota_tier_override: Option<ApiUsageTier>,
 }
 
+/// The account and selected market opening declared by the runner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KalshiOpeningIdentity {
+    environment: KalshiEnvironment,
+    account_id: AccountId,
+    subaccount: u32,
+    exchange_index: u32,
+    instrument_id: InstrumentId,
+    opening_time: UnixNanos,
+}
+
+impl KalshiOpeningIdentity {
+    /// Returns the API environment.
+    #[must_use]
+    pub const fn environment(&self) -> KalshiEnvironment {
+        self.environment
+    }
+
+    /// Returns the Nautilus account ID.
+    #[must_use]
+    pub const fn account_id(&self) -> AccountId {
+        self.account_id
+    }
+
+    /// Returns the subaccount number, with zero representing the primary account.
+    #[must_use]
+    pub const fn subaccount(&self) -> u32 {
+        self.subaccount
+    }
+
+    /// Returns the exchange shard index.
+    #[must_use]
+    pub const fn exchange_index(&self) -> u32 {
+        self.exchange_index
+    }
+
+    /// Returns the selected instrument ID.
+    #[must_use]
+    pub const fn instrument_id(&self) -> InstrumentId {
+        self.instrument_id
+    }
+
+    /// Returns the checked market opening timestamp.
+    #[must_use]
+    pub const fn opening_time(&self) -> UnixNanos {
+        self.opening_time
+    }
+}
+
+/// Execution configuration with an explicit position scope and an optional opening declaration.
+#[derive(Clone, Debug)]
+pub struct ScopedKalshiExecutionClientConfig {
+    config: KalshiExecutionClientConfig,
+    instrument_ids: Vec<InstrumentId>,
+    opening_window: Option<KalshiOpeningIdentity>,
+}
+
+impl ScopedKalshiExecutionClientConfig {
+    /// Declares the opening of a selected market using its parsed instrument definition.
+    ///
+    /// The position scope is preserved. The declaration carries identity only.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the account config or position scope is invalid, the instrument
+    /// does not match the market, shard, scope, or opening time, the instrument is not a valid
+    /// USD binary option, or a different opening was already declared.
+    pub fn with_opening_window(
+        mut self,
+        instrument: &BinaryOption,
+        opening_time: UnixNanos,
+    ) -> ConfigResult<Self> {
+        self.validate()?;
+        let ticker = parse_ticker(instrument.id).map_err(|e| {
+            ConfigError::invalid_value("opening_window.instrument_id", e.to_string())
+        })?;
+        let market = instrument.info.as_ref().and_then(|info| info.get("market"));
+        if ticker != instrument.raw_symbol.as_str()
+            || market.and_then(|value| value["ticker"].as_str()) != Some(ticker.as_str())
+        {
+            return Err(ConfigError::invalid_value(
+                "opening_window.instrument_id",
+                "market ticker does not match the instrument",
+            ));
+        }
+        if instrument.currency != Currency::USD()
+            || market.and_then(|value| value["market_type"].as_str())
+                != Some(MarketType::Binary.as_ref())
+        {
+            return Err(ConfigError::invalid_value(
+                "opening_window.instrument_id",
+                "expected a USD Kalshi binary market",
+            ));
+        }
+        validate_definition(instrument, self.config.exchange_index).map_err(|e| {
+            ConfigError::invalid_value("opening_window.exchange_index", e.to_string())
+        })?;
+        if !self.instrument_ids.is_empty() && !self.instrument_ids.contains(&instrument.id) {
+            return Err(ConfigError::invalid_value(
+                "opening_window.instrument_id",
+                "selected instrument is outside the position scope",
+            ));
+        }
+        if opening_time != instrument.activation_ns {
+            return Err(ConfigError::invalid_value(
+                "opening_window.opening_time",
+                "must match the instrument activation timestamp",
+            ));
+        }
+        if instrument.activation_ns >= instrument.expiration_ns {
+            return Err(ConfigError::invalid_value(
+                "opening_window.instrument_id",
+                "invalid instrument lifecycle interval",
+            ));
+        }
+
+        let identity = KalshiOpeningIdentity {
+            environment: self.config.environment,
+            account_id: self.config.account_id,
+            subaccount: self.config.subaccount,
+            exchange_index: self.config.exchange_index,
+            instrument_id: instrument.id,
+            opening_time,
+        };
+        if self
+            .opening_window
+            .is_some_and(|existing| existing != identity)
+        {
+            return Err(ConfigError::invalid_value(
+                "opening_window",
+                "a different opening window is already declared",
+            ));
+        }
+
+        self.opening_window = Some(identity);
+        Ok(self)
+    }
+
+    pub(crate) fn validate(&self) -> ConfigResult<()> {
+        self.config.validate()?;
+        validate_instrument_ids(&self.instrument_ids)
+    }
+
+    pub(crate) const fn account_id(&self) -> AccountId {
+        self.config.account_id
+    }
+
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        KalshiExecutionClientConfig,
+        Vec<InstrumentId>,
+        Option<KalshiOpeningIdentity>,
+    ) {
+        (self.config, self.instrument_ids, self.opening_window)
+    }
+}
+
 #[cfg(feature = "python")]
 nautilus_core::impl_pyo3_config_getters!(KalshiExecutionClientConfig {
     account_id: AccountId,
@@ -262,6 +425,19 @@ impl KalshiExecutionClientConfig {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Scopes position recovery and startup position reports to these instruments.
+    ///
+    /// An empty selection preserves account-and-shard coverage. The execution factory validates
+    /// the instrument IDs before constructing the client.
+    #[must_use]
+    pub fn with_instrument_ids(self, ids: Vec<InstrumentId>) -> ScopedKalshiExecutionClientConfig {
+        ScopedKalshiExecutionClientConfig {
+            config: self,
+            instrument_ids: ids,
+            opening_window: None,
+        }
     }
 
     /// Returns whether both explicit credential fields contain non-empty values.
@@ -463,7 +639,7 @@ fn validate_endpoint(
     Ok(())
 }
 
-fn validate_instrument_ids(ids: &[InstrumentId]) -> ConfigResult<()> {
+pub(crate) fn validate_instrument_ids(ids: &[InstrumentId]) -> ConfigResult<()> {
     check_unique_values("instrument_ids", ids)?;
 
     for id in ids {
@@ -473,6 +649,12 @@ fn validate_instrument_ids(ids: &[InstrumentId]) -> ConfigResult<()> {
     }
 
     Ok(())
+}
+
+/// Excludes only an identified market outside an explicit position scope.
+pub(crate) fn position_excluded(instrument_ids: &[InstrumentId], ticker: &str) -> bool {
+    !instrument_ids.is_empty()
+        && parse_instrument_id(ticker).is_ok_and(|id| !instrument_ids.contains(&id))
 }
 
 fn validate_positive(field: &str, value: u64) -> ConfigResult<()> {

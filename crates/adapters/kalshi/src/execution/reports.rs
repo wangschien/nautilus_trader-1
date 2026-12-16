@@ -279,6 +279,11 @@ pub fn fill(
     let commission = Money::from_decimal_exact(value.fee_cost.0, Currency::USD())?;
     let ts_event = timestamp(&value.created_time)?;
     let venue_order_id = VenueOrderId::new_checked(&value.order_id)?;
+    // OpenAPI fill_id and trade_id are the same public trade identity.
+    anyhow::ensure!(
+        !value.fill_id.is_empty() && value.trade_id == value.fill_id,
+        "fill identity conflict"
+    );
     let trade_id = TradeId::new_checked(&value.fill_id)?;
     let client_order_id = client_id(&order.client_order_id)?;
 

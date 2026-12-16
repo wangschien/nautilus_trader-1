@@ -19,15 +19,18 @@ use std::{
 };
 
 use nautilus_common::{cache::Cache, live::sender::EventSender, messages::DataEvent};
-use nautilus_core::{UUID4, UnixNanos};
+use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_model::{
+    accounts::AccountAny,
     data::{Data, InstrumentClose},
-    identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId},
     orders::{Order, OrderAny},
     reports::{FillReport, OrderStatusReport},
     types::Quantity,
 };
 use rust_decimal::Decimal;
+
+use super::fill_registry::FillRegistry;
 
 static SCOPES: OnceLock<Mutex<Vec<Scope>>> = OnceLock::new();
 
@@ -35,6 +38,7 @@ struct Scope {
     id: UUID4,
     sender: EventSender<DataEvent>,
     barrier: Weak<Mutex<SettlementBarrier>>,
+    registry: Weak<Mutex<FillRegistry>>,
 }
 
 #[derive(Debug)]
@@ -44,6 +48,7 @@ impl Registration {
     pub(super) fn new(
         sender: EventSender<DataEvent>,
         barrier: &Arc<Mutex<SettlementBarrier>>,
+        registry: &Arc<Mutex<FillRegistry>>,
     ) -> Self {
         let id = UUID4::new();
         let mut scopes = SCOPES
@@ -55,6 +60,7 @@ impl Registration {
             id,
             sender,
             barrier: Arc::downgrade(barrier),
+            registry: Arc::downgrade(registry),
         });
 
         Self(id)
@@ -85,15 +91,16 @@ pub(super) struct SettlementBarrier {
     blocked: bool,
     tracked: HashSet<InstrumentId>,
     receipts: HashMap<ClientOrderId, Receipt>,
-    reports: HashMap<TradeId, (InstrumentId, VenueOrderId)>,
     seals: HashMap<InstrumentId, Seal>,
 }
 
+/// Per-order cumulative and terminal requirements. Owned fill identity lives in the registry.
+///
+/// Design:592. `Receipt.trades` is not a second obligation list.
 #[derive(Debug)]
 struct Receipt {
     start: UnixNanos,
     instrument_id: InstrumentId,
-    trades: HashSet<TradeId>,
     filled: Quantity,
     terminal: bool,
 }
@@ -102,10 +109,12 @@ struct Receipt {
 struct Seal {
     value: Decimal,
     timestamp: UnixNanos,
-    exposure: Option<Decimal>,
+    // Signed exposure and when this settlement's execution evidence was first installed
+    exposure: Option<(Decimal, UnixNanos)>,
     prepared: bool,
     received: bool,
     released: bool,
+    requested: bool,
 }
 
 impl SettlementBarrier {
@@ -114,7 +123,6 @@ impl SettlementBarrier {
         self.observed = false;
 
         for seal in self.seals.values_mut() {
-            seal.prepared = false;
             seal.received = false;
         }
     }
@@ -130,20 +138,15 @@ impl SettlementBarrier {
             Receipt {
                 start: order.ts_init(),
                 instrument_id: order.instrument_id(),
-                trades: order.trade_ids().into_iter().copied().collect(),
                 filled: order.filled_qty(),
                 terminal: order.is_closed(),
             },
         );
     }
 
-    pub(super) fn recovery_start(&self, start: UnixNanos, prior: UnixNanos) -> UnixNanos {
-        let start = if self.reports.is_empty() {
-            start
-        } else {
-            start.min(prior)
-        };
-
+    /// Cumulative order receipts pull the window back. Fill debt is pinned by the caller
+    /// from the registry before this runs. Design:592, Design:68.
+    pub(super) fn recovery_start(&self, start: UnixNanos) -> UnixNanos {
         self.receipts
             .values()
             .fold(start, |start, receipt| start.min(receipt.start))
@@ -164,12 +167,30 @@ impl SettlementBarrier {
         self.blocked
     }
 
+    /// Remove a refused close so a later pre-settlement read is not treated as final.
+    ///
+    /// `request` records a seal even when it returns false. Recovery then requires
+    /// finalized market metadata for every unreleased request. A released seal stays.
+    #[cfg(test)]
+    pub(super) fn withdraw_unreleased(&mut self, id: InstrumentId) {
+        if self.seals.get(&id).is_some_and(|seal| !seal.released) {
+            self.seals.remove(&id);
+        }
+    }
+
     pub(super) fn requested(&self) -> Vec<(InstrumentId, Decimal, UnixNanos)> {
         self.seals
             .iter()
             .filter(|(id, seal)| self.tracked.contains(id) && !seal.released)
             .map(|(id, seal)| (*id, seal.value, seal.timestamp))
             .collect()
+    }
+
+    pub(super) fn unprepared(&self) -> impl Iterator<Item = (InstrumentId, Decimal, UnixNanos)> + '_ {
+        self.seals
+            .iter()
+            .filter(|(id, seal)| self.tracked.contains(id) && !seal.released && !seal.prepared)
+            .map(|(id, seal)| (*id, seal.value, seal.timestamp))
     }
 
     pub(super) fn check_signature(
@@ -206,59 +227,66 @@ impl SettlementBarrier {
             prepared: false,
             received: false,
             released: false,
+            requested: false,
         });
 
         if seal.exposure.is_none() {
-            seal.exposure = Some(exposure);
+            seal.exposure = Some((exposure, get_atomic_clock_realtime().get_time_ns()));
         }
 
         seal.prepared = true;
         Ok(())
     }
 
-    pub(super) fn observe(&mut self, cache: &Cache, account: AccountId) {
+    /// `open_fills` is the registry's unresolved fill instruments. Design:592.
+    pub(super) fn observe(
+        &mut self,
+        cache: &Cache,
+        account: AccountId,
+        open_fills: &HashSet<InstrumentId>,
+        due_cash: Option<nautilus_core::UUID4>,
+    ) -> Option<String> {
         for id in &self.tracked {
             if let Some(close) = cache.instrument_close(id) {
                 self.seals.entry(*id).or_insert(Seal {
                     value: close.close_price.as_decimal(),
                     timestamp: close.ts_event,
-                    exposure: Some(Decimal::ZERO),
+                    exposure: Some((Decimal::ZERO, UnixNanos::default())),
                     prepared: false,
                     received: false,
                     released: true,
+                    requested: false,
                 });
             }
         }
 
-        self.observed = cache
-            .account(&account)
-            .and_then(|account| account.last_event())
-            .and_then(|event| event.info)
-            .is_some_and(|info| {
-                info.get("kalshi_session")
-                    .and_then(serde_json::Value::as_str)
-                    == Some(self.session.as_str())
-            });
+        let info = match cache.account(&account).as_deref() {
+            Some(AccountAny::Cash(cash))
+                if !cash.base.calculate_account_state && !cash.allow_borrowing =>
+            {
+                cash.base.base_last_event()
+                    .filter(|event| due_cash.is_none_or(|id| event.event_id == id))
+                    .and_then(|event| event.info)
+            }
+            _ => None,
+        };
+        let session = info
+            .as_ref()
+            .and_then(|info| info.get("kalshi_session"))
+            .and_then(serde_json::Value::as_str);
+        self.observed = session == Some(self.session.as_str());
+        let sampled_at = info
+            .as_ref()
+            .and_then(|info| info.get("kalshi_balance_sampled_at"))
+            .and_then(serde_json::Value::as_u64)
+            .map(UnixNanos::from);
 
         self.receipts.retain(|id, receipt| {
             !cache.order_ref(id).is_some_and(|order| {
                 order.instrument_id() == receipt.instrument_id
                     && order.filled_qty() >= receipt.filled
                     && (!receipt.terminal || order.is_closed())
-                    && receipt
-                        .trades
-                        .iter()
-                        .all(|trade| order.trade_ids().contains(&trade))
             })
-        });
-
-        self.reports.retain(|trade, (id, venue)| {
-            !cache
-                .client_order_id(venue)
-                .and_then(|client| cache.order_ref(client))
-                .is_some_and(|order| {
-                    order.instrument_id() == *id && order.trade_ids().contains(&trade)
-                })
         });
 
         for (id, seal) in &mut self.seals {
@@ -267,15 +295,18 @@ impl SettlementBarrier {
                 .iter()
                 .map(|position| position.signed_decimal_qty())
                 .sum();
+            let fills_open = open_fills.contains(id);
             seal.received = !self
                 .receipts
                 .values()
                 .any(|receipt| receipt.instrument_id == *id)
-                && !self
-                    .reports
-                    .values()
-                    .any(|(instrument, _)| instrument == id)
-                && seal.exposure == Some(net);
+                && !fills_open
+                && seal.exposure.is_some_and(|(exposure, prepared_at)| {
+                    let payable = exposure > Decimal::ZERO && seal.value > Decimal::ZERO
+                        || exposure < Decimal::ZERO && seal.value < Decimal::ONE;
+                    exposure == net
+                        && (!payable || sampled_at.is_some_and(|sample| sample > prepared_at))
+                });
             if let Some(close) = cache.instrument_close(id) {
                 if close.close_price.as_decimal() != seal.value || close.ts_event != seal.timestamp
                 {
@@ -287,19 +318,16 @@ impl SettlementBarrier {
                         .receipts
                         .values()
                         .any(|receipt| receipt.instrument_id == *id);
-                seal.received &= !self
-                    .reports
-                    .values()
-                    .any(|(instrument, _)| instrument == id);
+                seal.received &= !fills_open;
                 seal.released = true;
             }
         }
+        session.map(str::to_owned)
     }
 
+    /// Track the instrument. The fill obligation itself is the registry row. Design:592.
     pub(super) fn admit_fill(&mut self, fill: &FillReport) {
         self.track(fill.instrument_id);
-        self.reports
-            .insert(fill.trade_id, (fill.instrument_id, fill.venue_order_id));
     }
 
     pub(super) fn admit_order(&mut self, report: &OrderStatusReport) {
@@ -308,7 +336,6 @@ impl SettlementBarrier {
             let receipt = self.receipts.entry(id).or_insert(Receipt {
                 start: report.ts_accepted,
                 instrument_id: report.instrument_id,
-                trades: HashSet::new(),
                 filled: report.filled_qty,
                 terminal: false,
             });
@@ -317,7 +344,7 @@ impl SettlementBarrier {
         }
     }
 
-    fn request(&mut self, close: InstrumentClose) -> anyhow::Result<bool> {
+    fn request(&mut self, close: InstrumentClose, registry: &FillRegistry) -> anyhow::Result<bool> {
         let seal = self.seals.entry(close.instrument_id).or_insert(Seal {
             value: close.close_price.as_decimal(),
             timestamp: close.ts_event,
@@ -325,16 +352,20 @@ impl SettlementBarrier {
             prepared: false,
             received: false,
             released: false,
+            requested: false,
         });
 
         anyhow::ensure!(
             seal.value == close.close_price.as_decimal() && seal.timestamp == close.ts_event,
             "final close contradicts execution settlement"
         );
-        Ok(!self.blocked
-            && self.observed
-            && (!self.tracked.contains(&close.instrument_id)
-                || (seal.prepared || seal.released) && seal.received))
+        let tracked = self.tracked.contains(&close.instrument_id);
+        if tracked && !seal.prepared && !seal.released && !seal.requested {
+            seal.requested = true;
+            registry.request_evidence();
+        }
+        Ok(!self.blocked && self.observed
+            && (!tracked || (seal.prepared || seal.released) && seal.received))
     }
 }
 
@@ -351,22 +382,36 @@ pub(crate) fn publish_close(
         .iter()
         .filter(|scope| scope.sender.same_channel(sender))
         .collect();
-    let barriers: Option<Vec<_>> = matching
+    let upgraded: Option<Vec<_>> = matching
         .iter()
-        .map(|scope| scope.barrier.upgrade())
+        .map(|scope| scope.barrier.upgrade().zip(scope.registry.upgrade()))
         .collect();
 
-    let Some(barriers) = barriers else {
+    let Some(upgraded) = upgraded else {
         return Ok(false);
     };
 
-    let mut guards: Vec<_> = barriers
+    // Every matching barrier, then every matching registry, in registration order.
+    let mut barriers: Vec<_> = upgraded
         .iter()
-        .map(|barrier| barrier.lock().expect("settlement barrier lock"))
+        .map(|(barrier, _)| barrier.lock().expect("settlement barrier lock"))
+        .collect();
+    let registries: Vec<_> = upgraded
+        .iter()
+        .map(|(_, registry)| registry.lock().expect("fill registry"))
         .collect();
     let mut allowed = true;
-    for state in &mut guards {
-        allowed &= state.request(close)?;
+    for (state, registry) in barriers.iter_mut().zip(&registries) {
+        allowed &= state.request(close, registry)?;
+    }
+    for registry in &registries {
+        if registry.has_identity_conflict()
+            || registry
+                .open_fill_instruments()
+                .contains(&close.instrument_id)
+        {
+            allowed = false;
+        }
     }
 
     if !allowed {
@@ -377,7 +422,7 @@ pub(crate) fn publish_close(
         .send(DataEvent::Data(Data::InstrumentClose(close)))
         .map_err(|_| anyhow::anyhow!("close event receiver closed"))?;
 
-    for state in &mut guards {
+    for state in &mut barriers {
         state
             .seals
             .get_mut(&close.instrument_id)
@@ -411,8 +456,10 @@ mod tests {
         let sender: EventSender<_> = sender.into();
         let first = Arc::new(Mutex::new(SettlementBarrier::default()));
         let second = Arc::new(Mutex::new(SettlementBarrier::default()));
-        let first_registration = Registration::new(sender.clone(), &first);
-        let second_registration = Registration::new(sender.clone(), &second);
+        let first_registry = FillRegistry::shared();
+        let second_registry = FillRegistry::shared();
+        let first_registration = Registration::new(sender.clone(), &first, &first_registry);
+        let second_registration = Registration::new(sender.clone(), &second, &second_registry);
         first.lock().unwrap().observed = true;
         assert!(!publish_close(&sender, close()).unwrap());
         assert!(output.try_recv().is_err());
@@ -436,7 +483,8 @@ mod tests {
         let (first, _first_output) = tokio::sync::mpsc::unbounded_channel();
         let first: EventSender<_> = first.into();
         let barrier = Arc::new(Mutex::new(SettlementBarrier::default()));
-        let _registration = Registration::new(first, &barrier);
+        let registry = FillRegistry::shared();
+        let _registration = Registration::new(first, &barrier, &registry);
         let (second, mut output) = tokio::sync::mpsc::unbounded_channel();
         let second: EventSender<_> = second.into();
         assert!(publish_close(&second, close()).unwrap());
@@ -451,7 +499,8 @@ mod tests {
         let (sender, output) = tokio::sync::mpsc::unbounded_channel();
         let sender: EventSender<_> = sender.into();
         let barrier = Arc::new(Mutex::new(SettlementBarrier::default()));
-        let _registration = Registration::new(sender.clone(), &barrier);
+        let registry = FillRegistry::shared();
+        let _registration = Registration::new(sender.clone(), &barrier, &registry);
         barrier.lock().unwrap().observed = true;
         drop(output);
         assert_eq!(
@@ -461,12 +510,88 @@ mod tests {
         assert!(!barrier.lock().unwrap().sealed(close().instrument_id));
     }
 
+    fn assert_observed_close_withheld(trade_id: &str, empty_scope: bool) {
+        let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
+        let sender: EventSender<_> = sender.into();
+        let barrier = Arc::new(Mutex::new(SettlementBarrier::default()));
+        barrier.lock().unwrap().observed = true;
+        let registry = FillRegistry::shared();
+        let _registration = Registration::new(sender.clone(), &barrier, &registry);
+        registry.lock().unwrap().retain_rest(
+            "fill-t2",
+            trade_id,
+            "DEMO",
+            "order-a",
+            UnixNanos::from(1),
+            None,
+        );
+        let targets = registry.lock().unwrap().open_fill_instruments();
+        assert_eq!(targets.is_empty(), empty_scope);
+        assert!(!publish_close(&sender, close()).unwrap());
+        assert!(output.try_recv().is_err());
+        assert!(!barrier.lock().unwrap().sealed(close().instrument_id));
+    }
+
+    #[rstest]
+    fn fill_debt_on_the_close_instrument_withholds_publication() {
+        assert_observed_close_withheld("fill-t2", false);
+
+        let (other_sender, mut other_output) = tokio::sync::mpsc::unbounded_channel();
+        let other_sender: EventSender<_> = other_sender.into();
+        let other_barrier = Arc::new(Mutex::new(SettlementBarrier::default()));
+        other_barrier.lock().unwrap().observed = true;
+        let other_registry = FillRegistry::shared();
+        let _other_registration =
+            Registration::new(other_sender.clone(), &other_barrier, &other_registry);
+        other_registry.lock().unwrap().retain_rest(
+            "fill-u",
+            "fill-u",
+            "OTHER",
+            "order-b",
+            UnixNanos::from(1),
+            None,
+        );
+        assert!(publish_close(&other_sender, close()).unwrap());
+        assert!(matches!(
+            other_output.try_recv().unwrap(),
+            DataEvent::Data(Data::InstrumentClose(actual)) if actual == close()
+        ));
+
+        let (shared, mut shared_output) = tokio::sync::mpsc::unbounded_channel();
+        let shared: EventSender<_> = shared.into();
+        let clean_barrier = Arc::new(Mutex::new(SettlementBarrier::default()));
+        let debt_barrier = Arc::new(Mutex::new(SettlementBarrier::default()));
+        clean_barrier.lock().unwrap().observed = true;
+        debt_barrier.lock().unwrap().observed = true;
+        let clean_registry = FillRegistry::shared();
+        let debt_registry = FillRegistry::shared();
+        debt_registry.lock().unwrap().retain_rest(
+            "fill-t2",
+            "fill-t2",
+            "DEMO",
+            "order-a",
+            UnixNanos::from(2),
+            None,
+        );
+        let _clean = Registration::new(shared.clone(), &clean_barrier, &clean_registry);
+        let _debt = Registration::new(shared.clone(), &debt_barrier, &debt_registry);
+        assert!(!publish_close(&shared, close()).unwrap());
+        assert!(shared_output.try_recv().is_err());
+        assert!(!clean_barrier.lock().unwrap().sealed(close().instrument_id));
+        assert!(!debt_barrier.lock().unwrap().sealed(close().instrument_id));
+    }
+
+    #[rstest]
+    fn limited_identity_conflict_withholds_observed_close() {
+        assert_observed_close_withheld("trade-t2", true);
+    }
+
     #[rstest]
     fn pending_closes_remain_requested_across_invalidations() {
         let mut barrier = SettlementBarrier::default();
         let close = close();
         barrier.track(close.instrument_id);
-        assert!(!barrier.request(close).unwrap());
+        assert!(!barrier.request(close, &FillRegistry::new()).unwrap());
         let expected = vec![(
             close.instrument_id,
             close.close_price.as_decimal(),
@@ -485,9 +610,9 @@ mod tests {
         let mut barrier = SettlementBarrier::default();
         barrier.track(close.instrument_id);
         barrier.invalidate("reconnected");
-        barrier.observe(&cache, "KALSHI-001".into());
+        barrier.observe(&cache, "KALSHI-001".into(), &HashSet::new(), None);
         barrier.observed = true;
-        assert!(barrier.request(close).unwrap());
+        assert!(barrier.request(close, &FillRegistry::new()).unwrap());
         assert_eq!(barrier.requested(), Vec::new());
         assert!(barrier.sealed(close.instrument_id));
         barrier.receipts.insert(
@@ -495,14 +620,13 @@ mod tests {
             Receipt {
                 start: UnixNanos::from(1),
                 instrument_id: close.instrument_id,
-                trades: HashSet::new(),
                 filled: Quantity::from("0.01"),
                 terminal: false,
             },
         );
 
-        barrier.observe(&cache, "KALSHI-001".into());
+        barrier.observe(&cache, "KALSHI-001".into(), &HashSet::new(), None);
         barrier.observed = true;
-        assert!(!barrier.request(close).unwrap());
+        assert!(!barrier.request(close, &FillRegistry::new()).unwrap());
     }
 }

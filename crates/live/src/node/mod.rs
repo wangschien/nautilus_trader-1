@@ -711,6 +711,7 @@ impl LiveNode {
         &mut self,
         deadline: dst::time::Instant,
         integrated: bool,
+        data_deferred: &mut bool,
     ) -> EngineConnectionStatus {
         log::info!(
             "Awaiting engine connections ({:?} timeout)...",
@@ -720,14 +721,30 @@ impl LiveNode {
         let interval = Duration::from_millis(100);
 
         loop {
-            if self.handle.should_stop() {
-                log::warn!("Stop signal received, aborting connection wait");
-                return EngineConnectionStatus::StopRequested;
+            if let Some(status) = self.startup_abort_status() {
+                return status;
             }
 
-            if self.kernel.is_shutdown_requested() {
-                log::warn!("Shutdown signal received, aborting connection wait");
-                return EngineConnectionStatus::ShutdownRequested;
+            let mut receivers = RunnerReceivers::for_startup(&mut self.runner, &self.handle);
+            buffer_execution_events(&mut self.pending, &mut receivers, integrated);
+
+            if integrated {
+                if !self.pending.exec_evts.is_empty() {
+                    self.flush_startup_data_for_execution(data_deferred);
+                }
+
+                for event in self.pending.exec_evts.drain(..) {
+                    event.dispatch(|event| {
+                        self.exec_manager
+                            .dispatch_exec_event(event, &self.kernel.exec_engine);
+                    });
+                }
+            } else {
+                self.drain_standalone_execution(Some(data_deferred));
+            }
+
+            if let Some(status) = self.startup_abort_status() {
+                return status;
             }
 
             if self.kernel.check_engines_connected() {
@@ -740,14 +757,18 @@ impl LiveNode {
                 break;
             }
 
-            let mut receivers = RunnerReceivers::for_startup(&mut self.runner, &self.handle);
-            drive_with_event_buffering(
-                dst::time::sleep(interval.min(deadline - now)),
-                &mut self.pending,
-                &mut receivers,
-                integrated,
-            )
-            .await;
+            let receivers = RunnerReceivers::for_startup(&mut self.runner, &self.handle);
+            tokio::select! {
+                biased;
+
+                () = dst::time::sleep(interval.min(deadline - now)) => {}
+                Some(handler) = receivers.time_evt.recv(), if integrated => {
+                    let _ = AsyncRunner::handle_time_event(handler);
+                }
+                Some(event) = receivers.exec_evt.recv() => {
+                    self.pending.push_exec_event(event, integrated);
+                }
+            }
         }
 
         self.log_connection_status();
@@ -1203,9 +1224,10 @@ impl LiveNode {
             )
         });
 
+        let mut data_deferred = false;
         let Some(exec_result) = complete_before_signal(
             stop_signal.as_mut(),
-            self.connect_exec_phase(deadline, integrated),
+            self.connect_exec_phase(deadline, integrated, &mut data_deferred),
         )
         .await
         else {
@@ -1215,6 +1237,7 @@ impl LiveNode {
         self.flush_startup_events(
             integrated,
             matches!(exec_result, Ok(EngineConnectionStatus::Connected)),
+            data_deferred,
         );
 
         let status = match exec_result {
@@ -1290,7 +1313,7 @@ impl LiveNode {
         self.finish_startup_trader(integrated).await
     }
 
-    fn flush_startup_events(&mut self, integrated: bool, connected: bool) {
+    fn flush_startup_events(&mut self, integrated: bool, connected: bool, mut data_deferred: bool) {
         let runner = self
             .runner
             .as_mut()
@@ -1299,7 +1322,13 @@ impl LiveNode {
         if integrated {
             buffer_time_and_execution(&mut self.pending, &mut receivers);
             buffer_system(&mut self.pending, &mut receivers);
-            runner.flush_pending_data_once();
+            if !connected
+                || !data_deferred
+                || (!self.pending.exec_evts.is_empty() && !receivers.data_evt.is_empty())
+            {
+                runner.flush_pending_data_once();
+            }
+
             self.pending.drain(|event| {
                 self.exec_manager
                     .dispatch_exec_event(event, &self.kernel.exec_engine);
@@ -1308,27 +1337,52 @@ impl LiveNode {
             buffer_execution_events(&mut self.pending, &mut receivers, false);
 
             if connected {
-                runner.flush_pending_data_once();
+                if !data_deferred {
+                    runner.flush_pending_data_once();
+                }
             } else if !receivers.data_evt.is_empty() {
                 // Retain the snapshot for retry until queued instruments reach the cache
                 return;
             }
 
-            self.drain_standalone_execution();
+            let flush_for_execution = connected && data_deferred;
+            self.drain_standalone_execution(flush_for_execution.then_some(&mut data_deferred));
         }
     }
 
-    fn drain_standalone_execution(&mut self) {
+    fn flush_startup_data_for_execution(&mut self, data_deferred: &mut bool) {
+        let runner = self
+            .runner
+            .as_mut()
+            .expect("runner retained during startup");
+        if !runner.channels_mut().data_evt_rx.is_empty() {
+            runner.flush_pending_data_once();
+            let channels = runner.channels_mut();
+            // A second data-only pass would consume work generated by the first snapshot.
+            *data_deferred = !channels.data_evt_rx.is_empty() || !channels.data_cmd_rx.is_empty();
+        }
+    }
+
+    fn drain_standalone_execution(&mut self, mut flush_data: Option<&mut bool>) {
         for event in std::mem::take(&mut self.pending.exec_evts) {
             let rooted = event.is_rooted();
-            event.dispatch(|event| match event {
-                ExecutionEvent::Data(_) => self.pending.defer_exec_event(event, rooted),
+            event.dispatch(|event| {
+                if matches!(event, ExecutionEvent::Data(_)) {
+                    self.pending.defer_exec_event(event, rooted);
+                    return;
+                }
+
+                if let Some(data_deferred) = flush_data.take() {
+                    self.flush_startup_data_for_execution(data_deferred);
+                }
+
                 // The engine publishes raw startup reports before deduplicating fills
-                ExecutionEvent::Report(ExecutionReport::Fill(_)) => {
+                if matches!(event, ExecutionEvent::Report(ExecutionReport::Fill(_))) {
                     self.exec_manager
                         .dispatch_exec_event(event, &self.kernel.exec_engine);
+                } else {
+                    self.process_exec_event(event);
                 }
-                event => self.process_exec_event(event),
             });
         }
     }
@@ -2156,6 +2210,7 @@ impl LiveNode {
         &mut self,
         deadline: dst::time::Instant,
         integrated: bool,
+        data_deferred: &mut bool,
     ) -> anyhow::Result<EngineConnectionStatus> {
         if let Some(status) = self.startup_abort_status() {
             return Ok(status);
@@ -2174,7 +2229,9 @@ impl LiveNode {
             client_connect_timeout("exec-connect", engine.client_connection_failures())
         })??;
 
-        Ok(self.await_engines_connected(deadline, integrated).await)
+        Ok(self
+            .await_engines_connected(deadline, integrated, data_deferred)
+            .await)
     }
 
     fn startup_abort_reason(&self) -> Option<&'static str> {
@@ -3811,8 +3868,15 @@ mod tests {
             connected: bool,
             trace: Rc<RefCell<Vec<String>>>,
             gate: tokio::sync::oneshot::Receiver<()>,
+            readiness: Option<StartupReadiness>,
         },
         Failure,
+    }
+
+    #[derive(Debug)]
+    struct StartupReadiness {
+        connect_returned: Option<tokio::sync::oneshot::Sender<()>>,
+        applied: Rc<std::cell::Cell<bool>>,
     }
 
     #[derive(Debug)]
@@ -3827,15 +3891,22 @@ mod tests {
     #[async_trait::async_trait(?Send)]
     impl ExecutionClient for FillReportClient {
         fn is_connected(&self) -> bool {
-            match self.outcome {
-                FillReportClientOutcome::Startup { connected, .. } => connected,
+            match &self.outcome {
+                FillReportClientOutcome::Startup {
+                    connected,
+                    readiness,
+                    ..
+                } => *connected && readiness.as_ref().is_none_or(|gate| gate.applied.get()),
                 _ => true,
             }
         }
 
         async fn connect(&mut self) -> anyhow::Result<()> {
             if let FillReportClientOutcome::Startup {
-                connected, gate, ..
+                connected,
+                gate,
+                readiness,
+                ..
             } = &mut self.outcome
             {
                 let sender = get_exec_event_sender();
@@ -3844,9 +3915,13 @@ mod tests {
                     .build();
                 sender.send(ExecutionEvent::Order(OrderEventAny::Submitted(submitted)))?;
                 gate.await?;
-                sender.send(stub_exec_event())?;
-                sender.send(stub_accepted_batch_event())?;
                 *connected = true;
+                if let Some(readiness) = readiness {
+                    readiness.connect_returned.take().unwrap().send(()).unwrap();
+                } else {
+                    sender.send(stub_exec_event())?;
+                    sender.send(stub_accepted_batch_event())?;
+                }
             }
 
             Ok(())
@@ -10054,7 +10129,9 @@ mod tests {
         handle.stop();
 
         let deadline = dst::time::Instant::now() + Duration::from_secs(1);
-        let status = node.await_engines_connected(deadline, false).await;
+        let status = node
+            .await_engines_connected(deadline, false, &mut false)
+            .await;
 
         assert_eq!(status, EngineConnectionStatus::StopRequested);
         assert!(handle.should_stop());
@@ -10068,7 +10145,9 @@ mod tests {
         node.kernel().shutdown_flag().set(true);
 
         let deadline = dst::time::Instant::now() + Duration::from_secs(1);
-        let status = node.await_engines_connected(deadline, false).await;
+        let status = node
+            .await_engines_connected(deadline, false, &mut false)
+            .await;
 
         assert_eq!(status, EngineConnectionStatus::ShutdownRequested);
     }
@@ -11390,8 +11469,17 @@ mod tests {
     fn startup_node_with_gated_client(
         gate: tokio::sync::oneshot::Receiver<()>,
     ) -> (LiveNode, Rc<RefCell<Vec<String>>>) {
+        startup_node_with_readiness_gate(gate, None, LiveNodeConfig::default().timeout_connection)
+    }
+
+    fn startup_node_with_readiness_gate(
+        gate: tokio::sync::oneshot::Receiver<()>,
+        readiness: Option<StartupReadiness>,
+        timeout_connection: Duration,
+    ) -> (LiveNode, Rc<RefCell<Vec<String>>>) {
         let config = LiveNodeConfig {
             delay_post_stop: Duration::ZERO,
+            timeout_connection,
             ..Default::default()
         };
 
@@ -11407,6 +11495,7 @@ mod tests {
                 gate,
                 connected: false,
                 trace: trace.clone(),
+                readiness,
             },
         }));
 
@@ -11424,6 +11513,14 @@ mod tests {
         gate: tokio::sync::oneshot::Receiver<()>,
     ) -> (LiveNode, Rc<RefCell<Vec<String>>>) {
         let (node, trace) = startup_node_with_gated_client(gate);
+        trace_startup_execution(&trace, |_| {});
+        (node, trace)
+    }
+
+    fn trace_startup_execution(
+        trace: &Rc<RefCell<Vec<String>>>,
+        on_report: impl Fn(ExecutionReport) + 'static,
+    ) {
         let orders = trace.clone();
         msgbus::register_order_event_endpoint(
             MessagingSwitchboard::exec_engine_process(),
@@ -11439,12 +11536,11 @@ mod tests {
         let reports = trace.clone();
         msgbus::register_execution_report_endpoint(
             MessagingSwitchboard::exec_engine_reconcile_execution_report(),
-            TypedIntoHandler::from(move |_: ExecutionReport| {
+            TypedIntoHandler::from(move |report: ExecutionReport| {
+                on_report(report);
                 reports.borrow_mut().push("report".to_string());
             }),
         );
-
-        (node, trace)
     }
 
     #[rstest]
@@ -11498,6 +11594,157 @@ mod tests {
             node.stop().await.unwrap();
         }
 
+        node.dispose();
+    }
+
+    #[derive(Clone, Copy)]
+    enum ReadinessResult {
+        Applied,
+        Timeout,
+        Stop,
+    }
+
+    #[rstest]
+    #[case::applied(ReadinessResult::Applied)]
+    #[case::timeout(ReadinessResult::Timeout)]
+    #[case::stop(ReadinessResult::Stop)]
+    #[tokio::test]
+    async fn test_startup_services_execution_arriving_during_readiness(
+        #[case] expected: ReadinessResult,
+        #[values(false, true)] integrated: bool,
+    ) {
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let (connected, connect_returned) = tokio::sync::oneshot::channel();
+        let applied = Rc::new(std::cell::Cell::new(false));
+        let readiness = StartupReadiness {
+            connect_returned: Some(connected),
+            applied: applied.clone(),
+        };
+        let timeout = if matches!(expected, ReadinessResult::Timeout) {
+            Duration::from_millis(250)
+        } else {
+            Duration::from_secs(2)
+        };
+        let (mut node, trace) = startup_node_with_readiness_gate(gate, Some(readiness), timeout);
+        let handle = node.handle();
+        let cache = node.kernel().cache();
+        let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+        let instrument_id = instrument.id();
+        let follow_up = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
+        let follow_up_id = follow_up.id();
+
+        trace_startup_execution(&trace, {
+            let cache = cache.clone();
+            move |report| {
+                let ExecutionReport::Fill(fill) = report else {
+                    panic!("Expected a fill report");
+                };
+                assert_eq!(fill.instrument_id, instrument_id);
+                let cache = cache.borrow();
+                assert!(cache.instrument(&fill.instrument_id).is_some());
+                assert!(cache.instrument(&follow_up_id).is_none());
+            }
+        });
+
+        msgbus::subscribe_instruments(
+            msgbus::switchboard::get_instrument_topic(instrument_id).into(),
+            msgbus::TypedHandler::from(move |_: &InstrumentAny| {
+                get_data_event_sender()
+                    .send(DataEvent::Data(follow_up.clone().into()))
+                    .unwrap();
+            }),
+            None,
+        );
+
+        if matches!(expected, ReadinessResult::Applied) {
+            let handle = handle.clone();
+            msgbus::subscribe_instruments(
+                msgbus::switchboard::get_instrument_topic(follow_up_id).into(),
+                msgbus::TypedHandler::from(move |_: &InstrumentAny| {
+                    assert_ne!(handle.state(), NodeState::Starting);
+                }),
+                None,
+            );
+        }
+
+        let sender = get_exec_event_sender();
+        let start = async {
+            if integrated {
+                node.run_with_mode(NodeRunMode::Hosted).await
+            } else {
+                node.start().await
+            }
+        };
+        let drive = async {
+            release.send(()).unwrap();
+            connect_returned.await.unwrap();
+            assert_eq!(handle.state(), NodeState::Starting);
+            assert!(!applied.get());
+            assert!(cache.borrow().instrument(&instrument_id).is_none());
+            let ExecutionEvent::Report(ExecutionReport::Fill(mut fill)) = stub_exec_event() else {
+                unreachable!();
+            };
+            fill.instrument_id = instrument_id;
+            get_data_event_sender()
+                .send(DataEvent::Data(instrument.into()))
+                .unwrap();
+            sender
+                .send(ExecutionEvent::Report(ExecutionReport::Fill(fill)))
+                .unwrap();
+            sender.send(stub_accepted_batch_event()).unwrap();
+            while trace.borrow().len() < 4 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                trace.borrow().as_slice(),
+                [
+                    "Submitted O-001",
+                    "report",
+                    "Accepted O-017",
+                    "Accepted O-023"
+                ],
+            );
+
+            match expected {
+                ReadinessResult::Applied => {
+                    applied.set(true);
+                    if integrated {
+                        while !handle.is_running() {
+                            tokio::task::yield_now().await;
+                        }
+                        handle.stop();
+                    }
+                }
+                ReadinessResult::Stop => handle.stop(),
+                ReadinessResult::Timeout => {}
+            }
+        };
+
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(biased; start, drive)
+        })
+        .await
+        .unwrap();
+        match expected {
+            ReadinessResult::Applied => {
+                result.unwrap();
+                assert_eq!(trace.borrow().last().map(String::as_str), Some("query"));
+                if !integrated {
+                    assert!(cache.borrow().instrument(&follow_up_id).is_none());
+                    node.stop().await.unwrap();
+                }
+                assert!(cache.borrow().instrument(&follow_up_id).is_some());
+            }
+            ReadinessResult::Timeout => {
+                let error = result.unwrap_err();
+                assert!(error.to_string().contains("readiness"), "{error:#}");
+                assert_eq!(trace.borrow().len(), 4);
+            }
+            ReadinessResult::Stop => {
+                result.unwrap();
+                assert_eq!(trace.borrow().len(), 4);
+            }
+        }
         node.dispose();
     }
 

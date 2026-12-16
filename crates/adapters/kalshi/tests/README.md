@@ -87,6 +87,86 @@ native-only.
 | TC-D73                           | Partial        | Unsubscribe and disconnect release demand. Shared trader retirement is not wired to this adapter.                                                                                            |
 | TC-D74, TC-D75                   | Not applicable | No DeFi pool feeds.                                                                                                                                                                          |
 
+## Individual maker-order regression set
+
+This set covers one selected instrument and one fresh execution client per window. Orders are
+individual post-only GTC or GTD limits with distinct client, venue and trade identities. The accepted
+mutations are native price amendment and individual cancellation. Failed startup reconciliation
+blocks strategy startup and trading. Account-wide notifications from prior windows remain a risk.
+
+M marks maker lifecycle and startup acceptance. G marks mandatory shared-boundary protections.
+A synthetic or taker G fixture proves the named protection. All conformance tests continue to run.
+
+| Set | Exact selectors | Protected behavior | Freeze clause |
+| --- | --- | --- | --- |
+| M | `execution_stream::scoped_startup_reconciles_and_accepts_a_post_only_order_with_previous_exposure::case_1_unsettled`<br>`execution_stream::scoped_startup_reconciles_and_accepts_a_post_only_order_with_previous_exposure::case_2_exited` | Selected maker submit with previous exposure | B1-2, B1-4a, R1/R13 |
+| M | `execution::stream::tests::real_cash_and_fill_complete_while_recovery_is_parked::case_7_second_fill`<br>`execution::stream::tests::real_cash_and_fill_complete_while_recovery_is_parked::case_8_final_close_with_second_fill_unresolved` | Maker reservation, subsequent fills and close hold | B1-3, B1-5b, R1/R7/R18 |
+| M | `execution_stream::native_limit_matrix_recovers_final_state_and_exact_wire::case_3::side_1_OrderSide__Buy`<br>`execution_stream::native_limit_matrix_recovers_final_state_and_exact_wire::case_3::side_2_OrderSide__Sell` | Post-only GTD wire, expiry and Cash for both sides | B1-4a, R2 |
+| G | `execution::stream::tests::proof_case_02_ws_before_and_during_rest_three_readings` | Missing WS proof blocks readiness and the matching execution applies once | B1-4b, B1-5a, R6 |
+| G | `execution::reports::tests::invalid_fill_economics_or_identity_fail::case_1`<br>`execution::reports::tests::invalid_fill_economics_or_identity_fail::case_2`<br>`execution::reports::tests::invalid_fill_economics_or_identity_fail::case_3`<br>`execution::reports::tests::invalid_fill_economics_or_identity_fail::case_4`<br>`execution::reports::tests::invalid_fill_economics_or_identity_fail::case_5`<br>`execution::reports::tests::invalid_fill_economics_or_identity_fail::case_6`<br>`execution::reports::tests::invalid_fill_economics_or_identity_fail::case_7` | Reject invalid REST parent identity and economics | B1-5a, R6 |
+| G | `execution::stream::tests::proof_case_08_exact_receipt_beats_duplicate_decline_three_readings` | One manager fill and one canonical trade through replay | B1-4b, R7 |
+| G | `execution::reports::tests::position_preserves_sign_flat_and_exact_fields::case_1`<br>`execution::reports::tests::position_preserves_sign_flat_and_exact_fields::case_2`<br>`execution::reports::tests::position_preserves_sign_flat_and_exact_fields::case_3` | Exact signed and flat position reports | B1-3, R11 |
+| G | `execution::context::tests::final_close_waits_for_each_offsetting_fill_in_the_canonical_cache` | Close requires both offsetting trades | B1-4c, B1-5b, R12 |
+| G | `execution::stream::tests::piece6_engine_first_flat_fills_withhold_close::case_1_clean_flat`<br>`execution::stream::tests::piece6_engine_first_flat_fills_withhold_close::case_2_fills_after_cash`<br>`execution::stream::tests::piece6_engine_first_flat_fills_withhold_close::case_3_cash_after_fills` | Flat Cache and two deliveries with close still pending | B1-4c, B1-5b, R12 |
+| G | `execution::stream::tests::scoped_previous_settlement_cannot_obstruct_recovery::case_1_before_live`<br>`execution::stream::tests::scoped_previous_settlement_cannot_obstruct_recovery::case_2_before_archived`<br>`execution::stream::tests::scoped_previous_settlement_cannot_obstruct_recovery::case_3_handoff_to_archive`<br>`execution::stream::tests::scoped_previous_settlement_cannot_obstruct_recovery::case_4_during_collection`<br>`execution::stream::tests::scoped_previous_settlement_cannot_obstruct_recovery::case_5_preparation_drain` | Previous position messages produce no old-market lookup, output or readiness loss | B1-2, B1-8, R13 |
+| G | `execution::reports::tests::fill_preserves_every_report_field_and_authoritative_fee::case_2` | Exact reported maker fee and execution fields | B1-3, R15 |
+| G | `execution::tests::unavailable_cache_borrow_sets_verification_due_and_stays_pending` | Borrow contention preserves unresolved evidence and the exact later receipt | B1-2, R16 |
+| G | `execution::stream::tests::piece6_recorded_rejection_resolves_once_and_retries::case_1_purged_timer`<br>`execution::stream::tests::piece6_recorded_rejection_resolves_once_and_retries::case_2_present_order_command` | Contended decline resolves with one retry | B1-2, R16 |
+| G | `execution::stream::tests::piece6_unavailable_conflict_does_not_credit_t` | Contradictory receipt preserves debt and economics | B1-2, R16 |
+| G | `execution::stream::tests::proof_send_channel_failure_restores_noticed_three_readings` | Enqueue failure preserves prior fill and later delivers once | B1-2, R17 |
+| G | `execution::stream::tests::proof_case_06_first_decline_three_readings` | Engine decline leaves no canonical fill or position | B1-2, R17 |
+| G | `execution::stream::tests::piece6_matching_venue_time_opens_on_exact_receipt` | Exact receipt permits progress with one trade and the original fee | B1-2, R17 |
+| G | `execution::stream::tests::settled_position_requires_final_market_evidence::case_1`<br>`execution::stream::tests::settled_position_requires_final_market_evidence::case_2` | Settlement requires finalized metadata | B1-5b, R18 |
+| G | `execution::settlement::tests::pending_closes_remain_requested_across_invalidations` | Invalidation preserves exact pending close | B1-5b, R18 |
+| M | `execution_stream::failed_bootstrap_closes_the_started_private_transport::case_1`<br>`execution_stream::failed_bootstrap_closes_the_started_private_transport::case_2`<br>`execution_stream::failed_bootstrap_closes_the_started_private_transport::case_3` | Bootstrap failure disconnects and emits nothing | B1-2, R19 |
+| M | `execution_stream::scoped_startup_preserves_cold_opening_failure::case_1_positive`<br>`execution_stream::scoped_startup_preserves_cold_opening_failure::case_2_negative`<br>`execution_stream::scoped_startup_preserves_cold_opening_failure::case_3_positive_with_previous_notice`<br>`execution_stream::scoped_startup_preserves_cold_opening_failure::case_4_negative_with_previous_notice` | Typed cold-start position failure for both signs | B1-2, R19 |
+| M | `execution_stream::scoped_livenode_aborts_when_required_startup_mass_collection_fails` | Startup mass collection failure stops the node before strategy starts or writes | B1-2, R19 |
+| M | `execution_stream::maker_native_change_preserves_identity_and_cash::case_1_gtc_amend_cancel`<br>`execution_stream::maker_native_change_preserves_identity_and_cash::case_2_gtd_amend_cancel`<br>`execution_stream::maker_native_change_preserves_identity_and_cash::case_3_fill_during_amend`<br>`execution_stream::maker_native_change_preserves_identity_and_cash::case_4_fill_during_cancel` | Native maker amendment, cancellation, identity and Cash through both fill races | B1-3, B1-4a |
+| M | `execution_stream::maker_ws_before_ack_requires_rest_and_applies_once` | Actual pre-ack WS notice requires REST evidence and replays once | B1-3, B1-4b |
+| M | `execution_stream::maker_distinct_partial_fills_preserve_each_order::case_1_unequal`<br>`execution_stream::maker_distinct_partial_fills_preserve_each_order::case_2_offsetting` | Both canonical trade histories with signed or flat exposure and exact Cash | B1-3, B1-4c |
+| M | `execution_stream::maker_cancel_404_recovers_fill_and_preserves_resting_order` | Actual cancel 404 recovers the maker fill and preserves the sibling hold | B1-3, B1-4d |
+| G | `execution::stream::tests::maker_notice_requires_matching_rest_venue_order` | Reject mismatched WS and REST venue IDs and unequal REST fill and trade IDs | B1-5a |
+| G | `execution::stream::tests::maker_pending_close_survives_delayed_final_metadata::case_1_yes`<br>`execution::stream::tests::maker_pending_close_survives_delayed_final_metadata::case_2_no` | One pending close through delayed final metadata and invalidation, then explicit publication | B1-5b |
+
+Compatibility exclusions (B1-6)
+
+- P1 batch submit, batch cancel, cancel-all and chunking. P2 reduce-only and competing reduction capacity.
+- P3 same-client replacement, stopped or failed client reuse, and retired worker installation.
+- P4 duplicate client IDs and repeated command claims. P5 one legitimate fill assigned to two orders.
+- P6 multiple actively traded instruments competing for commands. P7 IOC, FOK and non-post-only trading.
+- P8 quantity-only decrease. P9 artificial generation transfer, fence and rollback combinations.
+
+Deferred production behavior (B1-8)
+
+- Block 3 owns duplicate recovery balance reads and actual read cadence (RP-34).
+- Block 4 owns prior-window account-wide Fill and UserOrder readiness loss, queued foreign notifications
+  invalidating a pass (RP-62), and missing subaccount annotations discarding genuine evidence (RP-97).
+- Block 5b2 returns complete standalone fill groups independently when a sibling lacks a parent or
+  execution detail (RP-67/RP-68). Targeted and mass reports fail on required gaps. The internal witness
+  checks cumulative recovery evidence after fill-page and position-source failures.
+
+Run from the repository root for B1-9.
+
+```bash
+RUSTUP_TOOLCHAIN=1.100.1 CARGO_TARGET_DIR=/data/cargo-targets/nautilus cargo test --locked --offline -p nautilus-kalshi --lib
+RUSTUP_TOOLCHAIN=1.100.1 CARGO_TARGET_DIR=/data/cargo-targets/nautilus cargo test --locked --offline -p nautilus-kalshi --test integration execution_stream
+```
+
+Expect 834 library cases and 384 execution-stream cases to pass with zero failures and zero ignored.
+Confirm all 57 selected cases pass, including 37 library cases and 20 execution-stream cases.
+
+## Block 6 acceptance
+
+The full suites expect 890 library, 403 execution-stream, 13 typed-balance, and 141 execution
+report cases. This includes the 57 Block 1 selectors above. The six Block 6 cases cover individual
+command isolation, unresolved receipts on the owner timer, and partial fills sharing one report parent.
+
+## Block 7 acceptance
+
+Expect 892 library, 403 execution-stream, 13 typed-balance, and 141 execution report cases.
+The two new maker cases cover pending partials with venue-backed Cash and canonical receipts
+that arrive before worker delivery. Both check exactly-once execution through the engine.
+
 ## Execution cases
 
 | Case                                                       | Result         | Evidence                                                                                                                            |
