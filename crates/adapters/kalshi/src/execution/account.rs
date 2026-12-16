@@ -516,6 +516,7 @@ mod tests {
         use nautilus_model::types::{Price, Quantity};
 
         FillTerms {
+            liquidity_side: nautilus_model::enums::LiquiditySide::Taker,
             side,
             quantity: Quantity::from(qty),
             price: Price::from(price),

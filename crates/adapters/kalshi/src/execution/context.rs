@@ -572,6 +572,7 @@ pub(super) fn snapshot_fill_terms(fill: &Fill) -> Option<FillTerms> {
     reports::complementary(fill.yes_price_dollars, fill.no_price_dollars).ok()?;
     Some(FillTerms {
         side: reports::direction(fill.book_side, fill.outcome_side).ok()?,
+        liquidity_side: reports::fill_liquidity(fill),
         quantity: Quantity::from_decimal(fill.count_fp.0).ok()?,
         price: Price::from_decimal(fill.yes_price_dollars.0).ok()?,
         commission: Money::from_decimal_exact(fill.fee_cost.0, Currency::USD()).ok()?,
@@ -1580,10 +1581,17 @@ impl PrivateState {
             }
 
             let mut order = context.order.clone();
-            if !order.trade_ids().contains(&&fill.trade_id) {
-                // The framework may claim an external order after the report was sent
-                fill.strategy_id = order.strategy_id();
-                order.apply(OrderEventAny::Filled(fill.clone()))?;
+            match order_fill_receipt(&order, fill.trade_id, fill.account_id, terms) {
+                super::CacheLookup::Exact => {}
+                super::CacheLookup::Missing => {
+                    // The framework may claim an external order after the report was sent
+                    fill.strategy_id = order.strategy_id();
+                    order.apply(OrderEventAny::Filled(fill.clone()))?;
+                }
+                _ => {
+                    registry.note_recovery_disagreement(client, fill.trade_id, true);
+                    continue;
+                }
             }
             if !sealed && !covered {
                 let net = self
@@ -3088,7 +3096,7 @@ impl PrivateState {
                     terms.quantity,
                     terms.price,
                     terms.commission,
-                    nautilus_model::enums::LiquiditySide::NoLiquiditySide,
+                    terms.liquidity_side,
                     Some(id),
                     None,
                     terms.ts_event,
@@ -3164,7 +3172,12 @@ impl PrivateState {
                 )
             };
             withheld |= !usable;
-            let already_on_order = order.trade_ids().contains(&&fill.trade_id);
+            let receipt = order_fill_receipt(&order, fill.trade_id, fill.account_id, terms);
+            if receipt == super::CacheLookup::Conflict {
+                withheld = true;
+                continue;
+            }
+            let already_on_order = receipt == super::CacheLookup::Exact;
             if !from_venue && !accepted && !pending {
                 withheld = true;
                 continue;
@@ -3634,7 +3647,7 @@ impl PrivateState {
             }
 
             let mut registry = self.registry.lock().expect("fill registry");
-            let received =
+            let receipt =
                 Self::check_fill_report(&registry, cache, &mut barrier, report, &mut active)?;
 
             // Conversion already handed off complete owned observations. For an
@@ -3650,7 +3663,8 @@ impl PrivateState {
                     None,
                 );
             }
-            if !received {
+            if receipt == super::CacheLookup::Missing {
+                // Only a missing application needs admission through the settlement barrier.
                 barrier.admit_fill(report);
                 self.start = self.start.min(report.ts_event);
                 changed = true;
@@ -3715,9 +3729,9 @@ impl PrivateState {
 
         for report in fills {
             let registry = self.registry.lock().expect("fill registry");
-            let received = Self::check_fill_report(&registry, cache, barrier, report, active)?;
+            let receipt = Self::check_fill_report(&registry, cache, barrier, report, active)?;
             rewinds |= !omitted.contains(&report.venue_order_id)
-                && !received
+                && receipt == super::CacheLookup::Missing
                 && report.ts_event <= through;
         }
 
@@ -3745,7 +3759,7 @@ impl PrivateState {
         barrier: &mut SettlementBarrier,
         report: &FillReport,
         active: &mut super::ReportTrades,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<super::CacheLookup> {
         anyhow::ensure!(
             !fill_conflicts(registry, report),
             "fill report conflicts with the named private fill notice"
@@ -3753,10 +3767,16 @@ impl PrivateState {
         let id = report
             .client_order_id
             .or_else(|| cache.client_order_id(&report.venue_order_id).copied());
-        let received = id.is_some_and(|id| super::has_trade(cache, active, id, report.trade_id));
+        let terms = terms_of(report);
+        let receipt = id.map_or(super::CacheLookup::Missing, |id| {
+            super::fill_receipt(cache, active, id, report)
+        });
+        let agrees = id.is_none_or(|id| registry.source_agrees(id, report.trade_id, terms));
+        let received = agrees && receipt == super::CacheLookup::Exact;
         let covered = id.is_some_and(|id| {
             registry.is_accepted(id, report.trade_id)
-                && registry.source_agrees(id, report.trade_id, terms_of(report))
+                && agrees
+                && receipt != super::CacheLookup::Conflict
         });
 
         if !received
@@ -3767,7 +3787,11 @@ impl PrivateState {
             anyhow::bail!("unapplied fill report after settlement");
         }
 
-        Ok(received)
+        Ok(if agrees {
+            receipt
+        } else {
+            super::CacheLookup::Conflict
+        })
     }
 
     /// Captures a validated row before another row or a stale plan can discard it.
@@ -3807,6 +3831,14 @@ impl PrivateState {
             "private fill identity or fee mismatch"
         );
         let client = order.client_order_id();
+        if !registry.observe_owner_agreement(
+            Some(client),
+            fill.trade_id,
+            Some(fill.venue_order_id),
+            Some(fill.instrument_id),
+        ) {
+            return Ok(());
+        }
         registry.observe_bound(
             client,
             fill.trade_id,
@@ -3815,7 +3847,17 @@ impl PrivateState {
             Some(fill.venue_order_id),
             Some(fill.instrument_id),
         );
-        registry.observe_candidate(client, fill.trade_id, terms_of(fill));
+        let terms = terms_of(fill);
+        if order_fill_receipt(order, fill.trade_id, fill.account_id, terms)
+            == super::CacheLookup::Conflict
+        {
+            if registry.expectation(client, fill.trade_id).is_none() {
+                registry.observe_candidate(client, fill.trade_id, terms);
+            }
+            registry.note_recovery_disagreement(client, fill.trade_id, true);
+            return Ok(());
+        }
+        registry.observe_candidate(client, fill.trade_id, terms);
         if !mapped_order(source)
             && !self.allows_unmapped_fill_replay(client)
             && registry.followed_decline(client, fill.trade_id)
@@ -3854,9 +3896,15 @@ impl PrivateState {
         .and_then(|quantity| order.filled_qty().as_decimal().checked_add(quantity))
         .is_some_and(|quantity| source.fill_count_fp.0 <= quantity)
             && fills.iter().all(|fill| {
-                order.trade_ids().contains(&&fill.trade_id)
-                    || registry.application_proved(id, fill.trade_id)
-                        && registry.source_agrees(id, fill.trade_id, terms_of(fill))
+                let terms = terms_of(fill);
+                registry.source_agrees(id, fill.trade_id, terms)
+                    && match order_fill_receipt(order, fill.trade_id, fill.account_id, terms) {
+                        super::CacheLookup::Exact => true,
+                        super::CacheLookup::Missing => {
+                            registry.application_proved(id, fill.trade_id)
+                        }
+                        _ => false,
+                    }
             })
     }
 
@@ -5250,6 +5298,30 @@ fn reservation_after_delivery(
     .map(Some)
 }
 
+fn order_fill_receipt(
+    order: &OrderAny,
+    trade: TradeId,
+    account: AccountId,
+    terms: FillTerms,
+) -> super::CacheLookup {
+    if !order.trade_ids().contains(&&trade) {
+        return super::CacheLookup::Missing;
+    }
+    let prior = order
+        .events_ref()
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            OrderEventAny::Filled(fill) if fill.trade_id == trade => Some(fill),
+            _ => None,
+        });
+    if prior.and_then(|fill| super::scoped_fill_terms(order, fill, account)) == Some(terms) {
+        super::CacheLookup::Exact
+    } else {
+        super::CacheLookup::Conflict
+    }
+}
+
 fn admitted_quantity(order: &OrderAny, registry: &FillRegistry) -> anyhow::Result<Decimal> {
     covered_quantity(order, registry, |_| true)
 }
@@ -5310,7 +5382,7 @@ fn recovery_fill_conflicts(registry: &FillRegistry, report: &FillReport) -> bool
         report.trade_id,
         report.instrument_id.symbol.as_str(),
         report.venue_order_id.as_str(),
-    )
+    ) || !registry.owner_agrees(report.client_order_id, report.trade_id, terms_of(report))
 }
 
 pub(super) fn terms_of(fill: &FillReport) -> FillTerms {
@@ -5319,6 +5391,7 @@ pub(super) fn terms_of(fill: &FillReport) -> FillTerms {
         quantity: fill.last_qty,
         price: fill.last_px,
         commission: fill.commission,
+        liquidity_side: fill.liquidity_side,
         venue_order_id: fill.venue_order_id,
         instrument_id: fill.instrument_id,
         ts_event: fill.ts_event,
@@ -7451,6 +7524,188 @@ mod tests {
     }
 
     #[rstest]
+    #[case::standalone(false)]
+    #[case::mass_status(true)]
+    fn report_admission_compares_cached_fill_terms(#[case] mass: bool) {
+        let instrument = instrument();
+        let source = source(&instrument, OrderSide::Buy);
+        let (emitter, mut output) = emitter();
+        let mut state = state(
+            submitted(&instrument, OrderSide::Buy, "client-a"),
+            &instrument,
+        );
+        let exact = report(&source, &instrument, emitter.account_id());
+        let client = exact.client_order_id.unwrap();
+        let plan = state
+            .plan_order(
+                &source,
+                std::slice::from_ref(&exact),
+                &instrument,
+                &emitter,
+                exact.ts_init,
+            )
+            .unwrap()
+            .unwrap();
+        state.apply_plans(vec![plan], &emitter).unwrap();
+        observe_queued_test_fills(&mut state, &mut output);
+
+        let mut cache = Cache::default();
+        cache
+            .add_order(state.orders[&client].order.clone(), None, None, false)
+            .unwrap();
+        let ready = Arc::new(AtomicBool::new(true));
+        state
+            .registry
+            .lock()
+            .unwrap()
+            .attach_ready(Arc::clone(&ready));
+        let registry = Arc::clone(&state.registry);
+        let start = state.start;
+        let mut admit = |report: &FillReport| {
+            let omitted = HashSet::new();
+            let mut recheck = |_: &PrivateState, _: &mut FillRegistry| Ok(());
+            let omissions = mass.then(|| ReportOmissions {
+                orders: &omitted,
+                through: Ok(None),
+                recheck: &mut recheck,
+                active: Default::default(),
+            });
+            registry
+                .lock()
+                .unwrap()
+                .observe_report(client, report.trade_id, terms_of(report));
+            state
+                .admit_reports(
+                    &cache,
+                    &[],
+                    std::slice::from_ref(report),
+                    &HashMap::new(),
+                    omissions,
+                    false,
+                )
+                .unwrap();
+        };
+
+        admit(&exact);
+        assert!(ready.load(std::sync::atomic::Ordering::Acquire));
+        let mut changed = exact.clone();
+        changed.ts_event = UnixNanos::from(exact.ts_event.as_u64() + 1);
+        admit(&changed);
+        assert!(!ready.load(std::sync::atomic::Ordering::Acquire));
+        assert!(
+            registry
+                .lock()
+                .unwrap()
+                .verification_is_due(client, exact.trade_id)
+        );
+        assert_eq!(
+            registry.lock().unwrap().obligation_floor(),
+            Some(exact.ts_event)
+        );
+        assert!(
+            !state.reports_admitted,
+            "the parked recovery can finish its checks"
+        );
+        assert_eq!(state.start, start);
+        assert!(output.try_recv().is_err());
+        let cached = cache.order(&client).unwrap();
+        assert_eq!(cached.trade_ids(), vec![&exact.trade_id]);
+        assert_eq!(cached.filled_qty(), exact.last_qty);
+        assert_eq!(cached.leaves_qty(), Quantity::from("1.25"));
+    }
+
+    #[rstest]
+    fn recovery_rejects_a_repeat_claimed_by_another_order() {
+        let instrument = instrument();
+        let original = source(&instrument, OrderSide::Buy);
+        let (emitter, mut output) = emitter();
+        let mut state = state(
+            submitted(&instrument, OrderSide::Buy, "client-a"),
+            &instrument,
+        );
+        state.restore(submitted(&instrument, OrderSide::Buy, "client-b"));
+        let mut other = original.clone();
+        other.client_order_id = "client-b".into();
+        other.order_id = "order-b".into();
+
+        let fill = report(&original, &instrument, emitter.account_id());
+        let client = fill.client_order_id.unwrap();
+        let plan = state
+            .plan_order(
+                &original,
+                std::slice::from_ref(&fill),
+                &instrument,
+                &emitter,
+                fill.ts_init,
+            )
+            .unwrap()
+            .unwrap();
+        state.apply_plans(vec![plan], &emitter).unwrap();
+        observe_queued_test_fills(&mut state, &mut output);
+        let first_order = state.orders[&client].order.clone();
+        assert_eq!(first_order.filled_qty(), fill.last_qty);
+
+        let repeated = report(&other, &instrument, emitter.account_id());
+        assert_eq!(repeated.trade_id, fill.trade_id);
+        if let Ok(Some(plan)) =
+            state.plan_order(&other, &[repeated], &instrument, &emitter, fill.ts_init)
+        {
+            state.apply_plans(vec![plan], &emitter).unwrap();
+        }
+        while let Ok(event) = output.try_recv() {
+            assert!(!matches!(
+                event,
+                ExecutionEvent::Order(OrderEventAny::Filled(_))
+            ));
+        }
+        let wrong_order = &state.orders[&ClientOrderId::from("client-b")].order;
+        assert!(wrong_order.trade_ids().is_empty());
+        assert_eq!(
+            state.orders[&client].order.filled_qty(),
+            first_order.filled_qty()
+        );
+        {
+            let registry = state.registry.lock().unwrap();
+            assert_eq!(
+                registry.expectation(client, fill.trade_id),
+                Some(terms_of(&fill))
+            );
+            assert!(registry.verification_is_due(client, fill.trade_id));
+        }
+
+        let mut additional = fill.clone();
+        additional.trade_id = TradeId::from("independent-execution");
+        let mut updated = original;
+        updated.fill_count_fp = FixedPoint(Decimal::new(150, 2));
+        updated.remaining_count_fp = FixedPoint(Decimal::new(50, 2));
+        let original_trade = fill.trade_id;
+        let new_trade = additional.trade_id;
+        let plan = state
+            .plan_order(
+                &updated,
+                &[fill, additional],
+                &instrument,
+                &emitter,
+                UnixNanos::from(544),
+            )
+            .unwrap()
+            .unwrap();
+        state.apply_plans(vec![plan], &emitter).unwrap();
+        let mut emitted = Vec::new();
+        while let Ok(event) = output.try_recv() {
+            if let ExecutionEvent::Order(OrderEventAny::Filled(fill)) = event {
+                emitted.push(fill.trade_id);
+                observe_test_fill(&mut state, fill);
+            }
+        }
+        assert_eq!(emitted, [new_trade]);
+        let order = &state.orders[&client].order;
+        assert_eq!(order.trade_ids(), vec![&original_trade, &new_trade]);
+        assert_eq!(order.filled_qty(), Quantity::from("1.50"));
+        assert_eq!(order.leaves_qty(), Quantity::from("0.50"));
+    }
+
+    #[rstest]
     fn full_fill_and_stale_terminal_replay_preserve_the_completed_order() {
         let instrument = instrument();
         let mut source = source(&instrument, OrderSide::Buy);
@@ -7526,6 +7781,51 @@ mod tests {
             OrderStatus::Filled
         );
         assert_eq!(state.positions[&instrument.id], Decimal::from(2));
+
+        // Both report instants fall within the stale parent, so only the changed execution differs
+        let time = UnixNanos::from(fill.ts_event.as_u64() + 2);
+        let mut stale = source;
+        stale.last_update_time =
+            serde_json::from_value(nautilus_core::datetime::unix_nanos_to_iso8601(time).into())
+                .unwrap();
+        assert!(
+            state
+                .plan_order(
+                    &stale,
+                    std::slice::from_ref(&fill),
+                    &instrument,
+                    &emitter,
+                    UnixNanos::from(547),
+                )
+                .unwrap()
+                .is_none()
+        );
+        let mut changed = fill.clone();
+        changed.ts_event = UnixNanos::from(fill.ts_event.as_u64() + 1);
+        let plan = state
+            .plan_order(
+                &stale,
+                &[changed],
+                &instrument,
+                &emitter,
+                UnixNanos::from(547),
+            )
+            .unwrap()
+            .expect("a contrary fill does not make the stale parent covered");
+        state.apply_plans(vec![plan], &emitter).unwrap();
+        assert!(output.try_recv().is_err());
+        let client = fill.client_order_id.unwrap();
+        let order = &state.orders[&client].order;
+        assert_eq!(order.trade_ids(), vec![&fill.trade_id]);
+        assert_eq!(order.filled_qty(), Quantity::from("2.00"));
+        assert_eq!(order.leaves_qty(), Quantity::zero(2));
+        assert_eq!(state.positions[&instrument.id], Decimal::from(2));
+        let registry = state.registry.lock().unwrap();
+        assert_eq!(
+            registry.expectation(client, fill.trade_id),
+            Some(terms_of(&fill))
+        );
+        assert!(registry.verification_is_due(client, fill.trade_id));
     }
 
     #[rstest]
@@ -8864,6 +9164,7 @@ mod tests {
                 quantity: Quantity::from("0.75"),
                 price: Price::from("0.60"),
                 commission: Money::from("0 USD"),
+                liquidity_side: LiquiditySide::Taker,
                 venue_order_id: VenueOrderId::from(venue),
                 instrument_id: id,
                 ts_event: UnixNanos::from(100),
@@ -11939,6 +12240,7 @@ mod tests {
             quantity: Quantity::from("2.00"),
             price: order_a.price().unwrap(),
             commission: fee,
+            liquidity_side: LiquiditySide::Taker,
             venue_order_id: order_a.venue_order_id().unwrap(),
             instrument_id: instrument.id,
             ts_event,

@@ -3262,6 +3262,7 @@ fn piece6_full_terms(
         quantity: Quantity::from("2"),
         price: Price::from("0.600000"),
         commission: piece6_money("0.0001"),
+        liquidity_side: nautilus_model::enums::LiquiditySide::Taker,
         venue_order_id: VenueOrderId::from(VENUE_ORDER),
         instrument_id: peer.instrument_id,
         ts_event: instant,
@@ -6340,6 +6341,7 @@ async fn piece6_unsent_owned_fill_recollects_on_released_tick() {
     assert!(piece6_take(&mut peer).is_empty());
     let terms = super::super::fill_registry::FillTerms {
         quantity: Quantity::from("1.00"),
+        liquidity_side: nautilus_model::enums::LiquiditySide::Maker,
         ..piece6_full_terms(&peer, t)
     };
     assert_eq!(
@@ -7097,21 +7099,36 @@ async fn piece6_preliminary_reports_promote_existing_row(#[case] claim: bool) {
     peer.shutdown().await;
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParkedReport {
+    Exact,
+    ChangedInstant,
+    WrongClient,
+}
+
 /// The owner reads each report over HTTP while the original fills are still in flight.
 #[rstest]
-#[case::same_instant(false, false)]
-#[case::contrary_then_exact(true, false)]
-#[case::contrary_then_renewed(true, true)]
+#[case::same_instant(false, ParkedReport::Exact, false)]
+#[case::contrary_then_exact(true, ParkedReport::Exact, false)]
+#[case::contrary_then_renewed(true, ParkedReport::ChangedInstant, false)]
+#[case::changed_liquidity(false, ParkedReport::Exact, true)]
+#[case::contrary_then_wrong_client(true, ParkedReport::WrongClient, false)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn piece6_pending_report_objection_survives_acceptance(
-    #[case] changed: bool,
-    #[case] renewed: bool,
+    #[case] changed_time: bool,
+    #[case] parked_report: ParkedReport,
+    #[case] changed_liquidity: bool,
 ) {
+    let changed = changed_time || changed_liquidity;
+    let renewed = parked_report != ParkedReport::Exact;
     let (mut peer, desk, client) = piece6_flat_fixture().await;
     let registry = piece6_registry(&peer);
     client.attach_ready(&registry);
     let t = piece6_ns("2026-10-17T03:31:30Z");
-    let second = UnixNanos::from(t.as_u64() + u64::from(changed));
+    let second = UnixNanos::from(t.as_u64() + u64::from(changed_time));
+    if changed_liquidity {
+        peer.books.lock().unwrap().fills["fills"][0]["is_taker"] = false.into();
+    }
     piece6_set_fee(&peer, TRADE, "0.0001");
     piece6_set_fee(&peer, "trade-b", "0.0001");
 
@@ -7145,12 +7162,15 @@ async fn piece6_pending_report_objection_survives_acceptance(
     run_fill_report(&client.client.borrow(), &peer, false)
         .await
         .unwrap();
-    let second_wire_time = if changed {
+    let second_wire_time = if changed_time {
         piece6_iso(second)
     } else {
         "2026-10-17T04:31:30+01:00".to_owned()
     };
     peer.push_fill(TRADE, "2.00", &second_wire_time);
+    if changed_liquidity {
+        peer.books.lock().unwrap().fills["fills"][0]["is_taker"] = true.into();
+    }
     run_fill_report(&client.client.borrow(), &peer, false)
         .await
         .unwrap();
@@ -7158,6 +7178,17 @@ async fn piece6_pending_report_objection_survives_acceptance(
     assert_eq!(pending.state, Some(ApplicationState::Pending));
     assert_eq!(pending.attempt, before.rows[0].attempt);
     assert_eq!(pending.verification, changed);
+    if changed_liquidity {
+        let terms = registry
+            .lock()
+            .unwrap()
+            .expectation(peer.client_id, peer.trade_id)
+            .unwrap();
+        assert_eq!(
+            terms.liquidity_side,
+            nautilus_model::enums::LiquiditySide::Maker
+        );
+    }
     assert_eq!(pending.floor, Some(t));
     piece6_expect_instant(&peer, t);
     assert!(piece6_split(piece6_take(&mut peer)).fills.is_empty());
@@ -7221,6 +7252,9 @@ async fn piece6_pending_report_objection_survives_acceptance(
         assert_eq!(omitted.window, pre_cash.window);
         let mut exact_rows = exact_rows;
         exact_rows["fills"][0]["created_time"] = piece6_iso(t).into();
+        if changed_liquidity {
+            exact_rows["fills"][0]["is_taker"] = false.into();
+        }
         let mut older = exact_rows["fills"][0].clone();
         older["created_time"] = piece6_iso(UnixNanos::from(t.as_u64() - 1)).into();
         older["fill_id"] = "before-inclusive-floor".into();
@@ -7230,7 +7264,8 @@ async fn piece6_pending_report_objection_survives_acceptance(
         // Start after T so only the obligation can lower the scoped read to it.
         peer.private.state.lock().unwrap().start = UnixNanos::from(t.as_u64() + 1_000_000_000);
         let request_start = http_len(&peer);
-        let (returned, outcome, copy) = piece6_repeat_during_order_read(peer, &client, t, renewed);
+        let (returned, outcome, copy) =
+            piece6_repeat_during_order_read(peer, &client, t, parked_report);
         peer = returned;
         let parked_pass = piece6_pass(&peer, outcome);
         let parked_targets = parked_pass.targets;
@@ -7275,20 +7310,22 @@ async fn piece6_pending_report_objection_survives_acceptance(
             assert!(piece6_connected(&client));
             assert!(piece6_take(&mut peer).is_empty());
 
-            let (report, intake) = copy.expect("the renewed observation's original conversion");
-            let previous = registry.lock().unwrap().occurrence();
-            client
-                .client
-                .borrow()
-                .admit_reports(&[], &[report], Some(&intake), None)
-                .unwrap();
-            assert_eq!(registry.lock().unwrap().occurrence(), previous);
-            assert!(piece6_connected(&client));
-            assert!(
-                piece6_row(&registry, peer.client_id, peer.trade_id)
-                    .floor
-                    .is_none()
-            );
+            if parked_report == ParkedReport::ChangedInstant {
+                let (report, intake) = copy.expect("the renewed observation's original conversion");
+                let previous = registry.lock().unwrap().occurrence();
+                client
+                    .client
+                    .borrow()
+                    .admit_reports(&[], &[report], Some(&intake), None)
+                    .unwrap();
+                assert_eq!(registry.lock().unwrap().occurrence(), previous);
+                assert!(piece6_connected(&client));
+                assert!(
+                    piece6_row(&registry, peer.client_id, peer.trade_id)
+                        .floor
+                        .is_none()
+                );
+            }
         }
         let targets = peer.http_targets.lock().unwrap();
         let seconds = i64::try_from(t.as_u64() / 1_000_000_000).unwrap();
@@ -7333,6 +7370,9 @@ async fn piece6_pending_report_objection_survives_acceptance(
             "an exact report preserves the grant"
         );
         peer.push_fill(TRADE, "2.00", &piece6_iso(second));
+        if changed_liquidity {
+            peer.books.lock().unwrap().fills["fills"][0]["is_taker"] = true.into();
+        }
         run_fill_report(&client.client.borrow(), &peer, false)
             .await
             .unwrap();
@@ -7356,7 +7396,7 @@ fn piece6_repeat_during_order_read(
     peer: ProofPeer,
     client: &Piece6Watches,
     time: UnixNanos,
-    renewed: bool,
+    parked_report: ParkedReport,
 ) -> (
     ProofPeer,
     RecoveryOutcome,
@@ -7391,12 +7431,18 @@ fn piece6_repeat_during_order_read(
     };
     assert!(can_clear());
 
-    let source = serde_json::from_value(park.orders["orders"][0].clone()).unwrap();
+    let mut source: super::super::VenueOrder =
+        serde_json::from_value(park.orders["orders"][0].clone()).unwrap();
     let mut raw =
         serde_json::from_value::<super::super::Fill>(park.fills["fills"][0].clone()).unwrap();
-    if renewed {
-        raw.created_time =
-            serde_json::from_value(piece6_iso(UnixNanos::from(time.as_u64() + 1)).into()).unwrap();
+    match parked_report {
+        ParkedReport::Exact => {}
+        ParkedReport::ChangedInstant => {
+            raw.created_time =
+                serde_json::from_value(piece6_iso(UnixNanos::from(time.as_u64() + 1)).into())
+                    .unwrap();
+        }
+        ParkedReport::WrongClient => source.client_order_id = "wrong-client".into(),
     }
     let mut intake = super::super::ReportIntake::default();
     let client = client.client.borrow();
@@ -7406,16 +7452,22 @@ fn piece6_repeat_during_order_read(
     let report = client
         .fill_report(&raw, &source, collected_at, &mut intake)
         .now_or_never()
-        .expect("conversion uses the already cached definition")
-        .unwrap();
-    client
-        .admit_reports(&[], std::slice::from_ref(&report), Some(&intake), None)
-        .unwrap();
-    assert_eq!(can_clear(), !renewed);
+        .expect("conversion uses the already cached definition");
+    let copy = if parked_report == ParkedReport::WrongClient {
+        assert!(report.is_err());
+        None
+    } else {
+        let report = report.unwrap();
+        client
+            .admit_reports(&[], std::slice::from_ref(&report), Some(&intake), None)
+            .unwrap();
+        (parked_report == ParkedReport::ChangedInstant).then_some((report, intake))
+    };
+    assert_eq!(can_clear(), parked_report == ParkedReport::Exact);
     assert!(!worker.is_finished());
     drop(park);
     let (peer, outcome) = worker.join().expect("parked worker collection");
-    (peer, outcome, renewed.then_some((report, intake)))
+    (peer, outcome, copy)
 }
 
 /// The later malformed row fails conversion, after T has become eligible.
@@ -7970,6 +8022,7 @@ fn piece6_real_discharge_keeps_omission_closed() {
             quantity: Quantity::from("2"),
             price: Price::from("0.600000"),
             commission: piece6_money("0.0001"),
+            liquidity_side: nautilus_model::enums::LiquiditySide::Taker,
             venue_order_id: VenueOrderId::from("order-a"),
             instrument_id: nautilus_model::identifiers::InstrumentId::from("KX.KALSHI"),
             ts_event: UnixNanos::from(1_792_207_890_000_000_000),

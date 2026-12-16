@@ -287,12 +287,6 @@ pub fn fill(
     let trade_id = TradeId::new_checked(&value.fill_id)?;
     let client_order_id = client_id(&order.client_order_id)?;
 
-    let liquidity = if value.is_taker {
-        LiquiditySide::Taker
-    } else {
-        LiquiditySide::Maker
-    };
-
     let report = FillReport::new(
         account_id,
         instrument.id,
@@ -302,7 +296,7 @@ pub fn fill(
         qty,
         px,
         commission,
-        liquidity,
+        fill_liquidity(value),
         client_order_id,
         None,
         ts_event,
@@ -311,6 +305,14 @@ pub fn fill(
     );
 
     Ok(report)
+}
+
+pub(super) fn fill_liquidity(value: &Fill) -> LiquiditySide {
+    if value.is_taker {
+        LiquiditySide::Taker
+    } else {
+        LiquiditySide::Maker
+    }
 }
 
 pub(super) fn position(

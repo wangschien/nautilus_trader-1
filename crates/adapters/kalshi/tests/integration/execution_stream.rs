@@ -4267,12 +4267,39 @@ async fn startup_mass_reports_prior_session_filled_order(
 
         let (harness, mut client, mut output, _data) =
             bootstrap_consumer(&peer, &instrument, false);
+        let has_retained_order = matches!(
+            evidence,
+            "retained"
+                | "retained_unbounded"
+                | "retained_covered"
+                | "retained_stale_position"
+                | "retained_rewinds"
+                | "retained_same_market"
+                | "retained_closing_fill"
+        );
+        let mut retained = instrument.clone();
+        if has_retained_order && evidence != "retained_same_market" {
+            retained.id = "OTHER-MARKET.KALSHI".into();
+            let mut market = peer.market.lock().unwrap().clone();
+            market["ticker"] = retained.id.symbol.as_str().into();
+            peer.market_overrides
+                .lock()
+                .unwrap()
+                .insert(retained.id.symbol.to_string(), market);
+            harness
+                .cache()
+                .borrow_mut()
+                .add_instrument(retained.clone().into())
+                .unwrap();
+        }
+
         let queued = connect_consuming_accounts(&mut client, &mut output).await;
         replay_bootstrap(&queued);
 
-        let park_followup = matches!(evidence, "retained_same_market" | "retained_closing_fill");
-        if park_followup {
-            peer.cutoff_gate.forget_permits(peer.cutoff_gate.available_permits());
+        // Let mass status collect while follow-up recovery waits for its own cutoff response
+        if has_retained_order {
+            peer.cutoff_gate
+                .forget_permits(peer.cutoff_gate.available_permits());
             peer.cutoff_gate.add_permits(1);
         }
 
@@ -4334,14 +4361,8 @@ async fn startup_mass_reports_prior_session_filled_order(
                 peer.orders.lock().unwrap()["orders"][0]["last_update_time"] =
                     canceled.to_string().into();
             }
-            "retained"
-            | "retained_unbounded"
-            | "retained_covered"
-            | "retained_stale_position"
-            | "retained_rewinds"
-            | "retained_same_market"
-            | "retained_closing_fill" => {
-                append_retained_filled_order(&peer, &harness, &instrument, evidence);
+            _ if has_retained_order => {
+                append_retained_filled_order(&peer, &harness, &retained, evidence);
             }
             "flat" => {}
             _ => unreachable!(),
@@ -4349,8 +4370,9 @@ async fn startup_mass_reports_prior_session_filled_order(
 
         let lookback = (evidence != "retained_unbounded").then_some(180);
         let result = client.generate_mass_status(lookback).await;
-        if park_followup {
-            peer.cutoff_gate.add_permits(tokio::sync::Semaphore::MAX_PERMITS - 1);
+        if has_retained_order {
+            peer.cutoff_gate
+                .add_permits(tokio::sync::Semaphore::MAX_PERMITS - 1);
         }
 
         if let Some(expected) = expected_error {
@@ -4413,31 +4435,15 @@ async fn startup_mass_reports_prior_session_filled_order(
 fn append_retained_filled_order(
     peer: &Peer,
     harness: &ExecutionHarness,
-    instrument: &BinaryOption,
+    retained: &BinaryOption,
     evidence: &str,
 ) {
-    let mut retained = instrument.clone();
-    if evidence != "retained_same_market" {
-        retained.id = "OTHER-MARKET.KALSHI".into();
-        let mut market = peer.market.lock().unwrap().clone();
-        market["ticker"] = retained.id.symbol.as_str().into();
-        peer.market_overrides
-            .lock()
-            .unwrap()
-            .insert(retained.id.symbol.to_string(), market);
-        harness
-            .cache()
-            .borrow_mut()
-            .add_instrument(retained.clone().into())
-            .unwrap();
-    }
-
-    bootstrap_ownership(harness, &retained, true, false);
+    bootstrap_ownership(harness, retained, true, false);
     if matches!(
         evidence,
         "retained_closing_fill" | "retained_covered" | "retained_unbounded"
     ) {
-        bootstrap_opening_position(harness, &retained, OrderSide::Sell, "RETAINED-001".into());
+        bootstrap_opening_position(harness, retained, OrderSide::Sell, "RETAINED-001".into());
     }
 
     let mut orders = peer.orders.lock().unwrap();

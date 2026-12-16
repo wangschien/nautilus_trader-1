@@ -43,7 +43,7 @@ use std::{
 use nautilus_common::cache::Cache;
 use nautilus_core::{UUID4, UnixNanos};
 use nautilus_model::{
-    enums::OrderSide,
+    enums::{LiquiditySide, OrderSide},
     events::{OrderEventAny, OrderFilled},
     identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
     orders::{Order, OrderAny},
@@ -104,6 +104,7 @@ pub(super) struct FillTerms {
     pub quantity: Quantity,
     pub price: Price,
     pub commission: Money,
+    pub liquidity_side: LiquiditySide,
     pub venue_order_id: VenueOrderId,
     pub instrument_id: InstrumentId,
     /// Venue execution instant from the validated `FillReport.ts_event`.
@@ -123,6 +124,7 @@ impl FillTerms {
             quantity: fill.last_qty,
             price: fill.last_px,
             commission,
+            liquidity_side: fill.liquidity_side,
             venue_order_id: fill.venue_order_id,
             instrument_id: fill.instrument_id,
             ts_event: fill.ts_event,
@@ -214,6 +216,7 @@ struct PartialFill {
     side: OrderSide,
     quantity: Quantity,
     price: Price,
+    liquidity_side: LiquiditySide,
     venue_order_id: VenueOrderId,
     instrument_id: InstrumentId,
     ts_event: UnixNanos,
@@ -225,6 +228,7 @@ impl PartialFill {
             side: fill.order_side,
             quantity: fill.last_qty,
             price: fill.last_px,
+            liquidity_side: fill.liquidity_side,
             venue_order_id: fill.venue_order_id,
             instrument_id: fill.instrument_id,
             ts_event: fill.ts_event,
@@ -235,6 +239,7 @@ impl PartialFill {
         self.side == terms.side
             && self.quantity == terms.quantity
             && self.price == terms.price
+            && self.liquidity_side == terms.liquidity_side
             && self.venue_order_id == terms.venue_order_id
             && self.instrument_id == terms.instrument_id
             && self.ts_event == terms.ts_event
@@ -746,12 +751,97 @@ impl FillRegistry {
         self.wake(application);
     }
 
+    fn conflicting_binding(
+        &self,
+        client: Option<ClientOrderId>,
+        trade: TradeId,
+        venue: Option<VenueOrderId>,
+        instrument: Option<InstrumentId>,
+    ) -> Option<ClientOrderId> {
+        self.by_trade.get(&trade)?.iter().copied().find(|&id| {
+            let row = &self.bound[&(id, trade)];
+            (row.economics.is_some() || row.applied.is_some() || row.partial_publication.is_some())
+                && (client.is_some_and(|client| client != id)
+                    || !Self::binding_agrees(row, venue, instrument))
+        })
+    }
+
+    fn conflicts_with_intake(
+        &self,
+        client: Option<ClientOrderId>,
+        trade: TradeId,
+        venue: Option<VenueOrderId>,
+        instrument: Option<InstrumentId>,
+    ) -> bool {
+        self.rest.get(&trade).is_some_and(|row| {
+            (row.client.is_some() || row.terms.is_some())
+                && (client
+                    .zip(row.client)
+                    .is_some_and(|(actual, expected)| actual != expected)
+                    || venue.is_some_and(|venue| {
+                        !row.venue_order_id.is_empty() && row.venue_order_id != venue.as_str()
+                    })
+                    || instrument.is_some_and(|instrument| {
+                        !row.ticker.is_empty() && row.ticker != instrument.symbol.as_str()
+                    }))
+        })
+    }
+
+    pub(super) fn owner_agrees(
+        &self,
+        client: Option<ClientOrderId>,
+        trade: TradeId,
+        terms: FillTerms,
+    ) -> bool {
+        let venue = Some(terms.venue_order_id);
+        let instrument = Some(terms.instrument_id);
+        self.conflicting_binding(client, trade, venue, instrument)
+            .is_none()
+            && !self.conflicts_with_intake(client, trade, venue, instrument)
+    }
+
+    pub(super) fn observe_owner_agreement(
+        &mut self,
+        client: Option<ClientOrderId>,
+        trade: TradeId,
+        venue: Option<VenueOrderId>,
+        instrument: Option<InstrumentId>,
+    ) -> bool {
+        let objection_at = if let Some(original) =
+            self.conflicting_binding(client, trade, venue, instrument)
+        {
+            &mut self
+                .bound
+                .get_mut(&(original, trade))
+                .expect("conflicting binding")
+                .objection_at
+        } else if self.conflicts_with_intake(client, trade, venue, instrument) {
+            &mut self
+                .rest
+                .get_mut(&trade)
+                .expect("conflicting intake")
+                .objection_at
+        } else {
+            return true;
+        };
+        let first_objection = *objection_at == 0;
+        // A collector can discharge only observations included in its cutoff.
+        *objection_at = self.occurrence.fetch_add(1, Ordering::AcqRel) + 1;
+        if first_objection {
+            self.revoke_ready(false);
+        }
+        false
+    }
+
     pub(super) fn source_agrees(
         &self,
         client: ClientOrderId,
         trade: TradeId,
         terms: FillTerms,
     ) -> bool {
+        if !self.owner_agrees(Some(client), trade, terms) {
+            return false;
+        }
         self.bound.get(&(client, trade)).map_or_else(
             || {
                 self.rest
@@ -975,7 +1065,8 @@ impl FillRegistry {
         cutoff: u64,
     ) -> bool {
         self.bound.get(&(client, trade)).is_some_and(|row| {
-            !row.receipt_unresolved()
+            self.owner_agrees(Some(client), trade, terms)
+                && !row.receipt_unresolved()
                 && row.economics == Some(terms)
                 && row.matches(terms)
                 && row.objection_at <= cutoff
@@ -1436,6 +1527,14 @@ impl FillRegistry {
         ts_event: UnixNanos,
         terms: Option<FillTerms>,
     ) {
+        if !self.observe_owner_agreement(
+            client,
+            trade,
+            VenueOrderId::new_checked(venue_order_id).ok(),
+            crate::common::parse::parse_instrument_id(ticker).ok(),
+        ) {
+            return;
+        }
         let intake = self.rest.entry(trade).or_insert_with(|| RestIntake {
             ticker: ticker.to_owned(),
             venue_order_id: venue_order_id.to_owned(),
@@ -2317,6 +2416,7 @@ impl FillRegistry {
             quantity: Quantity::from("1.00"),
             price: Price::from("0.50"),
             commission: Money::zero(Currency::USD()),
+            liquidity_side: LiquiditySide::Taker,
         };
         let client = self
             .by_trade
@@ -2352,6 +2452,7 @@ mod tests {
             side: OrderSide::Buy,
             quantity: Quantity::from("2"),
             price: Price::from("0.600000"),
+            liquidity_side: super::LiquiditySide::Maker,
             commission: Money::from_decimal_exact(
                 rust_decimal::Decimal::new(1, 4),
                 Currency::USD(),
@@ -2396,6 +2497,137 @@ mod tests {
             commission,
             None,
         )
+    }
+
+    #[rstest]
+    #[case::liquidity("liquidity")]
+    #[case::side("side")]
+    #[case::quantity("quantity")]
+    #[case::price("price")]
+    #[case::fee("fee")]
+    #[case::currency("currency")]
+    #[case::instant("instant")]
+    fn repeated_report_compares_applied_execution(#[case] changed: &str) {
+        use nautilus_model::{enums::LiquiditySide, reports::FillReport};
+
+        let mut registry = FillRegistry::new();
+        let client = ClientOrderId::from("A");
+        let trade = TradeId::from("T");
+        let original = sample_terms(1_792_207_890_000_000_000);
+        let fill = sample_publication(client, trade, original, Some(original.commission));
+        registry.record_publication(&fill);
+        let mut replay = FillReport::new(
+            fill.account_id,
+            original.instrument_id,
+            original.venue_order_id,
+            trade,
+            original.side,
+            original.quantity,
+            original.price,
+            original.commission,
+            LiquiditySide::Maker,
+            Some(client),
+            None,
+            original.ts_event,
+            original.ts_event,
+            None,
+        );
+        let exact = super::super::context::terms_of(&replay);
+        registry.observe_report(client, trade, exact);
+        assert!(!registry.verification_is_due(client, trade));
+
+        match changed {
+            "liquidity" => replay.liquidity_side = LiquiditySide::Taker,
+            "side" => replay.order_side = OrderSide::Sell,
+            "quantity" => replay.last_qty = Quantity::from("1"),
+            "price" => replay.last_px = Price::from("0.61"),
+            "fee" => replay.commission = Money::zero(Currency::USD()),
+            "currency" => {
+                replay.commission =
+                    Money::from_decimal_exact(original.commission.as_decimal(), Currency::USDT())
+                        .unwrap();
+            }
+            "instant" => replay.ts_event = UnixNanos::from(original.ts_event.as_u64() + 1),
+            _ => unreachable!(),
+        }
+        registry.observe_report(client, trade, super::super::context::terms_of(&replay));
+        assert!(registry.verification_is_due(client, trade));
+        assert_eq!(registry.expectation(client, trade), Some(exact));
+        assert!(registry.is_accepted(client, trade));
+    }
+
+    #[rstest]
+    #[case::client("client")]
+    #[case::venue("venue")]
+    #[case::instrument("instrument")]
+    fn renewed_report_owner_conflict_survives_cutoff(
+        #[case] changed: &str,
+        #[values(false, true)] already_applied: bool,
+    ) {
+        let mut registry = FillRegistry::new();
+        let client = ClientOrderId::from("A");
+        let trade = TradeId::from("T");
+        let original = sample_terms(1_792_207_890_000_000_000);
+        let publication = sample_publication(client, trade, original, Some(original.commission));
+        if already_applied {
+            registry.record_publication(&publication);
+            registry.observe_report(client, trade, original);
+        } else {
+            registry.observe_report(client, trade, original);
+        }
+
+        let mut challenge = original;
+        let mut claimant = client;
+        match changed {
+            "client" => claimant = ClientOrderId::from("B"),
+            "venue" => challenge.venue_order_id = VenueOrderId::from("another-order"),
+            "instrument" => challenge.instrument_id = InstrumentId::from("OTHER.KALSHI"),
+            _ => unreachable!(),
+        }
+        registry.observe_report(claimant, trade, challenge);
+        let cutoff = registry.occurrence();
+        registry.observe_report(claimant, trade, challenge);
+        let renewed = registry.occurrence();
+        assert!(renewed > cutoff);
+        assert_eq!(registry.obligation_floor(), Some(original.ts_event));
+
+        if !already_applied {
+            assert_eq!(registry.rest_rows()[&trade].terms, Some(original));
+            registry.record_publication(&publication);
+        }
+        assert_eq!(registry.expectation(client, trade), Some(original));
+        assert_eq!(registry.accepted_trades(client), vec![trade]);
+        assert_eq!(
+            registry.accepted_receipt(client, trade).unwrap().event_id,
+            publication.event_id
+        );
+        assert!(registry.verification_is_due(client, trade));
+        assert!(registry.resolves_disagreement(
+            client,
+            trade,
+            original,
+            renewed,
+            Some(Decimal::ZERO),
+            Decimal::ZERO
+        ));
+        assert!(!registry.resolves_disagreement(
+            client,
+            trade,
+            original,
+            cutoff,
+            Some(Decimal::ZERO),
+            Decimal::ZERO
+        ));
+        assert!(!registry.resolves_disagreement(
+            client,
+            trade,
+            original,
+            renewed,
+            None,
+            Decimal::ZERO
+        ));
+        registry.resolve_disagreement(client, trade);
+        assert_eq!(registry.obligation_floor(), None);
     }
 
     /// An exact mapped row does not clear a candidate objection. Only discharge does,
