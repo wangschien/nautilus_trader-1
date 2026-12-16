@@ -9145,7 +9145,7 @@ async fn cash_and_fill_recovery(delivery: CashDelivery, direct_manager: bool) {
     };
     use nautilus_model::{
         data::InstrumentClose,
-        enums::{InstrumentCloseType, OrderStatus, TimeInForce},
+        enums::{InstrumentCloseType, LiquiditySide, OrderStatus, TimeInForce},
     };
     use nautilus_trading::strategy::{Strategy, StrategyConfig, StrategyCore};
     use serde_json::json;
@@ -9811,7 +9811,7 @@ async fn cash_and_fill_recovery(delivery: CashDelivery, direct_manager: bool) {
                 },
             });
             let registry = Arc::clone(&client.private.lock().unwrap().registry);
-            let covering_cutoff = if !close_hold {
+            let second_fill = if !close_hold {
                 // The fresh pass has retained its snapshot by the time this hook runs.
                 // Let the socket's real producer enqueue the second fill in that gap.
                 let frames = venue.frames.clone();
@@ -9837,8 +9837,12 @@ async fn cash_and_fill_recovery(delivery: CashDelivery, direct_manager: bool) {
                     })));
 
                 parked_cutoff.release();
+                let mut second = None;
                 let obsolete_cash = loop {
                     match output.recv().await.unwrap() {
+                        ExecutionEvent::Order(OrderEventAny::Filled(fill)) => {
+                            assert!(second.replace(fill).is_none(), "duplicate early fill offer");
+                        }
                         ExecutionEvent::Report(report) => {
                             engine.reconcile_execution_report(&report);
                         }
@@ -9846,6 +9850,19 @@ async fn cash_and_fill_recovery(delivery: CashDelivery, direct_manager: bool) {
                         other => panic!("obsolete snapshot emitted {other:?}"),
                     }
                 };
+                let second = second.expect("the WebSocket fill was offered before obsolete Cash");
+                assert_eq!(second.trade_id, trade_two);
+                assert_eq!(second.client_order_id, id);
+                assert_eq!(second.venue_order_id, VenueOrderId::from(SCOPED_ORDER));
+                assert_eq!(second.last_qty, Quantity::from("0.20"));
+                assert_eq!(second.last_px, Price::from("0.600000"));
+                assert_eq!(second.order_side, OrderSide::Buy);
+                assert_eq!(second.liquidity_side, LiquiditySide::Maker);
+                assert_eq!(second.commission, Some(Money::from("0 USD")));
+                assert_eq!(
+                    second.ts_event,
+                    UnixNanos::from_millis_checked(now.as_millisecond()).unwrap()
+                );
                 assert_ne!(obsolete_cash.event_id, due.event_id);
                 let covering = cutoffs.next(&venue).await;
                 {
@@ -9859,6 +9876,8 @@ async fn cash_and_fill_recovery(delivery: CashDelivery, direct_manager: bool) {
                     let registry = state.registry.lock().unwrap();
                     assert!(registry.notices().contains_key(&trade_two));
                     assert_eq!(registry.state(id, trade), Some(ApplicationState::Accepted));
+                    assert_eq!(registry.state(id, trade_two), Some(ApplicationState::Pending));
+                    assert_eq!(registry.attempt_id(id, trade_two), Some(second.event_id));
                     assert_eq!(fills.lock().unwrap().len(), 1);
                     let cache = cache.borrow();
                     let order = cache.order(&id).unwrap();
@@ -9869,7 +9888,7 @@ async fn cash_and_fill_recovery(delivery: CashDelivery, direct_manager: bool) {
                         first_qty
                     );
                 }
-                Some(covering)
+                Some((covering, second))
             } else {
                 venue.frames.send(frame).unwrap();
                 while !registry.lock().unwrap().notices().contains_key(&trade_two) {
@@ -9954,14 +9973,15 @@ async fn cash_and_fill_recovery(delivery: CashDelivery, direct_manager: bool) {
                 assert!(cache.borrow().instrument_close(&instrument).is_none());
             } else {
                 venue.second_partial(trade_two, now);
-                let covering_cutoff = covering_cutoff.unwrap();
+                let (covering_cutoff, second) = second_fill.unwrap();
+                let second_event_id = second.event_id;
+                let second = OrderEventAny::Filled(second);
                 let covering_collection = covering_cutoff.collection;
                 covering_cutoff.release();
-                let mut second = None;
                 let covering_cash = loop {
                     match output.recv().await.unwrap() {
                         ExecutionEvent::Order(event @ OrderEventAny::Filled(_)) => {
-                            assert!(second.replace(event).is_none());
+                            panic!("covering REST offered an additional fill {event:?}");
                         }
                         ExecutionEvent::Report(report) => {
                             engine.reconcile_execution_report(&report);
@@ -9972,14 +9992,6 @@ async fn cash_and_fill_recovery(delivery: CashDelivery, direct_manager: bool) {
                         }
                     }
                 };
-                let second = second.expect("the independent collection offers the second fill");
-                let OrderEventAny::Filled(execution) = &second else {
-                    unreachable!()
-                };
-                assert_eq!(
-                    (execution.trade_id, execution.last_qty),
-                    (trade_two, Quantity::from("0.20"))
-                );
                 refresh();
                 let _next_cutoff = cutoffs.next(&venue).await;
                 let reads = venue.targets.lock().unwrap().len();
@@ -9989,13 +10001,22 @@ async fn cash_and_fill_recovery(delivery: CashDelivery, direct_manager: bool) {
                     {
                         let state = client.private.lock().unwrap();
                         if state.owner_account_ready() {
-
                             assert!(!client.ready.load(Ordering::Acquire));
+                            let registry = state.registry.lock().unwrap();
                             assert_eq!(
-                                state.registry.lock().unwrap().state(id, trade_two),
+                                registry.state(id, trade_two),
                                 Some(ApplicationState::Pending)
                             );
+                            assert_eq!(registry.attempt_id(id, trade_two), Some(second_event_id));
                             assert_eq!(fills.lock().unwrap().len(), 1);
+                            assert_eq!(
+                                state.ledger.working_amount().unwrap(),
+                                Decimal::new(9000, 4)
+                            );
+                            assert_eq!(
+                                state.ledger.unsettled_amount().unwrap(),
+                                Decimal::new(3000, 4)
+                            );
                             break;
                         }
                     }
@@ -10016,6 +10037,7 @@ async fn cash_and_fill_recovery(delivery: CashDelivery, direct_manager: bool) {
                                 raw.iter().map(|fill| fill.trade).collect::<Vec<_>>(),
                                 [trade, trade_two]
                             );
+                            assert_eq!(raw[1].event, second_event_id);
                             let cache = cache.borrow();
                             let order = cache.order(&id).unwrap();
                             assert_eq!(order.trade_ids(), [&trade, &trade_two]);

@@ -18,17 +18,25 @@ use nautilus_core::{UnixNanos, datetime::try_datetime_to_unix_nanos};
 use nautilus_model::{
     enums::{LiquiditySide, OrderSide, OrderStatus, OrderType, PositionSide, TimeInForce},
     events::OrderEventAny,
-    identifiers::{AccountId, ClientOrderId, TradeId, VenueOrderId},
+    identifiers::{AccountId, ClientOrderId, InstrumentId, TradeId, VenueOrderId},
     instruments::BinaryOption,
     orders::{Order, OrderAny},
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
     types::{Currency, Money, Quantity},
 };
 use rust_decimal::Decimal;
+use serde::Deserialize;
 
-use super::timestamp;
+use super::{
+    fill_registry::{FillTerms, WsFill},
+    timestamp,
+};
 use crate::{
-    common::{enums::OrderType as VenueOrderType, parse::parse_instrument_id},
+    common::{
+        consts::{PRICE_PRECISION, SIZE_PRECISION},
+        enums::OrderType as VenueOrderType,
+        parse::parse_instrument_id,
+    },
     data::parse::{price, size},
     http::models::{
         BookSide, Field, Fill, FixedPoint, MarketPosition, Order as VenueOrder,
@@ -269,14 +277,17 @@ pub fn fill(
         "fill and order direction mismatch"
     );
     complementary(value.yes_price_dollars, value.no_price_dollars)?;
-    let qty = size(value.count_fp, instrument.size_precision)?;
-    let px = price(value.yes_price_dollars, instrument.price_precision)?;
+    let (qty, px, commission) = fill_economics(
+        value.count_fp,
+        value.yes_price_dollars,
+        value.fee_cost,
+        instrument.size_precision,
+        instrument.price_precision,
+    )?;
     anyhow::ensure!(
         value.count_fp.0 <= order.fill_count_fp.0,
         "fill exceeds reported cumulative count"
     );
-    anyhow::ensure!(value.fee_cost.0 >= Decimal::ZERO, "negative fill fee");
-    let commission = Money::from_decimal_exact(value.fee_cost.0, Currency::USD())?;
     let ts_event = timestamp(&value.created_time)?;
     let venue_order_id = VenueOrderId::new_checked(&value.order_id)?;
     // OpenAPI fill_id and trade_id are the same public trade identity.
@@ -307,8 +318,82 @@ pub fn fill(
     Ok(report)
 }
 
+pub(super) fn fill_economics(
+    count: FixedPoint,
+    yes_price: FixedPoint,
+    fee: FixedPoint,
+    size_precision: u8,
+    price_precision: u8,
+) -> anyhow::Result<(Quantity, nautilus_model::types::Price, Money)> {
+    anyhow::ensure!(fee.0 >= Decimal::ZERO, "negative fill fee");
+    Ok((
+        size(count, size_precision)?,
+        price(yes_price, price_precision)?,
+        Money::from_decimal_exact(fee.0, Currency::USD())?,
+    ))
+}
+
+pub(super) fn ws_fill(
+    value: &serde_json::Value,
+    instrument_id: InstrumentId,
+    venue_order_id: VenueOrderId,
+) -> anyhow::Result<WsFill> {
+    #[derive(serde::Deserialize)]
+    struct WireFill {
+        book_side: BookSide,
+        outcome_side: OutcomeSide,
+        count_fp: FixedPoint,
+        yes_price_dollars: FixedPoint,
+        fee_cost: FixedPoint,
+        is_taker: bool,
+        ts_ms: u64,
+    }
+
+    let wire = WireFill::deserialize(value)?;
+    let ts_event = wire
+        .ts_ms
+        .checked_mul(1_000_000)
+        .filter(|&ts| ts != 0)
+        .map(UnixNanos::from)
+        .context("invalid private fill execution time")?;
+    let client = value
+        .get("client_order_id")
+        .map(|id| {
+            let id = id
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .context("invalid private fill client order ID")?;
+            Ok::<_, anyhow::Error>(ClientOrderId::new_checked(id)?)
+        })
+        .transpose()?;
+    let (quantity, price, commission) = fill_economics(
+        wire.count_fp,
+        wire.yes_price_dollars,
+        wire.fee_cost,
+        SIZE_PRECISION,
+        PRICE_PRECISION,
+    )?;
+    Ok(WsFill {
+        client,
+        terms: FillTerms {
+            side: direction(wire.book_side, wire.outcome_side)?,
+            quantity,
+            price,
+            commission,
+            liquidity_side: liquidity(wire.is_taker),
+            venue_order_id,
+            instrument_id,
+            ts_event,
+        },
+    })
+}
+
 pub(super) fn fill_liquidity(value: &Fill) -> LiquiditySide {
-    if value.is_taker {
+    liquidity(value.is_taker)
+}
+
+fn liquidity(is_taker: bool) -> LiquiditySide {
+    if is_taker {
         LiquiditySide::Taker
     } else {
         LiquiditySide::Maker
@@ -413,6 +498,36 @@ mod tests {
         models::{Event, Market},
         parse::parse_instrument,
     };
+
+    #[rstest]
+    #[case::zero_time("ts_ms", serde_json::json!(0))]
+    #[case::overflow_time("ts_ms", serde_json::json!(u64::MAX))]
+    #[case::numeric_client_id("client_order_id", serde_json::json!(1))]
+    #[case::negative_fee("fee_cost", serde_json::json!("-0.0001"))]
+    #[case::imprecise_fee("fee_cost", serde_json::json!("0.00000000000000000001"))]
+    #[case::zero_size("count_fp", serde_json::json!("0.00"))]
+    #[case::imprecise_size("count_fp", serde_json::json!("0.001"))]
+    #[case::imprecise_price("yes_price_dollars", serde_json::json!("0.1234567"))]
+    #[case::numeric_price("yes_price_dollars", serde_json::json!(0.59))]
+    #[case::inconsistent_side("book_side", serde_json::json!("ask"))]
+    #[case::invalid_liquidity("is_taker", serde_json::json!("false"))]
+    fn ws_fill_conversion_requires_exact_authenticated_economics(
+        #[case] key: &str,
+        #[case] invalid: Value,
+    ) {
+        let mut wire = serde_json::json!({
+            "ts_ms": 1234, "client_order_id": "client", "fee_cost": "0.000100",
+            "count_fp": "0.25", "yes_price_dollars": "0.590000",
+            "book_side": "bid", "outcome_side": "yes", "is_taker": false,
+        });
+        let parse = |wire: &Value| ws_fill(wire, "MARKET.KALSHI".into(), "order".into());
+        let valid = parse(&wire).unwrap();
+        assert_eq!(valid.terms.ts_event, UnixNanos::from(1_234_000_000));
+        assert_eq!(valid.terms.quantity, Quantity::from("0.25"));
+        assert_eq!(valid.terms.price, Price::from("0.590000"));
+        wire[key] = invalid;
+        assert!(parse(&wire).is_err());
+    }
 
     #[rstest]
     #[case("0.00", PositionSide::Flat)]

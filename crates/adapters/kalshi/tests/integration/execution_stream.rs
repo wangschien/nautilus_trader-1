@@ -28,7 +28,7 @@ use std::{
 
 use futures_util::{FutureExt, SinkExt, StreamExt};
 use nautilus_common::{
-    actor::DataActor,
+    actor::{DataActor, DataActorNative},
     cache::{Cache, external_netting_position_id},
     clients::{DataClient, ExecutionClient},
     clock::{Clock, VirtualClock},
@@ -55,7 +55,7 @@ use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_execution::engine::ExecutionEngine;
 use nautilus_kalshi::{
     common::{
-        consts::{KALSHI_CLIENT_ID, KALSHI_VENUE},
+        consts::{KALSHI_CLIENT_ID, KALSHI_VENUE, WS_PING_INTERVAL},
         enums::KalshiEnvironment,
         parse::parse_instrument_id,
     },
@@ -140,7 +140,7 @@ struct Peer {
     history_position_reads: Arc<AtomicUsize>,
     balance_read: Arc<tokio::sync::Notify>,
     position_read: Arc<tokio::sync::Notify>,
-    position_response_gate: Arc<Mutex<Option<PositionResponseGate>>>,
+    position_response_gate: Arc<Mutex<Option<ResponseGate>>>,
     sessions: Arc<AtomicUsize>,
     submissions: Arc<SubmissionPeer>,
     changes: Arc<MutationPeer>,
@@ -150,6 +150,7 @@ struct Peer {
     market: Arc<Mutex<Value>>,
     market_overrides: Arc<Mutex<HashMap<String, Value>>>,
     market_gate: Arc<tokio::sync::Semaphore>,
+    market_response_gates: Arc<Mutex<HashMap<String, ResponseGate>>>,
     market_read: Arc<tokio::sync::Notify>,
     limits_gate: Arc<tokio::sync::Semaphore>,
     limits_read: Arc<tokio::sync::Notify>,
@@ -170,6 +171,8 @@ struct ScopedPositionPeer {
     notice_sent: tokio::sync::Notify,
     startup_notice_channel: Mutex<Option<&'static str>>,
     balance_trace: Mutex<Option<tokio::sync::oneshot::Sender<StartupWireTrace>>>,
+    heartbeat_enabled: std::sync::atomic::AtomicBool,
+    heartbeat_pongs: AtomicUsize,
 }
 
 struct StartupWireTrace {
@@ -177,7 +180,7 @@ struct StartupWireTrace {
     balances: usize,
 }
 
-struct PositionResponseGate {
+struct ResponseGate {
     requested: tokio::sync::oneshot::Sender<()>,
     respond: tokio::sync::oneshot::Receiver<()>,
 }
@@ -202,8 +205,24 @@ impl Peer {
         let (requested, request) = tokio::sync::oneshot::channel();
         let (release, respond) = tokio::sync::oneshot::channel();
         let mut gate = self.position_response_gate.lock().unwrap();
+        assert!(gate.replace(ResponseGate { requested, respond }).is_none());
+        (request, release)
+    }
+
+    fn park_next_market_response(
+        &self,
+        ticker: &str,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (requested, request) = tokio::sync::oneshot::channel();
+        let (release, respond) = tokio::sync::oneshot::channel();
         assert!(
-            gate.replace(PositionResponseGate { requested, respond })
+            self.market_response_gates
+                .lock()
+                .unwrap()
+                .insert(ticker.to_owned(), ResponseGate { requested, respond })
                 .is_none()
         );
         (request, release)
@@ -268,7 +287,7 @@ impl Peer {
         let read = Arc::clone(&balance_read);
         let position_read = Arc::new(tokio::sync::Notify::new());
         let read_position = Arc::clone(&position_read);
-        let position_response_gate = Arc::new(Mutex::new(None::<PositionResponseGate>));
+        let position_response_gate = Arc::new(Mutex::new(None::<ResponseGate>));
         let position_gate_http = Arc::clone(&position_response_gate);
         let orders = Arc::new(Mutex::new(f["empty_orders"].clone()));
         let orders_http = Arc::clone(&orders);
@@ -330,6 +349,8 @@ impl Peer {
 
         let market_gate = Arc::new(tokio::sync::Semaphore::new(1));
         let gate_http = Arc::clone(&market_gate);
+        let market_response_gates = Arc::new(Mutex::new(HashMap::<String, ResponseGate>::new()));
+        let market_gates_http = Arc::clone(&market_response_gates);
         let market_read = Arc::new(tokio::sync::Notify::new());
         let read_market = Arc::clone(&market_read);
         let limits_gate = Arc::new(tokio::sync::Semaphore::new(1));
@@ -416,7 +437,7 @@ impl Peer {
                     let current = Arc::clone(&positions_http);
                     let read = Arc::clone(&read_position);
                     let respond = async move {
-                        if let Some(PositionResponseGate { requested, respond }) = gate {
+                        if let Some(ResponseGate { requested, respond }) = gate {
                             let _ = requested.send(());
                             if respond.await.is_err() {
                                 return;
@@ -544,6 +565,19 @@ impl Peer {
                 };
                 let response = peer_response(status, body);
 
+                if let Some(ResponseGate { requested, respond }) = path
+                    .strip_prefix("/markets/")
+                    .and_then(|ticker| market_gates_http.lock().unwrap().remove(ticker))
+                {
+                    tokio::spawn(async move {
+                        requested.send(()).unwrap();
+                        if respond.await.is_ok() {
+                            let _ = stream.write_all(response.as_bytes()).await;
+                        }
+                    });
+                    continue;
+                }
+
                 if let Some(gate) = response_gates.get(path) {
                     let gate = Arc::clone(gate);
                     let read_cutoff = (path == "/historical/cutoff")
@@ -637,6 +671,7 @@ impl Peer {
             market,
             market_overrides,
             market_gate,
+            market_response_gates,
             market_read,
             limits_gate,
             limits_read,
@@ -666,6 +701,11 @@ impl Peer {
                 .unwrap()
                 .take();
             let mut deferred_acks = Vec::new();
+            let heartbeat_enabled = scoped_positions.heartbeat_enabled.load(Ordering::SeqCst);
+            let mut heartbeat = tokio::time::interval_at(
+                tokio::time::Instant::now() + WS_PING_INTERVAL,
+                WS_PING_INTERVAL,
+            );
 
             loop {
                 let notice = tokio::select! {
@@ -676,6 +716,10 @@ impl Peer {
                     Message::Close(_) => {
                         let _ = ws_client.close(None).await;
                         break;
+                    }
+                    Message::Pong(payload) if heartbeat_enabled && payload.as_ref() == b"heartbeat" => {
+                        scoped_positions.heartbeat_pongs.fetch_add(1, Ordering::SeqCst);
+                        continue;
                     }
                     _ => continue,
                 };
@@ -710,11 +754,13 @@ impl Peer {
                     for ack in deferred_acks.drain(..) {
                         ws_client.send(ack).await.unwrap();
                     }
+                    heartbeat.reset();
                     startup_notice_channel = None;
                     scoped_positions.notice_sent.notify_one();
                     continue;
                 }
                 ws_client.send(ack).await.unwrap();
+                heartbeat.reset();
 
                 if sid == 3 {
                     pending.lock().unwrap().take()
@@ -723,6 +769,10 @@ impl Peer {
                 }
                     }
                     () = notification_ready.notified() => pending.lock().unwrap().take(),
+                    _ = heartbeat.tick(), if heartbeat_enabled => {
+                        ws_client.send(Message::Ping(b"heartbeat".to_vec().into())).await.unwrap();
+                        continue;
+                    }
                 };
 
                 if let Some(mut notice) = notice {
@@ -742,6 +792,7 @@ impl Peer {
                         .send(Message::text(notice.to_string()))
                         .await
                         .unwrap();
+                    heartbeat.reset();
                     scoped_positions.notice_sent.notify_one();
                 }
             }
@@ -7384,25 +7435,17 @@ async fn maker_numbered_account_unannotated_fill_applies_once() {
         peer.scoped_positions.notice_sent.notified().await;
         wait_until_async(|| async { !maker_ready(&harness) }, Duration::from_secs(5)).await;
         wait_until_cutoff_after(&peer, seen).await;
-        let seen = peer.cutoff_reads.load(Ordering::SeqCst);
-        peer.cutoff_gate.add_permits(1);
-        assert!(
-            apply_until_observing(
-                &mut output,
-                wait_until_cutoff_after(&peer, seen),
-                assert_no_maker_order_reports
-            )
-            .await
-            .is_empty()
+        events.extend(
+            native_wait_observing(&mut output, assert_no_maker_order_reports, || {
+                native_status(&harness, id) == OrderStatus::Filled
+            })
+            .await,
         );
-        assert_eq!(native_status(&harness, id), OrderStatus::Accepted);
+        assert_eq!(peer.cutoff_gate.available_permits(), 0);
         assert!(
-            harness
-                .cache()
-                .borrow()
-                .order_ref(&id)
+            peer.fills.lock().unwrap()["fills"]
+                .as_array()
                 .unwrap()
-                .trade_ids()
                 .is_empty()
         );
 
@@ -17944,6 +17987,450 @@ async fn scoped_zero_lookback_omits_unavailable_previous_definition_and_propagat
     })
     .await
     .unwrap();
+}
+
+#[derive(Debug)]
+struct PromptFillProbe {
+    core: StrategyCore,
+    expected_cache: Rc<RefCell<Cache>>,
+    fills: Rc<RefCell<Vec<OrderFilled>>>,
+    filled: Rc<tokio::sync::Notify>,
+}
+
+impl DataActor for PromptFillProbe {}
+
+nautilus_strategy!(PromptFillProbe, {
+    fn on_order_filled(&mut self, fill: &OrderFilled) {
+        assert!(Rc::ptr_eq(&self.cache_rc(), &self.expected_cache));
+        let cache = self.cache_ref();
+        let order = cache.order_ref(&fill.client_order_id).unwrap();
+        assert_eq!(order.price(), Some(Price::from("0.600000")));
+        assert_eq!(order.filled_qty(), Quantity::from("0.25"));
+        assert_eq!(order.leaves_qty(), Quantity::from("1.75"));
+        assert_eq!(order.trade_ids(), [&fill.trade_id]);
+        self.fills.borrow_mut().push(fill.clone());
+        self.filled.notify_one();
+    }
+});
+
+#[tokio::test]
+async fn running_strategy_receives_bound_fill_before_held_cutoff_returns() {
+    prompt_fill_during_http(PromptRead::Cutoff).await;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PromptRead {
+    Cutoff,
+    Balance,
+    PositionMarket,
+    Settlement,
+    OtherDefinition,
+    OwnDefinition,
+    CutoffWithConflictingReplay,
+}
+
+#[rstest]
+#[case::balance(PromptRead::Balance)]
+#[case::position_market(PromptRead::PositionMarket)]
+#[case::settlement(PromptRead::Settlement)]
+#[case::other_definition(PromptRead::OtherDefinition)]
+#[case::own_definition(PromptRead::OwnDefinition)]
+#[case::contradictory_replay(PromptRead::CutoffWithConflictingReplay)]
+#[tokio::test]
+async fn running_strategy_receives_bound_fill_during_recovery(#[case] held: PromptRead) {
+    prompt_fill_during_http(held).await;
+}
+
+async fn prompt_fill_during_http(held: PromptRead) {
+    const OTHER: &str = "KXBTC15M-26OCT162330-30";
+    let _node = LIVE_NODE.lock().await;
+    let peer = Peer::with_timeout(None, 25).await;
+    if held == PromptRead::Balance {
+        peer.scoped_positions
+            .heartbeat_enabled
+            .store(true, Ordering::SeqCst);
+    }
+    {
+        let mut market = peer.market.lock().unwrap();
+        market["open_time"] = "2020-01-01T00:00:00Z".into();
+        market["close_time"] = "2100-01-01T00:00:00Z".into();
+    }
+    peer.balance.lock().unwrap()["balance_dollars"] = "10.0001".into();
+    let instrument = bootstrap_instrument();
+    let instrument_id = instrument.id;
+    let mut other_market = peer.market.lock().unwrap().clone();
+    other_market["ticker"] = OTHER.into();
+    if held == PromptRead::PositionMarket {
+        other_market["exchange_index"] = 2.into();
+    }
+    peer.market_overrides
+        .lock()
+        .unwrap()
+        .insert(OTHER.to_owned(), other_market);
+    if held == PromptRead::Settlement {
+        *peer.positions.lock().unwrap() = position_page(vec![scoped_position(OTHER, "0.00")], "");
+    }
+    let adapter_config = peer.config.clone().with_instrument_ids(match held {
+        PromptRead::Cutoff | PromptRead::Balance | PromptRead::CutoffWithConflictingReplay => {
+            vec![instrument_id]
+        }
+        _ => Vec::new(),
+    });
+    let trader_id = "TEST-001".into();
+    let account_id = peer.config.account_id;
+    let strategy_id = StrategyId::from("PROMPT-001");
+    let client_id = Some(*KALSHI_CLIENT_ID);
+    let order = OrderTestBuilder::new(OrderType::Limit)
+        .trader_id(trader_id)
+        .strategy_id(strategy_id)
+        .instrument_id(instrument_id)
+        .client_order_id("prompt-fill-order".into())
+        .side(OrderSide::Buy)
+        .quantity(Quantity::from("2.00"))
+        .price(Price::from("0.600000"))
+        .time_in_force(TimeInForce::Gtc)
+        .build();
+    let id = order.client_order_id();
+    let config = LiveNodeConfig {
+        environment: Environment::Live,
+        trader_id,
+        exec_engine: LiveExecutionEngineConfig {
+            reconciliation: false,
+            ..Default::default()
+        },
+        delay_post_stop: Duration::from_millis(50),
+        ..Default::default()
+    };
+    let mut node = LiveNodeBuilder::from_config(config)
+        .unwrap()
+        .add_exec_client(
+            None,
+            Box::new(KalshiExecutionClientFactory::new()),
+            Box::new(adapter_config),
+        )
+        .unwrap()
+        .build()
+        .unwrap();
+    let cache = Rc::clone(&node.kernel().cache);
+    cache
+        .borrow_mut()
+        .add_instrument(instrument.into())
+        .unwrap();
+    let fills = Rc::new(RefCell::new(Vec::new()));
+    let filled = Rc::new(tokio::sync::Notify::new());
+    node.add_strategy(PromptFillProbe {
+        core: StrategyCore::new(StrategyConfig {
+            strategy_id: Some(strategy_id),
+            order_id_tag: Some("001".to_string()),
+            ..Default::default()
+        }),
+        expected_cache: Rc::clone(&cache),
+        fills: Rc::clone(&fills),
+        filled: Rc::clone(&filled),
+    })
+    .unwrap();
+    let handle = node.handle();
+    let engine = Rc::clone(&node.kernel().exec_engine);
+    let connected = || {
+        engine
+            .borrow()
+            .get_client(&*KALSHI_CLIENT_ID)
+            .unwrap()
+            .is_connected()
+    };
+    let balance_sampled_at = || {
+        cache
+            .borrow()
+            .account(&account_id)
+            .unwrap()
+            .last_event()
+            .unwrap()
+            .info
+            .unwrap()["kalshi_balance_sampled_at"]
+            .as_u64()
+            .unwrap()
+    };
+    let refresh = || {
+        msgbus::send_trading_command(
+            MessagingSwitchboard::exec_engine_queue_execute(),
+            TradingCommand::QueryOrder(QueryOrder::new(
+                trader_id,
+                client_id,
+                strategy_id,
+                instrument_id,
+                id,
+                Some("native-1".into()),
+                UUID4::new(),
+                get_atomic_clock_realtime().get_time_ns(),
+                None,
+                None,
+            )),
+        );
+    };
+    let driver = async {
+        wait_until_async(|| async { handle.is_running() }, Duration::from_secs(8)).await;
+        let mut market_hold = match held {
+            PromptRead::OwnDefinition => {
+                Some(peer.park_next_market_response(instrument_id.symbol.as_str()))
+            }
+            PromptRead::PositionMarket | PromptRead::Settlement | PromptRead::OtherDefinition => {
+                Some(peer.park_next_market_response(OTHER))
+            }
+            _ => None,
+        };
+        peer.submissions.ack_gate.add_permits(1);
+        msgbus::send_trading_command(
+            MessagingSwitchboard::exec_engine_queue_execute(),
+            TradingCommand::SubmitOrder(SubmitOrder::from_order(
+                &order,
+                trader_id,
+                client_id,
+                None,
+                UUID4::new(),
+                get_atomic_clock_realtime().get_time_ns(),
+            )),
+        );
+        wait_until_async(
+            || async {
+                (held == PromptRead::OwnDefinition || connected())
+                    && cache.borrow().order_ref(&id).is_some_and(|order| {
+                        order.status() == OrderStatus::Accepted
+                            && order.venue_order_id() == Some("native-1".into())
+                    })
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+
+        let before_balance = balance_sampled_at();
+        let before_read = peer.scoped_positions.targets.lock().unwrap().len();
+        match held {
+            PromptRead::Cutoff | PromptRead::CutoffWithConflictingReplay => {
+                peer.cutoff_gate
+                    .forget_permits(peer.cutoff_gate.available_permits());
+                let seen = peer.cutoff_reads.load(Ordering::SeqCst);
+                refresh();
+                wait_until_cutoff_after(&peer, seen).await;
+            }
+            PromptRead::Balance => {
+                let subscriptions = peer.subscriptions.lock().unwrap().len();
+                assert_eq!(peer.sessions.load(Ordering::SeqCst), 1);
+                peer.balance_gate
+                    .forget_permits(peer.balance_gate.available_permits());
+                let seen = peer.balance_reads.load(Ordering::SeqCst);
+                // The production account worker samples every 60 seconds.
+                wait_until_async(
+                    || async { peer.balance_reads.load(Ordering::SeqCst) > seen },
+                    Duration::from_secs(65),
+                )
+                .await;
+                assert_eq!(peer.balance_gate.available_permits(), 0);
+                assert_eq!(balance_sampled_at(), before_balance);
+                assert!(connected(), "the original connection must still be active");
+                assert_eq!(peer.sessions.load(Ordering::SeqCst), 1);
+                assert_eq!(peer.subscriptions.lock().unwrap().len(), subscriptions);
+                assert!(peer.scoped_positions.heartbeat_pongs.load(Ordering::SeqCst) > 0);
+            }
+            PromptRead::OwnDefinition => {}
+            PromptRead::PositionMarket | PromptRead::Settlement => {
+                let mut notice = json!({
+                    "type": "market_position", "msg": {
+                        "market_ticker": OTHER, "subaccount": 0, "position_fp": "0.00",
+                        "volume_fp": "0.00", "realized_pnl_dollars": "0.00",
+                        "fees_paid_dollars": "0.00",
+                    },
+                });
+                if held == PromptRead::Settlement {
+                    let mut markets = peer.market_overrides.lock().unwrap();
+                    let market = markets.get_mut(OTHER).unwrap();
+                    market["status"] = "finalized".into();
+                    market["settlement_value_dollars"] = "1.00".into();
+                    market["settlement_ts"] = "2026-10-17T03:33:00Z".into();
+                    let mut current = peer.positions.lock().unwrap();
+                    *peer.positions_settled.lock().unwrap() =
+                        std::mem::replace(&mut *current, position_page(Vec::new(), ""));
+                    // A scoped notice makes the flat position eligible for settlement recovery
+                    // and leaves the held market read to settlement preparation.
+                    notice["msg"]["exchange_index"] = peer.config.exchange_index.into();
+                }
+                *peer.notification.lock().unwrap() = Some(notice);
+                peer.notification_ready.notify_one();
+                peer.scoped_positions.notice_sent.notified().await;
+            }
+            PromptRead::OtherDefinition => {
+                *peer.positions.lock().unwrap() =
+                    position_page(vec![scoped_position(OTHER, "0.00")], "");
+                refresh();
+            }
+        }
+        if let Some((requested, _)) = &mut market_hold {
+            tokio::time::timeout(Duration::from_secs(5), requested)
+                .await
+                .unwrap_or_else(|_| panic!("market request for {held:?} did not reach its gate"))
+                .unwrap();
+        }
+        if held == PromptRead::Settlement {
+            assert!(
+                peer.scoped_positions.targets.lock().unwrap()[before_read..]
+                    .iter()
+                    .any(|target| target.starts_with("/portfolio/positions?")
+                        && query_value(target, "ticker") == Some(OTHER)
+                        && query_value(target, "settlement_status") == Some("settled"))
+            );
+        }
+        let parked = peer.cutoff_reads.load(Ordering::SeqCst);
+        let created = maker_parent_created_at(&peer, &order);
+        let time = jiff::Timestamp::from_millisecond(created.as_millisecond() + 1).unwrap();
+        let trade = "prompt-ws-fill";
+        let frame = json!({
+            "trade_id": trade, "order_id": "native-1", "client_order_id": id.as_str(),
+            "market_ticker": instrument_id.symbol.as_str(), "exchange_index": 3,
+            "subaccount_number": 0, "is_taker": false, "outcome_side": "yes", "book_side": "bid",
+            "count_fp": "0.25", "yes_price_dollars": "0.590000", "no_price_dollars": "0.410000",
+            "fee_cost": "0.000100", "ts_ms": time.as_millisecond(),
+        });
+        assert_eq!(peer.fills.lock().unwrap()["fills"], json!([]));
+        send_fill_evidence(&peer, frame.clone());
+        peer.scoped_positions.notice_sent.notified().await;
+        tokio::time::timeout(Duration::from_secs(3), filled.notified())
+            .await
+            .unwrap_or_else(|_| {
+                panic!("running strategy missed the fill while {held:?} HTTP was held")
+            });
+        if matches!(
+            held,
+            PromptRead::Cutoff | PromptRead::CutoffWithConflictingReplay
+        ) {
+            assert_eq!(peer.cutoff_reads.load(Ordering::SeqCst), parked);
+        }
+        assert!(
+            peer.fills.lock().unwrap()["fills"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        if held == PromptRead::CutoffWithConflictingReplay {
+            let mut contradiction = frame.clone();
+            contradiction["fee_cost"] = "0.000200".into();
+            send_fill_evidence(&peer, contradiction);
+            peer.scoped_positions.notice_sent.notified().await;
+            let marker = "KX-TEST-PROMPT-CONFLICT-INGESTED";
+            send_fill_evidence(&peer, json!({"market_ticker": marker, "exchange_index": 2}));
+            peer.scoped_positions.notice_sent.notified().await;
+            wait_until_async(
+                || async { ustr::Ustr::from_existing(marker).is_some() },
+                Duration::from_secs(5),
+            )
+            .await;
+        }
+        {
+            let fills = fills.borrow();
+            assert_eq!(fills.len(), 1);
+            let fill = &fills[0];
+            assert_eq!(fill.account_id, account_id);
+            assert_eq!(fill.instrument_id, instrument_id);
+            assert_eq!(fill.client_order_id, id);
+            assert_eq!(fill.venue_order_id, VenueOrderId::from("native-1"));
+            assert_eq!(fill.trade_id, TradeId::from(trade));
+            assert_eq!(fill.last_qty, Quantity::from("0.25"));
+            assert_eq!(fill.last_px, Price::from("0.590000"));
+            assert_eq!(fill.order_side, OrderSide::Buy);
+            assert_eq!(fill.liquidity_side, LiquiditySide::Maker);
+            assert_eq!(fill.commission.unwrap().as_decimal(), dec("0.000100"));
+        }
+
+        let exact = time
+            .checked_add(jiff::SignedDuration::from_nanos(456_789))
+            .unwrap();
+        maker_fill_row(&peer, &order, trade, "0.25", "resting", exact);
+        {
+            let mut orders = peer.orders.lock().unwrap();
+            orders["orders"][0]["maker_fill_cost_dollars"] = "0.1475".into();
+            orders["orders"][0]["maker_fees_dollars"] = "0.0001".into();
+            let mut fills = peer.fills.lock().unwrap();
+            fills["fills"][0]["yes_price_dollars"] = "0.590000".into();
+            fills["fills"][0]["no_price_dollars"] = "0.410000".into();
+            fills["fills"][0]["fee_cost"] = "0.000100".into();
+        }
+        maker_snapshot(&peer, "0.25", "9.8525", ["0.1475", "0.1475", "0"], exact);
+        peer.positions.lock().unwrap()["market_positions"][0]["fees_paid_dollars"] =
+            "0.0001".into();
+        if held == PromptRead::CutoffWithConflictingReplay {
+            peer.cutoff_gate.add_permits(1);
+            wait_until_cutoff_after(&peer, parked).await;
+            assert!(!connected());
+            assert_eq!(fills.borrow().len(), 1);
+        }
+        if let Some((_, release)) = market_hold {
+            release.send(()).unwrap();
+        }
+        if held == PromptRead::Balance {
+            peer.balance_gate.add_permits(1);
+            wait_until_async(
+                || async { balance_sampled_at() > before_balance },
+                Duration::from_secs(5),
+            )
+            .await;
+        }
+        if matches!(
+            held,
+            PromptRead::Cutoff | PromptRead::CutoffWithConflictingReplay
+        ) {
+            peer.cutoff_gate
+                .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+        }
+        wait_until_async(|| async { connected() }, Duration::from_secs(8)).await;
+
+        let seen = peer.cutoff_reads.load(Ordering::SeqCst);
+        send_fill_evidence(&peer, frame);
+        peer.scoped_positions.notice_sent.notified().await;
+        refresh();
+        wait_until_cutoff_after(&peer, seen).await;
+        wait_until_async(|| async { connected() }, Duration::from_secs(5)).await;
+        assert_eq!(fills.borrow().len(), 1);
+        let cache = cache.borrow();
+        let stored = cache.order(&id).unwrap();
+        assert_eq!(stored.trade_ids(), [&TradeId::from(trade)]);
+        assert_eq!(stored.filled_qty(), Quantity::from("0.25"));
+        assert_eq!(stored.leaves_qty(), Quantity::from("1.75"));
+        assert_eq!(peer.submissions.writes.lock().unwrap().len(), 1);
+        let canonical: Vec<_> = stored
+            .events_ref()
+            .iter()
+            .filter_map(|event| {
+                if let OrderEventAny::Filled(fill) = event {
+                    Some(fill)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(canonical.len(), 1);
+        assert_eq!(canonical[0].event_id, fills.borrow()[0].event_id);
+        assert_eq!(canonical[0].ts_event.as_u64(), time.as_nanosecond() as u64);
+        let positions =
+            cache.positions_open(None, Some(&instrument_id), None, Some(&account_id), None);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].signed_decimal_qty(), dec("0.25"));
+        let cash = cache.account(&account_id).unwrap().last_event().unwrap();
+        let info = cash.info.unwrap();
+        assert_eq!(
+            dec(info["kalshi_working_reservations"].as_str().unwrap()),
+            dec("1.05")
+        );
+        assert_eq!(
+            dec(info["kalshi_unsettled_reservations"].as_str().unwrap()),
+            dec("0.1476")
+        );
+        handle.stop();
+    };
+
+    let (shutdown, ()) = tokio::time::timeout(Duration::from_secs(100), async {
+        tokio::join!(node.run_with_mode(NodeRunMode::Hosted), driver)
+    })
+    .await
+    .unwrap();
+    shutdown.unwrap();
 }
 
 #[derive(Debug)]

@@ -889,19 +889,18 @@ impl PrivateStream {
                 && installed && amendments.is_ok()
             {
                 for &(trade, version, rest_ts, venue) in matches {
-                    if let Some(client) = state.bindings.get(&venue)
-                        && let Some(terms) = dispatched
-                            .fill_sources
-                            .get(&(client, trade))
-                            .copied()
-                            .or_else(|| {
-                                registry.applied_notice(trade).and_then(|(owner, terms)| {
-                                    (owner == client && terms.venue_order_id == venue)
-                                        .then_some(terms)
-                                })
+                    if let Some(client) = state.bindings.get(&venue) {
+                        let source = dispatched.fill_sources.get(&(client, trade)).copied();
+                        let retained = || {
+                            registry.applied_notice(trade).and_then(|(owner, terms)| {
+                                (owner == client && terms.venue_order_id == venue).then_some(terms)
                             })
-                    {
-                        registry.match_notice(client, trade, version, rest_ts, terms);
+                        };
+                        if let Some(terms) = source.or_else(retained) {
+                            let ws = source.is_none()
+                                && registry.retained_ws_terms(client, trade, terms);
+                            registry.retire_notice(client, trade, version, rest_ts, terms, ws);
+                        }
                     }
                     notices_delivered &= !registry.notices().contains_key(&trade);
                 }
@@ -978,6 +977,7 @@ impl PrivateStream {
             return Ok(RecoveryOutcome::Incomplete(e));
         }
         state.epoch = Some(epoch);
+        state.binding_epoch = Some(epoch);
         state.publish_balance(&self.emitter, false, true)?;
         if targets.is_none() {
             state.history_through = Some(started_at);
@@ -1205,7 +1205,21 @@ impl PrivateStream {
         match notice {
             ExecutionNotice::Ignored => return Ok(false),
             ExecutionNotice::Fill(trade, version, malformed) => {
-                return state.consume_fill(trade, version, malformed);
+                return self.ws_client.with_held_epoch(|sample| {
+                    let consumed = state.consume_fill(trade, version, malformed)?;
+                    let proven = state.binding_epoch;
+                    if consumed
+                        && !malformed
+                        && proven.is_some()
+                        && state.startup_initialized.is_none()
+                        && state.startup_cash.is_none()
+                    {
+                        state.deliver_ws_fill(trade, version, &self.emitter, || {
+                            sample() == proven
+                        })?;
+                    }
+                    Ok(consumed)
+                });
             }
             _ => {}
         }
@@ -2098,7 +2112,25 @@ impl ScopedIntake {
                 Err(error) => return Malformed(error),
             };
             let mut registry = self.registry.lock().expect("fill registry");
-            let notice = match registry.record_ws_notice(trade, notice) {
+            let evidence = instrument.zip(venue.0).and_then(|(instrument, venue)| {
+                if malformed || notice.ticker != instrument.symbol.as_str() {
+                    return None;
+                }
+                let fill = reports::ws_fill(&value, instrument, venue).ok()?;
+                let owner = binding().filter(|owner| owner.instrument_id == instrument);
+                let client = owner.map(|owner| owner.client_order_id);
+                if fill.client.is_some() && fill.client != client {
+                    registry.observe_owner_agreement(
+                        fill.client,
+                        trade,
+                        Some(venue),
+                        Some(instrument),
+                    );
+                    return None;
+                }
+                client.map(|client| (client, fill))
+            });
+            let notice = match registry.record_ws_fill(trade, notice, evidence) {
                 Ok(Some(version)) => Fill(trade, version, malformed),
                 Err(error) => Malformed(error),
                 Ok(None) => return Ignored,
@@ -2248,6 +2280,46 @@ mod tests {
 
     use super::*;
     use crate::config::KalshiDataClientConfig;
+
+    #[rstest]
+    #[case::numeric_shard_string("exchange_index", serde_json::json!("3"), false)]
+    #[case::wrong_subaccount("subaccount_number", serde_json::json!(2), false)]
+    #[case::numeric_trade_id("trade_id", serde_json::json!(123), true)]
+    fn ws_fill_intake_rejects_invalid_scope_or_trade_identity(
+        #[case] key: &str,
+        #[case] value: serde_json::Value,
+        #[case] malformed: bool,
+    ) {
+        let intake = ScopedIntake {
+            scope: AccountQuery {
+                exchange_index: 3,
+                subaccount: 7,
+            },
+            account: "KALSHI-007".into(),
+            instruments: Arc::from([]),
+            opening: None,
+            definitions: Arc::default(),
+            bindings: VenueBindings::default(),
+            registry: Arc::new(Mutex::new(FillRegistry::new())),
+            ready: Arc::new(AtomicBool::new(true)),
+        };
+        let mut msg = serde_json::json!({
+            "type": "fill", "sid": 1, "msg": {
+                "trade_id": "trade-a", "order_id": "venue-a", "market_ticker": "MARKET",
+                "exchange_index": 3, "subaccount_number": 7, "ts_ms": 11,
+                "count_fp": "0.25", "yes_price_dollars": "0.59", "fee_cost": "0.0001",
+                "book_side": "bid", "outcome_side": "yes", "is_taker": false,
+            },
+        });
+        msg["msg"][key] = value;
+        let admitted = intake.admit(serde_json::from_value(msg).unwrap());
+        if malformed {
+            assert!(matches!(admitted, ExecutionNotice::Malformed(_)));
+        } else {
+            assert!(matches!(admitted, ExecutionNotice::Ignored));
+        }
+        assert!(intake.registry.lock().unwrap().notices().is_empty());
+    }
 
     #[rstest]
     fn external_cancel_keeps_hold_until_fill_evidence_is_resolved() {

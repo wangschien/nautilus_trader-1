@@ -80,7 +80,7 @@ use rust_decimal::Decimal;
 use self::{
     account::AccountRefresh,
     context::{RecoveryContextError, StartupCash, VenueBindings},
-    fill_registry::{CacheLookup, FillRegistry, FillTerms},
+    fill_registry::{CacheLookup, FillReceipt, FillRegistry, FillTerms},
     mutation::{ADMISSION_TIMEOUT, Command, Mutation, PendingMutation},
     settlement::Registration,
     snapshot::{
@@ -136,7 +136,7 @@ struct ReportIntake {
     checked_fills: HashMap<(VenueOrderId, TradeId), Option<ClientOrderId>>,
 }
 
-type ReportFillReceipts = HashMap<TradeId, Option<FillTerms>>;
+type ReportFillReceipts = HashMap<TradeId, Option<FillReceipt>>;
 type ReportParentEvidence = (
     InstrumentId,
     Option<ClientOrderId>,
@@ -196,15 +196,15 @@ type ReportTrades = HashMap<(ClientOrderId, AccountId), ReportFillReceipts>;
 
 fn order_fill_receipts(order: &OrderAny, account: AccountId) -> ReportFillReceipts {
     active_fills(order)
-        .map(|fill| (fill.trade_id, scoped_fill_terms(order, fill, account)))
+        .map(|fill| (fill.trade_id, scoped_fill_receipt(order, fill, account)))
         .collect()
 }
 
-fn scoped_fill_terms(
+fn scoped_fill_receipt(
     order: &OrderAny,
     fill: &OrderFilled,
     account: AccountId,
-) -> Option<FillTerms> {
+) -> Option<FillReceipt> {
     if fill.account_id != account
         || fill.client_order_id != order.client_order_id()
         || fill.instrument_id != order.instrument_id()
@@ -217,6 +217,7 @@ fn scoped_fill_terms(
 }
 
 fn fill_receipt(
+    registry: &FillRegistry,
     cache: &Cache,
     active: &mut ReportTrades,
     id: ClientOrderId,
@@ -231,7 +232,17 @@ fn fill_receipt(
             })
     });
     match receipts.get(&report.trade_id) {
-        Some(Some(terms)) if *terms == context::terms_of(report) => CacheLookup::Exact,
+        Some(Some(receipt))
+            if registry.receipt_agrees(
+                id,
+                report.trade_id,
+                *receipt,
+                context::terms_of(report),
+                false,
+            ) =>
+        {
+            CacheLookup::Exact
+        }
         Some(_) => CacheLookup::Conflict,
         None => CacheLookup::Missing,
     }
@@ -1274,7 +1285,7 @@ impl KalshiExecutionClient {
                                     .find(|event| event.trade_id == *trade)
                                     .and_then(|event| {
                                         fill_registry::FillTerms::from_event(event)
-                                            .map(|terms| (event.client_order_id, terms))
+                                            .map(|receipt| (event.client_order_id, receipt))
                                     });
                                 (*trade, witness)
                             })
@@ -2545,8 +2556,14 @@ impl KalshiExecutionClient {
             for (fill, ts) in page {
                 let ts = *ts;
                 let source = source_order(&fill.order_id);
-                let disposition =
-                    self.report_fill_disposition(&private, &registry, cache, fill, source, &mut evidence);
+                let disposition = self.report_fill_disposition(
+                    &private,
+                    &mut registry,
+                    cache,
+                    fill,
+                    source,
+                    &mut evidence,
+                );
                 if let Ok(venue) = VenueOrderId::new_checked(&fill.order_id)
                     && let Some(start) = intake.recovery_start
                 {
@@ -2829,7 +2846,7 @@ impl KalshiExecutionClient {
     fn report_fill_disposition(
         &self,
         private: &PrivateState,
-        registry: &FillRegistry,
+        registry: &mut FillRegistry,
         cache: Option<&Cache>,
         fill: &Fill,
         source: Option<&VenueOrder>,
@@ -2853,11 +2870,20 @@ impl KalshiExecutionClient {
             "fill identity conflict"
         );
         let trade = TradeId::new_checked(&fill.trade_id)?;
-        let notice = registry.notices().get(&trade);
         let terms = context::snapshot_fill_terms(fill);
+        if let Some((client, terms)) = parent.and_then(|(_, client, _, _)| *client).zip(terms)
+            && let Some(source) = source
+            && reports::direction(source.book_side, source.outcome_side).ok() == Some(terms.side)
+            && fill.count_fp.0 <= source.fill_count_fp.0
+            && timestamp(&source.created_time).is_ok_and(|ts| terms.ts_event >= ts)
+            && timestamp(&source.last_update_time).is_ok_and(|ts| terms.ts_event <= ts)
+        {
+            registry.observe_ws_rest(client, trade, terms);
+        }
+        let notice = registry.notices().get(&trade).cloned();
         let orphan_terms = terms.filter(|_| parent.is_none());
         anyhow::ensure!(
-            notice.is_none_or(|notice| {
+            notice.as_ref().is_none_or(|notice| {
                 !notice.malformed_order
                     && notice.order.is_none_or(|id| id == venue)
                     && (notice.ticker.is_empty() || notice.ticker == fill.ticker)
@@ -2874,7 +2900,10 @@ impl KalshiExecutionClient {
         let (receipt, local) = if let Some((_, client, local, receipts)) = parent {
             let scoped = receipts.get(&trade).copied().flatten();
             let exact = client.zip(terms).is_some_and(|(client, terms)| {
-                scoped == Some(terms) && registry.source_agrees(client, trade, terms)
+                scoped.is_some_and(|receipt| {
+                    registry.receipt_agrees(client, trade, receipt, terms, false)
+                        && registry.source_agrees(client, trade, terms)
+                })
             });
             if !exact && client.is_some() && scoped.is_some() && notice.is_none() {
                 return Ok(ReportFill::ConflictingReceipt);
@@ -2902,6 +2931,7 @@ impl KalshiExecutionClient {
                 "orphan fill identity mismatch"
             );
             let terms = orphan_terms.context("invalid orphan fill terms")?;
+            registry.observe_ws_rest(id, trade, terms);
             anyhow::ensure!(
                 registry.source_agrees(id, trade, terms),
                 "orphan fill contradicts bound execution"
@@ -2911,7 +2941,13 @@ impl KalshiExecutionClient {
                     .orphans
                     .entry(id)
                     .or_insert_with(|| order_fill_receipts(&order, self.core.account_id));
-                receipts.get(&trade) == Some(&Some(terms))
+                receipts
+                    .get(&trade)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|receipt| {
+                        registry.receipt_agrees(id, trade, receipt, terms, false)
+                    })
             });
             (receipt, true)
         };
@@ -3035,7 +3071,7 @@ impl KalshiExecutionClient {
                 let registry = private.registry.lock().expect("fill registry");
                 anyhow::ensure!(
                     fill.client_order_id.is_some_and(|id| {
-                        fill_receipt(cache, active, id, fill) == CacheLookup::Exact
+                        fill_receipt(&registry, cache, active, id, fill) == CacheLookup::Exact
                             && registry.source_agrees(id, fill.trade_id, context::terms_of(fill))
                     }),
                     "cannot omit Kalshi history while fills may close a cached position"

@@ -115,21 +115,77 @@ pub(super) struct FillTerms {
 }
 
 impl FillTerms {
-    pub(super) fn from_event(fill: &nautilus_model::events::OrderFilled) -> Option<Self> {
+    pub(super) fn from_event(fill: &OrderFilled) -> Option<FillReceipt> {
         (fill.currency == Currency::USD()).then_some(())?;
         let commission = fill.commission?;
         (commission.currency == Currency::USD()).then_some(())?;
-        Some(Self {
-            side: fill.order_side,
-            quantity: fill.last_qty,
-            price: fill.last_px,
-            commission,
-            liquidity_side: fill.liquidity_side,
-            venue_order_id: fill.venue_order_id,
-            instrument_id: fill.instrument_id,
-            ts_event: fill.ts_event,
+        Some(FillReceipt {
+            terms: Self {
+                side: fill.order_side,
+                quantity: fill.last_qty,
+                price: fill.last_px,
+                commission,
+                liquidity_side: fill.liquidity_side,
+                venue_order_id: fill.venue_order_id,
+                instrument_id: fill.instrument_id,
+                ts_event: fill.ts_event,
+            },
+            event_id: fill.event_id,
         })
     }
+}
+
+const NANOS_PER_MILLI: u64 = 1_000_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WsFill {
+    pub terms: FillTerms,
+    pub client: Option<ClientOrderId>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct FillReceipt {
+    pub terms: FillTerms,
+    pub event_id: UUID4,
+}
+
+pub(super) enum FillSource {
+    Rest(FillTerms),
+    Receipt(FillReceipt),
+}
+
+impl From<FillTerms> for FillSource {
+    fn from(terms: FillTerms) -> Self {
+        Self::Rest(terms)
+    }
+}
+
+impl From<FillReceipt> for FillSource {
+    fn from(receipt: FillReceipt) -> Self {
+        Self::Receipt(receipt)
+    }
+}
+
+impl From<FillReceipt> for FillTerms {
+    fn from(receipt: FillReceipt) -> Self {
+        receipt.terms
+    }
+}
+
+fn times_agree(a: UnixNanos, ws_a: bool, b: UnixNanos, ws_b: bool) -> bool {
+    if ws_a == ws_b {
+        a == b
+    } else {
+        a.as_u64() / NANOS_PER_MILLI == b.as_u64() / NANOS_PER_MILLI
+    }
+}
+
+fn terms_agree(a: FillTerms, ws_a: bool, b: FillTerms, ws_b: bool) -> bool {
+    times_agree(a.ts_event, ws_a, b.ts_event, ws_b)
+        && FillTerms {
+            ts_event: b.ts_event,
+            ..a
+        } == b
 }
 
 #[derive(Default)]
@@ -192,7 +248,7 @@ enum Incoming {
     /// Validated scoped report. May establish the first expectation.
     Scoped(FillTerms),
     /// Engine publication with a known commission.
-    Published(FillTerms),
+    Published(FillReceipt),
     /// Engine publication that named the fill and omitted the fee.
     ///
     /// The other fields stay. A zero candidate fee is not this witness.
@@ -235,14 +291,14 @@ impl PartialFill {
         }
     }
 
-    fn agrees(self, terms: FillTerms) -> bool {
+    fn agrees(self, terms: FillTerms, ws: bool) -> bool {
         self.side == terms.side
             && self.quantity == terms.quantity
             && self.price == terms.price
             && self.liquidity_side == terms.liquidity_side
             && self.venue_order_id == terms.venue_order_id
             && self.instrument_id == terms.instrument_id
-            && self.ts_event == terms.ts_event
+            && times_agree(self.ts_event, false, terms.ts_event, ws)
     }
 }
 
@@ -283,6 +339,12 @@ struct BoundFill {
     provisional_candidate: bool,
     /// First validated scoped expectation. Distinct from the applied event.
     economics: Option<FillTerms>,
+    economics_ws: bool,
+    /// Only a successful guarded WS offer can identify its resulting publication or Cache receipt.
+    ws_offer: Option<FillReceipt>,
+    ws_intake: Option<(u64, WsFill)>,
+    /// The first compatible REST instant remains exact after any WS replay.
+    rest_instant: Option<UnixNanos>,
     /// Observation order of `economics`. Zero until the first full terms are stored.
     ///
     /// Compared with intake `observed_at`. The smaller number wins. The venue
@@ -297,6 +359,7 @@ struct BoundFill {
     ///
     /// An incomplete publication leaves this empty. It does not invent terms.
     applied: Option<FillTerms>,
+    applied_ws: bool,
     /// Publication identity recorded when the fee was absent. Not a zero fee.
     partial_publication: Option<PartialFill>,
     /// The publication omitted the commission. A proposed fee, including zero, does not supply it.
@@ -317,9 +380,14 @@ impl BoundFill {
             retired_ws_version: None,
             provisional_candidate: false,
             economics: None,
+            economics_ws: false,
+            ws_offer: None,
+            ws_intake: None,
+            rest_instant: None,
             economics_at: 0,
             objection_at: 0,
             applied: None,
+            applied_ws: false,
             partial_publication: None,
             commission_unknown: false,
         }
@@ -353,24 +421,66 @@ impl BoundFill {
             )
     }
 
-    fn witnesses(&self) -> [Option<FillTerms>; 2] {
-        [self.economics, self.applied]
+    fn witnesses(&self) -> [Option<(FillTerms, bool)>; 2] {
+        [
+            self.economics.map(|terms| (terms, self.economics_ws)),
+            self.applied.map(|terms| (terms, self.applied_ws)),
+        ]
     }
 
-    fn matches(&self, terms: FillTerms) -> bool {
-        self.economics.is_none_or(|held| held == terms) && self.application_matches(terms)
+    fn expectation_matches(&self, terms: FillTerms, ws: bool) -> bool {
+        self.economics
+            .is_some_and(|held| terms_agree(held, self.economics_ws, terms, ws))
     }
 
-    fn application_matches(&self, terms: FillTerms) -> bool {
+    fn matches(&self, terms: FillTerms, ws: bool) -> bool {
+        (self.economics.is_none() || self.expectation_matches(terms, ws))
+            && self.application_matches(terms, ws)
+            && (self.ws_offer.is_none()
+                || self
+                    .rest_instant
+                    .is_none_or(|ts| times_agree(ts, false, terms.ts_event, ws)))
+    }
+
+    fn application_matches(&self, terms: FillTerms, ws: bool) -> bool {
         self.venue_order_id
             .is_none_or(|id| id == terms.venue_order_id)
             && self
                 .instrument_id
                 .is_none_or(|id| id == terms.instrument_id)
-            && self.applied.is_none_or(|held| held == terms)
+            && self
+                .applied
+                .is_none_or(|held| terms_agree(held, self.applied_ws, terms, ws))
             && self
                 .partial_publication
-                .is_none_or(|held| held.agrees(terms))
+                .is_none_or(|held| held.agrees(terms, ws))
+    }
+
+    fn ws_receipt(&self, terms: FillTerms, event_id: UUID4) -> bool {
+        self.ws_offer == Some(FillReceipt { terms, event_id })
+    }
+
+    fn merge_rest(&mut self, terms: FillTerms, at: u64) {
+        if self.ws_offer.is_none() {
+            if self.economics.is_none() || at < self.economics_at || self.economics == Some(terms) {
+                self.rest_instant = Some(terms.ts_event);
+            }
+        } else if self.matches(terms, false) {
+            self.rest_instant.get_or_insert(terms.ts_event);
+        }
+        if self.economics_ws {
+            if !self.matches(terms, false) {
+                self.objection_at = self.objection_at.max(at);
+            }
+        } else {
+            compare_terms(
+                &mut self.economics,
+                &mut self.economics_at,
+                &mut self.objection_at,
+                terms,
+                at,
+            );
+        }
     }
 
     fn canonical_evidence_complete(&self) -> bool {
@@ -760,7 +870,10 @@ impl FillRegistry {
     ) -> Option<ClientOrderId> {
         self.by_trade.get(&trade)?.iter().copied().find(|&id| {
             let row = &self.bound[&(id, trade)];
-            (row.economics.is_some() || row.applied.is_some() || row.partial_publication.is_some())
+            (row.economics.is_some()
+                || row.applied.is_some()
+                || row.partial_publication.is_some()
+                || row.ws_intake.is_some())
                 && (client.is_some_and(|client| client != id)
                     || !Self::binding_agrees(row, venue, instrument))
         })
@@ -837,7 +950,26 @@ impl FillRegistry {
         &self,
         client: ClientOrderId,
         trade: TradeId,
+        source: impl Into<FillSource>,
+    ) -> bool {
+        match source.into() {
+            FillSource::Rest(terms) => self.source_agrees_at_precision(client, trade, terms, false),
+            FillSource::Receipt(receipt) => {
+                let ws = self
+                    .bound
+                    .get(&(client, trade))
+                    .is_some_and(|row| row.ws_offer == Some(receipt));
+                self.source_agrees_at_precision(client, trade, receipt.terms, ws)
+            }
+        }
+    }
+
+    pub(super) fn source_agrees_at_precision(
+        &self,
+        client: ClientOrderId,
+        trade: TradeId,
         terms: FillTerms,
+        ws: bool,
     ) -> bool {
         if !self.owner_agrees(Some(client), trade, terms) {
             return false;
@@ -850,9 +982,13 @@ impl FillRegistry {
                         intake.matches(client, terms.venue_order_id, terms.instrument_id)
                     })
                     .and_then(|intake| intake.terms)
-                    .is_none_or(|held| held == terms)
+                    .is_none_or(|held| terms_agree(held, false, terms, ws))
             },
-            |row| row.established_conflict_at == 0 && !row.commission_unknown && row.matches(terms),
+            |row| {
+                row.established_conflict_at == 0
+                    && !row.commission_unknown
+                    && row.matches(terms, ws)
+            },
         )
     }
 
@@ -860,8 +996,9 @@ impl FillRegistry {
         &mut self,
         client: ClientOrderId,
         trade: TradeId,
-        terms: FillTerms,
+        terms: impl Into<FillTerms>,
     ) {
+        let terms = terms.into();
         if let Some(row) = self.bound.get_mut(&(client, trade))
             && row.economics.is_none()
             && matches!(row.delivery, Delivery::Ready)
@@ -884,7 +1021,7 @@ impl FillRegistry {
             Some(fill.instrument_id),
         );
         let incoming = match FillTerms::from_event(fill) {
-            Some(terms) => Incoming::Published(terms),
+            Some(receipt) => Incoming::Published(receipt),
             None => Incoming::PublishedUnpriced(PartialFill::from_event(fill)),
         };
         self.integrate(client, trade, incoming);
@@ -903,9 +1040,9 @@ impl FillRegistry {
     /// Merges evidence while preserving the first scoped economics.
     fn integrate(&mut self, client: ClientOrderId, trade: TradeId, incoming: Incoming) {
         let (venue, instrument) = match incoming {
-            Incoming::Scoped(terms) | Incoming::Published(terms) | Incoming::Candidate(terms) => {
-                (terms.venue_order_id, terms.instrument_id)
-            }
+            Incoming::Scoped(terms)
+            | Incoming::Published(FillReceipt { terms, .. })
+            | Incoming::Candidate(terms) => (terms.venue_order_id, terms.instrument_id),
             Incoming::PublishedUnpriced(terms) | Incoming::Cached { bare: terms, .. } => {
                 (terms.venue_order_id, terms.instrument_id)
             }
@@ -929,23 +1066,23 @@ impl FillRegistry {
             Incoming::Scoped(terms) => Self::merge_scoped(row, terms, at),
             Incoming::Candidate(terms) => {
                 row.lookback = tighten_lookback(row.lookback, terms.ts_event);
-                if row.established_conflict_at == 0 && !row.commission_unknown && row.matches(terms)
+                if row.established_conflict_at == 0
+                    && !row.commission_unknown
+                    && row.matches(terms, false)
                 {
-                    compare_terms(
-                        &mut row.economics,
-                        &mut row.economics_at,
-                        &mut row.objection_at,
-                        terms,
-                        at,
-                    );
-                } else if !row.matches(terms) || row.commission_unknown {
+                    row.merge_rest(terms, at);
+                } else if !row.matches(terms, false) || row.commission_unknown {
                     row.objection_at = at;
                 }
             }
-            Incoming::Published(terms) => {
+            Incoming::Published(FillReceipt { terms, event_id }) => {
+                let ws = row.ws_receipt(terms, event_id);
                 row.lookback = tighten_lookback(row.lookback, terms.ts_event);
-                Self::compare_witness(row, terms, at);
-                row.applied.get_or_insert(terms);
+                Self::compare_witness(row, terms, ws, at);
+                if row.applied.is_none() {
+                    row.applied = Some(terms);
+                    row.applied_ws = ws;
+                }
                 row.commission_unknown = false;
             }
             Incoming::PublishedUnpriced(known) => {
@@ -957,7 +1094,7 @@ impl FillRegistry {
                         .witnesses()
                         .into_iter()
                         .flatten()
-                        .any(|held| !known.agrees(held))
+                        .any(|held| !known.agrees(held.0, held.1))
                 {
                     row.established_conflict_at = at;
                 }
@@ -970,6 +1107,7 @@ impl FillRegistry {
                 event_id,
                 hydrate,
             } => {
+                let ws = terms.is_some_and(|terms| row.ws_receipt(terms, event_id));
                 let agrees = terms.map_or_else(
                     || {
                         row.venue_order_id == Some(bare.venue_order_id)
@@ -979,9 +1117,9 @@ impl FillRegistry {
                                 .witnesses()
                                 .into_iter()
                                 .flatten()
-                                .all(|held| bare.agrees(held))
+                                .all(|held| bare.agrees(held.0, held.1))
                     },
-                    |terms| row.matches(terms),
+                    |terms| row.matches(terms, ws),
                 );
                 if !agrees {
                     if row.conflicting_cache_event != Some(event_id) {
@@ -991,15 +1129,14 @@ impl FillRegistry {
                 } else if let Some(terms) = terms {
                     if row.established_conflict_at == 0 {
                         row.commission_unknown = false;
-                        row.applied.get_or_insert(terms);
-                        if hydrate {
-                            compare_terms(
-                                &mut row.economics,
-                                &mut row.economics_at,
-                                &mut row.objection_at,
-                                terms,
-                                at,
-                            );
+                        if row.applied.is_none() {
+                            row.applied = Some(terms);
+                            row.applied_ws = ws;
+                        }
+                        if hydrate && row.economics.is_none() {
+                            row.economics = Some(terms);
+                            row.economics_at = at;
+                            row.economics_ws = ws;
                         }
                     }
                 } else {
@@ -1021,8 +1158,8 @@ impl FillRegistry {
         }
     }
 
-    fn compare_witness(row: &mut BoundFill, terms: FillTerms, at: u64) {
-        if !row.matches(terms) {
+    fn compare_witness(row: &mut BoundFill, terms: FillTerms, ws: bool, at: u64) {
+        if !row.matches(terms, ws) {
             row.established_conflict_at = row.established_conflict_at.max(at);
         }
     }
@@ -1031,24 +1168,20 @@ impl FillRegistry {
         row.lookback = tighten_lookback(row.lookback, terms.ts_event);
         // Intake may predate the bound expectation. Its occurrence survives adoption.
         let earlier = row.economics.is_some() && at < row.economics_at;
-        if !row.application_matches(terms) {
-            if !earlier {
+        if !row.application_matches(terms, false)
+            || row.ws_offer.is_some() && !row.matches(terms, false)
+        {
+            if !earlier || row.ws_offer.is_some() {
                 row.objection_at = row.objection_at.max(at);
                 return;
             }
             row.established_conflict_at = row.established_conflict_at.max(row.economics_at);
         } else if row.established_conflict_at == 0
-            && (earlier || row.economics.is_none_or(|held| held == terms))
+            && (earlier || row.economics.is_none() || row.expectation_matches(terms, false))
         {
             row.commission_unknown = false;
         }
-        compare_terms(
-            &mut row.economics,
-            &mut row.economics_at,
-            &mut row.objection_at,
-            terms,
-            at,
-        );
+        row.merge_rest(terms, at);
     }
 
     pub(super) fn application_proved(&self, client: ClientOrderId, trade: TradeId) -> bool {
@@ -1064,13 +1197,85 @@ impl FillRegistry {
         terms: FillTerms,
         cutoff: u64,
     ) -> bool {
+        self.source_current_at_precision(client, trade, terms, false, cutoff)
+    }
+
+    pub(super) fn retained_ws_terms(
+        &self,
+        client: ClientOrderId,
+        trade: TradeId,
+        terms: FillTerms,
+    ) -> bool {
+        self.bound
+            .get(&(client, trade))
+            .is_some_and(|row| row.economics_ws && row.economics == Some(terms))
+    }
+
+    pub(super) fn source_current_at_precision(
+        &self,
+        client: ClientOrderId,
+        trade: TradeId,
+        terms: FillTerms,
+        ws: bool,
+        cutoff: u64,
+    ) -> bool {
         self.bound.get(&(client, trade)).is_some_and(|row| {
             self.owner_agrees(Some(client), trade, terms)
                 && !row.receipt_unresolved()
-                && row.economics == Some(terms)
-                && row.matches(terms)
+                && row.expectation_matches(terms, ws)
+                && row.matches(terms, ws)
                 && row.objection_at <= cutoff
         })
+    }
+
+    pub(super) fn receipt_agrees(
+        &self,
+        client: ClientOrderId,
+        trade: TradeId,
+        receipt: FillReceipt,
+        terms: FillTerms,
+        ws: bool,
+    ) -> bool {
+        let receipt_ws = self
+            .bound
+            .get(&(client, trade))
+            .is_some_and(|row| row.ws_receipt(receipt.terms, receipt.event_id));
+        terms_agree(receipt.terms, receipt_ws, terms, ws)
+            && self
+                .bound
+                .get(&(client, trade))
+                .and_then(|row| row.ws_offer.and(row.rest_instant))
+                .is_none_or(|exact| {
+                    times_agree(exact, false, terms.ts_event, ws)
+                        && times_agree(exact, false, receipt.terms.ts_event, receipt_ws)
+                })
+    }
+
+    pub(super) fn event_is_ws(&self, fill: &OrderFilled, terms: FillTerms) -> bool {
+        self.bound
+            .get(&(fill.client_order_id, fill.trade_id))
+            .is_some_and(|row| row.ws_receipt(terms, fill.event_id))
+    }
+
+    pub(super) fn observe_ws_rest(
+        &mut self,
+        client: ClientOrderId,
+        trade: TradeId,
+        terms: FillTerms,
+    ) {
+        if self
+            .bound
+            .get(&(client, trade))
+            .is_some_and(|row| row.ws_offer.is_some())
+            && self.observe_owner_agreement(
+                Some(client),
+                trade,
+                Some(terms.venue_order_id),
+                Some(terms.instrument_id),
+            )
+        {
+            self.integrate(client, trade, Incoming::Scoped(terms));
+        }
     }
 
     pub(super) fn delivery_covers(
@@ -1080,18 +1285,20 @@ impl FillRegistry {
         terms: FillTerms,
         cutoff: u64,
     ) -> bool {
-        self.bound.get(&(client, trade)).is_some_and(|row| {
-            matches!(row.delivery, Delivery::Pending(..) | Delivery::Accepted(_))
-        }) && self.source_current(client, trade, terms, cutoff)
+        self.delivery_covers_at_precision(client, trade, terms, false, cutoff)
     }
 
-    pub(super) fn notice_covered(
+    pub(super) fn delivery_covers_at_precision(
         &self,
         client: ClientOrderId,
         trade: TradeId,
         terms: FillTerms,
+        ws: bool,
+        cutoff: u64,
     ) -> bool {
-        self.delivery_covers(client, trade, terms, 0)
+        self.bound.get(&(client, trade)).is_some_and(|row| {
+            matches!(row.delivery, Delivery::Pending(..) | Delivery::Accepted(_))
+        }) && self.source_current_at_precision(client, trade, terms, ws, cutoff)
     }
 
     fn has_bound_debt(row: &BoundFill) -> bool {
@@ -1210,7 +1417,7 @@ impl FillRegistry {
                     row.witnesses()
                         .into_iter()
                         .flatten()
-                        .map(|terms| terms.instrument_id),
+                        .map(|(terms, _)| terms.instrument_id),
                 );
                 ids.extend(row.partial_publication.map(|terms| terms.instrument_id));
             }
@@ -1602,10 +1809,20 @@ impl FillRegistry {
     }
 
     /// A replay leaves the original queued obligation and its proof intact.
+    #[cfg(test)]
     pub(super) fn record_ws_notice(
         &mut self,
         trade: TradeId,
+        notice: FillNotice,
+    ) -> anyhow::Result<Option<u64>> {
+        self.record_ws_fill(trade, notice, None)
+    }
+
+    pub(super) fn record_ws_fill(
+        &mut self,
+        trade: TradeId,
         mut notice: FillNotice,
+        evidence: Option<(ClientOrderId, WsFill)>,
     ) -> anyhow::Result<Option<u64>> {
         let conflicts = |order, instrument| {
             notice.order.zip(order).is_some_and(|(a, b)| a != b)
@@ -1654,6 +1871,14 @@ impl FillRegistry {
                 }
             }
         }
+        let evidence = evidence.filter(|(client, fill)| {
+            self.observe_owner_agreement(
+                Some(*client),
+                trade,
+                Some(fill.terms.venue_order_id),
+                Some(fill.terms.instrument_id),
+            )
+        });
         let existing = self.notices.get_mut(&trade);
         let original_order = existing.as_ref().and_then(|row| row.order);
         let bound = self.bound.iter_mut().find_map(|((_, id), row)| {
@@ -1691,11 +1916,29 @@ impl FillRegistry {
             anyhow::bail!("private fill notification identities disagree");
         }
 
+        let mut upgraded = false;
+        let mut objection = false;
+        if let Some((_, incoming)) = evidence {
+            upgraded = bound
+                .as_deref()
+                .is_none_or(|row| row.ws_intake.is_none() && row.ws_offer.is_none());
+            if let Some(row) = bound.as_deref() {
+                objection = !row.matches(incoming.terms, true)
+                    || row
+                        .ws_intake
+                        .is_some_and(|(_, held)| held.terms != incoming.terms);
+            }
+        }
+        if objection && let Some(row) = bound {
+            row.objection_at = self.occurrence.fetch_add(1, Ordering::AcqRel) + 1;
+        }
         if let Some(existing) = existing {
-            let strengthened = (existing.order.is_none() && notice.order.is_some())
+            let strengthened = upgraded
+                || (existing.order.is_none() && notice.order.is_some())
                 || (existing.instrument.is_none() && notice.instrument.is_some())
                 || (existing.malformed_order && !notice.malformed_order);
-            if !strengthened && (!notice.malformed_order || existing.malformed_order) {
+            if !objection && !strengthened && (!notice.malformed_order || existing.malformed_order)
+            {
                 return Ok(None);
             }
             if notice.malformed_order {
@@ -1716,7 +1959,7 @@ impl FillRegistry {
             notice.contributed = existing.contributed;
             notice.conflicting_order = existing.conflicting_order;
             notice.disputed_order = existing.disputed_order;
-        } else if retired && !notice.malformed_order {
+        } else if retired && !objection && !notice.malformed_order {
             return Ok(None);
         }
 
@@ -1746,7 +1989,82 @@ impl FillRegistry {
             notice.ts_event = tighten_lookback(notice.ts_event, time);
             notice.disputed_order.get_or_insert((venue, quantity));
         }
+        if let Some((client, fill)) = evidence {
+            self.observe_bound(
+                client,
+                trade,
+                self.notices[&trade].ts_event,
+                true,
+                Some(fill.terms.venue_order_id),
+                Some(fill.terms.instrument_id),
+            );
+            let row = self
+                .bound
+                .get_mut(&(client, trade))
+                .expect("bound fill notice");
+            row.ws_intake.get_or_insert((version, fill));
+        }
         Ok(Some(version))
+    }
+
+    pub(super) fn ws_intake(&self, trade: TradeId, version: u64) -> Option<WsFill> {
+        self.by_trade.get(&trade)?.iter().find_map(|&client| {
+            let row = &self.bound[&(client, trade)];
+            let (recorded, fill) = row.ws_intake?;
+            (recorded == version && row.objection_at == 0).then_some(fill)
+        })
+    }
+
+    pub(super) fn discard_ws_intake(
+        &mut self,
+        client: ClientOrderId,
+        trade: TradeId,
+        version: u64,
+    ) {
+        if let Some(row) = self.bound.get_mut(&(client, trade))
+            && row
+                .ws_intake
+                .is_some_and(|(recorded, _)| recorded == version)
+        {
+            row.ws_intake = None;
+        }
+    }
+
+    pub(super) fn canonical_trade_id(&self, client: ClientOrderId, trade: TradeId) -> bool {
+        self.bound
+            .get(&(client, trade))
+            .is_some_and(|row| row.ws_offer.is_some() || row.rest_instant.is_some())
+    }
+
+    pub(super) fn offer_ws(
+        &mut self,
+        client: ClientOrderId,
+        trade: TradeId,
+        receipt: FillReceipt,
+        send: impl FnOnce() -> anyhow::Result<()>,
+    ) -> anyhow::Result<bool> {
+        let terms = receipt.terms;
+        if !self.owner_agrees(Some(client), trade, terms)
+            || !self
+                .bound
+                .get(&(client, trade))
+                .is_some_and(|row| row.objection_at == 0 && row.matches(terms, true))
+        {
+            return Ok(false);
+        }
+        if !self.offer(client, trade, receipt.event_id, None, send)? {
+            return Ok(false);
+        }
+        let at = self.occurrence.fetch_add(1, Ordering::AcqRel) + 1;
+        let row = self.bound.get_mut(&(client, trade)).expect("offered fill");
+        row.ws_offer = Some(receipt);
+        row.ws_intake = None;
+        if row.economics.is_none() {
+            row.economics = Some(terms);
+            row.economics_at = at;
+            row.economics_ws = true;
+        }
+        Ok(true)
     }
 
     pub(super) fn declined_attempt(&self, client: ClientOrderId, trade: TradeId) -> Option<UUID4> {
@@ -1949,8 +2267,8 @@ impl FillRegistry {
             row.established_conflict_at = self.occurrence.fetch_add(1, Ordering::AcqRel) + 1;
             self.revoke_ready(false);
         } else if !matches!(row.delivery, Delivery::Accepted(_))
-            && FillTerms::from_event(fill).map_or(fill.commission.is_none(), |terms| {
-                row.application_matches(terms)
+            && FillTerms::from_event(fill).map_or(fill.commission.is_none(), |receipt| {
+                row.application_matches(receipt.terms, row.ws_offer == Some(receipt))
             })
         {
             row.receipt = Some(RetainedReceipt {
@@ -2209,13 +2527,20 @@ impl FillRegistry {
         {
             return CacheLookup::Conflict;
         }
-        let terms = FillTerms::from_event(fill);
+        let receipt = FillTerms::from_event(fill);
         if hydrate || self.bound.contains_key(&(client, trade)) {
-            self.observe_cache_fill(fill, terms, hydrate, !order.strategy_id().is_external());
+            self.observe_cache_fill(
+                fill,
+                receipt.map(|receipt| receipt.terms),
+                hydrate,
+                !order.strategy_id().is_external(),
+            );
         }
-        if terms.is_some_and(|terms| {
-            self.expectation(client, trade) == Some(terms)
-                && self.source_agrees(client, trade, terms)
+        if receipt.is_some_and(|receipt| {
+            self.bound.get(&(client, trade)).is_some_and(|row| {
+                row.expectation_matches(receipt.terms, row.ws_offer == Some(receipt))
+                    && self.source_agrees(client, trade, receipt)
+            })
         }) {
             CacheLookup::Exact
         } else {
@@ -2350,6 +2675,7 @@ impl FillRegistry {
     ///
     /// Application can still be pending. Its canonical obligation and inclusive
     /// history floor are already held by the bound fill.
+    #[cfg(test)]
     pub(super) fn match_notice(
         &mut self,
         client: ClientOrderId,
@@ -2357,6 +2683,18 @@ impl FillRegistry {
         version: u64,
         rest_ts: UnixNanos,
         terms: FillTerms,
+    ) {
+        self.retire_notice(client, trade, version, rest_ts, terms, false);
+    }
+
+    pub(super) fn retire_notice(
+        &mut self,
+        client: ClientOrderId,
+        trade: TradeId,
+        version: u64,
+        rest_ts: UnixNanos,
+        terms: FillTerms,
+        ws: bool,
     ) {
         let Some(notice) = self.notices.get(&trade) else {
             return;
@@ -2373,7 +2711,7 @@ impl FillRegistry {
                 terms.instrument_id.symbol.as_str(),
                 terms.venue_order_id.as_str(),
             )
-            || !self.notice_covered(client, trade, terms)
+            || !self.delivery_covers_at_precision(client, trade, terms, ws, 0)
         {
             return;
         }
@@ -2381,6 +2719,7 @@ impl FillRegistry {
         let bound = self.bound.get_mut(&(client, trade)).expect("matched fill");
         bound.lookback = tighten_lookback(bound.lookback, notice.ts_event);
         bound.retired_ws_version = Some(version);
+        bound.ws_intake = None;
         self.seed_retired_notice(trade, instrument, rest_ts, contributed);
     }
 
@@ -2497,6 +2836,213 @@ mod tests {
             commission,
             None,
         )
+    }
+
+    #[rstest]
+    #[case::before_publication("pending")]
+    #[case::after_publication("accepted")]
+    #[case::after_receipt_consumption("consumed")]
+    #[case::after_notice_retirement("retired")]
+    fn ws_offer_preserves_first_compatible_rest_instant(#[case] phase: &str) {
+        let mut registry = FillRegistry::new();
+        let client = ClientOrderId::from("A");
+        let trade = TradeId::from("T");
+        let ws = sample_terms(1_792_207_890_123_000_000);
+        let rest_a = sample_terms(ws.ts_event.as_u64() + 456_789);
+        let rest_b = sample_terms(rest_a.ts_event.as_u64() + 1);
+        let publication = sample_publication(client, trade, ws, Some(ws.commission));
+        let receipt = FillTerms::from_event(&publication).unwrap();
+        let evidence = super::WsFill {
+            terms: ws,
+            client: Some(client),
+        };
+        let notice = FillNotice {
+            instrument: Some(ws.instrument_id),
+            order: Some(ws.venue_order_id),
+            conflicting_order: None,
+            disputed_order: None,
+            ticker: ws.instrument_id.symbol.to_string(),
+            ts_event: ws.ts_event,
+            sequence: 0,
+            version: 0,
+            malformed_order: false,
+            contributed: None,
+        };
+        let version = registry
+            .record_ws_fill(trade, notice.clone(), Some((client, evidence)))
+            .unwrap()
+            .unwrap();
+        assert!(
+            registry
+                .offer_ws(client, trade, receipt, || Ok(()))
+                .unwrap()
+        );
+        if phase == "pending" {
+            registry.observe_report(client, trade, rest_a);
+        }
+        registry.record_publication(&publication);
+        if matches!(phase, "consumed" | "retired") {
+            registry.consume_receipt(&publication);
+        }
+        if phase == "retired" {
+            registry.retire_notice(client, trade, version, ws.ts_event, ws, true);
+            assert!(!registry.notices().contains_key(&trade));
+        }
+        if phase != "pending" {
+            registry.observe_report(client, trade, rest_a);
+        }
+        assert!(registry.application_proved(client, trade));
+        assert_eq!(registry.expectation(client, trade), Some(ws));
+        assert_eq!(registry.applied_of(client, trade), Some(ws));
+        assert!(registry.receipt_agrees(client, trade, receipt, rest_a, false));
+        assert!(registry.source_agrees(client, trade, receipt));
+        assert_eq!(
+            registry
+                .record_ws_fill(trade, notice.clone(), Some((client, evidence)))
+                .unwrap(),
+            None
+        );
+        assert!(
+            registry
+                .offer_ws(client, trade, receipt, || panic!("duplicate delivery"))
+                .is_ok_and(|sent| !sent)
+        );
+
+        let cutoff = registry.occurrence();
+        registry.observe_report(client, trade, rest_b);
+        assert!(registry.verification_is_due(client, trade));
+        assert!(!registry.source_agrees(client, trade, rest_b));
+        assert!(!registry.source_current(client, trade, rest_a, cutoff));
+        assert_eq!(registry.accepted_trades(client), [trade]);
+        assert_eq!(registry.applied_of(client, trade), Some(ws));
+        assert_eq!(registry.obligation_floor(), Some(ws.ts_event));
+
+        let next_cutoff = registry.occurrence();
+        registry.observe_report(client, trade, rest_a);
+        assert!(registry.resolves_disagreement(
+            client,
+            trade,
+            rest_a,
+            next_cutoff,
+            Some(Decimal::ZERO),
+            Decimal::ZERO
+        ));
+        registry.resolve_disagreement(client, trade);
+        assert!(registry.application_proved(client, trade));
+        assert!(registry.source_agrees(client, trade, rest_a));
+        assert!(!registry.source_agrees(client, trade, rest_b));
+    }
+
+    #[rstest]
+    #[case::lower_boundary(0, true)]
+    #[case::upper_boundary(999_999, true)]
+    #[case::previous_millisecond(-1, false)]
+    #[case::next_millisecond(1_000_000, false)]
+    fn ws_and_rest_compare_at_shared_precision(#[case] offset: i64, #[case] agrees: bool) {
+        let time = 1_792_207_890_123_000_000_u64;
+        let ws = sample_terms(time);
+        let rest = sample_terms(time.checked_add_signed(offset).unwrap());
+        assert_eq!(super::terms_agree(ws, true, rest, false), agrees);
+        assert_eq!(super::terms_agree(rest, false, ws, true), agrees);
+    }
+
+    #[rstest]
+    #[case::submillisecond_rest(456_789)]
+    #[case::aligned_rest(0)]
+    fn exact_rest_reference_survives_later_ws(#[case] offset: u64) {
+        let mut registry = FillRegistry::new();
+        let client = ClientOrderId::from("A");
+        let trade = TradeId::from("T");
+        let ws = sample_terms(1_792_207_890_123_000_000);
+        let rest_a = sample_terms(ws.ts_event.as_u64() + offset);
+        let rest_b = sample_terms(rest_a.ts_event.as_u64() + 1);
+        registry.observe_report(client, trade, rest_a);
+        registry.record_publication(&sample_publication(
+            client,
+            trade,
+            rest_a,
+            Some(rest_a.commission),
+        ));
+
+        let notice = FillNotice {
+            instrument: Some(ws.instrument_id),
+            order: Some(ws.venue_order_id),
+            conflicting_order: None,
+            disputed_order: None,
+            ticker: ws.instrument_id.symbol.to_string(),
+            ts_event: ws.ts_event,
+            sequence: 0,
+            version: 0,
+            malformed_order: false,
+            contributed: None,
+        };
+        registry
+            .record_ws_fill(
+                trade,
+                notice,
+                Some((
+                    client,
+                    super::WsFill {
+                        terms: ws,
+                        client: Some(client),
+                    },
+                )),
+            )
+            .unwrap();
+        assert!(registry.application_proved(client, trade));
+        assert_eq!(registry.applied_of(client, trade), Some(rest_a));
+        registry.observe_report(client, trade, rest_b);
+        assert!(registry.verification_is_due(client, trade));
+        assert!(!registry.source_agrees(client, trade, rest_b));
+    }
+
+    #[rstest]
+    #[case::no_offer(false, false)]
+    #[case::failed_offer(true, false)]
+    #[case::unrelated_uuid(true, true)]
+    fn mixed_precision_receipt_requires_successful_offer_uuid(
+        #[case] attempted: bool,
+        #[case] enqueued: bool,
+    ) {
+        let mut registry = FillRegistry::new();
+        let client = ClientOrderId::from("A");
+        let trade = TradeId::from("T");
+        let ws = sample_terms(1_792_207_890_123_000_000);
+        let rest = sample_terms(ws.ts_event.as_u64() + 1);
+        let fill = sample_publication(client, trade, ws, Some(ws.commission));
+        let receipt = FillTerms::from_event(&fill).unwrap();
+        registry.observe_bound(
+            client,
+            trade,
+            ws.ts_event,
+            true,
+            Some(ws.venue_order_id),
+            Some(ws.instrument_id),
+        );
+        if attempted {
+            let result = registry.offer_ws(client, trade, receipt, || {
+                anyhow::ensure!(enqueued, "closed execution channel");
+                Ok(())
+            });
+            assert_eq!(result.is_ok(), enqueued);
+        }
+        let unrelated = FillReceipt {
+            event_id: UUID4::new(),
+            ..receipt
+        };
+        assert!(!registry.receipt_agrees(client, trade, unrelated, rest, false));
+        assert_eq!(
+            registry.receipt_agrees(client, trade, receipt, rest, false),
+            enqueued
+        );
+        if !enqueued {
+            assert_eq!(
+                registry.state(client, trade),
+                Some(ApplicationState::Noticed)
+            );
+            assert!(registry.expectation(client, trade).is_none());
+            assert_eq!(registry.obligation_floor(), Some(ws.ts_event));
+        }
     }
 
     #[rstest]

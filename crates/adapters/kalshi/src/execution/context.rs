@@ -36,7 +36,7 @@ use nautilus_model::{
     instruments::BinaryOption,
     orders::{LimitOrder, Order, OrderAny},
     reports::{FillReport, OrderStatusReport, PositionStatusReport},
-    types::{Currency, Money, Price, Quantity},
+    types::{Currency, Price, Quantity},
 };
 use rust_decimal::Decimal;
 
@@ -228,7 +228,7 @@ use serde::Deserialize;
 use super::{
     KalshiExecutionSnapshot, ReportOmissions,
     account::{AccountLedger, BalanceAmounts, BalanceObservation},
-    fill_registry::{FillNotice, FillRegistry, FillTerms, PositionCoverage},
+    fill_registry::{FillNotice, FillReceipt, FillRegistry, FillTerms, PositionCoverage, WsFill},
     mutation::{Command, PendingMutation},
     reports,
     settlement::SettlementBarrier,
@@ -387,7 +387,7 @@ impl std::fmt::Debug for TestGaps {
 pub(super) struct SeedPositionRecord {
     pub account: AccountId,
     pub instrument: InstrumentId,
-    pub trades: HashMap<TradeId, Option<(ClientOrderId, FillTerms)>>,
+    pub trades: HashMap<TradeId, Option<(ClientOrderId, FillReceipt)>>,
     pub corrections: Vec<UnixNanos>,
 }
 
@@ -515,6 +515,8 @@ pub struct PrivateState {
     pub(super) orders: HashMap<ClientOrderId, PrivateOrder>,
     pub(super) session: String,
     pub(super) epoch: Option<(u64, u64)>,
+    /// Transport on which recovery last confirmed the private order context.
+    pub(super) binding_epoch: Option<(u64, u64)>,
     /// Identity of the installed accounting base. Changes only on restore or rebase.
     accounting_base: u64,
     pub(super) start: UnixNanos,
@@ -561,21 +563,25 @@ fn mapped_order(source: &VenueOrder) -> bool {
 
 /// Converts an already scoped venue row to the registry's evidence fields.
 pub(super) fn snapshot_fill_terms(fill: &Fill) -> Option<FillTerms> {
-    if fill.market_ticker != fill.ticker
-        || fill.fill_id.is_empty()
-        || fill.fill_id != fill.trade_id
-        || fill.count_fp.0 <= Decimal::ZERO
-        || fill.fee_cost.0 < Decimal::ZERO
+    if fill.market_ticker != fill.ticker || fill.fill_id.is_empty() || fill.fill_id != fill.trade_id
     {
         return None;
     }
     reports::complementary(fill.yes_price_dollars, fill.no_price_dollars).ok()?;
+    let (quantity, price, commission) = reports::fill_economics(
+        fill.count_fp,
+        fill.yes_price_dollars,
+        fill.fee_cost,
+        crate::common::consts::SIZE_PRECISION,
+        crate::common::consts::PRICE_PRECISION,
+    )
+    .ok()?;
     Some(FillTerms {
         side: reports::direction(fill.book_side, fill.outcome_side).ok()?,
         liquidity_side: reports::fill_liquidity(fill),
-        quantity: Quantity::from_decimal(fill.count_fp.0).ok()?,
-        price: Price::from_decimal(fill.yes_price_dollars.0).ok()?,
-        commission: Money::from_decimal_exact(fill.fee_cost.0, Currency::USD()).ok()?,
+        quantity,
+        price,
+        commission,
         venue_order_id: VenueOrderId::new_checked(&fill.order_id).ok()?,
         instrument_id: crate::common::parse::parse_instrument_id(&fill.ticker).ok()?,
         ts_event: timestamp(&fill.created_time).ok()?,
@@ -661,6 +667,7 @@ impl PrivateState {
             orders: HashMap::new(),
             session: UUID4::new().to_string(),
             epoch: None,
+            binding_epoch: None,
             accounting_base: 0,
             start: get_atomic_clock_realtime().get_time_ns(),
             history_through: None,
@@ -1499,16 +1506,21 @@ impl PrivateState {
 
     fn seed_covers(
         &self,
+        registry: &FillRegistry,
         account: AccountId,
         client: ClientOrderId,
         trade: TradeId,
         terms: FillTerms,
+        ws: bool,
     ) -> bool {
         self.seed_records.iter().any(|record| {
             record.account == account
                 && record.instrument == terms.instrument_id
                 && match record.trades.get(&trade) {
-                    Some(direct) => *direct == Some((client, terms)),
+                    Some(direct) => direct.is_some_and(|(owner, receipt)| {
+                        owner == client
+                            && registry.receipt_agrees(client, trade, receipt, terms, ws)
+                    }),
                     None => record.corrections.iter().any(|ts| terms.ts_event < *ts),
                 }
         })
@@ -1520,10 +1532,10 @@ impl PrivateState {
             if let OrderEventAny::Filled(fill) = event
                 && fill.account_id == account
                 && fill.instrument_id == order.instrument_id()
-                && let Some(terms) = FillTerms::from_event(fill)
-                && registry.source_agrees(fill.client_order_id, fill.trade_id, terms)
+                && let Some(receipt) = FillTerms::from_event(fill)
+                && registry.source_agrees(fill.client_order_id, fill.trade_id, receipt)
             {
-                match self.ledger.prepare_fill(fill.trade_id, terms) {
+                match self.ledger.prepare_fill(fill.trade_id, receipt.terms) {
                     Ok(charge) => self.ledger.install_fill(fill.trade_id, charge),
                     Err(e) => log::warn!("Kalshi cached fill reservation failed: {e:#}"),
                 }
@@ -1560,7 +1572,8 @@ impl PrivateState {
                 continue;
             };
             let instrument = fill.instrument_id;
-            if !registry.source_current(client, fill.trade_id, terms, 0)
+            let ws = registry.retained_ws_terms(client, fill.trade_id, terms);
+            if !registry.source_current_at_precision(client, fill.trade_id, terms, ws, 0)
                 || context.order.instrument_id() != instrument
                 || context.order.order_side() != terms.side
                 || context
@@ -1575,13 +1588,14 @@ impl PrivateState {
                 continue;
             }
             let sealed = barrier.sealed(instrument);
-            let covered = self.seed_covers(fill.account_id, client, fill.trade_id, terms);
+            let covered =
+                self.seed_covers(registry, fill.account_id, client, fill.trade_id, terms, ws);
             if !sealed && !covered && !self.positions.contains_key(&instrument) {
                 continue;
             }
 
             let mut order = context.order.clone();
-            match order_fill_receipt(&order, fill.trade_id, fill.account_id, terms) {
+            match order_fill_receipt(&registry, &order, fill.trade_id, fill.account_id, terms, ws) {
                 super::CacheLookup::Exact => {}
                 super::CacheLookup::Missing => {
                     // The framework may claim an external order after the report was sent
@@ -2255,6 +2269,134 @@ impl PrivateState {
             );
         }
         Ok(true)
+    }
+
+    pub(super) fn deliver_ws_fill(
+        &mut self,
+        trade: TradeId,
+        version: u64,
+        emitter: &ExecutionEventEmitter,
+        transport_current: impl Fn() -> bool,
+    ) -> anyhow::Result<()> {
+        if !transport_current() {
+            return Ok(());
+        }
+        let barrier_handle = Arc::clone(&self.barrier);
+        let barrier = barrier_handle.lock().expect("settlement barrier lock");
+        let registry_handle = Arc::clone(&self.registry);
+        let mut registry = registry_handle.lock().expect("fill registry");
+        let Some(WsFill {
+            terms,
+            client: supplied,
+        }) = registry.ws_intake(trade, version)
+        else {
+            return Ok(());
+        };
+        let account = emitter.account_id();
+        let Some(binding) = self.bindings.proven(terms.venue_order_id, account) else {
+            return Ok(());
+        };
+        let client = binding.client_order_id;
+        if binding.instrument_id != terms.instrument_id
+            || supplied.is_some_and(|id| id != client)
+            || barrier.sealed(terms.instrument_id)
+            || self
+                .notices_orders
+                .get(&terms.venue_order_id)
+                .is_some_and(|notice| {
+                    notice.terms.last().is_some_and(|order| {
+                        matches!(
+                            order.observed.status,
+                            VenueStatus::Canceled | VenueStatus::Executed
+                        )
+                    })
+                })
+            || !registry.observe_owner_agreement(
+                Some(client),
+                trade,
+                Some(terms.venue_order_id),
+                Some(terms.instrument_id),
+            )
+        {
+            return Ok(());
+        }
+        let Some(context) = self.orders.get(&client) else {
+            return Ok(());
+        };
+        let order = &context.order;
+        if order.strategy_id().is_external()
+            || order.account_id() != Some(account)
+            || order.venue_order_id() != Some(terms.venue_order_id)
+            || order.instrument_id() != terms.instrument_id
+            || order.order_type() != OrderType::Limit
+            || !matches!(
+                order.status(),
+                OrderStatus::Accepted | OrderStatus::PartiallyFilled | OrderStatus::PendingUpdate
+            )
+            || order.expire_time().is_some_and(|ts| ts <= terms.ts_event)
+            || order
+                .trade_ids()
+                .iter()
+                .any(|&&id| id == trade || !registry.canonical_trade_id(client, id))
+        {
+            return Ok(());
+        }
+        if order.order_side() != terms.side
+            || order.ts_accepted().is_none_or(|ts| terms.ts_event < ts)
+            || order.price().is_none_or(|limit| match terms.side {
+                OrderSide::Buy => terms.price > limit,
+                OrderSide::Sell => terms.price < limit,
+            })
+        {
+            registry.discard_ws_intake(client, trade, version);
+            return Ok(());
+        }
+        let admitted = admitted_quantity(order, &registry)?;
+        let filled = admitted
+            .checked_add(terms.quantity.as_decimal())
+            .context("Kalshi execution quantity overflow")?;
+        if filled > order.leaves_qty().as_decimal() {
+            registry.discard_ws_intake(client, trade, version);
+            return Ok(());
+        }
+        let hold = reservation_after_delivery(order, filled)?;
+        let charge = self.ledger.prepare_fill(trade, terms)?;
+        let event_id = UUID4::new();
+        let event = OrderFilled::new(
+            order.trader_id(),
+            order.strategy_id(),
+            terms.instrument_id,
+            client,
+            terms.venue_order_id,
+            account,
+            trade,
+            terms.side,
+            order.order_type(),
+            terms.quantity,
+            terms.price,
+            Currency::USD(),
+            terms.liquidity_side,
+            event_id,
+            terms.ts_event,
+            get_atomic_clock_realtime().get_time_ns(),
+            false,
+            None,
+            Some(terms.commission),
+            None,
+        );
+        if transport_current()
+            && registry.offer_ws(client, trade, FillReceipt { terms, event_id }, || {
+                anyhow::ensure!(
+                    transport_current(),
+                    "Kalshi private transport changed during fill delivery"
+                );
+                emitter.try_send_order_event(OrderEventAny::Filled(event))
+            })?
+        {
+            self.ledger.install_fill(trade, charge);
+            self.commit_reservation(client, hold);
+        }
+        Ok(())
     }
 
     pub(super) fn record_startup_fills(&mut self, fills: &[Fill]) -> anyhow::Result<()> {
@@ -3154,10 +3296,12 @@ impl PrivateState {
         covered.sort_unstable_by_key(|(fill, _)| (fill.ts_event, fill.trade_id));
         for (fill, from_venue) in covered {
             let terms = terms_of(fill);
+            let registry_handle = Arc::clone(&self.registry);
+            let registry = registry_handle.lock().expect("fill registry");
+            let ws = !from_venue && registry.retained_ws_terms(id, fill.trade_id, terms);
             let (usable, pending, accepted, registry_receipt, declined, retry) = {
-                let registry = self.registry.lock().expect("fill registry");
                 (
-                    registry.source_agrees(id, fill.trade_id, terms),
+                    registry.source_agrees_at_precision(id, fill.trade_id, terms, ws),
                     registry.is_pending(id, fill.trade_id),
                     registry.is_accepted(id, fill.trade_id),
                     registry.accepted_receipt(id, fill.trade_id).is_some(),
@@ -3172,7 +3316,8 @@ impl PrivateState {
                 )
             };
             withheld |= !usable;
-            let receipt = order_fill_receipt(&order, fill.trade_id, fill.account_id, terms);
+            let receipt =
+                order_fill_receipt(&registry, &order, fill.trade_id, fill.account_id, terms, ws);
             if receipt == super::CacheLookup::Conflict {
                 withheld = true;
                 continue;
@@ -3222,13 +3367,14 @@ impl PrivateState {
                 report: fill.clone(),
                 net: !sealed
                     && !(usable
-                        && self.seed_covers(emitter.account_id(), id, fill.trade_id, terms))
+                        && self.seed_covers(&registry, emitter.account_id(), id, fill.trade_id, terms, ws))
                     && (usable || !original.events_ref().iter().any(|event| matches!(event,
                         OrderEventAny::Filled(prior) if prior.trade_id == fill.trade_id
                             && prior.account_id == fill.account_id && prior.order_side == terms.side
                             && prior.venue_order_id == venue_id && prior.instrument_id == instrument.id
-                            && FillTerms::from_event(prior).is_some_and(|terms|
-                                self.seed_covers(prior.account_id, id, prior.trade_id, terms)))))
+                            && FillTerms::from_event(prior).is_some_and(|receipt|
+                                self.seed_covers(&registry, prior.account_id, id, prior.trade_id, receipt.terms,
+                                    registry.event_is_ws(prior, receipt.terms))))))
                     && (!accepted || registry_receipt),
                 admitted: pending || accepted,
                 venue_reported: from_venue,
@@ -3769,7 +3915,7 @@ impl PrivateState {
             .or_else(|| cache.client_order_id(&report.venue_order_id).copied());
         let terms = terms_of(report);
         let receipt = id.map_or(super::CacheLookup::Missing, |id| {
-            super::fill_receipt(cache, active, id, report)
+            super::fill_receipt(registry, cache, active, id, report)
         });
         let agrees = id.is_none_or(|id| registry.source_agrees(id, report.trade_id, terms));
         let received = agrees && receipt == super::CacheLookup::Exact;
@@ -3848,8 +3994,15 @@ impl PrivateState {
             Some(fill.instrument_id),
         );
         let terms = terms_of(fill);
-        if order_fill_receipt(order, fill.trade_id, fill.account_id, terms)
-            == super::CacheLookup::Conflict
+        registry.observe_ws_rest(client, fill.trade_id, terms);
+        if order_fill_receipt(
+            &registry,
+            order,
+            fill.trade_id,
+            fill.account_id,
+            terms,
+            false,
+        ) == super::CacheLookup::Conflict
         {
             if registry.expectation(client, fill.trade_id).is_none() {
                 registry.observe_candidate(client, fill.trade_id, terms);
@@ -3898,7 +4051,14 @@ impl PrivateState {
             && fills.iter().all(|fill| {
                 let terms = terms_of(fill);
                 registry.source_agrees(id, fill.trade_id, terms)
-                    && match order_fill_receipt(order, fill.trade_id, fill.account_id, terms) {
+                    && match order_fill_receipt(
+                        &registry,
+                        order,
+                        fill.trade_id,
+                        fill.account_id,
+                        terms,
+                        false,
+                    ) {
                         super::CacheLookup::Exact => true,
                         super::CacheLookup::Missing => {
                             registry.application_proved(id, fill.trade_id)
@@ -4350,7 +4510,9 @@ impl PrivateState {
                 Some(report.venue_order_id),
                 Some(report.instrument_id),
             );
-            let current = registry.source_current(id, trade, terms, objection_cutoff);
+            let ws = !planned.venue_reported && registry.retained_ws_terms(id, trade, terms);
+            let current =
+                registry.source_current_at_precision(id, trade, terms, ws, objection_cutoff);
             if !accepted
                 && planned.retry.is_some()
                 && (!current
@@ -5075,6 +5237,7 @@ pub(super) struct DispatchedPlans {
     previously_delivered: HashMap<(ClientOrderId, TradeId), FillTerms>,
     pub rejected_markets: HashSet<InstrumentId>,
     pub exposure: HashMap<InstrumentId, Decimal>,
+    ///
     terminal: HashSet<ClientOrderId>,
     objection_cutoff: u64,
 }
@@ -5103,11 +5266,13 @@ impl DispatchedPlans {
         let cutoff = self.objection_cutoff;
         self.fill_sources
             .iter()
-            .chain(&self.previously_delivered)
-            .filter_map(move |(&(client, trade), &terms)| {
+            .map(|entry| (entry, false))
+            .chain(self.previously_delivered.iter().map(|entry| (entry, true)))
+            .filter_map(move |((&(client, trade), &terms), retained)| {
                 let id = terms.instrument_id;
+                let ws = retained && registry.retained_ws_terms(client, trade, terms);
                 (instrument.is_none_or(|selected| selected == id)
-                    && !registry.delivery_covers(client, trade, terms, cutoff))
+                    && !registry.delivery_covers_at_precision(client, trade, terms, ws, cutoff))
                 .then_some(id)
             })
     }
@@ -5237,7 +5402,6 @@ impl OrderPlan {
     }
 
     /// Stamp retry admission for this mapped child when the pass is still current.
-    ///
     pub(super) fn admit_retries(
         &mut self,
         session_before: &str,
@@ -5282,10 +5446,12 @@ fn reservation_after_delivery(
         .context("Kalshi leaves overflow")?;
     anyhow::ensure!(
         remaining >= Decimal::ZERO,
+
         "pending executions exceed order leaves"
     );
     if remaining.is_zero() {
         return Ok(None);
+
     }
     super::account::hold(
         order.order_side(),
@@ -5299,10 +5465,12 @@ fn reservation_after_delivery(
 }
 
 fn order_fill_receipt(
+    registry: &FillRegistry,
     order: &OrderAny,
     trade: TradeId,
     account: AccountId,
     terms: FillTerms,
+    ws: bool,
 ) -> super::CacheLookup {
     if !order.trade_ids().contains(&&trade) {
         return super::CacheLookup::Missing;
@@ -5315,7 +5483,12 @@ fn order_fill_receipt(
             OrderEventAny::Filled(fill) if fill.trade_id == trade => Some(fill),
             _ => None,
         });
-    if prior.and_then(|fill| super::scoped_fill_terms(order, fill, account)) == Some(terms) {
+    if prior
+        .and_then(|fill| super::scoped_fill_receipt(order, fill, account))
+        .is_some_and(|receipt| {
+            registry.receipt_agrees(order.client_order_id(), trade, receipt, terms, ws)
+        })
+    {
         super::CacheLookup::Exact
     } else {
         super::CacheLookup::Conflict
@@ -5451,7 +5624,6 @@ pub(super) fn parse_fill_notice(
         .unwrap_or_default();
 
     malformed |= malformed_order;
-
     Ok((
         id,
         FillNotice {
@@ -5824,7 +5996,7 @@ mod tests {
                             (
                                 fill.trade_id,
                                 FillTerms::from_event(fill)
-                                    .map(|terms| (fill.client_order_id, terms)),
+                                    .map(|receipt| (fill.client_order_id, receipt)),
                             )
                         })
                         .collect(),
@@ -5916,6 +6088,400 @@ mod tests {
             .unwrap()
             .unwrap();
         state.consume_fill(trade, version, malformed).unwrap();
+    }
+
+    fn ws_execution_notice(
+        state: &mut PrivateState,
+        client: ClientOrderId,
+        instrument: InstrumentId,
+        frame: &Value,
+    ) -> Option<(TradeId, u64)> {
+        let (trade, notice, malformed) =
+            parse_fill_notice(frame, Some(instrument), wire_order_id(frame)).unwrap();
+        let evidence = notice.order.filter(|_| !malformed).and_then(|venue| {
+            reports::ws_fill(frame, instrument, venue)
+                .ok()
+                .map(|fill| (client, fill))
+        });
+        let version = state
+            .registry
+            .lock()
+            .unwrap()
+            .record_ws_fill(trade, notice, evidence)
+            .unwrap()?;
+        assert!(state.consume_fill(trade, version, malformed).unwrap());
+        Some((trade, version))
+    }
+
+    #[rstest]
+    #[case::buy_below(OrderSide::Buy, "0.59", false, "0.25", true)]
+    #[case::buy_at_limit(OrderSide::Buy, "0.60", false, "0.25", true)]
+    #[case::buy_above(OrderSide::Buy, "0.65", false, "0.25", false)]
+    #[case::amended_buy(OrderSide::Buy, "0.65", true, "0.25", true)]
+    #[case::sell_above(OrderSide::Sell, "0.61", false, "0.25", true)]
+    #[case::sell_at_limit(OrderSide::Sell, "0.60", false, "0.25", true)]
+    #[case::sell_below(OrderSide::Sell, "0.59", false, "0.25", false)]
+    #[case::excess_qty(OrderSide::Buy, "0.59", false, "2.01", false)]
+    fn ws_execution_uses_confirmed_order_terms(
+        #[case] side: OrderSide,
+        #[case] price: &str,
+        #[case] amend: bool,
+        #[case] qty: &str,
+        #[case] eligible: bool,
+    ) {
+        let instrument = instrument();
+        let (emitter, mut output) = emitter();
+        let client = ClientOrderId::from("client-a");
+        let venue = VenueOrderId::from("venue-a");
+        let accepted = UnixNanos::from(10_000_000);
+        let mut state = state(submitted(&instrument, side, client.as_str()), &instrument);
+        state
+            .acknowledge(client, venue, accepted, Decimal::ZERO, &emitter)
+            .unwrap();
+        output.try_recv().unwrap();
+        let order = &mut state.orders.get_mut(&client).unwrap().order;
+        if amend {
+            let updated = OrderUpdated::new(
+                order.trader_id(),
+                order.strategy_id(),
+                instrument.id,
+                client,
+                order.quantity(),
+                UUID4::new(),
+                accepted,
+                accepted,
+                false,
+                Some(venue),
+                Some(emitter.account_id()),
+                Some(Price::from("0.700000")),
+                None,
+                None,
+                false,
+            );
+            order.apply(OrderEventAny::Updated(updated)).unwrap();
+        }
+        state
+            .bindings
+            .install(venue, order, Some(emitter.account_id()));
+        let (book, outcome) = match side {
+            OrderSide::Buy => ("bid", "yes"),
+            OrderSide::Sell => ("ask", "no"),
+        };
+        let wire = serde_json::json!({
+            "trade_id": "trade-a", "client_order_id": client.as_str(), "order_id": venue.as_str(),
+            "market_ticker": instrument.id.symbol.as_str(), "book_side": book,
+            "outcome_side": outcome, "count_fp": qty, "yes_price_dollars": price,
+            "fee_cost": "0.000100", "ts_ms": 11, "is_taker": false,
+        });
+        let (trade, version) =
+            ws_execution_notice(&mut state, client, instrument.id, &wire).unwrap();
+        state
+            .deliver_ws_fill(trade, version, &emitter, || true)
+            .unwrap();
+        match output.try_recv() {
+            Ok(ExecutionEvent::Order(OrderEventAny::Filled(fill))) if eligible => {
+                assert_eq!(fill.last_px.as_decimal(), price.parse::<Decimal>().unwrap());
+                assert_eq!(fill.last_qty, Quantity::from(qty));
+                assert_eq!(fill.trade_id, trade);
+                assert_eq!(state.orders[&client].order.filled_qty(), Quantity::zero(2));
+                observe_test_fill(&mut state, fill);
+                assert_eq!(
+                    state.orders[&client].order.filled_qty(),
+                    Quantity::from(qty)
+                );
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) if !eligible => {}
+            other => panic!("unexpected delivery {other:?} for {wire}"),
+        }
+    }
+
+    #[rstest]
+    fn corrected_ws_execution_and_distinct_pending_ids_share_only_remaining_quantity() {
+        let instrument = instrument();
+        let client = ClientOrderId::from("client-a");
+        let venue = VenueOrderId::from("venue-a");
+        let (emitter, mut output) = emitter();
+        let mut state = state(
+            submitted(&instrument, OrderSide::Buy, client.as_str()),
+            &instrument,
+        );
+        state
+            .acknowledge(
+                client,
+                venue,
+                UnixNanos::from(10_000_000),
+                Decimal::ZERO,
+                &emitter,
+            )
+            .unwrap();
+        output.try_recv().unwrap();
+        state.bindings.install(
+            venue,
+            &state.orders[&client].order,
+            Some(emitter.account_id()),
+        );
+        let mut wire = serde_json::json!({
+            "trade_id": "first", "client_order_id": client.as_str(), "order_id": venue.as_str(),
+            "market_ticker": instrument.id.symbol.as_str(), "book_side": "bid", "outcome_side": "yes",
+            "count_fp": "1.00", "yes_price_dollars": "0.59", "fee_cost": "0.000100",
+            "ts_ms": 11, "is_taker": "invalid",
+        });
+        let (trade, version) =
+            ws_execution_notice(&mut state, client, instrument.id, &wire).unwrap();
+        state
+            .deliver_ws_fill(trade, version, &emitter, || true)
+            .unwrap();
+        assert!(output.try_recv().is_err());
+
+        wire["is_taker"] = false.into();
+        let (_, corrected) = ws_execution_notice(&mut state, client, instrument.id, &wire).unwrap();
+        assert_ne!(corrected, version);
+        state
+            .deliver_ws_fill(trade, version, &emitter, || true)
+            .unwrap();
+        assert!(output.try_recv().is_err());
+        state
+            .deliver_ws_fill(trade, corrected, &emitter, || true)
+            .unwrap();
+        assert!(ws_execution_notice(&mut state, client, instrument.id, &wire).is_none());
+
+        wire["trade_id"] = "second".into();
+        let (second, version) =
+            ws_execution_notice(&mut state, client, instrument.id, &wire).unwrap();
+        state
+            .deliver_ws_fill(second, version, &emitter, || true)
+            .unwrap();
+        wire["trade_id"] = "excess".into();
+        let (excess, version) =
+            ws_execution_notice(&mut state, client, instrument.id, &wire).unwrap();
+        state
+            .deliver_ws_fill(excess, version, &emitter, || true)
+            .unwrap();
+        assert_eq!(state.orders[&client].order.filled_qty(), Quantity::zero(2));
+
+        for trade in [trade, second] {
+            let ExecutionEvent::Order(OrderEventAny::Filled(fill)) = output.try_recv().unwrap()
+            else {
+                panic!("expected a pending fill");
+            };
+            assert_eq!(fill.trade_id, trade);
+            observe_test_fill(&mut state, fill);
+        }
+        assert!(output.try_recv().is_err());
+        assert_eq!(
+            state.orders[&client].order.filled_qty(),
+            Quantity::from("2.00")
+        );
+        assert_eq!(state.positions[&instrument.id], Decimal::from(2));
+        assert_eq!(
+            state.ledger.unsettled_amount().unwrap(),
+            Decimal::new(11_802, 4)
+        );
+        assert!(state.ledger.client_reservation(client).is_none());
+    }
+
+    #[rstest]
+    #[case::no_proof("unbound")]
+    #[case::old_transport("stale")]
+    #[case::historical_fill("historical")]
+    #[case::before_acceptance("early")]
+    #[case::settlement_seal("settled")]
+    #[case::terminal("canceled")]
+    #[case::failed_send("failed_send")]
+    #[case::engine_decline("decline")]
+    fn ws_execution_preserves_recovery_when_delivery_is_unproved(#[case] reason: &str) {
+        use nautilus_common::msgbus::{self, TypedHandler};
+        use nautilus_live::testing::ExecutionHarness;
+
+        let instrument = instrument();
+        let venue = VenueOrderId::from("venue-a");
+        let client = ClientOrderId::from("client-a");
+        let (emitter, mut output) = emitter();
+        let mut state = state(
+            submitted(&instrument, OrderSide::Buy, client.as_str()),
+            &instrument,
+        );
+        let accepted = UnixNanos::from(10_000_000);
+        state
+            .acknowledge(client, venue, accepted, Decimal::ZERO, &emitter)
+            .unwrap();
+        output.try_recv().unwrap();
+        match reason {
+            "unbound" => state.bindings.revoke(client),
+            "historical" => {
+                let order = &mut state.orders.get_mut(&client).unwrap().order;
+                let fill = OrderFilled::new(
+                    order.trader_id(),
+                    order.strategy_id(),
+                    instrument.id,
+                    client,
+                    venue,
+                    emitter.account_id(),
+                    TradeId::from("historical-F"),
+                    OrderSide::Buy,
+                    OrderType::Limit,
+                    Quantity::from("0.25"),
+                    Price::from("0.59"),
+                    Currency::USD(),
+                    LiquiditySide::Maker,
+                    UUID4::new(),
+                    accepted,
+                    accepted,
+                    true,
+                    None,
+                    Some(Money::zero(Currency::USD())),
+                    None,
+                );
+                order.apply(OrderEventAny::Filled(fill)).unwrap();
+                state.registry.lock().unwrap().hydrate_order(order);
+            }
+            "canceled" => {
+                let order = &mut state.orders.get_mut(&client).unwrap().order;
+                let event = OrderCanceled::new(
+                    order.trader_id(),
+                    order.strategy_id(),
+                    instrument.id,
+                    client,
+                    UUID4::new(),
+                    accepted,
+                    accepted,
+                    false,
+                    Some(venue),
+                    Some(emitter.account_id()),
+                    None,
+                );
+                order.apply(OrderEventAny::Canceled(event)).unwrap();
+            }
+            "settled" => {
+                let mut cache = Cache::default();
+                cache
+                    .add_instrument_close(nautilus_model::data::InstrumentClose::new(
+                        instrument.id,
+                        Price::from("1.00"),
+                        InstrumentCloseType::ContractExpired,
+                        accepted,
+                        accepted,
+                    ))
+                    .unwrap();
+                state.observe_cached(&cache, emitter.account_id());
+            }
+            "failed_send" => output.close(),
+            _ => {}
+        }
+        let wire = serde_json::json!({
+            "trade_id": "trade-a", "client_order_id": client.as_str(), "order_id": venue.as_str(),
+            "market_ticker": instrument.id.symbol.as_str(), "book_side": "bid",
+            "outcome_side": "yes", "count_fp": "0.25", "yes_price_dollars": "0.59",
+            "fee_cost": "0.000100", "ts_ms": if reason == "early" {9} else {11},
+            "is_taker": false,
+        });
+        let (trade, version) =
+            ws_execution_notice(&mut state, client, instrument.id, &wire).unwrap();
+        let result = state.deliver_ws_fill(trade, version, &emitter, || reason != "stale");
+        assert_eq!(result.is_err(), reason == "failed_send");
+        if reason == "decline" {
+            let ExecutionEvent::Order(event @ OrderEventAny::Filled(_)) =
+                output.try_recv().unwrap()
+            else {
+                panic!("expected WS delivery");
+            };
+            let harness = ExecutionHarness::new(
+                emitter.trader_id(),
+                "KALSHI".into(),
+                emitter.account_id(),
+                instrument.clone().into(),
+            );
+            let registry = Arc::clone(&state.registry);
+            let declined = TypedHandler::from(move |event: &OrderEventAny| {
+                if let OrderEventAny::Filled(fill) = event {
+                    registry.lock().unwrap().record_decline(
+                        fill.client_order_id,
+                        fill.trade_id,
+                        fill.event_id,
+                        super::super::CacheLookup::Missing,
+                        fill.ts_event,
+                        Some(fill.venue_order_id),
+                        Some(fill.instrument_id),
+                    );
+                }
+            });
+            let topic = "events.order_fill_declined.*".into();
+            msgbus::subscribe_order_events(topic, declined.clone(), None);
+            harness.exec_engine().borrow_mut().process(&event);
+            msgbus::unsubscribe_order_events(topic, &declined);
+
+            let mut registry = state.registry.lock().unwrap();
+            let attempt = registry
+                .declined_attempt(client, trade)
+                .expect("genuine engine decline");
+            assert_eq!(registry.hard_trade_fault().unwrap().event, attempt);
+            assert!(!registry.application_proved(client, trade));
+            let terms = registry.expectation(client, trade).unwrap();
+            let rest = FillTerms {
+                ts_event: UnixNanos::from(terms.ts_event.as_u64() + 17),
+                ..terms
+            };
+            registry.observe_recovery_attribution(
+                trade,
+                instrument.id.symbol.as_str(),
+                venue,
+                rest.ts_event,
+                rest.quantity.as_decimal(),
+            );
+            registry.observe_candidate(client, trade, rest);
+            let OrderEventAny::Filled(mut retry) = event else {
+                unreachable!();
+            };
+            retry.event_id = UUID4::new();
+            retry.ts_event = rest.ts_event;
+            assert!(registry.source_current(client, trade, rest, registry.occurrence()));
+            assert!(
+                registry
+                    .offer(client, trade, retry.event_id, Some(attempt), || {
+                        emitter.try_send_order_event(OrderEventAny::Filled(retry.clone()))
+                    })
+                    .unwrap()
+            );
+            assert!(registry.is_pending(client, trade));
+            drop(registry);
+
+            let cache = harness.cache();
+            cache
+                .borrow_mut()
+                .add_order(
+                    state.orders[&client].order.clone(),
+                    None,
+                    Some(harness.client_id()),
+                    false,
+                )
+                .unwrap();
+            let ExecutionEvent::Order(replayed) = output.try_recv().unwrap() else {
+                panic!("expected recovery delivery");
+            };
+            harness.exec_engine().borrow_mut().process(&replayed);
+            let cache = cache.borrow();
+            let applied = cache.order(&client).unwrap();
+            assert_eq!(applied.trade_ids(), [&trade]);
+            assert_eq!(applied.filled_qty(), rest.quantity);
+            state.observe_cached(&cache, emitter.account_id());
+            assert!(
+                state
+                    .registry
+                    .lock()
+                    .unwrap()
+                    .application_proved(client, trade)
+            );
+            assert_eq!(
+                state.ledger.unsettled_amount().unwrap(),
+                Decimal::new(1476, 4)
+            );
+        } else {
+            assert!(output.try_recv().is_err());
+            assert!(state.ledger.unsettled_amount().unwrap().is_zero());
+            let registry = state.registry.lock().unwrap();
+            assert!(registry.notices().contains_key(&trade));
+            assert!(!registry.application_proved(client, trade));
+        }
     }
 
     #[rstest]
@@ -6328,7 +6894,10 @@ mod tests {
         };
         assert_eq!(fill.venue_order_id, venue);
         assert_eq!(fill.client_order_id, client);
-        assert_eq!(FillTerms::from_event(fill), Some(terms_of(&valid)));
+        assert_eq!(
+            FillTerms::from_event(fill).map(|receipt| receipt.terms),
+            Some(terms_of(&valid))
+        );
         assert!(output.try_recv().is_err());
 
         // Leave the first delivery pending while REST omits it and changes the parent terms.
