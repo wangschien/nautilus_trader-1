@@ -84,9 +84,9 @@ use self::{
     mutation::{ADMISSION_TIMEOUT, Command, Mutation, PendingMutation},
     settlement::Registration,
     snapshot::{
-        FillPage, MissingParent, collect_fills_with, collect_orders, collect_positions_current,
-        collect_recovery_snapshot, collect_resting_orders, collect_snapshot_at, load_definition,
-        timestamp, validate_order_scope, validate_orphan,
+        FillPage, MissingParent, collect_fills_with, collect_orders, collect_orders_window,
+        collect_positions_current, collect_recovery_snapshot, collect_resting_orders,
+        collect_snapshot_at, load_definition, timestamp, validate_order_scope, validate_orphan,
     },
     stream::{PrivateStream, PrivateStreamCommand, ScopedIntake},
 };
@@ -2224,8 +2224,17 @@ impl ExecutionClient for KalshiExecutionClient {
         let ts_init = self.clock.get_time_ns();
         let cutoff = self.http.get_historical_cutoff().await?;
         let ticker = cmd.instrument_id.as_ref().map(|id| id.symbol.as_str());
-        let orders =
-            collect_orders(&self.http, &self.config.account_query(), ticker, max_pages).await?;
+        let end = (cmd.start.is_some() || cmd.end.is_some())
+            .then(|| cmd.end.unwrap_or(ts_init).min(ts_init));
+        let orders = collect_orders_window(
+            &self.http,
+            &self.config.account_query(),
+            ticker,
+            None,
+            end,
+            max_pages,
+        )
+        .await?;
 
         let query = FillsQuery {
             ticker: ticker.map(String::from),
@@ -2243,7 +2252,7 @@ impl ExecutionClient for KalshiExecutionClient {
             ts_init,
             &cutoff,
             max_pages,
-            cmd.end,
+            end,
             |page| self.retain_report_page(|id| orders.get(id), page, &mut intake),
         )
         .await

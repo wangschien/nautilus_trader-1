@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::{cell::RefCell, rc::Rc, sync::mpsc, time::Duration};
+use std::{cell::RefCell, collections::HashMap, rc::Rc, sync::mpsc, time::Duration};
 
 use nautilus_common::{
     cache::Cache,
@@ -46,6 +46,7 @@ use nautilus_model::{
     orders::{Order, builder::OrderTestBuilder},
     types::{Currency, Price, Quantity},
 };
+use nautilus_network::dst::net::TcpListener;
 use rstest::rstest;
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -1746,8 +1747,11 @@ async fn fill_command_filters_and_exact_fee_survive_http_boundary() {
         let peer = tokio::spawn(async move {
             rest::quota_discovery(&listener).await;
 
-            for _ in 0..3 {
-                for body in &replies {
+            for bounded in [false, false, true] {
+                for (source, body) in replies.iter().enumerate() {
+                    if bounded && source == 3 {
+                        continue;
+                    }
                     rest::reply(&listener, 200, body.clone()).await;
                 }
             }
@@ -2246,7 +2250,11 @@ async fn fill_filters_precede_definition_loading_and_cached_identity_is_retained
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut f = report_fixtures();
         f["orders"]["orders"][0]["client_order_id"] = "".into();
-        let replies = snapshot_replies(&f).into_iter().take(5);
+        let mut replies = snapshot_replies(&f);
+        replies.truncate(5);
+        if excluded {
+            replies.remove(3);
+        }
         let (listener, address) = http::bind_peer(0).await;
         let peer = tokio::spawn(async move {
             rest::quota_discovery(&listener).await;
@@ -2498,7 +2506,11 @@ async fn standalone_fills_enforce_coverage_only_for_the_requested_window(#[case]
             f["fills"]["fills"][0]["count_fp"] = "1.25".into();
         }
 
-        let replies = snapshot_replies(&f).into_iter().take(5);
+        let mut replies = snapshot_replies(&f);
+        replies.truncate(5);
+        if end.is_some() {
+            replies.remove(3);
+        }
         let (listener, address) = http::bind_peer(0).await;
         let peer = tokio::spawn(async move {
             rest::quota_discovery(&listener).await;
@@ -2542,6 +2554,416 @@ async fn standalone_fills_enforce_coverage_only_for_the_requested_window(#[case]
         }
 
         peer.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+async fn fill_window_reply(
+    listener: &TcpListener,
+    path: &str,
+    respond: impl FnOnce(&HashMap<String, String>) -> Value,
+) -> HashMap<String, String> {
+    let (mut stream, _) = listener.accept().await.unwrap();
+    let request = http::read_headers(&mut stream).await;
+    let target = request
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap();
+    let (endpoint, query) = target.split_once('?').unwrap_or((target, ""));
+    assert_eq!(endpoint.strip_prefix("/custom/v3"), Some(path));
+    let query = url::form_urlencoded::parse(query.as_bytes())
+        .into_owned()
+        .collect();
+    let body = respond(&query).to_string();
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(response.as_bytes()).await.unwrap();
+    stream.flush().await.unwrap();
+    query
+}
+
+fn fill_window_bounds(query: &HashMap<String, String>) -> (Option<i64>, Option<i64>) {
+    let bound = |name| query.get(name).map(|value| value.parse().unwrap());
+    (bound("min_ts"), bound("max_ts"))
+}
+
+#[rstest]
+#[case::later_live_orders("/portfolio/orders")]
+#[case::later_live_fills("/portfolio/fills")]
+#[case::later_live_orders_and_fills("/portfolio/")]
+#[case::later_archive_fills("/historical/fills")]
+#[tokio::test]
+async fn historical_fill_report_bounds_queries_before_pagination(
+    #[case] later_source: &'static str,
+) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut f = report_fixtures();
+        let filled_at: jiff::Timestamp = f["fills"]["fills"][0]["created_time"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let ts = UnixNanos::from(filled_at.as_nanosecond() as u64);
+        let later = filled_at
+            .checked_add(jiff::SignedDuration::from_secs(60))
+            .unwrap();
+        f["cutoff"]["trades_created_ts"] = filled_at.to_string().into();
+        f["orders"]["orders"][0]["created_time"] = filled_at
+            .checked_sub(jiff::SignedDuration::from_secs(60))
+            .unwrap()
+            .to_string()
+            .into();
+        let mut later_order = f["orders"]["orders"][0].clone();
+        later_order["order_id"] = "later-order".into();
+        later_order["client_order_id"] = "later-client".into();
+        later_order["created_time"] = later.to_string().into();
+        let mut later_fill = f["fills"]["fills"][0].clone();
+        later_fill["fill_id"] = "later-fill".into();
+        later_fill["trade_id"] = "later-fill".into();
+        later_fill["created_time"] = later.to_string().into();
+
+        let (listener, address) = http::bind_peer(0).await;
+        let peer = tokio::spawn(async move {
+            rest::quota_discovery(&listener).await;
+            fill_window_reply(&listener, "/historical/cutoff", |_| f["cutoff"].clone()).await;
+            let mut requests = Vec::new();
+            for (path, key, in_window, later_row, bounds) in [
+                (
+                    "/portfolio/orders",
+                    "orders",
+                    &f["orders"],
+                    &later_order,
+                    (None, Some(filled_at.as_second() + 1)),
+                ),
+                (
+                    "/historical/orders",
+                    "orders",
+                    &f["empty_orders"],
+                    &later_order,
+                    (None, None),
+                ),
+                (
+                    "/portfolio/fills",
+                    "fills",
+                    &f["fills"],
+                    &later_fill,
+                    (
+                        Some(filled_at.as_second() - 1),
+                        Some(filled_at.as_second() + 1),
+                    ),
+                ),
+                (
+                    "/historical/fills",
+                    "fills",
+                    &f["fills"],
+                    &later_fill,
+                    (
+                        Some(filled_at.as_second() - 1),
+                        Some(filled_at.as_second() + 1),
+                    ),
+                ),
+            ] {
+                let mut blocked = false;
+                let query = fill_window_reply(&listener, path, |query| {
+                    blocked = path.starts_with(later_source)
+                        && fill_window_bounds(query)
+                            .1
+                            .is_none_or(|max| max >= later.as_second());
+                    if blocked {
+                        json!({(key): [later_row], "cursor": "older-page"})
+                    } else {
+                        in_window.clone()
+                    }
+                })
+                .await;
+                requests.push((path, fill_window_bounds(&query), bounds));
+                if blocked {
+                    break;
+                }
+            }
+            requests
+        });
+
+        let (client, instrument, _) = report_client(address, true, true);
+        let command = GenerateFillReports::new(
+            UUID4::new(),
+            UnixNanos::from(1),
+            Some(instrument.id),
+            None,
+            Some(ts),
+            Some(ts),
+            Some(Params::new([("max_pages".to_string(), 1.into())].into())),
+            None,
+        );
+        let fills = client.generate_fill_reports(command).await.unwrap();
+        assert_eq!(fills.len(), 1);
+        assert_eq!(fills[0].trade_id, "fill-a".into());
+        assert_eq!(fills[0].ts_event, ts);
+        for (path, actual, expected) in peer.await.unwrap() {
+            assert_eq!(actual, expected, "{path}");
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[case::overlap("overlap", &["fill-a", "fill-b"], None)]
+#[case::instant("instant", &["fill-a"], None)]
+#[case::empty("empty", &[], None)]
+#[case::archive_only("archive_only", &["fill-a", "fill-b"], None)]
+#[case::conflicting_duplicate("conflict", &[], Some("conflicting execution record"))]
+#[case::missing_fill("missing", &[], Some("order fills are not yet completely visible"))]
+#[tokio::test]
+async fn historical_fill_report_preserves_cutoff_and_parent_evidence(
+    #[case] mode: &str,
+    #[case] expected: &[&str],
+    #[case] error: Option<&str>,
+) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut f = report_fixtures();
+        let first = f["fills"]["fills"][0].clone();
+        let event: jiff::Timestamp = first["created_time"].as_str().unwrap().parse().unwrap();
+        let at = |ns| event.checked_add(jiff::SignedDuration::from_nanos(ns)).unwrap();
+        let nanos = |ns| UnixNanos::from(at(ns).as_nanosecond() as u64);
+        let (start, end) = match mode {
+            "instant" => (nanos(0), nanos(0)),
+            "empty" => (nanos(4), nanos(4)),
+            _ => (nanos(0), nanos(2)),
+        };
+        let archive_only = mode == "archive_only";
+        let cutoff = if archive_only { at(3) } else { event };
+        f["cutoff"]["trades_created_ts"] = cutoff.to_string().into();
+        let parent = &mut f["orders"]["orders"][0];
+        parent["created_time"] = at(if mode == "missing" { 0 } else { -2_000_000_000 })
+            .to_string()
+            .into();
+        parent["last_update_time"] = at(if mode == "missing" { 2 } else { 8_000_000_000 })
+            .to_string()
+            .into();
+        parent["status"] = "canceled".into();
+        parent["remaining_count_fp"] = "0.00".into();
+
+        let fill = |id: &str, ns| {
+            let mut row = first.clone();
+            row["fill_id"] = id.into();
+            row["trade_id"] = id.into();
+            row["created_time"] = at(ns).to_string().into();
+            row["count_fp"] = "1.00".into();
+            row
+        };
+        let mut duplicate = fill("fill-a", 0);
+        if mode == "conflict" {
+            duplicate["fee_cost"] = "0.000002".into();
+        }
+        let mut archived = vec![fill("before", -1), duplicate];
+        if archive_only {
+            archived.extend([fill("fill-b", 2), fill("after", 3)]);
+        }
+        let live = json!({"fills": [fill("fill-a", 0), fill("fill-b", 2), fill("after", 3)], "cursor": ""});
+        let archive = json!({"fills": archived, "cursor": ""});
+
+        let (listener, address) = http::bind_peer(0).await;
+        let peer = tokio::spawn(async move {
+            rest::quota_discovery(&listener).await;
+            let mut observed = UnixNanos::default();
+            fill_window_reply(&listener, "/historical/cutoff", |_| {
+                observed = get_atomic_clock_realtime().get_time_ns();
+                f["cutoff"].clone()
+            })
+            .await;
+            let upper = Some(event.as_second() + 1);
+            let lower = Some(event.as_second() - 1);
+            let live_orders = fill_window_reply(&listener, "/portfolio/orders", |_| f["empty_orders"].clone()).await;
+            assert_eq!(fill_window_bounds(&live_orders), (None, upper));
+            let historic_orders = fill_window_reply(&listener, "/historical/orders", |_| f["orders"].clone()).await;
+            assert_eq!(fill_window_bounds(&historic_orders), (None, None));
+            if !archive_only {
+                let query = fill_window_reply(&listener, "/portfolio/fills", |_| live).await;
+                assert_eq!(fill_window_bounds(&query), (lower, upper));
+            }
+            let query = fill_window_reply(&listener, "/historical/fills", |_| archive).await;
+            assert_eq!(fill_window_bounds(&query), (lower, upper));
+            observed
+        });
+
+        let (client, instrument, _) = report_client(address, true, true);
+        let before = get_atomic_clock_realtime().get_time_ns();
+        let command = GenerateFillReports::new(
+            UUID4::new(), UnixNanos::from(1), Some(instrument.id), None,
+            Some(start), Some(end), None, None,
+        );
+        let result = client.generate_fill_reports(command).await;
+        let fills = if let Some(error) = error {
+            assert!(result.unwrap_err().to_string().contains(error));
+            Vec::new()
+        } else {
+            result.unwrap()
+        };
+        let observed = peer.await.unwrap();
+        assert_eq!(fills.len(), expected.len());
+        for (i, (row, id)) in fills.iter().zip(expected).enumerate() {
+            assert_eq!(row.trade_id, TradeId::from(*id));
+            assert_eq!(row.ts_event, nanos((i * 2) as i64));
+            assert_eq!(row.venue_order_id, "order-a".into());
+            assert_eq!(row.last_qty, Quantity::from("1.00"));
+            assert!(before <= row.ts_init && row.ts_init <= observed);
+        }
+    }).await.unwrap();
+}
+
+#[rstest]
+#[case::archive_order_budget(true, 1, "page budget exhausted")]
+#[case::live_fill_budget(false, 1, "page budget exhausted")]
+#[case::archive_order_cursor(true, 2, "repeated cursor")]
+#[case::live_fill_cursor(false, 2, "repeated cursor")]
+#[tokio::test]
+async fn historical_fill_report_preserves_pagination_errors(
+    #[case] orders: bool,
+    #[case] max_pages: u32,
+    #[case] expected: &str,
+) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut f = report_fixtures();
+        let cutoff: jiff::Timestamp = f["fills"]["fills"][0]["created_time"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let ts = UnixNanos::from(cutoff.as_nanosecond() as u64);
+        f["cutoff"]["trades_created_ts"] = cutoff.to_string().into();
+        let parent = &mut f["orders"]["orders"][0];
+        parent["created_time"] = cutoff.to_string().into();
+        parent["last_update_time"] = cutoff.to_string().into();
+        if orders {
+            parent["status"] = "canceled".into();
+            parent["remaining_count_fp"] = "0.00".into();
+        } else {
+            f["fills"]["fills"][0]["count_fp"] = "1.25".into();
+        }
+        let (listener, address) = http::bind_peer(0).await;
+        let peer = tokio::spawn(async move {
+            rest::quota_discovery(&listener).await;
+            fill_window_reply(&listener, "/historical/cutoff", |_| f["cutoff"].clone()).await;
+            let live_orders = if orders { "empty_orders" } else { "orders" };
+            fill_window_reply(&listener, "/portfolio/orders", |_| f[live_orders].clone()).await;
+            if !orders {
+                fill_window_reply(&listener, "/historical/orders", |_| {
+                    f["empty_orders"].clone()
+                })
+                .await;
+            }
+            let (path, key, bounds) = if orders {
+                ("/historical/orders", "orders", (None, None))
+            } else {
+                (
+                    "/portfolio/fills",
+                    "fills",
+                    (Some(cutoff.as_second() - 1), Some(cutoff.as_second() + 1)),
+                )
+            };
+            let first = f[key][key][0].clone();
+            let mut second = first.clone();
+            if orders {
+                second["order_id"] = "order-b".into();
+                second["client_order_id"] = "client-b".into();
+            } else {
+                second["fill_id"] = "fill-b".into();
+                second["trade_id"] = "fill-b".into();
+                second["count_fp"] = "1.50".into();
+            }
+            let rows = [first, second].into_iter().take(max_pages as usize);
+            for (page, row) in rows.enumerate() {
+                let response = json!({(key): [row], "cursor": "next-page"});
+                let query = fill_window_reply(&listener, path, |_| response).await;
+                assert_eq!(fill_window_bounds(&query), bounds);
+                assert_eq!(
+                    query.get("cursor").map(String::as_str),
+                    (page != 0).then_some("next-page")
+                );
+            }
+        });
+
+        let (client, instrument, _) = report_client(address, true, true);
+        let command = GenerateFillReports::new(
+            UUID4::new(),
+            UnixNanos::from(1),
+            Some(instrument.id),
+            None,
+            Some(ts),
+            Some(ts),
+            Some(Params::new(
+                [("max_pages".to_string(), max_pages.into())].into(),
+            )),
+            None,
+        );
+        let error = client.generate_fill_reports(command).await.unwrap_err();
+        assert!(error.to_string().contains(expected), "{error:#}");
+        peer.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[case::unbounded(false, None)]
+#[case::start_only(true, None)]
+#[case::future_end(false, Some(UnixNanos::max()))]
+#[tokio::test]
+async fn fill_report_ceiling_uses_collection_time(
+    #[case] start_only: bool,
+    #[case] end: Option<UnixNanos>,
+) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let f = report_fixtures();
+        let (listener, address) = http::bind_peer(0).await;
+        let peer = tokio::spawn(async move {
+            rest::quota_discovery(&listener).await;
+            let mut observed = UnixNanos::default();
+            fill_window_reply(&listener, "/historical/cutoff", |_| {
+                observed = get_atomic_clock_realtime().get_time_ns();
+                f["cutoff"].clone()
+            })
+            .await;
+            let mut bounds = Vec::new();
+            for (path, key) in [
+                ("/portfolio/orders", "orders"),
+                ("/historical/orders", "empty_orders"),
+                ("/portfolio/fills", "empty_fills"),
+                ("/historical/fills", "fills"),
+            ] {
+                let query = fill_window_reply(&listener, path, |_| f[key].clone()).await;
+                bounds.push(fill_window_bounds(&query).1);
+            }
+            (observed, bounds)
+        });
+
+        let (client, instrument, _) = report_client(address, true, true);
+        let before = get_atomic_clock_realtime().get_time_ns();
+        let command = GenerateFillReports::new(
+            UUID4::new(),
+            UnixNanos::from(1),
+            Some(instrument.id),
+            None,
+            start_only.then_some(UnixNanos::from(1)),
+            end,
+            None,
+            None,
+        );
+        let fills = client.generate_fill_reports(command).await.unwrap();
+        let (observed, bounds) = peer.await.unwrap();
+        assert_eq!(fills.len(), 1);
+        let ts_init = fills[0].ts_init;
+        assert!(before <= ts_init && ts_init <= observed);
+        let upper = (ts_init.as_seconds() + 1) as i64;
+        let order_upper = (start_only || end.is_some()).then_some(upper);
+        assert_eq!(bounds, vec![order_upper, None, Some(upper), Some(upper)]);
     })
     .await
     .unwrap();

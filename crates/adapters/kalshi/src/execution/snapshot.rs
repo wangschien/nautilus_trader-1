@@ -285,7 +285,7 @@ pub(super) async fn collect_recovery_snapshot(
     );
     for ticker in &tickers {
         for (key, order) in
-            collect_orders_window(http, account, *ticker, Some(start), max_pages).await?
+            collect_orders_window(http, account, *ticker, Some(start), None, max_pages).await?
         {
             if ticker.is_none_or(|ticker| ticker == order.ticker) {
                 merge(&mut orders, key, order)?;
@@ -565,7 +565,7 @@ pub(super) async fn collect_orders(
     ticker: Option<&str>,
     max_pages: u32,
 ) -> Result<HashMap<String, Order>, KalshiHttpError> {
-    collect_orders_window(http, account, ticker, None, max_pages).await
+    collect_orders_window(http, account, ticker, None, None, max_pages).await
 }
 
 pub(super) async fn collect_resting_orders(
@@ -588,11 +588,12 @@ pub(super) async fn collect_resting_orders(
     .await
 }
 
-async fn collect_orders_window(
+pub(super) async fn collect_orders_window(
     http: &KalshiHttpClient,
     account: &AccountQuery,
     ticker: Option<&str>,
     start: Option<UnixNanos>,
+    live_end: Option<UnixNanos>,
     max_pages: u32,
 ) -> Result<HashMap<String, Order>, KalshiHttpError> {
     let min_ts =
@@ -603,6 +604,7 @@ async fn collect_orders_window(
         &OrdersQuery {
             ticker: ticker.map(String::from),
             min_ts,
+            max_ts: live_end.map(widened_max_ts),
             exchange_index: account.exchange_index,
             subaccount: account.subaccount,
             ..Default::default()
@@ -616,6 +618,8 @@ async fn collect_orders_window(
         &mut orders,
         |order: &Order| order.order_id.clone(),
         |cursor| async move {
+            // The archive leaves the max_ts timestamp field unspecified. A completion-time
+            // bound would omit parents that filled in the window and completed later.
             let page = http
                 .get_historical_orders(&HistoryQuery {
                     ticker: ticker.map(String::from),
@@ -701,6 +705,10 @@ pub(super) async fn collect_fills_with<'a, H: FnMut(FillPage<'_>)>(
         reader.read(query, lookback_start, archived, None).await?;
     }
     Ok(reader)
+}
+
+fn widened_max_ts(end: UnixNanos) -> i64 {
+    (end.as_seconds() + 1) as i64
 }
 
 #[derive(Default)]
@@ -841,12 +849,19 @@ impl<H: FnMut(FillPage<'_>)> FillReader<'_, H> {
     ) -> Result<(), KalshiHttpError> {
         let ts_init = self.ts_init;
         let end = self.requested_end.unwrap_or(ts_init).min(ts_init);
+        if !archived
+            && self.requested_end.is_some()
+            && i128::from(end.as_u64()) < self.cutoff.trades_created_ts.as_nanosecond()
+        {
+            return Ok(());
+        }
+
         let account = AccountQuery {
             subaccount: query.subaccount,
             exchange_index: query.exchange_index,
         };
         let start = lookback_start.map(|value| (value.as_u64() / NANOSECONDS_IN_SECOND) as i64);
-        let max_ts = Some((ts_init.as_u64() / NANOSECONDS_IN_SECOND + 1) as i64);
+        let max_ts = Some(widened_max_ts(end));
         let live_start = Some(
             start
                 .unwrap_or(0)
