@@ -42,7 +42,8 @@ use super::{
     messages::{KalshiSubscription, KalshiUpdateAction, KalshiWsMessage},
 };
 use crate::{
-    common::credential::KalshiCredential, config::KalshiDataClientConfig,
+    common::{consts::WS_PING_INTERVAL, credential::KalshiCredential},
+    config::KalshiDataClientConfig,
     execution::ExecutionNotice,
 };
 
@@ -773,6 +774,7 @@ fn connection_config(config: &KalshiDataClientConfig) -> anyhow::Result<WebSocke
         .url(endpoint.into_inner())
         .headers(headers)
         .connect_timeout_ms(config.ws_timeout_secs * 1_000)
+        .heartbeat_timeout_secs(WS_PING_INTERVAL.as_secs() * 3)
         .reconnect_max_attempts(0)
         .maybe_proxy_url(
             config

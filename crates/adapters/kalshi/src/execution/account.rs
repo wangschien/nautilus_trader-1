@@ -882,18 +882,22 @@ mod tests {
         };
 
         use axum::{Json, Router, http::StatusCode, routing::get};
-        use futures_util::StreamExt;
+        use futures_util::{SinkExt, StreamExt};
         use nautilus_common::messages::ExecutionEvent;
         use nautilus_model::{enums::AccountType, events::AccountState};
         use serde_json::{Value, json};
         use tokio::{
-            net::TcpListener,
+            net::{TcpListener, TcpStream},
             sync::{mpsc, oneshot},
             task::JoinHandle,
         };
+        use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 
         use super::*;
-        use crate::{config::KalshiDataClientConfig, websocket::client::KalshiWsEvent};
+        use crate::{
+            common::consts::WS_PING_INTERVAL, config::KalshiDataClientConfig,
+            websocket::client::KalshiWsEvent,
+        };
 
         #[allow(dead_code, reason = "shared test key fixtures")]
         mod keys {
@@ -913,7 +917,9 @@ mod tests {
             attempts: mpsc::UnboundedReceiver<Attempt>,
             events: mpsc::UnboundedReceiver<ExecutionEvent>,
             wire_count: Arc<AtomicUsize>,
-            tasks: [JoinHandle<()>; 2],
+            websocket: WebSocketStream<TcpStream>,
+            next_heartbeat: Instant,
+            http_task: JoinHandle<()>,
             watchdog: JoinHandle<()>,
             _clock_guard: std_mpsc::Sender<()>,
         }
@@ -961,11 +967,6 @@ mod tests {
                     );
                 let http_task =
                     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-                let socket_task = tokio::spawn(async move {
-                    let (socket, _) = ws_listener.accept().await.unwrap();
-                    let mut websocket = tokio_tungstenite::accept_async(socket).await.unwrap();
-                    while websocket.next().await.is_some() {}
-                });
                 let transport = KalshiDataClientConfig {
                     api_key_id: Some("cash-test".into()),
                     private_key: Some(keys::rsa_pkcs8().into()),
@@ -976,9 +977,15 @@ mod tests {
                 };
                 let http = KalshiHttpClient::new_authenticated(&transport).unwrap();
                 let (ws, ws_events) = KalshiWebSocketClient::new(transport).unwrap();
-                Self::wait(&mut watchdog, "connecting the WebSocket", ws.connect())
-                    .await
-                    .unwrap();
+                let (connected, websocket) =
+                    Self::wait(&mut watchdog, "connecting the WebSocket", async {
+                        tokio::join!(ws.connect(), async {
+                            let (socket, _) = ws_listener.accept().await.unwrap();
+                            accept_async(socket).await.unwrap()
+                        })
+                    })
+                    .await;
+                connected.unwrap();
 
                 let mut state = PrivateState::new();
 
@@ -1011,10 +1018,33 @@ mod tests {
                     attempts,
                     events,
                     wire_count,
-                    tasks: [http_task, socket_task],
+                    websocket,
+                    next_heartbeat: Instant::now() + WS_PING_INTERVAL,
+                    http_task,
                     watchdog,
                     _clock_guard: clock_guard,
                 }
+            }
+
+            async fn advance(&mut self, elapsed: Duration) {
+                let deadline = Instant::now() + elapsed;
+                while self.next_heartbeat <= deadline {
+                    tokio::time::advance(self.next_heartbeat - Instant::now()).await;
+                    Self::wait(&mut self.watchdog, "waiting for a heartbeat Pong", async {
+                        let payload = b"heartbeat".to_vec();
+                        self.websocket
+                            .send(Message::Ping(payload.clone().into()))
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            self.websocket.next().await.unwrap().unwrap(),
+                            Message::Pong(payload.into()),
+                        );
+                    })
+                    .await;
+                    self.next_heartbeat += WS_PING_INTERVAL;
+                }
+                tokio::time::advance(deadline - Instant::now()).await;
             }
 
             fn refresh(&self) -> impl Future<Output = anyhow::Result<bool>> + use<> {
@@ -1096,9 +1126,7 @@ mod tests {
         impl Drop for Peer {
             fn drop(&mut self) {
                 self.refresh.cancellation.cancel();
-                for task in &self.tasks {
-                    task.abort();
-                }
+                self.http_task.abort();
             }
         }
 
@@ -1126,12 +1154,12 @@ mod tests {
             assert!(peer.complete(first).await.unwrap());
             peer.account();
             peer.assert_wire_count(1);
-            tokio::time::advance(Duration::from_millis(59_999)).await;
+            peer.advance(Duration::from_millis(59_999)).await;
             assert_eq!(Instant::now() - start, Duration::from_millis(59_999));
             assert!(!peer.complete(peer.refresh()).await.unwrap());
             peer.assert_wire_count(1);
             peer.quiet();
-            tokio::time::advance(Duration::from_millis(1)).await;
+            peer.advance(Duration::from_millis(1)).await;
             let second = peer.refresh();
             tokio::pin!(second);
             let (end, reply) = peer.receive(&mut second).await;
@@ -1176,7 +1204,7 @@ mod tests {
                     assert_eq!(observation.source, initial.source);
                     assert_eq!(observation.observed_at, initial.observed_at);
                 });
-                tokio::time::advance(BALANCE_INTERVAL).await;
+                peer.advance(BALANCE_INTERVAL).await;
             }
             let next = peer.refresh();
             tokio::pin!(next);
@@ -1195,7 +1223,7 @@ mod tests {
             let first = peer.refresh();
             tokio::pin!(first);
             let (_, reply) = peer.receive(&mut first).await;
-            tokio::time::advance(BALANCE_INTERVAL).await;
+            peer.advance(BALANCE_INTERVAL).await;
             let concurrent = std::array::from_fn::<_, 8, _>(|_| peer.refresh());
             let results = Peer::wait(
                 &mut peer.watchdog,
@@ -1228,10 +1256,10 @@ mod tests {
             let idle = peer.refresh.clone().run_idle();
             tokio::pin!(idle);
             assert!(futures_util::poll!(&mut idle).is_pending());
-            tokio::time::advance(BALANCE_INTERVAL * 3).await;
+            peer.advance(BALANCE_INTERVAL * 3).await;
             let (second, reply) = peer.receive(&mut idle).await;
             assert_eq!(second - first, BALANCE_INTERVAL * 3);
-            tokio::time::advance(BALANCE_INTERVAL / 2).await;
+            peer.advance(BALANCE_INTERVAL / 2).await;
             balance_reply(reply, "1.0001", 9);
             let observation = peer.published(&mut idle).await;
             assert!(
@@ -1250,7 +1278,8 @@ mod tests {
                 1,
             );
             // The timer rounds up to a millisecond tick. The explicit query test owns equality.
-            tokio::time::advance(BALANCE_INTERVAL / 2 + Duration::from_millis(1)).await;
+            peer.advance(BALANCE_INTERVAL / 2 + Duration::from_millis(1))
+                .await;
             let (third, reply) = peer.receive(&mut idle).await;
             assert!(third - second >= BALANCE_INTERVAL);
             balance_reply(reply, "1.0001", 10);
@@ -1302,7 +1331,7 @@ mod tests {
                 (11, "0.9401", "0.0400", "0.1600", "0.7801"),
                 (12, "0.9101", "0", "0.1200", "0.7901"),
             ] {
-                tokio::time::advance(BALANCE_INTERVAL).await;
+                peer.advance(BALANCE_INTERVAL).await;
                 if second == 12 {
                     peer.edit(|ledger| {
                         record(ledger, "D", fill(OrderSide::Buy, "0.10", "0.10", "0", 9));
@@ -1349,7 +1378,7 @@ mod tests {
                 assert!(!state.owner_account_ready());
                 state.session.clone()
             };
-            tokio::time::advance(BALANCE_INTERVAL).await;
+            peer.advance(BALANCE_INTERVAL).await;
             let attempt = peer.refresh();
             tokio::pin!(attempt);
             let (_, reply) = peer.receive(&mut attempt).await;

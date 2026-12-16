@@ -9471,6 +9471,7 @@ async fn native_reconnect(
     let mut engine = harness.exec_engine().borrow_mut();
     let client = engine.get_client_adapter_mut(&harness.client_id()).unwrap();
     client.stop().unwrap();
+    client.disconnect().await.unwrap();
     advance_balance_interval().await;
     connect_consuming_accounts(client.as_mut(), output).await
 }

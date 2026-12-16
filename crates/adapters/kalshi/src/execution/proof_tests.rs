@@ -8271,6 +8271,7 @@ struct ScopedProofVenue {
     books: Arc<Mutex<serde_json::Value>>,
     targets: Arc<Mutex<Vec<String>>>,
     frames: tokio::sync::mpsc::UnboundedSender<serde_json::Value>,
+    ws_connections: Arc<AtomicU64>,
     http: tokio::task::JoinHandle<()>,
     ws: tokio::task::JoinHandle<()>,
 }
@@ -8426,9 +8427,12 @@ impl ScopedProofVenue {
         ));
 
         let (frames, mut frames_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let ws_connections = Arc::new(AtomicU64::new(0));
+        let connections = Arc::clone(&ws_connections);
         let ws = tokio::spawn(async move {
             loop {
                 let (connection, _) = socket.accept().await.unwrap();
+                connections.fetch_add(1, Ordering::Relaxed);
                 let mut connection = tokio_tungstenite::accept_async(connection).await.unwrap();
                 let mut sids = HashMap::new();
                 loop {
@@ -8465,6 +8469,7 @@ impl ScopedProofVenue {
             books,
             targets,
             frames,
+            ws_connections,
             http,
             ws,
         }
@@ -9016,6 +9021,69 @@ async fn ended_native_execution_scope_withholds_final_close(#[case] end: CloseSc
         [(id, Decimal::ONE, ts)]
     );
     socket.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn silent_websocket_disconnects_execution_client() {
+    use nautilus_common::{
+        clients::ExecutionClient, live::runner::replace_exec_event_sender, messages::ExecutionEvent,
+    };
+
+    tokio::time::timeout(Duration::from_secs(45), async {
+        let venue = ScopedProofVenue::open().await;
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache
+            .borrow_mut()
+            .add_instrument(venue.instrument.clone().into())
+            .unwrap();
+        let mut portfolio = portfolio_on(&cache);
+        let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
+        replace_exec_event_sender(sender);
+        let mut client = venue.client(&cache);
+        client.start().unwrap();
+
+        {
+            let connect = client.connect();
+            tokio::pin!(connect);
+            loop {
+                tokio::select! {
+                    result = &mut connect => { result.unwrap(); break; }
+                    event = output.recv() => {
+                        let ExecutionEvent::Account(account) = event.unwrap() else {
+                            panic!("Expected opening account state");
+                        };
+                        portfolio.update_account(&account);
+                    }
+                }
+            }
+        }
+
+        assert!(client.is_connected());
+        assert_eq!(venue.ws_connections.load(Ordering::Relaxed), 1);
+
+        tokio::time::pause();
+        let silence = tokio::time::Instant::now();
+        tokio::time::sleep_until(silence + Duration::from_secs(29)).await;
+        assert!(
+            client.is_connected(),
+            "Disconnected before the receive timeout"
+        );
+        tokio::time::sleep_until(silence + Duration::from_secs(31)).await;
+        assert!(
+            !client.is_connected(),
+            "Execution client stayed connected to a silent peer after 31 seconds"
+        );
+        tokio::time::resume();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(
+            venue.ws_connections.load(Ordering::Relaxed),
+            1,
+            "Execution client redialed after the receive timeout"
+        );
+        client.disconnect().await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
