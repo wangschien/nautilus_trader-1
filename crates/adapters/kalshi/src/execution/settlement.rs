@@ -30,25 +30,66 @@ use nautilus_model::{
 };
 use rust_decimal::Decimal;
 
-use super::fill_registry::FillRegistry;
+use super::{PrivateState, fill_registry::FillRegistry};
+use crate::websocket::client::KalshiWebSocketClient;
 
 static SCOPES: OnceLock<Mutex<Vec<Scope>>> = OnceLock::new();
+
+type CheckEpoch<'a> = dyn Fn() -> bool + 'a;
+type Publish<'a> = dyn Fn(&CheckEpoch<'_>) -> anyhow::Result<bool> + 'a;
+type HoldEpoch =
+    dyn Fn(Option<&KalshiWebSocketClient>, &Publish<'_>) -> anyhow::Result<bool> + Send + Sync;
 
 struct Scope {
     id: UUID4,
     sender: EventSender<DataEvent>,
     barrier: Weak<Mutex<SettlementBarrier>>,
     registry: Weak<Mutex<FillRegistry>>,
+    // A handle to the execution client's installed socket, replaced with its session.
+    transport: Option<KalshiWebSocketClient>,
+    hold_epoch: Box<HoldEpoch>,
 }
 
 #[derive(Debug)]
 pub(super) struct Registration(UUID4);
 
 impl Registration {
-    pub(super) fn new(
+    pub(super) fn native(
         sender: EventSender<DataEvent>,
-        barrier: &Arc<Mutex<SettlementBarrier>>,
-        registry: &Arc<Mutex<FillRegistry>>,
+        private: &Arc<Mutex<PrivateState>>,
+        transport: Option<KalshiWebSocketClient>,
+    ) -> Self {
+        let (barrier, registry) = {
+            let state = private.lock().expect("private state lock");
+            (
+                Arc::downgrade(&state.barrier),
+                Arc::downgrade(&state.registry),
+            )
+        };
+        let private = Arc::downgrade(private);
+        let hold_epoch: Box<HoldEpoch> = Box::new(
+            move |transport: Option<&KalshiWebSocketClient>, publish: &Publish<'_>| {
+                let Some(private) = private.upgrade() else {
+                    return Ok(false);
+                };
+                let state = private.lock().expect("private state lock");
+                let Some(transport) = transport else {
+                    return publish(&|| false);
+                };
+                transport.with_held_epoch(|sample| {
+                    publish(&|| state.epoch.is_some() && sample() == state.epoch)
+                })
+            },
+        );
+        Self::register(sender, barrier, registry, transport, hold_epoch)
+    }
+
+    fn register(
+        sender: EventSender<DataEvent>,
+        barrier: Weak<Mutex<SettlementBarrier>>,
+        registry: Weak<Mutex<FillRegistry>>,
+        transport: Option<KalshiWebSocketClient>,
+        hold_epoch: Box<HoldEpoch>,
     ) -> Self {
         let id = UUID4::new();
         let mut scopes = SCOPES
@@ -59,27 +100,40 @@ impl Registration {
         scopes.push(Scope {
             id,
             sender,
-            barrier: Arc::downgrade(barrier),
-            registry: Arc::downgrade(registry),
+            barrier,
+            registry,
+            transport,
+            hold_epoch,
         });
 
         Self(id)
+    }
+
+    pub(super) fn set_transport(&self, transport: Option<KalshiWebSocketClient>) {
+        let mut scopes = SCOPES
+            .get_or_init(Default::default)
+            .lock()
+            .expect("settlement registry lock");
+
+        if let Some(scope) = scopes.iter_mut().find(|scope| scope.id == self.0) {
+            scope.transport = transport;
+        }
     }
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        let scopes = SCOPES
+        let mut scopes = SCOPES
             .get_or_init(Default::default)
             .lock()
             .expect("settlement registry lock");
 
-        if let Some(barrier) = scopes
-            .iter()
-            .find(|scope| scope.id == self.0)
-            .and_then(|scope| scope.barrier.upgrade())
-        {
-            barrier.lock().expect("settlement barrier lock").block();
+        if let Some(scope) = scopes.iter_mut().find(|scope| scope.id == self.0) {
+            scope.transport = None;
+
+            if let Some(barrier) = scope.barrier.upgrade() {
+                barrier.lock().expect("settlement barrier lock").block();
+            }
         }
     }
 }
@@ -373,7 +427,7 @@ pub(crate) fn publish_close(
     sender: &EventSender<DataEvent>,
     close: InstrumentClose,
 ) -> anyhow::Result<bool> {
-    // Keep registration and epoch changes outside the publication boundary.
+    // Keep scope membership and installed transports stable through enqueue.
     let scopes = SCOPES
         .get_or_init(Default::default)
         .lock()
@@ -391,19 +445,48 @@ pub(crate) fn publish_close(
         return Ok(false);
     };
 
+    with_scope_epochs(&matching, &|| true, &|current| {
+        publish_if_ready(sender, close, &upgraded, current)
+    })
+}
+
+fn with_scope_epochs(
+    scopes: &[&Scope],
+    current: &CheckEpoch<'_>,
+    publish: &Publish<'_>,
+) -> anyhow::Result<bool> {
+    let Some((scope, remaining)) = scopes.split_first() else {
+        return publish(current);
+    };
+
+    // Each private state precedes its producer. Nest in registration order so
+    // each guard stays held while later scopes are checked and the close is queued.
+    (scope.hold_epoch)(scope.transport.as_ref(), &|check| {
+        with_scope_epochs(remaining, &|| current() && check(), publish)
+    })
+}
+
+fn publish_if_ready(
+    sender: &EventSender<DataEvent>,
+    close: InstrumentClose,
+    scopes: &[(Arc<Mutex<SettlementBarrier>>, Arc<Mutex<FillRegistry>>)],
+    current: &CheckEpoch<'_>,
+) -> anyhow::Result<bool> {
     // Every matching barrier, then every matching registry, in registration order.
-    let mut barriers: Vec<_> = upgraded
+    let mut barriers: Vec<_> = scopes
         .iter()
         .map(|(barrier, _)| barrier.lock().expect("settlement barrier lock"))
         .collect();
-    let registries: Vec<_> = upgraded
+    let registries: Vec<_> = scopes
         .iter()
         .map(|(_, registry)| registry.lock().expect("fill registry"))
         .collect();
     let mut allowed = true;
+
     for (state, registry) in barriers.iter_mut().zip(&registries) {
         allowed &= state.request(close, registry)?;
     }
+
     for registry in &registries {
         if registry.has_identity_conflict()
             || registry
@@ -414,7 +497,8 @@ pub(crate) fn publish_close(
         }
     }
 
-    if !allowed {
+    // Network mode can change independently of the producer mutex.
+    if !allowed || !current() {
         return Ok(false);
     }
 
@@ -439,6 +523,24 @@ mod tests {
     use rstest::rstest;
 
     use super::*;
+
+    impl Registration {
+        // Existing barrier proofs use synthetic scopes without a transport. Native
+        // registrations always exercise the production epoch guard.
+        pub(in crate::execution) fn new(
+            sender: EventSender<DataEvent>,
+            barrier: &Arc<Mutex<SettlementBarrier>>,
+            registry: &Arc<Mutex<FillRegistry>>,
+        ) -> Self {
+            Self::register(
+                sender,
+                Arc::downgrade(barrier),
+                Arc::downgrade(registry),
+                None,
+                Box::new(|_, publish| publish(&|| true)),
+            )
+        }
+    }
 
     fn close() -> InstrumentClose {
         InstrumentClose::new(

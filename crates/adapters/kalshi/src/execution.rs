@@ -1403,6 +1403,10 @@ impl KalshiExecutionClient {
         self.command_tasks.begin_shutdown();
         self.refresh.take();
         self.ws_client = None;
+
+        if let Some(registration) = &self.settlement_registration {
+            registration.set_transport(None);
+        }
     }
 
     fn scoped_intake(&self) -> ExecutionIntake {
@@ -1552,14 +1556,10 @@ impl ExecutionClient for KalshiExecutionClient {
         if self.settlement_registration.is_none()
             && let Some(sender) = try_get_data_event_sender()
         {
-            let private = self
-                .private
-                .lock()
-                .expect("private state lock is not poisoned");
-            self.settlement_registration = Some(Registration::new(
+            self.settlement_registration = Some(Registration::native(
                 sender,
-                &private.barrier,
-                &private.registry,
+                &self.private,
+                self.ws_client.clone(),
             ));
         }
 
@@ -1707,6 +1707,11 @@ impl ExecutionClient for KalshiExecutionClient {
         ))?;
         self.refresh = Some(requests);
         self.ws_client = Some(ws_client.clone());
+
+        if let Some(registration) = &self.settlement_registration {
+            registration.set_transport(Some(ws_client.clone()));
+        }
+
         // Bind the account subscription to the current command channel.
         self.release_account_watch();
         self.install_account_watch();

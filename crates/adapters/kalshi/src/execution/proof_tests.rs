@@ -8447,6 +8447,9 @@ impl ScopedProofVenue {
                         }
                         frame = frames_rx.recv() => {
                             let Some(mut frame) = frame else { return; };
+                            if frame.is_null() {
+                                break;
+                            }
                             let channel = if frame["type"] == "fill" { "fill" } else { "market_positions" };
                             frame["sid"] = sids[channel].into();
                             connection.send(Message::text(frame.to_string())).await.unwrap();
@@ -8670,6 +8673,349 @@ impl Drop for ScopedProofVenue {
         self.http.abort();
         self.ws.abort();
     }
+}
+
+async fn approved_close_scope(
+    venue: &ScopedProofVenue,
+    cache: &Rc<RefCell<Cache>>,
+    close: InstrumentClose,
+) -> (
+    super::super::KalshiExecutionClient,
+    tokio::sync::mpsc::UnboundedReceiver<PrivateEvent>,
+) {
+    use nautilus_common::clients::ExecutionClient;
+
+    cache
+        .borrow_mut()
+        .add_instrument(venue.instrument.clone().into())
+        .unwrap();
+    let mut client = venue.client(cache);
+    let (socket, receiver) =
+        KalshiWebSocketClient::new_execution(client.transport.clone(), client.scoped_intake())
+            .unwrap();
+    socket.connect().await.unwrap();
+    let epoch = socket.connection_epoch().expect("active private socket");
+    client.ws_client = Some(socket);
+    client.start().unwrap();
+    {
+        let mut state = client.private.lock().unwrap();
+        state.invalidate();
+        state.epoch = Some(epoch);
+        let account = session_account(client.account_id(), &state.session);
+        stage_account(cache, &account);
+        let mut barrier = state.barrier.lock().unwrap();
+        barrier.track(close.instrument_id);
+        barrier
+            .prepare(
+                close.instrument_id,
+                close.close_price.as_decimal(),
+                close.ts_event,
+                Decimal::ZERO,
+            )
+            .unwrap();
+        drop(barrier);
+        state.observe_cached(&cache.borrow(), account.account_id);
+    }
+    (client, receiver)
+}
+
+fn subscribe_final_close(client: &mut crate::data::KalshiDataClient, instrument: InstrumentId) {
+    use nautilus_common::{clients::DataClient, messages::data::SubscribeInstrumentClose};
+
+    client
+        .subscribe_instrument_close(SubscribeInstrumentClose::new(
+            instrument,
+            Some(client.client_id()),
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+        ))
+        .unwrap();
+}
+
+async fn request_final_close_events(
+    client: &mut crate::data::KalshiDataClient,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    instrument: InstrumentId,
+) -> Vec<InstrumentClose> {
+    use nautilus_common::{
+        clients::DataClient,
+        messages::data::{DataResponse, RequestInstrument},
+    };
+
+    client
+        .request_instrument(RequestInstrument::new(
+            instrument,
+            None,
+            None,
+            None,
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+        ))
+        .unwrap();
+    let mut closes = Vec::new();
+
+    loop {
+        match events.recv().await.unwrap() {
+            DataEvent::Data(Data::InstrumentClose(close)) => closes.push(close),
+            DataEvent::Data(Data::Instrument(_)) => {}
+            DataEvent::Response(DataResponse::Instrument(_)) => return closes,
+            event => panic!("unexpected lifecycle event: {event:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn final_close_waits_for_current_private_transport_and_account() {
+    use std::sync::TryLockError;
+
+    use nautilus_common::{
+        clients::ExecutionClient,
+        live::runner::{replace_data_event_sender, replace_exec_event_sender},
+        messages::ExecutionEvent,
+        testing::wait_until_async,
+    };
+
+    use super::super::settlement::publish_close;
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let venue = ScopedProofVenue::open().await;
+        let healthy_venue = ScopedProofVenue::open().await;
+        let id = venue.instrument.id;
+        let finalized = jiff::Timestamp::now();
+        let ts = timestamp(&Field::Value(finalized)).unwrap();
+
+        let close = InstrumentClose::new(
+            id,
+            Price::from("1.000000"),
+            InstrumentCloseType::ContractExpired,
+            ts,
+            ts,
+        );
+        venue.books.lock().unwrap()["selected_finalized_at"] = finalized.to_string().into();
+        let assert_close = |actual: InstrumentClose| {
+            assert_eq!(
+                InstrumentClose {
+                    ts_init: ts,
+                    ..actual
+                },
+                close
+            );
+        };
+
+        let (data_tx, mut data_events) = tokio::sync::mpsc::unbounded_channel();
+        replace_data_event_sender(data_tx.clone());
+        let (exec_tx, mut exec_events) = tokio::sync::mpsc::unbounded_channel();
+        replace_exec_event_sender(exec_tx);
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        let (mut stale, _stale_socket_events) = approved_close_scope(&venue, &cache, close).await;
+        let healthy_cache = Rc::new(RefCell::new(Cache::default()));
+        let (mut healthy, _healthy_socket_events) =
+            approved_close_scope(&healthy_venue, &healthy_cache, close).await;
+
+        let data_client = |sender| {
+            crate::data::KalshiDataClient::new(
+                "KALSHI".into(),
+                stale.transport.clone(),
+                vec![id],
+                sender,
+            )
+            .unwrap()
+        };
+
+        let mut data = data_client(data_tx.clone().into());
+        let (independent_tx, mut independent_events) = tokio::sync::mpsc::unbounded_channel();
+        let mut independent = data_client(independent_tx.into());
+
+        let state = Arc::clone(&stale.private);
+        let old_epoch = state.lock().unwrap().epoch.unwrap();
+        let socket = stale.ws_client.clone().unwrap();
+        let underlying = socket.capture_underlying_client().unwrap();
+
+        let first_barrier = Arc::clone(&state.lock().unwrap().barrier);
+        let second_barrier = Arc::clone(&healthy.private.lock().unwrap().barrier);
+        let (held, holding) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _guard = second_barrier.lock().unwrap();
+            held.send(()).unwrap();
+            let _ = released.blocking_recv();
+        });
+
+        holding.await.unwrap();
+
+        let publisher = tokio::task::spawn_blocking(move || publish_close(&data_tx.into(), close));
+        wait_until_async(
+            || async { matches!(first_barrier.try_lock(), Err(TryLockError::WouldBlock)) },
+            Duration::from_secs(4),
+        )
+        .await;
+        assert!(underlying.is_active());
+
+        // The publisher holds the first barrier while waiting for the second.
+        // The execution receiver stays parked so it cannot invalidate the first approval.
+        venue.frames.send(serde_json::Value::Null).unwrap();
+        wait_until_async(|| async { !underlying.is_active() }, Duration::from_secs(4)).await;
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        assert!(
+            !publisher.await.unwrap().unwrap(),
+            "the publisher queued a stale close after the private socket was lost"
+        );
+        assert!(data_events.is_empty());
+        assert_eq!(state.lock().unwrap().epoch, Some(old_epoch));
+        assert_eq!(
+            first_barrier.lock().unwrap().requested(),
+            [(id, Decimal::ONE, ts)]
+        );
+
+        subscribe_final_close(&mut data, id);
+        assert!(
+            request_final_close_events(&mut data, &mut data_events, id)
+                .await
+                .is_empty()
+        );
+        subscribe_final_close(&mut independent, id);
+        let closes =
+            request_final_close_events(&mut independent, &mut independent_events, id).await;
+        assert_eq!(closes.len(), 1);
+        assert_close(closes[0]);
+        socket.stop().await.unwrap();
+
+        {
+            let mut portfolio = portfolio_on(&cache);
+            let connect = stale.connect();
+            tokio::pin!(connect);
+
+            let account = tokio::select! {
+                result = &mut connect => {
+                    panic!("reconnect completed before observing cash: {result:?}");
+                }
+                event = exec_events.recv() => {
+                    let ExecutionEvent::Account(account) = event.unwrap() else {
+                        panic!("expected the fresh opening account");
+                    };
+                    account
+                }
+            };
+
+            assert!(state.lock().unwrap().epoch.is_some());
+            let cached = cache.borrow().account_owned(&account.account_id).unwrap();
+            assert_ne!(cached.last_event().unwrap().event_id, account.event_id);
+            subscribe_final_close(&mut data, id);
+
+            while let Ok(event) = data_events.try_recv() {
+                assert!(
+                    matches!(event, DataEvent::Data(Data::Instrument(_))),
+                    "unexpected event before fresh account observation: {event:?}"
+                );
+            }
+
+            portfolio.update_account(&account);
+            connect.await.unwrap();
+        }
+
+        let (generation, network) = healthy.private.lock().unwrap().epoch.unwrap();
+
+        for mismatch in [(generation + 1, network), (generation, network + 1)] {
+            healthy.private.lock().unwrap().epoch = Some(mismatch);
+            subscribe_final_close(&mut data, id);
+            assert!(
+                data_events.is_empty(),
+                "published with mismatched epoch {mismatch:?}"
+            );
+        }
+
+        healthy.private.lock().unwrap().epoch = Some((generation, network));
+        subscribe_final_close(&mut data, id);
+
+        let DataEvent::Data(Data::InstrumentClose(actual)) = data_events
+            .try_recv()
+            .expect("the subscription retries the retained final close")
+        else {
+            panic!("expected the retained final close");
+        };
+
+        assert_close(actual);
+        assert!(data_events.is_empty());
+        assert!(first_barrier.lock().unwrap().requested().is_empty());
+
+        assert!(
+            request_final_close_events(&mut data, &mut data_events, id)
+                .await
+                .is_empty(),
+            "repeated final evidence queued a duplicate close"
+        );
+
+        healthy.ws_client.clone().unwrap().stop().await.unwrap();
+        healthy.dispose().unwrap();
+        stale.disconnect().await.unwrap();
+        stale.dispose().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+enum CloseScopeEnd {
+    Stopped,
+    Dropped,
+    Disposed,
+}
+
+#[rstest]
+#[case::stopped(CloseScopeEnd::Stopped)]
+#[case::dropped(CloseScopeEnd::Dropped)]
+#[case::disposed(CloseScopeEnd::Disposed)]
+#[tokio::test]
+async fn ended_native_execution_scope_withholds_final_close(#[case] end: CloseScopeEnd) {
+    use nautilus_common::{
+        clients::ExecutionClient,
+        live::runner::{replace_data_event_sender, replace_exec_event_sender},
+    };
+
+    use super::super::settlement::publish_close;
+
+    let venue = ScopedProofVenue::open().await;
+    let (data_tx, output) = tokio::sync::mpsc::unbounded_channel();
+    let sender = EventSender::from(data_tx);
+    replace_data_event_sender(sender.clone());
+    let (exec_tx, _exec_events) = tokio::sync::mpsc::unbounded_channel();
+    replace_exec_event_sender(exec_tx);
+    let cache = Rc::new(RefCell::new(Cache::default()));
+    let id = venue.instrument.id;
+    let ts = UnixNanos::from(1);
+
+    let close = InstrumentClose::new(
+        id,
+        Price::from("1.000000"),
+        InstrumentCloseType::ContractExpired,
+        ts,
+        ts,
+    );
+    let (mut client, _socket_events) = approved_close_scope(&venue, &cache, close).await;
+
+    // Keep both authorization inputs alive after ending the execution client
+    let socket = client.ws_client.clone().unwrap();
+    let state = Arc::clone(&client.private);
+
+    match end {
+        CloseScopeEnd::Stopped => client.stop().unwrap(),
+        CloseScopeEnd::Dropped => drop(client),
+        CloseScopeEnd::Disposed => client.dispose().unwrap(),
+    }
+
+    assert!(socket.is_active());
+    assert!(!publish_close(&sender, close).unwrap());
+    assert!(output.is_empty());
+    assert_eq!(
+        state.lock().unwrap().barrier.lock().unwrap().requested(),
+        [(id, Decimal::ONE, ts)]
+    );
+    socket.stop().await.unwrap();
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
