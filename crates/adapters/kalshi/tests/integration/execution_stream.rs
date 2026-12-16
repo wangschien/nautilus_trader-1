@@ -18396,6 +18396,105 @@ fn withhold_fill_for_recovery(peer: &Peer, order: &OrderAny) -> Value {
 }
 
 #[tokio::test]
+async fn malformed_fill_keeps_held_snapshot_and_later_fill_recovers_once() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let peer = Peer::new(None).await;
+        let (harness, mut output, _data) = maker_consumer(&peer).await;
+        let order = resting_order_with_completed_recovery(&peer, &harness, &mut output).await;
+        let fill = withhold_fill_for_recovery(&peer, &order);
+        let (position_requested, release_position) = peer.park_next_position_response();
+        hold_maker_cutoff(&peer, &harness).await;
+        let held = peer.cutoff_reads.load(Ordering::SeqCst);
+
+        let mut malformed = fill.clone();
+        malformed.as_object_mut().unwrap().remove("trade_id");
+        send_fill_evidence(&peer, malformed);
+        wait_until_async(
+            || async { peer.notification.lock().unwrap().is_none() },
+            Duration::from_secs(5),
+        ).await;
+        send_fill_evidence(&peer, fill.clone());
+        wait_until_async(
+            || async { peer.notification.lock().unwrap().is_none() },
+            Duration::from_secs(5),
+        ).await;
+
+        peer.cutoff_gate.add_permits(1);
+        tokio::select! {
+            result = position_requested => result.unwrap(),
+            () = wait_until_cutoff_after(&peer, held) => panic!("the original snapshot stopped before its position read"),
+        }
+        assert_eq!(peer.cutoff_reads.load(Ordering::SeqCst), held);
+        assert!(drain_maker_events(&mut output).is_empty());
+
+        peer.fills.lock().unwrap()["fills"] = json!([fill]);
+        release_position.send(()).unwrap();
+        wait_until_cutoff_after(&peer, held).await;
+        peer.cutoff_gate.add_permits(1);
+        verify_one_recovered_fill(&peer, &harness, &mut output, &order).await;
+        native_disconnect(&harness).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn position_scope_overflow_requests_full_recovery_without_a_fill() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let peer = Peer::with_timeout(None, 8).await;
+        let (harness, mut client, mut output, _data) = scoped_client(&peer, &peer.config);
+        let bootstrap = connect_consuming_accounts(client.as_mut(), &mut output).await;
+        assert!(bootstrap.is_empty());
+        harness.register_client(client).unwrap();
+        assert!(maker_ready(&harness));
+
+        let held_markets = peer.market_gate.acquire().await.unwrap();
+        peer.cutoff_gate
+            .forget_permits(peer.cutoff_gate.available_permits());
+        let cutoffs = peer.cutoff_reads.load(Ordering::SeqCst);
+        let tracked = peer.scoped_positions.targets.lock().unwrap().len();
+        for index in 0..17 {
+            let ticker = format!("SCOPE-OVERFLOW-{index}");
+            let mut market = peer.market.lock().unwrap().clone();
+            market["ticker"] = ticker.clone().into();
+            market["exchange_index"] = 2.into();
+            peer.market_overrides
+                .lock()
+                .unwrap()
+                .insert(ticker.clone(), market);
+            *peer.notification.lock().unwrap() = Some(json!({
+                "type": "market_position", "msg": {
+                    "market_ticker": ticker, "subaccount": 0, "position_fp": "0.00",
+                    "volume_fp": "0.00", "realized_pnl_dollars": "0.00", "fees_paid_dollars": "0.00",
+                },
+            }));
+            peer.notification_ready.notify_one();
+            peer.scoped_positions.notice_sent.notified().await;
+        }
+        wait_until_async(|| async { !maker_ready(&harness) }, Duration::from_secs(3)).await;
+        assert_eq!(peer.cutoff_reads.load(Ordering::SeqCst), cutoffs);
+        drop(held_markets);
+
+        wait_until_cutoff_after(&peer, cutoffs).await;
+        assert!(!maker_ready(&harness));
+        assert_eq!(peer.cutoff_reads.load(Ordering::SeqCst), cutoffs + 1);
+        peer.cutoff_gate.add_permits(1);
+        assert!(native_wait(&mut output, || maker_ready(&harness)).await.is_empty());
+        {
+            let requests = peer.scoped_positions.targets.lock().unwrap();
+            let requests = &requests[tracked..];
+            assert_eq!(requests.iter().filter(|path| path.starts_with("/markets/SCOPE-OVERFLOW-")).count(), 16);
+            assert!(!requests.iter().any(|path| path.ends_with("/SCOPE-OVERFLOW-16")));
+            assert!(requests.iter().any(|path| path.starts_with("/portfolio/positions?") && !path.contains("ticker=")));
+        }
+        assert_eq!(peer.cutoff_reads.load(Ordering::SeqCst), cutoffs + 1);
+        native_disconnect(&harness).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn block9_missing_fill_recovers_without_future_order() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let peer = Peer::new(None).await;
