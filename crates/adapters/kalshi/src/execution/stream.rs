@@ -2407,6 +2407,349 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum OwnershipChallengeEntry {
+        Standalone,
+        Mass,
+        PrivateRecovery,
+    }
+
+    #[rstest]
+    #[case::standalone_venue(OwnershipChallengeEntry::Standalone, true)]
+    #[case::standalone_instrument(OwnershipChallengeEntry::Standalone, false)]
+    #[case::mass_venue(OwnershipChallengeEntry::Mass, true)]
+    #[case::mass_instrument(OwnershipChallengeEntry::Mass, false)]
+    #[case::private_venue(OwnershipChallengeEntry::PrivateRecovery, true)]
+    #[case::private_instrument(OwnershipChallengeEntry::PrivateRecovery, false)]
+    #[cfg_attr(all(feature = "simulation", madsim), madsim::test)]
+    #[cfg_attr(not(all(feature = "simulation", madsim)), tokio::test)]
+    async fn ownership_challenge_at_adapter_entry(
+        #[case] entry: OwnershipChallengeEntry,
+        #[case] change_venue: bool,
+    ) {
+        use std::{net::SocketAddr, rc::Rc};
+
+        use nautilus_common::{clients::ExecutionClient, messages::execution::GenerateFillReports};
+        use nautilus_core::UUID4;
+        use nautilus_live::{ExecutionClientCore, testing::ExecutionHarness};
+        use nautilus_model::{
+            accounts::AccountAny,
+            enums::{LiquiditySide, OmsType, OrderSide, OrderType},
+            events::{
+                OrderAccepted, OrderEventAny, OrderFilled, OrderSubmitted,
+                account::stubs::cash_account_state,
+            },
+            orders::builder::OrderTestBuilder,
+            types::{Money, Price, Quantity},
+        };
+        use nautilus_network::dst::{net::TcpListener, task};
+        use serde_json::json;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        use crate::http::{models::Event, parse::parse_instrument};
+
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let definitions: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+        let mut market: Market =
+            serde_json::from_value(definitions["definitions"]["live"]["market"].clone()).unwrap();
+        let mut event: Event =
+            serde_json::from_value(definitions["definitions"]["live"]["event"].clone()).unwrap();
+        market.exchange_index = Field::Value(3);
+        event.exchange_index = Field::Value(3);
+        let instrument = parse_instrument(&market, &event, UnixNanos::from(1)).unwrap();
+        let mut alternate = instrument.clone();
+        alternate.id = parse_instrument_id("KX-OTHER").unwrap();
+        alternate.raw_symbol = alternate.id.symbol;
+        let (venue, challenged_instrument) = if change_venue {
+            (VenueOrderId::from("order-b"), instrument.id)
+        } else {
+            (VenueOrderId::from("order-a"), alternate.id)
+        };
+        let original_venue = VenueOrderId::from("order-a");
+        let trade = TradeId::from("fill-a");
+        let id = nautilus_model::identifiers::ClientOrderId::from("client-a");
+        let start = UnixNanos::from(get_atomic_clock_realtime().get_time_ns().as_u64() - 2_000_000);
+        let received = UnixNanos::from(start.as_u64() + 1_000_000);
+        let iso = |ns: UnixNanos| {
+            jiff::Timestamp::from_nanosecond(i128::from(ns.as_u64()))
+                .unwrap()
+                .to_string()
+        };
+        let mut source = fixtures["order"]["order"].clone();
+        source["ticker"] = challenged_instrument.symbol.as_str().into();
+        source["order_id"] = venue.as_str().into();
+        source["outcome_side"] = "yes".into();
+        source["book_side"] = "bid".into();
+        source["status"] = "executed".into();
+        source["yes_price_dollars"] = "0.60".into();
+        source["no_price_dollars"] = "0.40".into();
+        source["initial_count_fp"] = "1.00".into();
+        source["fill_count_fp"] = "1.00".into();
+        source["remaining_count_fp"] = "0.00".into();
+        source["created_time"] = iso(start).into();
+        source["last_update_time"] = iso(received).into();
+        let mut fill = fixtures["fills"]["fills"][0].clone();
+        fill["ticker"] = source["ticker"].clone();
+        fill["market_ticker"] = source["ticker"].clone();
+        fill["order_id"] = source["order_id"].clone();
+        fill["outcome_side"] = source["outcome_side"].clone();
+        fill["book_side"] = source["book_side"].clone();
+        fill["yes_price_dollars"] = source["yes_price_dollars"].clone();
+        fill["no_price_dollars"] = source["no_price_dollars"].clone();
+        fill["count_fp"] = source["fill_count_fp"].clone();
+        fill["fee_cost"] = "0.0001".into();
+        fill["created_time"] = iso(received).into();
+        let cutoff = json!({
+            "market_settled_ts": iso(start),
+            "trades_created_ts": iso(start),
+            "orders_updated_ts": iso(start),
+            "market_positions_last_updated_ts": iso(start),
+        });
+        let responses = HashMap::from([
+            ("/account/limits", fixtures["limits"].clone()),
+            ("/account/endpoint_costs", fixtures["costs"].clone()),
+            ("/portfolio/balance", fixtures["balance"].clone()),
+            ("/historical/cutoff", cutoff),
+            (
+                "/portfolio/orders",
+                json!({"orders": [source], "cursor": ""}),
+            ),
+            ("/portfolio/fills", json!({"fills": [fill], "cursor": ""})),
+            ("/portfolio/positions", fixtures["empty_positions"].clone()),
+            ("/historical/orders", fixtures["empty_orders"].clone()),
+            ("/historical/fills", fixtures["empty_fills"].clone()),
+            ("/historical/positions", fixtures["empty_positions"].clone()),
+        ]);
+        #[cfg(all(feature = "simulation", madsim))]
+        let address = {
+            use std::sync::atomic::AtomicU16;
+
+            static NEXT_PORT: AtomicU16 = AtomicU16::new(32_230);
+            SocketAddr::from(([127, 0, 0, 1], NEXT_PORT.fetch_add(1, Ordering::Relaxed)))
+        };
+        #[cfg(not(all(feature = "simulation", madsim)))]
+        let address = SocketAddr::from(([127, 0, 0, 1], 0));
+        let listener = TcpListener::bind(address).await.unwrap();
+        #[cfg(not(all(feature = "simulation", madsim)))]
+        let address = listener.local_addr().unwrap();
+        let server = task::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                let request = std::str::from_utf8(&request).unwrap();
+                let target = request.split_ascii_whitespace().nth(1).unwrap();
+                let path = target.split('?').next().unwrap();
+                let body = responses
+                    .get(path)
+                    .unwrap_or_else(|| panic!("unexpected {path}"));
+                let body = body.to_string();
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+                socket.flush().await.unwrap();
+            }
+        });
+
+        let config = KalshiExecutionClientConfig {
+            exchange_index: 3,
+            api_key_id: Some("ownership-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            base_url_http: Some(format!("http://{address}").into()),
+            ..Default::default()
+        };
+        let harness = ExecutionHarness::new(
+            "TRADER-001".into(),
+            "KALSHI".into(),
+            config.account_id,
+            instrument.clone().into(),
+        );
+        let account = harness.account_id();
+        let cache = harness.cache();
+        let mut cash = cash_account_state();
+        cash.account_id = account;
+        cache
+            .borrow_mut()
+            .add_account(AccountAny::from(cash))
+            .unwrap();
+        cache
+            .borrow_mut()
+            .add_instrument(alternate.clone().into())
+            .unwrap();
+        let core = ExecutionClientCore::new(
+            harness.trader_id(),
+            harness.client_id(),
+            *crate::common::consts::KALSHI_VENUE,
+            OmsType::Netting,
+            account,
+            AccountType::Cash,
+            Some(Currency::USD()),
+            Rc::clone(cache),
+        );
+        let mut client =
+            super::super::KalshiExecutionClient::new(core, config, Rc::clone(cache).into())
+                .unwrap();
+        let quantity = Quantity::from("1.00");
+        let price = Price::from("0.60");
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(harness.trader_id())
+            .instrument_id(instrument.id)
+            .client_order_id(id)
+            .side(OrderSide::Buy)
+            .quantity(quantity)
+            .price(price)
+            .build();
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, Some(harness.client_id()), false)
+            .unwrap();
+        let trader = order.trader_id();
+        let strategy = order.strategy_id();
+        let receipt = OrderFilled::new(
+            trader,
+            strategy,
+            instrument.id,
+            id,
+            original_venue,
+            account,
+            trade,
+            OrderSide::Buy,
+            OrderType::Limit,
+            quantity,
+            price,
+            Currency::USD(),
+            LiquiditySide::Taker,
+            UUID4::new(),
+            received,
+            received,
+            false,
+            None,
+            Some(Money::from("0.0001 USD")),
+            None,
+        );
+        {
+            let mut engine = harness.exec_engine().borrow_mut();
+            engine.process(&OrderEventAny::Submitted(OrderSubmitted::new(
+                trader,
+                strategy,
+                instrument.id,
+                id,
+                account,
+                UUID4::new(),
+                start,
+                start,
+            )));
+            engine.process(&OrderEventAny::Accepted(OrderAccepted::new(
+                trader,
+                strategy,
+                instrument.id,
+                id,
+                original_venue,
+                account,
+                UUID4::new(),
+                start,
+                start,
+                false,
+            )));
+            engine.process(&OrderEventAny::Filled(receipt));
+        }
+        client.restore_cache().unwrap();
+        client
+            .definitions
+            .write()
+            .unwrap()
+            .insert(alternate.id, alternate);
+        let original = cache.borrow().order(&id).unwrap().clone();
+        assert_eq!(original.trade_ids(), vec![&trade]);
+        let registry = Arc::clone(&client.private.lock().unwrap().registry);
+        let canonical = registry.lock().unwrap().expectation(id, trade).unwrap();
+        assert_eq!(registry.lock().unwrap().obligation_floor(), None);
+        client.ready.store(true, Ordering::Release);
+        let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
+        client.emitter.set_sender(sender);
+
+        match entry {
+            OwnershipChallengeEntry::Standalone => {
+                let command = GenerateFillReports::new(
+                    UUID4::new(),
+                    received,
+                    Some(challenged_instrument),
+                    Some(venue),
+                    None,
+                    None,
+                    None,
+                    None,
+                );
+                let error = client.generate_fill_reports(command).await.unwrap_err();
+                assert!(
+                    error.to_string().contains("retained execution ownership"),
+                    "{error:#}"
+                );
+            }
+            OwnershipChallengeEntry::Mass => {
+                let error = client.generate_mass_status(None).await.unwrap_err();
+                assert!(
+                    error.to_string().contains("retained execution ownership"),
+                    "{error:#}"
+                );
+            }
+            OwnershipChallengeEntry::PrivateRecovery => {
+                let mut private = stream(&client.transport);
+                private.config = client.config.clone();
+                private.emitter = client.emitter.clone();
+                private.definitions = Arc::clone(&client.definitions);
+                private.state = Arc::clone(&client.private);
+                private.instruments = HashSet::from([instrument.id, challenged_instrument]);
+                let rows = collect_recovery_snapshot(
+                    &client.http,
+                    &client.config.account_query(),
+                    start,
+                    &[],
+                    &[],
+                    &HashMap::new(),
+                    Some(&registry),
+                    &[],
+                    None,
+                )
+                .await
+                .unwrap();
+                assert!(rows.2.is_empty());
+                assert_eq!(rows.0.fills.len(), 1);
+                assert_eq!(rows.0.fills[0].trade_id, trade.as_str());
+                assert!(
+                    private
+                        .prepare_orders(&rows.0, &rows.1, rows.0.ts_init)
+                        .is_err(),
+                    "contrary owner must fail recovery preparation"
+                );
+            }
+        }
+
+        assert!(output.try_recv().is_err());
+        assert!(!client.ready.load(Ordering::Acquire));
+        let registry = registry.lock().unwrap();
+        assert_eq!(registry.expectation(id, trade), Some(canonical));
+        assert_eq!(registry.obligation_floor(), Some(received));
+        assert_eq!(registry.recovery_debt(), (true, false));
+        let cache = cache.borrow();
+        let order = cache.order(&id).unwrap();
+        assert_eq!(order.events(), original.events());
+        assert_eq!(order.filled_qty(), quantity);
+        assert_eq!(order.leaves_qty(), Quantity::from("0.00"));
+        assert_eq!(cache.orders(None, None, None, None, None).len(), 1);
+        let positions = cache.positions_open(None, None, None, None, None);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].instrument_id, instrument.id);
+        assert_eq!(positions[0].signed_decimal_qty(), Decimal::ONE);
+        server.abort();
+    }
+
     #[rstest]
     #[case::collected(false)]
     #[case::delayed(true)]
@@ -2766,7 +3109,6 @@ mod tests {
         clippy::duplicate_mod,
         reason = "reuse the authentication fixtures in the library tests"
     )]
-    #[cfg(not(all(feature = "simulation", madsim)))]
     mod keys {
         include!(concat!(
             env!("CARGO_MANIFEST_DIR"),
