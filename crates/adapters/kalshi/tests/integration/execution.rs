@@ -13,7 +13,7 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use std::{cell::RefCell, rc::Rc, sync::mpsc, time::Duration};
 
 use nautilus_common::{
     cache::Cache,
@@ -23,7 +23,7 @@ use nautilus_common::{
         GeneratePositionStatusReports, QueryOrder,
     },
 };
-use nautilus_core::{UUID4, UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_kalshi::{
     common::consts::KALSHI_VENUE,
     config::KalshiExecutionClientConfig,
@@ -44,7 +44,9 @@ use nautilus_model::{
     types::{Currency, Price, Quantity},
 };
 use rstest::rstest;
-use serde_json::Value;
+use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
+use url::Url;
 
 use super::{http, keys, rest};
 
@@ -728,11 +730,12 @@ async fn aggregate_reports_omit_unfilled_external_orders(
         let mut replies = if mass {
             snapshot_replies(&f)
         } else {
-            vec![
-                f["orders"].clone(),
-                f["orders"].clone(),
-                f["cutoff"].clone(),
-            ]
+            let mut replies = vec![f["orders"].clone()];
+            if canceled {
+                replies.push(f["orders"].clone());
+            }
+            replies.push(f["cutoff"].clone());
+            replies
         };
 
         replies.extend([f["empty_fills"].clone(), f["empty_fills"].clone()]);
@@ -777,6 +780,10 @@ async fn aggregate_reports_omit_unfilled_external_orders(
 
         let requests = peer.await.unwrap();
         let fills = &requests[requests.len() - 2..];
+        if !mass {
+            assert!(requests[requests.len() - 3].contains("/historical/cutoff "));
+        }
+        assert!(fills[0].contains("/portfolio/fills?"));
         assert!(fills[0].contains("order_id=external-order"));
         assert!(fills[0].contains("exchange_index=3") && fills[0].contains("subaccount=0"));
         assert!(fills[1].contains("/historical/fills?") && !fills[1].contains("min_ts"));
@@ -1052,11 +1059,7 @@ async fn external_omissions_check_archived_fills_outside_report_window(#[case] m
         let mut replies = if mass {
             snapshot_replies(&f)
         } else {
-            vec![
-                f["orders"].clone(),
-                f["orders"].clone(),
-                f["cutoff"].clone(),
-            ]
+            vec![f["orders"].clone(), f["cutoff"].clone()]
         };
 
         replies.extend([f["empty_fills"].clone(), archived]);
@@ -1117,11 +1120,7 @@ async fn external_omissions_require_complete_fill_evidence(
         let mut replies = if mass {
             snapshot_replies(&f)
         } else {
-            vec![
-                f["orders"].clone(),
-                f["orders"].clone(),
-                f["cutoff"].clone(),
-            ]
+            vec![f["orders"].clone(), f["cutoff"].clone()]
         };
 
         if archive {
@@ -1218,6 +1217,194 @@ async fn mass_report_rejects_changes_after_its_fixed_fill_window(#[case] kind: &
     .unwrap();
 }
 
+#[rstest]
+#[case::ticker(true, 7)]
+#[case::account_wide(false, 0)]
+#[tokio::test]
+async fn open_order_reports_skip_broken_archive(#[case] scoped: bool, #[case] subaccount: u32) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let f = report_fixtures();
+        let mut partial = f["orders"]["orders"][0].clone();
+        partial["subaccount_number"] = subaccount.into();
+        let mut resting = partial.clone();
+        resting["order_id"] = "order-b".into();
+        resting["client_order_id"] = "client-b".into();
+        resting["fill_count_fp"] = "0.00".into();
+        resting["remaining_count_fp"] = "5.75".into();
+        let mut repeated = resting.clone();
+        repeated["order_id"] = "order-c".into();
+        repeated["client_order_id"] = "client-c".into();
+        let mut terminal = partial.clone();
+        terminal["order_id"] = "terminal-order".into();
+        terminal["client_order_id"] = "terminal-client".into();
+        terminal["status"] = "canceled".into();
+        terminal["remaining_count_fp"] = "0.00".into();
+
+        let first = json!({"orders": [resting, repeated.clone()], "cursor": "next"});
+        let second = json!({"orders": [partial, terminal, repeated], "cursor": ""});
+        let (listener, address) = http::bind_peer(0).await;
+        let (request_tx, requests) = mpsc::channel();
+        let peer = tokio::spawn(async move {
+            rest::quota_discovery(&listener).await;
+
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let headers = http::read_headers(&mut stream).await;
+                let target = headers.split_whitespace().nth(1).unwrap();
+                let url = Url::parse(&format!("http://{address}{target}")).unwrap();
+
+                let (status, body) = match url.path() {
+                    "/custom/v3/portfolio/orders" => {
+                        let page = if url.query_pairs().any(|(key, _)| key == "cursor") {
+                            &second
+                        } else {
+                            &first
+                        };
+                        (200, page)
+                    }
+                    "/custom/v3/historical/orders" => (403, &f["error"]),
+                    path => panic!("unexpected order report request: {path}"),
+                };
+
+                request_tx.send(url).unwrap();
+                let body = body.to_string();
+                let response = format!(
+                    "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+
+                if status == 403 {
+                    break;
+                }
+            }
+        });
+
+        let (client, instrument, _) =
+            report_client_with_subaccount(address, 3_usize, true, subaccount);
+        let start = UnixNanos::from(1_800_000_000_000_000_000);
+        let mut command = GenerateOrderStatusReports::new(
+            UUID4::new(),
+            UnixNanos::from(1),
+            true,
+            scoped.then_some(instrument.id),
+            Some(start),
+            Some(start),
+            None,
+            None,
+        );
+
+        let reports = client.generate_order_status_reports(&command).await.unwrap();
+        let open_requests: Vec<_> = requests.try_iter().collect();
+        assert_eq!(reports.len(), 3);
+        for (report, (order_id, client_id, status, filled)) in reports.iter().zip([
+            ("order-a", "client-a", OrderStatus::PartiallyFilled, "2.75"),
+            ("order-b", "client-b", OrderStatus::Accepted, "0.00"),
+            ("order-c", "client-c", OrderStatus::Accepted, "0.00"),
+        ]) {
+            assert_eq!(report.venue_order_id, VenueOrderId::from(order_id));
+            assert_eq!(report.client_order_id, Some(ClientOrderId::from(client_id)));
+            assert_eq!(report.order_status, status);
+            assert_eq!(report.quantity, Quantity::from("5.75"));
+            assert_eq!(report.filled_qty, Quantity::from(filled));
+            assert!(report.ts_last < start);
+        }
+
+        let archive_path = "/custom/v3/historical/orders";
+        assert!(!open_requests.iter().any(|url| url.path() == archive_path));
+        assert_eq!(open_requests.len(), 2, "{open_requests:?}");
+        let subaccount = subaccount.to_string();
+
+        for (url, cursor) in open_requests.iter().zip([None, Some("next")]) {
+            assert_eq!(url.path(), "/custom/v3/portfolio/orders");
+            let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
+            let parameter = |key| query.get(key).map(AsRef::as_ref);
+            assert_eq!(parameter("status"), Some("resting"));
+            assert_eq!(
+                parameter("ticker"),
+                scoped.then_some(instrument.id.symbol.as_str())
+            );
+            assert_eq!(parameter("subaccount"), Some(subaccount.as_str()));
+            assert_eq!(parameter("exchange_index"), Some("3"));
+            assert_eq!(parameter("cursor"), cursor);
+            assert_eq!(parameter("min_ts"), None);
+            assert_eq!(parameter("max_ts"), None);
+        }
+
+        command.open_only = false;
+        let error = client.generate_order_status_reports(&command).await.unwrap_err();
+        assert!(error.to_string().contains("HTTP 403"), "{error:#}");
+
+        peer.await.unwrap();
+        assert_eq!(
+            requests.try_iter().filter(|url| url.path() == archive_path).count(),
+            1
+        );
+    })
+    .await
+    .unwrap();
+}
+
+#[rstest]
+#[case::duplicate("duplicate", "conflicting execution record")]
+#[case::malformed("malformed", "resting order has no remaining quantity")]
+#[case::subaccount("subaccount", "order subaccount mismatch")]
+#[case::shard("shard", "live order shard mismatch")]
+#[case::budget("budget", "execution snapshot page budget exhausted")]
+#[tokio::test]
+async fn open_order_reports_reject_invalid_live_pages(#[case] kind: &str, #[case] expected: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut first = report_fixtures()["orders"].clone();
+        let mut next = first.clone();
+
+        match kind {
+            "duplicate" => {
+                first["cursor"] = "next".into();
+                next["orders"][0]["remaining_count_fp"] = "2.00".into();
+            }
+            "malformed" => first["orders"][0]["remaining_count_fp"] = "0.00".into(),
+            "subaccount" => first["orders"][0]["subaccount_number"] = 7.into(),
+            "shard" => first["orders"][0]["exchange_index"] = 2.into(),
+            "budget" => first["cursor"] = "next".into(),
+            _ => unreachable!(),
+        }
+
+        let (listener, address) = http::bind_peer(0).await;
+        let duplicate = kind == "duplicate";
+
+        let peer = tokio::spawn(async move {
+            rest::quota_discovery(&listener).await;
+            rest::reply(&listener, 200, first).await;
+
+            if duplicate {
+                let request = rest::reply(&listener, 200, next).await;
+                assert!(request.contains("cursor=next"));
+            }
+        });
+
+        let (client, instrument, _) = report_client(address, true, true);
+        let params =
+            (kind == "budget").then(|| Params::new([("max_pages".into(), 1.into())].into()));
+        let error = client
+            .generate_order_status_reports(&GenerateOrderStatusReports::new(
+                UUID4::new(),
+                UnixNanos::from(1),
+                true,
+                Some(instrument.id),
+                None,
+                None,
+                params,
+                None,
+            ))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(expected), "{error:#}");
+        peer.await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn bulk_order_filters_keep_open_orders_without_history_bounds() {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -1225,8 +1412,7 @@ async fn bulk_order_filters_keep_open_orders_without_history_bounds() {
         let (listener, address) = http::bind_peer(0).await;
         let peer = tokio::spawn(async move {
             rest::quota_discovery(&listener).await;
-            for _ in 0..3 {
-                rest::reply(&listener, 200, f["orders"].clone()).await;
+            for _ in 0..5 {
                 rest::reply(&listener, 200, f["orders"].clone()).await;
             }
         });
@@ -2337,6 +2523,15 @@ fn report_client(
     known: impl Into<usize>,
     cached_definition: bool,
 ) -> (KalshiExecutionClient, BinaryOption, Rc<RefCell<Cache>>) {
+    report_client_with_subaccount(address, known, cached_definition, 0)
+}
+
+fn report_client_with_subaccount(
+    address: std::net::SocketAddr,
+    known: impl Into<usize>,
+    cached_definition: bool,
+    subaccount: u32,
+) -> (KalshiExecutionClient, BinaryOption, Rc<RefCell<Cache>>) {
     let instrument = report_instrument();
     let cache = Rc::new(RefCell::new(Cache::default()));
     if cached_definition {
@@ -2346,9 +2541,13 @@ fn report_client(
             .unwrap();
     }
 
-    for (client, venue) in [("client-a", "order-a"), ("client-b", "order-b")]
-        .into_iter()
-        .take(known.into())
+    for (client, venue) in [
+        ("client-a", "order-a"),
+        ("client-b", "order-b"),
+        ("client-c", "order-c"),
+    ]
+    .into_iter()
+    .take(known.into())
     {
         let order = OrderTestBuilder::new(OrderType::Limit)
             .instrument_id(instrument.id)
@@ -2375,6 +2574,7 @@ fn report_client(
         base_url_http: Some(format!("http://{address}/custom/v3").into()),
         http_timeout_secs: 1,
         exchange_index: 3,
+        subaccount,
         ..Default::default()
     };
 

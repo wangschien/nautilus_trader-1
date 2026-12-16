@@ -291,18 +291,7 @@ pub(super) async fn collect_recovery_snapshot(
                 merge(&mut orders, key, order)?;
             }
         }
-        let resting = collect_orders_live(
-            http,
-            &OrdersQuery {
-                ticker: ticker.map(String::from),
-                status: Some(OrderStatusFilter::Resting),
-                exchange_index: account.exchange_index,
-                subaccount: account.subaccount,
-                ..Default::default()
-            },
-            max_pages,
-        )
-        .await?;
+        let resting = collect_resting_orders(http, account, *ticker, max_pages).await?;
         for (key, order) in resting {
             if ticker.is_none_or(|ticker| ticker == order.ticker) {
                 merge(&mut orders, key, order)?;
@@ -577,6 +566,26 @@ pub(super) async fn collect_orders(
     max_pages: u32,
 ) -> Result<HashMap<String, Order>, KalshiHttpError> {
     collect_orders_window(http, account, ticker, None, max_pages).await
+}
+
+pub(super) async fn collect_resting_orders(
+    http: &KalshiHttpClient,
+    account: &AccountQuery,
+    ticker: Option<&str>,
+    max_pages: u32,
+) -> Result<HashMap<String, Order>, KalshiHttpError> {
+    collect_orders_live(
+        http,
+        &OrdersQuery {
+            ticker: ticker.map(String::from),
+            status: Some(OrderStatusFilter::Resting),
+            exchange_index: account.exchange_index,
+            subaccount: account.subaccount,
+            ..Default::default()
+        },
+        max_pages,
+    )
+    .await
 }
 
 async fn collect_orders_window(
