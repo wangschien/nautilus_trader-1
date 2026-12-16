@@ -18665,6 +18665,12 @@ async fn block9_report_only_shortfall_wakes_recovery() {
         let (harness, mut output, _data) = maker_consumer(&peer).await;
         let order = resting_order_with_completed_recovery(&peer, &harness, &mut output).await;
         let fill = withhold_fill_for_recovery(&peer, &order);
+        *peer.order_lookup.lock().unwrap() = peer.orders.lock().unwrap()["orders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["order_id"] == "native-1")
+            .cloned();
         let reads = peer.cutoff_reads.load(Ordering::SeqCst);
         peer.cutoff_gate
             .forget_permits(peer.cutoff_gate.available_permits());

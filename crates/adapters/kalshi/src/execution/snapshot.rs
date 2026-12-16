@@ -1354,7 +1354,7 @@ fn conflicting_record() -> KalshiHttpError {
     KalshiHttpError::Parse("conflicting execution record".into())
 }
 
-fn validate_order_scope(
+pub(super) fn validate_order_scope(
     order: &Order,
     account: &AccountQuery,
     archived: bool,
