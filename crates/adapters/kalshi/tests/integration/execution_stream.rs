@@ -10707,7 +10707,10 @@ impl MutationPeer {
         let (status, body) = match mode.as_str() {
             "unknown" | "lost" => (503, fixtures["reject_temporary"].to_string()),
             "cancel-bucket" => (429, r#"{"code":"too_many_requests"}"#.into()),
-            "cancel-undocumented-429" => (429, r#"{"error":"unknown"}"#.into()),
+            "quota-empty" | "quota-stalled" | "quota-truncated" => (429, String::new()),
+            "quota-malformed" => (429, "{".into()),
+            "quota-unfamiliar" => (429, r#"{"error":"unknown"}"#.into()),
+            "quota-invalid-compression" => (429, "invalid gzip".into()),
             "not-found" => (404, fixtures["reject_missing_order"].to_string()),
             "reject" | "late-reject" => (400, fixtures["reject_parameters"].to_string()),
             "malformed" => (200, "{".into()),
@@ -10743,15 +10746,29 @@ impl MutationPeer {
                 return;
             }
 
-            let response = format!(
-                "HTTP/1.1 {status} Response\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            let length = if matches!(mode.as_str(), "quota-stalled" | "quota-truncated") {
+                64
+            } else {
                 body.len()
+            };
+            let encoding = if mode == "quota-invalid-compression" {
+                "Content-Encoding: gzip\r\n"
+            } else {
+                ""
+            };
+            let response = format!(
+                "HTTP/1.1 {status} Response\r\nContent-Length: {length}\r\n{encoding}Connection: close\r\n\r\n{body}",
             );
 
             if stream.write_all(response.as_bytes()).await.is_ok()
                 && let Some(response_status) = response_status
             {
                 let _ = response_status.send(status);
+            }
+
+            if mode == "quota-stalled" {
+                // Keep the advertised body incomplete until the client closes the exchange
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
             }
         });
     }
@@ -12007,41 +12024,128 @@ async fn maker_native_change_preserves_identity_and_cash(
 }
 
 #[rstest]
+#[case::documented("cancel-bucket")]
+#[case::empty("quota-empty")]
+#[case::malformed("quota-malformed")]
+#[case::unfamiliar("quota-unfamiliar")]
+#[case::stalled("quota-stalled")]
+#[case::truncated("quota-truncated")]
+#[case::invalid_compression("quota-invalid-compression")]
 #[tokio::test]
-async fn maker_cancel_bucket_rejection_preserves_resting_order() {
-    use nautilus_model::events::OrderEventType::{Accepted, CancelRejected, Submitted};
+async fn maker_mutation_429_releases_pending_command(
+    #[case] mode: &str,
+    #[values("price", "decrease", "cancel")] operation: &str,
+) {
+    use nautilus_model::events::OrderEventType::{
+        Accepted, CancelRejected, Canceled, ModifyRejected, Submitted,
+    };
 
     tokio::time::timeout(Duration::from_secs(25), async {
         let peer = Peer::with_timeout(None, 10).await;
         let (harness, mut output, _data) = maker_consumer(&peer).await;
         let (order, mut events) = submit_cancel_outcome_maker(&peer, &harness, &mut output).await;
+        let id = order.client_order_id();
         let resting = peer.orders.lock().unwrap().clone();
-        *peer.changes.mode.lock().unwrap() = "cancel-bucket".into();
-        let command_id = native_cancel(&harness, &order);
+        *peer.changes.mode.lock().unwrap() = mode.into();
+        let command_id = UUID4::new();
+        let now = get_atomic_clock_realtime().get_time_ns();
+
+        let (command, pending, pending_status, rejection) = if operation == "cancel" {
+            let mut pending = OrderPendingCancel::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                id,
+                Some(harness.account_id()),
+                UUID4::new(),
+                now,
+                now,
+                false,
+                order.venue_order_id(),
+            );
+            pending.causation_id = Some(command_id);
+            (
+                TradingCommand::CancelOrder(CancelOrder::new(
+                    order.trader_id(),
+                    Some(harness.client_id()),
+                    order.strategy_id(),
+                    order.instrument_id(),
+                    id,
+                    order.venue_order_id(),
+                    command_id,
+                    now,
+                    None,
+                    None,
+                )),
+                OrderEventAny::PendingCancel(pending),
+                OrderStatus::PendingCancel,
+                CancelRejected,
+            )
+        } else {
+            let mut pending = OrderPendingUpdate::new(
+                order.trader_id(),
+                order.strategy_id(),
+                order.instrument_id(),
+                id,
+                Some(harness.account_id()),
+                UUID4::new(),
+                now,
+                now,
+                false,
+                order.venue_order_id(),
+            );
+            pending.causation_id = Some(command_id);
+            (
+                TradingCommand::ModifyOrder(ModifyOrder::new(
+                    order.trader_id(),
+                    Some(harness.client_id()),
+                    order.strategy_id(),
+                    order.instrument_id(),
+                    id,
+                    order.venue_order_id(),
+                    (operation == "decrease").then(|| Quantity::from("0.50")),
+                    (operation == "price").then(|| Price::from("0.50")),
+                    None,
+                    command_id,
+                    now,
+                    None,
+                    None,
+                )),
+                OrderEventAny::PendingUpdate(pending),
+                OrderStatus::PendingUpdate,
+                ModifyRejected,
+            )
+        };
+
+        AsyncRunner::handle_exec_event(ExecutionEvent::Order(pending));
+        assert_eq!(native_status(&harness, id), pending_status);
+
+        harness.exec_engine().borrow().execute(command.clone());
         peer.changes.written.notified().await;
         assert!(!maker_ready(&harness));
         peer.changes.ack_gate.add_permits(1);
 
         events.extend(
-            native_wait_observing(&mut output, assert_no_maker_order_reports, || {
-                maker_ready(&harness)
-            })
-            .await,
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                native_wait_observing(&mut output, assert_no_maker_order_reports, || {
+                    maker_ready(&harness) && native_status(&harness, id) == OrderStatus::Accepted
+                }),
+            )
+            .await
+            .expect("429 resolves before the ten-second HTTP timeout"),
         );
-        native_disconnect(&harness).await;
         events.extend(drain_maker_events(&mut output));
         assert_maker_events(
             &harness,
             &order,
             "native-1",
             &events,
-            &[Submitted, Accepted, CancelRejected],
+            &[Submitted, Accepted, rejection],
         );
-        let OrderEventAny::CancelRejected(rejection) = &events[2] else {
-            unreachable!();
-        };
-        assert_eq!(rejection.causation_id, Some(command_id));
-        assert_eq!(rejection.reason.as_str(), "rate limited (HTTP 429)");
+        let event = events.pop().unwrap().into_boxed();
+        assert_eq!(event.causation_id(), Some(command_id));
+        assert_eq!(event.reason().unwrap().as_str(), "rate limited (HTTP 429)");
         assert_eq!(*peer.orders.lock().unwrap(), resting);
         assert_maker_order(
             &harness,
@@ -12058,9 +12162,29 @@ async fn maker_cancel_bucket_rejection_preserves_resting_order() {
             "0.7500",
             "0",
         );
+        {
+            let writes = peer.changes.writes.lock().unwrap();
+            assert_eq!(writes.len(), 1);
+            assert_change_wire(&writes[0], operation, &order, 0);
+        }
+
+        *peer.changes.mode.lock().unwrap() = "success".into();
+        harness.exec_engine().borrow().execute(command);
+        peer.changes.ack_gate.add_permits(1);
+        let fresh = native_cancel(&harness, &order);
+        assert_ne!(fresh, command_id);
+
+        let mut events = native_wait_observing(&mut output, assert_no_maker_order_reports, || {
+            maker_ready(&harness) && native_status(&harness, id) == OrderStatus::Canceled
+        })
+        .await;
+        native_disconnect(&harness).await;
+        events.extend(drain_maker_events(&mut output));
+        assert_maker_events(&harness, &order, "native-1", &events, &[Canceled]);
+        assert_maker_cash(&harness, false, ["1.0001", "0", "1.0001"], "0", "0");
         let writes = peer.changes.writes.lock().unwrap();
-        assert_eq!(writes.len(), 1);
-        assert_change_wire(&writes[0], "cancel", &order, 0);
+        assert_eq!(writes.len(), 2);
+        assert_change_wire(&writes[1], "cancel", &order, 0);
     })
     .await
     .unwrap();
@@ -12069,7 +12193,6 @@ async fn maker_cancel_bucket_rejection_preserves_resting_order() {
 #[rstest]
 #[case::timeout("cancel-timeout", None)]
 #[case::connection_loss("cancel-connection-loss", None)]
-#[case::undocumented_429("cancel-undocumented-429", Some(429))]
 #[case::server_503("unknown", Some(503))]
 #[tokio::test]
 async fn maker_ambiguous_cancel_reconciles_without_replay(
@@ -12175,7 +12298,7 @@ async fn submit_cancel_outcome_maker(
     harness: &ExecutionHarness,
     output: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
 ) -> (OrderAny, Vec<OrderEventAny>) {
-    let order = native_order_builder(harness, "maker-cancel-outcome", OrderSide::Buy)
+    let order = native_order_builder(harness, "native-change", OrderSide::Buy)
         .post_only(true)
         .time_in_force(TimeInForce::Gtc)
         .build();

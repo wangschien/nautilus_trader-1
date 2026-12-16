@@ -114,35 +114,23 @@ impl Mutation {
                     log::warn!("Kalshi change requires recovery: {e}");
                 }
             }
-            Err(e) => {
-                let bucket_rejected =
-                    matches!(&prepared, Prepared::Cancel) && is_cancel_bucket_rejection(&e);
-                let failure = if bucket_rejected {
-                    CommandFailure::venue_rejected(submit::RATE_LIMITED_REASON)
-                } else {
-                    submit::classify_failure(&e)
-                };
-
-                match failure {
-                    CommandFailure::NotSent(_) => {
-                        self.reject_validation(&submit::rejection_reason(&e));
-                    }
-                    CommandFailure::VenueRejected(reason) if bucket_rejected => {
-                        match self.try_resolve_failure(&reason, false) {
-                            Ok(()) => return,
-                            Err(e) => {
-                                log::warn!("Kalshi change rejection could not be routed: {e}")
-                            }
-                        }
-                    }
-                    CommandFailure::VenueRejected(_) => {
-                        self.reject(&submit::rejection_reason(&e));
-                    }
-                    CommandFailure::Ambiguous(_) => {
-                        log::warn!("Kalshi change requires recovery: {e}")
-                    }
+            Err(e) if submit::is_rate_limited(&e) => {
+                match self.try_resolve_failure(submit::RATE_LIMITED_REASON, false) {
+                    Ok(()) => return,
+                    Err(e) => log::warn!("Kalshi change rejection could not be routed: {e}"),
                 }
             }
+            Err(e) => match submit::classify_failure(&e) {
+                CommandFailure::NotSent(_) => {
+                    self.reject_validation(&submit::rejection_reason(&e));
+                }
+                CommandFailure::VenueRejected(_) => {
+                    self.reject(&submit::rejection_reason(&e));
+                }
+                CommandFailure::Ambiguous(_) => {
+                    log::warn!("Kalshi change requires recovery: {e}");
+                }
+            },
         }
 
         if !self.cancellation.is_cancelled()
@@ -316,7 +304,7 @@ impl Mutation {
 
                 let ack = self
                     .http
-                    .amend_order(venue_id.as_str(), self.subaccount, &amendment)
+                    .amend_order_for_execution(venue_id.as_str(), self.subaccount, &amendment)
                     .await?;
 
                 let remaining = match ack.remaining_count {
@@ -329,7 +317,7 @@ impl Mutation {
             Prepared::Decrease { request, .. } => {
                 let ack = self
                     .http
-                    .decrease_order(venue_id.as_str(), self.subaccount, request)
+                    .decrease_order_for_execution(venue_id.as_str(), self.subaccount, request)
                     .await?;
 
                 if ack.remaining_count.0 < Decimal::ZERO
@@ -356,7 +344,7 @@ impl Mutation {
                 let ticker = self.order.instrument_id().symbol.to_string();
                 let ack = self
                     .http
-                    .cancel_order_for_market(venue_id.as_str(), &query, Some(&ticker))
+                    .cancel_order_for_market(venue_id.as_str(), &query, &ticker)
                     .await?;
 
                 if ack.reduced_by.0 < Decimal::ZERO || ack.reduced_by.0.normalize().scale() > 2 {
@@ -392,37 +380,6 @@ impl Mutation {
             .expect("private state lock is not poisoned")
             .resolve_mutation(&self.command, &self.order, reason, denied, &self.emitter)
     }
-}
-
-fn is_cancel_bucket_rejection(error: &KalshiHttpError) -> bool {
-    const CODE: &str = "too_many_requests";
-
-    let KalshiHttpError::Venue {
-        status: 429,
-        evidence,
-    } = error
-    else {
-        return false;
-    };
-    let Some(venue) = &evidence.venue else {
-        return false;
-    };
-
-    // The typed decoder also accepts nested errors, so validate the original object
-    #[derive(serde::Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct BucketRejection {
-        code: String,
-        #[serde(default, rename = "message")]
-        _message: String,
-        #[serde(default, rename = "details")]
-        _details: String,
-    }
-
-    let body = evidence.body.expose_secret();
-    matches!(&venue.code, Field::Value(code) if code == CODE)
-        && body.trim_start().starts_with('{')
-        && serde_json::from_str::<BucketRejection>(body).is_ok_and(|result| result.code == CODE)
 }
 
 impl Drop for Mutation {
@@ -758,9 +715,18 @@ mod tests {
     use crate::http::parse::decode_response;
 
     #[rstest]
-    fn cancel_bucket_rejection_requires_documented_evidence() {
-        let documented = r#"{"code":"too_many_requests"}"#;
-        let decode = |status: u16, body: &'static str| {
+    #[case(429, r#"{"code":"too_many_requests"}"#, true)]
+    #[case(429, "", true)]
+    #[case(429, "{", true)]
+    #[case(429, r#"{"code":"unknown"}"#, true)]
+    #[case(400, r#"{"code":"too_many_requests"}"#, false)]
+    #[case(503, r#"{"code":"too_many_requests"}"#, false)]
+    fn mutation_rate_limit_requires_a_direct_429(
+        #[case] status: u16,
+        #[case] body: &'static str,
+        #[case] rate_limited: bool,
+    ) {
+        let decode = || {
             decode_response::<serde_json::Value>(HttpResponse {
                 status: status.try_into().unwrap(),
                 headers: Default::default(),
@@ -769,69 +735,21 @@ mod tests {
             .unwrap_err()
         };
 
-        for (status, body, expected) in [
-            (429, documented, true),
-            (
-                429,
-                r#"{"code":"too_many_requests","message":"Too many requests","details":"Write budget exhausted"}"#,
-                true,
-            ),
-            (429, "", false),
-            (429, "{}", false),
-            (429, "not JSON", false),
-            (429, r#"{"code":"too_many_requests""#, false),
-            (429, r#"{"message":"Too many requests"}"#, false),
-            (429, r#"{"code":null}"#, false),
-            (429, r#"{"code":429}"#, false),
-            (429, r#"{"code":"unknown"}"#, false),
-            (429, r#"{"error":"too many requests"}"#, false),
-            (429, r#"{"error":{"code":"too_many_requests"}}"#, false),
-            (429, r#"["too_many_requests","message","details"]"#, false),
-            (
-                429,
-                r#"{"code":"too_many_requests","error":"conflicting"}"#,
-                false,
-            ),
-            (
-                429,
-                r#"{"code":"too_many_requests","extra":"unknown"}"#,
-                false,
-            ),
-            (429, r#"{"code":"too_many_requests","message":null}"#, false),
-            (429, r#"{"code":"too_many_requests","details":[]}"#, false),
-            (
-                429,
-                r#"{"code":"unknown","code":"too_many_requests"}"#,
-                false,
-            ),
-            (400, documented, false),
-            (503, documented, false),
-        ] {
-            let error = decode(status, body);
-            assert_eq!(
-                is_cancel_bucket_rejection(&error),
-                expected,
-                "{status} {body}"
-            );
+        assert_eq!(submit::is_rate_limited(&decode()), rate_limited);
 
-            if status == 429 && !expected {
-                assert!(matches!(
-                    submit::classify_failure(&error),
-                    CommandFailure::Ambiguous(_)
-                ));
-            }
-        }
+        let discovery = KalshiHttpError::Discovery(Box::new(decode()));
+        assert!(!submit::is_rate_limited(&discovery));
+        assert!(matches!(
+            submit::classify_failure(&discovery),
+            CommandFailure::NotSent(_)
+        ));
 
-        for error in [
-            KalshiHttpError::Status(429),
-            KalshiHttpError::AfterSend(Box::new(decode(429, documented))),
-        ] {
-            assert!(!is_cancel_bucket_rejection(&error));
-            assert!(matches!(
-                submit::classify_failure(&error),
-                CommandFailure::Ambiguous(_)
-            ));
-        }
+        let after_send = KalshiHttpError::AfterSend(Box::new(decode()));
+        assert!(!submit::is_rate_limited(&after_send));
+        assert!(matches!(
+            submit::classify_failure(&after_send),
+            CommandFailure::Ambiguous(_)
+        ));
     }
 
     #[rstest]

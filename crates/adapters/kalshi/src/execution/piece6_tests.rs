@@ -8986,6 +8986,7 @@ async fn faultgate_submission_reaches_the_peer_until_the_first_fault() {
 enum FaultgateHttpMode {
     ParkLimits,
     ParkBatch,
+    ParkChangeRateLimit,
     RejectBalance,
     ChangeResponse(u16, &'static str),
 }
@@ -9078,6 +9079,8 @@ impl FaultgateHttp {
                     .expect("targets")
                     .push(format!("{method} {target}"));
                 let path = target.split('?').next().unwrap_or(target);
+                let amendment = method == "POST"
+                    && path == "/portfolio/events/orders/faultgate-maker-venue/amend";
                 let park = match mode {
                     FaultgateHttpMode::ParkLimits => {
                         method == "GET" && path == "/account/limits" && !held_limits
@@ -9087,6 +9090,7 @@ impl FaultgateHttp {
                             && path == "/portfolio/events/orders/batched"
                             && !held_batch
                     }
+                    FaultgateHttpMode::ParkChangeRateLimit => amendment,
                     FaultgateHttpMode::RejectBalance | FaultgateHttpMode::ChangeResponse(..) => {
                         false
                     }
@@ -9107,6 +9111,8 @@ impl FaultgateHttp {
                     && path == "/portfolio/events/orders"
                 {
                     (400, serde_json::json!({"code": "insufficient_balance"}))
+                } else if matches!(mode, FaultgateHttpMode::ParkChangeRateLimit) && amendment {
+                    (429, serde_json::json!({"code": "too_many_requests"}))
                 } else if let FaultgateHttpMode::ChangeResponse(status, code) = mode
                     && matches!(
                         (method, path),
@@ -9273,9 +9279,9 @@ fn assert_faultgate_maker(desk: &FaultgateDesk, initial: &OrderAny) {
 #[rstest]
 #[case::cancel_bucket(429, "too_many_requests", false, false, true)]
 #[case::cancel_route_failure(429, "too_many_requests", false, true, false)]
-#[case::cancel_unknown_429(429, "unknown_quota", false, false, false)]
+#[case::cancel_unknown_429(429, "unknown_quota", false, false, true)]
 #[case::cancel_server_failure(503, "too_many_requests", false, false, false)]
-#[case::amend_bucket(429, "too_many_requests", true, false, false)]
+#[case::amend_bucket(429, "too_many_requests", true, false, true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn individual_change_quota_outcome_preserves_command_authority(
     #[case] status: u16,
@@ -9284,6 +9290,8 @@ async fn individual_change_quota_outcome_preserves_command_authority(
     #[case] close_receiver: bool,
     #[case] rejected: bool,
 ) {
+    use nautilus_model::events::OrderEventType::{CancelRejected, ModifyRejected};
+
     use super::super::{stream::PrivateStreamCommand, submit::RATE_LIMITED_REASON};
 
     let peer = ProofPeer::open().await;
@@ -9303,17 +9311,24 @@ async fn individual_change_quota_outcome_preserves_command_authority(
     assert_eq!(desk.events.len(), usize::from(rejected));
     let events = desk.drain();
     if rejected {
-        let [OrderEventAny::CancelRejected(event)] = events.as_slice() else {
-            panic!("expected one cancellation rejection: {events:?}");
-        };
-        assert_eq!(event.trader_id, order.trader_id());
-        assert_eq!(event.strategy_id, order.strategy_id());
-        assert_eq!(event.instrument_id, order.instrument_id());
-        assert_eq!(event.client_order_id, order.client_order_id());
-        assert_eq!(event.venue_order_id, order.venue_order_id());
-        assert_eq!(event.account_id, Some(desk.account_id));
-        assert_eq!(event.causation_id, Some(command.id()));
-        assert_eq!(event.reason.as_str(), RATE_LIMITED_REASON);
+        let event = &events[0];
+        assert_eq!(
+            event.event_type(),
+            if amend {
+                ModifyRejected
+            } else {
+                CancelRejected
+            }
+        );
+        let event = event.clone().into_boxed();
+        assert_eq!(event.trader_id(), order.trader_id());
+        assert_eq!(event.strategy_id(), order.strategy_id());
+        assert_eq!(event.instrument_id(), order.instrument_id());
+        assert_eq!(event.client_order_id(), order.client_order_id());
+        assert_eq!(event.venue_order_id(), order.venue_order_id());
+        assert_eq!(event.account_id(), Some(desk.account_id));
+        assert_eq!(event.causation_id(), Some(command.id()));
+        assert_eq!(event.reason().unwrap().as_str(), RATE_LIMITED_REASON);
     } else {
         assert!(events.is_empty());
         assert!(matches!(
@@ -9340,6 +9355,135 @@ async fn individual_change_quota_outcome_preserves_command_authority(
         assert!(state.mutations_dispatched.contains(&command.id()));
     }
     assert_faultgate_maker(&desk, &order);
+    peer.shutdown().await;
+}
+
+#[rstest]
+#[case::partial_fill(Some("0.25"))]
+#[case::complete_fill(Some("1.25"))]
+#[case::newer_claim(None)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn late_mutation_429_preserves_fills_and_newer_claims(#[case] filled: Option<&str>) {
+    use nautilus_common::testing::wait_until_async;
+    use nautilus_model::events::OrderUpdated;
+
+    use super::super::submit::RATE_LIMITED_REASON;
+
+    let peer = ProofPeer::open().await;
+    let http = FaultgateHttp::open(FaultgateHttpMode::ParkChangeRateLimit).await;
+    let mut desk = FaultgateDesk::open_at(&peer, Some(http.base.clone()));
+    let order = faultgate_seed_maker(&mut desk);
+    let id = order.client_order_id();
+    let (refresh, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    desk.client.refresh = Some(refresh);
+    let command = faultgate_change(&order, true);
+    let mutation = desk.client.prepare_change(&command, &order).unwrap();
+    let task = tokio::spawn(mutation.run());
+    wait_until_async(
+        || async { http.parked.load(Ordering::Acquire) },
+        Duration::from_secs(5),
+    )
+    .await;
+
+    let now = get_atomic_clock_realtime().get_time_ns();
+    if let Some(qty) = filled {
+        block6_cache_fill(&desk.cache, id, TradeId::from("fill-before-429"), qty, now);
+    } else {
+        let update = OrderUpdated::new(
+            order.trader_id(),
+            order.strategy_id(),
+            order.instrument_id(),
+            id,
+            Quantity::from("1.00"),
+            UUID4::new(),
+            now,
+            now,
+            false,
+            order.venue_order_id(),
+            order.account_id(),
+            Some(Price::from("0.58")),
+            None,
+            None,
+            false,
+        );
+        desk.cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::Updated(update))
+            .unwrap();
+    }
+
+    let current = desk.cache.borrow().order_owned(&id).unwrap();
+    desk.client.private.lock().unwrap().restore(current.clone());
+    let newer = filled.is_none().then(|| {
+        assert_eq!(current.price(), Some(Price::from("0.58")));
+        assert_eq!(current.quantity(), Quantity::from("1.00"));
+        let command = faultgate_change(&current, true);
+        desk.client.prepare_change(&command, &current).unwrap()
+    });
+
+    http.release();
+    task.await.unwrap();
+
+    let events = desk.drain();
+    if filled == Some("0.25") {
+        let [OrderEventAny::ModifyRejected(event)] = events.as_slice() else {
+            panic!("expected the matching amendment rejection: {events:?}");
+        };
+        assert_eq!(event.causation_id, Some(command.id()));
+    } else {
+        assert!(events.is_empty());
+    }
+    assert!(matches!(
+        requests.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    {
+        let state = desk.client.private.lock().unwrap();
+        let pending = state.mutations.get(&id);
+        assert_eq!(
+            pending.map(|pending| pending.command_id),
+            newer.as_ref().map(|mutation| mutation.command.id())
+        );
+        if let Some(pending) = pending {
+            assert!(!pending.dispatched);
+            assert!(pending.acknowledgement.is_none());
+            assert!(pending.terms.is_none());
+        }
+        assert!(state.mutations_dispatched.contains(&command.id()));
+        let cached = desk.cache.borrow().order_owned(&id).unwrap();
+        for result in [&cached, &state.orders[&id].order] {
+            assert_eq!(result.status(), current.status());
+            assert_eq!(result.price(), current.price());
+            assert_eq!(result.quantity(), current.quantity());
+            assert_eq!(result.filled_qty(), current.filled_qty());
+            assert_eq!(result.leaves_qty(), current.leaves_qty());
+            assert_eq!(result.trade_ids(), current.trade_ids());
+        }
+    }
+    let amend_path = "/portfolio/events/orders/faultgate-maker-venue/amend";
+    assert_eq!(
+        faultgate_path_count(&http.targets.lock().unwrap(), "POST", amend_path),
+        1
+    );
+
+    if let Some(newer) = newer {
+        let command_id = newer.command.id();
+        newer.run().await;
+
+        let events = desk.drain();
+        let [OrderEventAny::ModifyRejected(event)] = events.as_slice() else {
+            panic!("expected the newer amendment rejection: {events:?}");
+        };
+        assert_eq!(event.client_order_id, id);
+        assert_eq!(event.causation_id, Some(command_id));
+        assert_eq!(event.reason.as_str(), RATE_LIMITED_REASON);
+        let state = desk.client.private.lock().unwrap();
+        assert!(!state.mutations.contains_key(&id));
+        assert_eq!(
+            faultgate_path_count(&http.targets.lock().unwrap(), "POST", amend_path),
+            2
+        );
+    }
     peer.shutdown().await;
 }
 

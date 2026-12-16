@@ -910,22 +910,31 @@ fn platform_tls_http2_and_protocol_retries() {
         .unwrap()
         .block_on(async {
             {
-                for (reason, refused, expected_requests, success, no_replay) in [
-                    (h2::Reason::REFUSED_STREAM, 2, 3, true, false),
-                    (h2::Reason::REFUSED_STREAM, 3, 3, false, false),
-                    (h2::Reason::INTERNAL_ERROR, 1, 1, false, false),
-                    (h2::Reason::REFUSED_STREAM, 1, 1, false, true),
+                for (method, reason, refused, expected_requests, success, no_replay) in [
+                    (Method::POST, h2::Reason::REFUSED_STREAM, 2, 3, true, false),
+                    (Method::POST, h2::Reason::REFUSED_STREAM, 3, 3, false, false),
+                    (Method::POST, h2::Reason::INTERNAL_ERROR, 1, 1, false, false),
+                    (Method::GET, h2::Reason::REFUSED_STREAM, 1, 1, false, true),
+                    (
+                        Method::DELETE,
+                        h2::Reason::REFUSED_STREAM,
+                        1,
+                        1,
+                        false,
+                        true,
+                    ),
                 ] {
                     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                     let addr = listener.local_addr().unwrap();
                     let attempts = Arc::new(AtomicUsize::new(0));
                     let count = Arc::clone(&attempts);
                     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&config));
-                    let path = if no_replay {
+                    let path = if method == Method::GET {
                         "/portfolio/balance"
                     } else {
                         "/order"
                     };
+                    let expected_method = method.clone();
 
                     let peer = tokio::spawn(async move {
                         let (stream, _) = listener.accept().await.unwrap();
@@ -934,8 +943,7 @@ fn platform_tls_http2_and_protocol_retries() {
                         let mut connection = h2::server::handshake(stream).await.unwrap();
                         while let Some(request) = connection.accept().await {
                             let (request, mut respond) = request.unwrap();
-                            let method = if no_replay { Method::GET } else { Method::POST };
-                            assert_eq!(request.method(), method);
+                            assert_eq!(request.method(), expected_method);
                             assert_eq!(request.uri().path(), path);
 
                             if count.fetch_add(1, Ordering::SeqCst) < refused {
@@ -960,10 +968,20 @@ fn platform_tls_http2_and_protocol_retries() {
                         .build()
                         .unwrap();
                     let url = format!("https://localhost:{}{path}", addr.port());
-                    let result = if no_replay {
+                    let result = if method == Method::GET {
                         client.get_without_replay(&url, None).await
+                    } else if no_replay {
+                        client
+                            .request_without_replay_skipping_body_on_status(
+                                method,
+                                &url,
+                                HashMap::new(),
+                                None,
+                                StatusCode::TOO_MANY_REQUESTS,
+                            )
+                            .await
                     } else {
-                        send(&client, Method::POST, url, Some(b"order-83".to_vec())).await
+                        send(&client, method, url, Some(b"order-83".to_vec())).await
                     };
                     assert_eq!(
                         attempts.load(Ordering::SeqCst),
@@ -1012,7 +1030,11 @@ fn platform_tls_http2_goaway_replay_is_request_scoped() {
                 .build()
                 .unwrap();
 
-            for (no_replay, expected_requests) in [(true, 1), (false, 3)] {
+            for (method, no_replay, expected_requests) in [
+                (Method::GET, true, 1),
+                (Method::GET, false, 3),
+                (Method::POST, true, 1),
+            ] {
                 let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let url = format!(
                     "https://localhost:{}/portfolio/balance",
@@ -1064,10 +1086,20 @@ fn platform_tls_http2_goaway_replay_is_request_scoped() {
                     }
                 });
 
-                let result = if no_replay {
+                let result = if !no_replay {
+                    send(&client, method, url, None).await
+                } else if method == Method::GET {
                     client.get_without_replay(&url, None).await
                 } else {
-                    send(&client, Method::GET, url, None).await
+                    client
+                        .request_without_replay_skipping_body_on_status(
+                            method,
+                            &url,
+                            HashMap::new(),
+                            Some(b"order-83".to_vec()),
+                            http::StatusCode::TOO_MANY_REQUESTS,
+                        )
+                        .await
                 };
                 done.send(()).unwrap();
                 assert_eq!(peer.await.unwrap(), expected_requests, "{result:?}");

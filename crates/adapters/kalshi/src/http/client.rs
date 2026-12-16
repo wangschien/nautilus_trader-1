@@ -752,6 +752,27 @@ impl KalshiHttpClient {
         subaccount: u32,
         request: &AmendOrderRequest,
     ) -> Result<AmendOrderResponse, KalshiHttpError> {
+        self.amend_order_with_operation(order_id, subaccount, request, Operation::Write)
+            .await
+    }
+
+    pub(crate) async fn amend_order_for_execution(
+        &self,
+        order_id: &str,
+        subaccount: u32,
+        request: &AmendOrderRequest,
+    ) -> Result<AmendOrderResponse, KalshiHttpError> {
+        self.amend_order_with_operation(order_id, subaccount, request, Operation::MutateOrder)
+            .await
+    }
+
+    async fn amend_order_with_operation(
+        &self,
+        order_id: &str,
+        subaccount: u32,
+        request: &AmendOrderRequest,
+        operation: Operation,
+    ) -> Result<AmendOrderResponse, KalshiHttpError> {
         validate_subaccount(subaccount)?;
         validate_order_values(&request.ticker, request.price, request.count)?;
         self.send(
@@ -759,7 +780,7 @@ impl KalshiHttpClient {
             &["portfolio", "events", "orders", order_id, "amend"],
             &[("subaccount", subaccount)],
             Some(request),
-            true,
+            operation,
         )
         .await
     }
@@ -776,6 +797,27 @@ impl KalshiHttpClient {
         order_id: &str,
         subaccount: u32,
         request: &DecreaseOrderRequest,
+    ) -> Result<DecreaseOrderResponse, KalshiHttpError> {
+        self.decrease_order_with_operation(order_id, subaccount, request, Operation::Write)
+            .await
+    }
+
+    pub(crate) async fn decrease_order_for_execution(
+        &self,
+        order_id: &str,
+        subaccount: u32,
+        request: &DecreaseOrderRequest,
+    ) -> Result<DecreaseOrderResponse, KalshiHttpError> {
+        self.decrease_order_with_operation(order_id, subaccount, request, Operation::MutateOrder)
+            .await
+    }
+
+    async fn decrease_order_with_operation(
+        &self,
+        order_id: &str,
+        subaccount: u32,
+        request: &DecreaseOrderRequest,
+        operation: Operation,
     ) -> Result<DecreaseOrderResponse, KalshiHttpError> {
         validate_subaccount(subaccount)?;
 
@@ -796,7 +838,7 @@ impl KalshiHttpClient {
             &["portfolio", "events", "orders", order_id, "decrease"],
             &[("subaccount", subaccount)],
             Some(request),
-            true,
+            operation,
         )
         .await
     }
@@ -813,14 +855,26 @@ impl KalshiHttpClient {
         order_id: &str,
         query: &AccountQuery,
     ) -> Result<CancelOrderResponse, KalshiHttpError> {
-        self.cancel_order_for_market(order_id, query, None).await
+        self.cancel_order_with_operation(order_id, query, None, Operation::Write)
+            .await
     }
 
     pub(crate) async fn cancel_order_for_market(
         &self,
         order_id: &str,
         query: &AccountQuery,
+        ticker: &str,
+    ) -> Result<CancelOrderResponse, KalshiHttpError> {
+        self.cancel_order_with_operation(order_id, query, Some(ticker), Operation::MutateOrder)
+            .await
+    }
+
+    async fn cancel_order_with_operation(
+        &self,
+        order_id: &str,
+        query: &AccountQuery,
         ticker: Option<&str>,
+        operation: Operation,
     ) -> Result<CancelOrderResponse, KalshiHttpError> {
         validate_subaccount(query.subaccount)?;
         self.send(
@@ -831,7 +885,7 @@ impl KalshiHttpClient {
                 market_ticker: ticker,
             },
             Option::<&()>::None,
-            true,
+            operation,
         )
         .await
     }
@@ -1260,10 +1314,10 @@ impl KalshiHttpClient {
         path: &[&str],
         query: &Q,
         body: Option<&B>,
-        authenticated: bool,
+        operation: Operation,
     ) -> Result<R, KalshiHttpError> {
         let response = self
-            .send_raw(method, path, query, body, authenticated, Operation::Write)
+            .send_raw(method, path, query, body, true, operation)
             .await?;
         decode_response(response)
     }
@@ -1457,6 +1511,20 @@ impl KalshiHttpClient {
                 .map_err(KalshiHttpError::Transport);
         }
 
+        if request.operation == Operation::MutateOrder {
+            return self
+                .client
+                .request_without_replay_skipping_body_on_status(
+                    request.method.clone(),
+                    request.url.as_str(),
+                    headers,
+                    request.body.clone(),
+                    StatusCode::TOO_MANY_REQUESTS,
+                )
+                .await
+                .map_err(KalshiHttpError::Transport);
+        }
+
         if matches!(
             request.operation,
             Operation::SubmitOrder | Operation::SubmitBatch
@@ -1596,6 +1664,7 @@ enum Operation {
     Read,
     BalanceReadOnce,
     Write,
+    MutateOrder,
     SubmitOrder,
     /// A batch order submission dispatched by the execution client. It keeps
     /// the per-order write quota charge of `Write` while skipping the response
@@ -1649,7 +1718,10 @@ fn request_charge(
         Operation::Read if path == ["portfolio", "balance"] => Bucket::Balance,
         Operation::Read => Bucket::Read,
         Operation::Write | Operation::SubmitBatch if batch => Bucket::Write(0),
-        Operation::Write | Operation::SubmitOrder | Operation::SubmitBatch => match shard {
+        Operation::Write
+        | Operation::MutateOrder
+        | Operation::SubmitOrder
+        | Operation::SubmitBatch => match shard {
             Some(shard) => Bucket::Write(
                 u32::try_from(shard)
                     .map_err(|_| KalshiHttpError::Quota("invalid exchange shard"))?,
@@ -1880,6 +1952,81 @@ mod tests {
         assert_eq!(market.path, "/trade-api/v2/markets/batched");
         assert_eq!(market.bucket, Bucket::Read);
         assert_eq!(market.items, 1);
+    }
+
+    #[cfg(all(feature = "simulation", madsim))]
+    #[madsim::test]
+    async fn mutation_transport_returns_429_while_response_body_is_stalled() {
+        use nautilus_network::dst::{net::TcpListener, time};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let address = "127.0.0.1:18761";
+        let listener = TcpListener::bind(address).await.unwrap();
+        let config = KalshiDataClientConfig {
+            base_url_http: Some(format!("http://{address}").into()),
+            http_timeout_secs: 10,
+            ..Default::default()
+        };
+        let client = KalshiHttpClient::new(&config).unwrap();
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let limits = serde_json::from_value(fixtures["limits"].clone()).unwrap();
+        let costs = serde_json::from_value(fixtures["costs"].clone()).unwrap();
+        let now = i64::try_from(get_atomic_clock_realtime().get_time_ms()).unwrap();
+        client.quota.set_limits(&limits, now).unwrap();
+        client.quota.set_costs(costs).unwrap();
+
+        let query = [("exchange_index", 3)];
+
+        for (method, action) in [
+            (Method::DELETE, None),
+            (Method::POST, Some("amend")),
+            (Method::POST, Some("decrease")),
+        ] {
+            let mut path = vec!["portfolio", "events", "orders", "venue-order"];
+            path.extend(action);
+            let request_line =
+                format!("{method} /{}?exchange_index=3 HTTP/1.1\r\n", path.join("/"));
+            let (done, release) = tokio::sync::oneshot::channel();
+
+            let peer = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    headers.push(stream.read_u8().await.unwrap());
+                }
+                assert!(headers.starts_with(request_line.as_bytes()));
+                stream
+                    .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 23\r\n\r\n")
+                    .await
+                    .unwrap();
+                stream.flush().await.unwrap();
+                release.await.unwrap();
+            };
+
+            let request = async {
+                let response = client
+                    .send_raw(
+                        method,
+                        &path,
+                        &query,
+                        None::<&()>,
+                        false,
+                        Operation::MutateOrder,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status.as_u16(), 429);
+                assert!(response.body.is_empty());
+                done.send(()).unwrap();
+            };
+
+            time::timeout(Duration::from_secs(5), async {
+                tokio::join!(peer, request)
+            })
+            .await
+            .unwrap();
+        }
     }
 
     #[cfg(not(all(feature = "simulation", madsim)))]

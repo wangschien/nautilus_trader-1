@@ -439,17 +439,62 @@ impl HttpClient {
         body: Option<Vec<u8>>,
         skip_body_status: StatusCode,
     ) -> Result<HttpResponse, HttpClientError> {
+        self.send_skipping_body_on_status(
+            Method::POST,
+            url,
+            headers,
+            body,
+            skip_body_status,
+            RequestReplay::Default,
+        )
+        .await
+    }
+
+    /// Sends a request with at most one wire attempt and rejects redirect following.
+    /// Skips reading the body if the final status matches `skip_body_status`.
+    /// Uses the client timeout and buffered response handling for other statuses.
+    /// Callers own quota admission.
+    /// # Errors
+    /// Returns an error if the request fails or times out, or if a buffered body fails to decode.
+    pub async fn request_without_replay_skipping_body_on_status(
+        &self,
+        method: Method,
+        url: &str,
+        headers: HashMap<String, String>,
+        body: Option<Vec<u8>>,
+        skip_body_status: StatusCode,
+    ) -> Result<HttpResponse, HttpClientError> {
+        self.send_skipping_body_on_status(
+            method,
+            url,
+            headers,
+            body,
+            skip_body_status,
+            RequestReplay::Disabled,
+        )
+        .await
+    }
+
+    async fn send_skipping_body_on_status(
+        &self,
+        method: Method,
+        url: &str,
+        headers: HashMap<String, String>,
+        body: Option<Vec<u8>>,
+        skip_body_status: StatusCode,
+        replay: RequestReplay,
+    ) -> Result<HttpResponse, HttpClientError> {
         let headers = self.client.buffered_request_headers(Some(headers));
         let stream = self
             .client
             .send_stream_internal(
-                Method::POST,
+                method,
                 url,
                 None::<&()>,
                 Some(headers),
                 body.map(RequestBody::Plain),
                 None,
-                RequestReplay::Default,
+                replay,
             )
             .await?;
 
