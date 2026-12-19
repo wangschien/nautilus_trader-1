@@ -30,7 +30,10 @@ use nautilus_core::{string::secret::SecretString, time::get_atomic_clock_realtim
 use nautilus_live::task::TaskGroup;
 use nautilus_network::{
     http::create_standard_nautilus_headers,
-    websocket::{AuthTracker, MessageHandler, SubscriptionState, WebSocketClient, WebSocketConfig},
+    websocket::{
+        AuthTracker, MessageHandler, SubscriptionState, WebSocketClient, WebSocketConfig,
+        WebSocketHeaderProvider, WebSocketHeaderProviderError,
+    },
 };
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -84,8 +87,8 @@ impl KalshiWsEvent {
 ///
 /// Subscription calls record intent; events report venue confirmation or failure.
 /// Intent survives disconnect and stop. Reset clears it, and dispose permanently closes admission.
-/// Automatic transport reconnection is disabled. After an unexpected disconnect, call `stop`
-/// before `connect` to create a freshly signed connection and restore retained intent.
+/// After transport loss, the client signs each replacement upgrade and restores retained
+/// subscriptions. It becomes active after the current connection confirms them.
 /// Clones share lifecycle, subscription intent, and task ownership.
 #[derive(Clone)]
 pub struct KalshiWebSocketClient {
@@ -164,11 +167,12 @@ impl KalshiWebSocketClient {
 
             let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
             let input = sender.clone();
-            let config = connection_config(&self.inner.config)?;
+            let (config, provider) = managed_connection_config(&self.inner.config)?;
             self.inner.auth.begin();
 
             let result = WebSocketClient::epoch_builder()
                 .config(config)
+                .header_provider(provider)
                 .epoch_handler(Arc::new(move |epoch, message| {
                     let _ = input.send(HandlerCommand::Frame {
                         epoch,
@@ -602,7 +606,9 @@ pub async fn connect(
         })
 }
 
-fn connection_config(config: &KalshiDataClientConfig) -> anyhow::Result<WebSocketConfig> {
+fn connection_parts(
+    config: &KalshiDataClientConfig,
+) -> anyhow::Result<(WebSocketConfig, KalshiCredential, SecretString)> {
     config.validate()?;
     let credential = KalshiCredential::resolve(
         config.api_key_id.clone(),
@@ -614,6 +620,46 @@ fn connection_config(config: &KalshiDataClientConfig) -> anyhow::Result<WebSocke
     let path = SecretString::from(endpoint.path());
     let endpoint = SecretString::from(String::from(endpoint));
 
+    let transport = WebSocketConfig::builder()
+        .url(endpoint.into_inner())
+        .headers(create_standard_nautilus_headers())
+        .connect_timeout_ms(config.ws_timeout_secs * 1_000)
+        .heartbeat_timeout_secs(WS_PING_INTERVAL.as_secs() * 3)
+        .maybe_proxy_url(
+            config
+                .proxy_url
+                .as_ref()
+                .map(|s| s.expose_secret().to_owned()),
+        )
+        .backend(config.transport_backend)
+        .build()?;
+    Ok((transport, credential, path))
+}
+
+fn managed_connection_config(
+    config: &KalshiDataClientConfig,
+) -> anyhow::Result<(WebSocketConfig, WebSocketHeaderProvider)> {
+    let (mut transport, credential, path) = connection_parts(config)?;
+    transport.reconnect_max_attempts = None;
+    transport.reconnect_delay_initial_ms = Some(250);
+    transport.reconnect_delay_max_ms = Some(5_000);
+    transport.reconnect_backoff_factor = Some(2.0);
+    transport.reconnect_jitter_ms = Some(200);
+
+    let provider: WebSocketHeaderProvider = Arc::new(move || {
+        credential
+            .headers(
+                get_atomic_clock_realtime().get_time_ms(),
+                "GET",
+                path.expose_secret(),
+            )
+            .map_err(|_| WebSocketHeaderProviderError)
+    });
+    Ok((transport, provider))
+}
+
+fn connection_config(config: &KalshiDataClientConfig) -> anyhow::Result<WebSocketConfig> {
+    let (mut transport, credential, path) = connection_parts(config)?;
     let auth_headers = credential
         .headers(
             get_atomic_clock_realtime().get_time_ms(),
@@ -624,41 +670,166 @@ fn connection_config(config: &KalshiDataClientConfig) -> anyhow::Result<WebSocke
             anyhow::anyhow!("Kalshi WebSocket connection failed: I/O error: InvalidInput")
         })?;
 
-    let mut headers = create_standard_nautilus_headers();
-    headers.extend(
+    transport.headers.extend(
         auth_headers
             .into_iter()
             .map(|(name, value)| (name, value.into_inner())),
     );
-
-    let transport = WebSocketConfig::builder()
-        .url(endpoint.into_inner())
-        .headers(headers)
-        .connect_timeout_ms(config.ws_timeout_secs * 1_000)
-        .heartbeat_timeout_secs(WS_PING_INTERVAL.as_secs() * 3)
-        .reconnect_max_attempts(0)
-        .maybe_proxy_url(
-            config
-                .proxy_url
-                .as_ref()
-                .map(|s| s.expose_secret().to_owned()),
-        )
-        .backend(config.transport_backend)
-        .build()?;
+    transport.reconnect_max_attempts = Some(0);
     Ok(transport)
 }
 
 #[cfg(all(test, not(all(feature = "simulation", madsim))))]
 pub(super) mod tests {
-    use std::sync::Arc;
+    use std::{sync::Arc, time::Duration};
 
-    use super::{KalshiWebSocketClient, KalshiWsEvent, Shared, WebSocketConfig};
+    use nautilus_network::websocket::{TransportBackend, auth::AuthState};
+    use rstest::rstest;
+    use tokio::{io::AsyncReadExt, net::TcpListener, time};
+    use tokio_tungstenite::accept_async;
+
+    use super::{
+        KalshiWebSocketClient, KalshiWsEvent, Shared, WebSocketConfig, WebSocketHeaderProvider,
+    };
     use crate::config::KalshiDataClientConfig;
 
     pub(in crate::websocket) fn transport_config(
         config: &KalshiDataClientConfig,
-    ) -> WebSocketConfig {
-        super::connection_config(config).unwrap()
+    ) -> (WebSocketConfig, WebSocketHeaderProvider) {
+        super::managed_connection_config(config).unwrap()
+    }
+
+    #[allow(
+        dead_code,
+        reason = "shared key fixtures also serve authentication tests"
+    )]
+    mod keys {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/integration/keys.rs"
+        ));
+    }
+
+    fn test_config(url: String) -> KalshiDataClientConfig {
+        KalshiDataClientConfig {
+            api_key_id: Some("test-key".into()),
+            private_key: Some(keys::ed25519_pkcs8().into()),
+            base_url_ws: Some(url.into()),
+            ws_timeout_secs: 4,
+            ..Default::default()
+        }
+    }
+
+    #[rstest]
+    fn managed_config_uses_fresh_headers_and_bounded_backoff() {
+        let mut config = test_config("ws://127.0.0.1:1234/custom/extra/../ws/v3".into());
+        config.proxy_url = Some("http://127.0.0.1:4321".into());
+        let (transport, provider) = transport_config(&config);
+        assert_eq!(transport.url, "ws://127.0.0.1:1234/custom/ws/v3");
+        assert_eq!(
+            transport.proxy_url.as_deref(),
+            Some("http://127.0.0.1:4321")
+        );
+        assert_eq!(transport.backend, TransportBackend::Sockudo);
+        assert_eq!(transport.connect_timeout_ms, Some(4_000));
+        assert_eq!(transport.heartbeat_timeout_secs, Some(30));
+        assert_eq!(transport.heartbeat_interval_secs, None);
+        assert_eq!(transport.heartbeat_payload, None);
+        assert_eq!(transport.idle_timeout_ms, None);
+        assert_eq!(transport.headers, super::create_standard_nautilus_headers());
+        assert_eq!(transport.reconnect_max_attempts, None);
+        assert_eq!(transport.reconnect_delay_initial_ms, Some(250));
+        assert_eq!(transport.reconnect_delay_max_ms, Some(5_000));
+        assert_eq!(transport.reconnect_backoff_factor, Some(2.0));
+        assert_eq!(transport.reconnect_jitter_ms, Some(200));
+
+        let expected = [
+            crate::common::consts::KALSHI_ACCESS_KEY_HEADER,
+            crate::common::consts::KALSHI_ACCESS_TIMESTAMP_HEADER,
+            crate::common::consts::KALSHI_ACCESS_SIGNATURE_HEADER,
+        ];
+        assert_eq!(
+            provider()
+                .unwrap()
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let raw = super::connection_config(&config).unwrap();
+        assert_eq!(raw.reconnect_max_attempts, Some(0));
+        assert_eq!(raw.reconnect_delay_initial_ms, None);
+        assert_eq!(raw.reconnect_delay_max_ms, None);
+        assert_eq!(raw.reconnect_backoff_factor, None);
+        assert_eq!(raw.reconnect_jitter_ms, None);
+        let (base, signed) = raw.headers.split_at(transport.headers.len());
+        assert_eq!(base, transport.headers);
+        assert_eq!(
+            signed
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_signing_failure_leaves_no_session() {
+        time::timeout(Duration::from_secs(8), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let config = test_config(format!("ws://{}//invalid", listener.local_addr().unwrap()));
+            let (client, mut events) = KalshiWebSocketClient::new(config).unwrap();
+            let peer = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+            };
+            let (result, ()) = tokio::join!(client.connect(), peer);
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "Kalshi WebSocket connection failed: I/O error: InvalidInput",
+            );
+            assert_eq!(client.inner.auth.auth_state(), AuthState::Failed);
+            assert!(client.tasks.is_empty());
+            assert!(events.try_recv().is_err());
+            let state = client.inner.state.lock().unwrap();
+            assert!(state.sender.is_none());
+            assert!(state.ws_client.is_none());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn managed_shutdown_releases_transport_and_handler() {
+        time::timeout(Duration::from_secs(8), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let config = test_config(format!("ws://{}/ws", listener.local_addr().unwrap()));
+            let (client, _events) = KalshiWebSocketClient::new(config).unwrap();
+            let peer = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                accept_async(stream).await.unwrap()
+            };
+            let (result, _socket) = tokio::join!(client.connect(), peer);
+            result.unwrap();
+            assert!(!client.tasks.is_empty());
+            let transport = client
+                .inner
+                .state
+                .lock()
+                .unwrap()
+                .ws_client
+                .clone()
+                .unwrap();
+            let weak = Arc::downgrade(&transport);
+            client.clone().stop().await.unwrap();
+            assert!(transport.is_disconnected());
+            assert!(client.tasks.is_empty());
+            assert!(client.inner.state.lock().unwrap().ws_client.is_none());
+            drop(transport);
+            assert!(weak.upgrade().is_none());
+        })
+        .await
+        .unwrap();
     }
 
     pub(in crate::websocket) fn shared(

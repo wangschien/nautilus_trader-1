@@ -52,9 +52,9 @@ The adapter is implemented in Rust and exposed to Python through PyO3. It provid
   counts.
 - **WebSocket dispose**: `dispose` clears intent and reference counts and permanently rejects new
   connections and subscriptions.
-- **Disconnected recovery**: Automatic reconnects are disabled. After an unexpected disconnect,
-  call `stop()` and then `connect()` on the same Kalshi client. The new connection signs fresh
-  headers and replays retained intent. Terminal channel errors 9, 10, and 25 require this recovery.
+- **Disconnected recovery**: Managed clients automatically replace lost connections and restore
+  retained subscriptions. Connection-wide errors 9, 10, and 25 also trigger recovery. The client
+  stays inactive until the replacement confirms its subscriptions.
 - **Command rejections**: Market-limit and rate-limit errors 26 and 27 emit errors and retain
   pending intent for a later connection instead of triggering that replay.
 
@@ -280,8 +280,9 @@ Production and demo use separate credentials:
 - **Key formats**: Private keys are PEM-encoded text, not file paths. The adapter accepts RSA
   PKCS#1, RSA PKCS#8, and Ed25519 PKCS#8 keys. Encrypted keys are unsupported.
 - **Signing**: The decoded key type selects RSA-PSS with SHA-256 or Ed25519. RSA uses MGF1-SHA256
-  and a salt length equal to the digest length. Each adapter-owned REST retry and each new WebSocket
-  client connection signs afresh. Lower-level HTTP retries can reuse the original signed headers.
+  and a salt length equal to the digest length. Each adapter-owned REST retry and each managed
+  WebSocket upgrade attempt signs afresh. The WebSocket signer runs after TCP, proxy and TLS setup.
+  Lower-level HTTP retries can reuse the original signed headers.
 - **Signature input**: Concatenate the timestamp in milliseconds, uppercase HTTP method, and full
   request path without separators. Exclude the hostname and query string.
 - **Headers**: Send `KALSHI-ACCESS-KEY` for the API key ID, `KALSHI-ACCESS-TIMESTAMP` for the
@@ -418,8 +419,9 @@ unsupported funding, book-depth, book-delta, and custom-data requests return exp
   selected-market metadata.
 - **Independent requests**: Instrument, book, and history requests run independently of WebSocket
   recovery.
-- **Disconnected recovery**: Automatic reconnects are disabled. Call `stop()` and then `connect()`
-  after an unexpected disconnect. The explicit connection replays retained subscriptions.
+- **Disconnected recovery**: The data client restores retained subscriptions after a transport loss
+  and reports connected once the replacement is ready and the data session remains open. The
+  execution client also requires current-session private recovery and account evidence.
 - **Shutdown**: `stop()` and `disconnect()` cancel pending requests and reject new requests until
   the next `connect()`. `stop()` preserves demand, reset clears it, and disposal permanently rejects
   new work.
@@ -1352,8 +1354,15 @@ cached orders. Keep clients active until their positions settle.
 
 - **HTTP**: The client ignores ambient proxy variables and does not follow redirects. Lower-level
   transport retries can replay a signed request without entering adapter quota or signing.
-- **WebSocket**: The client uses the configured URL, timeout, backend, and explicit proxy. Automatic
-  reconnects are disabled; call `stop()` and then `connect()` after an unexpected disconnect.
+- **Managed WebSocket**: The client uses the configured URL, dial timeout, backend, and explicit
+  proxy. Initial connection establishment makes one attempt. After transport loss, reconnect
+  attempts are unlimited, with a 250 ms base delay, 2.0 backoff factor, 200 ms jitter, and a 5 s
+  backoff cap. The transport also throttles repeated attempts. A 30 s receive timeout detects silent
+  connections. Reconnection restores subscriptions and can trigger execution reconciliation.
+  Order writes are never retried as part of recovery. Stop, reset, and dispose end automatic
+  reconnects for the session. Await the owning client's disconnect for teardown to complete.
+- **Raw WebSocket**: The low-level Rust `websocket::client::connect` helper signs and opens a single
+  connection. Callers own subscription handling and any subsequent connection.
 - **Tungstenite**: This backend is rejected because its TRACE handshake logs can expose
   authentication headers.
 - **Sockudo**: WARN and ERROR handshake diagnostics can include the endpoint authority and a static

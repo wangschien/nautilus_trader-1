@@ -82,6 +82,7 @@ async fn silent_websocket_disconnects_data_client() {
         channels.sort_unstable();
         assert_eq!(channels, ["market_lifecycle_v2", "trade"]);
 
+        peer.confirm.store(false, Ordering::SeqCst);
         tokio::time::pause();
         let silence = tokio::time::Instant::now();
         tokio::time::sleep_until(silence + Duration::from_secs(29)).await;
@@ -96,13 +97,67 @@ async fn silent_websocket_disconnects_data_client() {
         );
         tokio::time::resume();
 
-        assert_eq!(peer.commands.recv().await.unwrap()["cmd"], "closed");
-        assert!(
-            tokio::time::timeout(Duration::from_secs(1), peer.commands.recv())
-                .await
-                .is_err(),
-            "Data client redialed after the receive timeout"
-        );
+        let mut replacement = [peer.command().await, peer.command().await];
+        replacement.sort_by(|a, b| {
+            a["params"]["channels"][0]
+                .as_str()
+                .cmp(&b["params"]["channels"][0].as_str())
+        });
+
+        let baseline = peer.requests.load(Ordering::SeqCst);
+
+        for (command, (channel, sid)) in replacement
+            .iter()
+            .zip([("market_lifecycle_v2", 102), ("trade", 103)])
+        {
+            assert_eq!(command["cmd"], "subscribe");
+            assert_eq!(command["params"]["channels"], serde_json::json!([channel]));
+            let original = [&first, &second]
+                .into_iter()
+                .find(|original| original["params"]["channels"][0] == channel)
+                .unwrap();
+            assert_eq!(command["params"], original["params"]);
+            assert!(command["id"].as_u64().unwrap() > original["id"].as_u64().unwrap());
+            peer.actions
+                .send((
+                    "raw".into(),
+                    serde_json::json!({
+                        "type": "subscribed",
+                        "id": command["id"],
+                        "msg": { "channel": channel, "sid": sid }
+                    }),
+                ))
+                .unwrap();
+
+            if sid == 102 {
+                tokio::time::timeout(Duration::from_secs(5), peer.wait_requests(baseline + 1))
+                    .await
+                    .unwrap();
+                assert!(client.is_disconnected());
+            }
+        }
+
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/market_data.json")).unwrap();
+        let mut trade = fixtures["trade"].clone();
+        trade["market_ticker"] = id.symbol.as_str().into();
+        peer.actions
+            .send((
+                "raw".into(),
+                serde_json::json!({
+                    "type": "trade", "sid": 103, "seq": 1, "msg": trade
+                }),
+            ))
+            .unwrap();
+
+        loop {
+            if let DataEvent::Data(Data::Trade(tick)) = events.recv().await.unwrap() {
+                assert_eq!(tick.instrument_id, id);
+                assert_eq!(tick.size.as_decimal(), "7.25".parse().unwrap());
+                break;
+            }
+        }
+        assert!(client.is_connected());
         client.disconnect().await.unwrap();
     })
     .await
