@@ -1949,10 +1949,17 @@ mod tests {
     }
 
     fn protocol_error(id: u64, sid: Option<u64>, code: u32) -> TransportMessage {
+        let message = match code {
+            9 => "Authentication required",
+            10 => "Channel error",
+            18 => "Command timeout",
+            25 => "Subscription buffer overflow",
+            _ => panic!("unsupported test error code {code}"),
+        };
         let mut frame = serde_json::json!({
             "type": "error",
             "id": id,
-            "msg": {"code": code, "msg": "rate limit exceeded"}
+            "msg": {"code": code, "msg": message}
         });
 
         if let Some(sid) = sid {
@@ -1994,6 +2001,7 @@ mod tests {
         time::timeout(Duration::from_secs(5), async {
             let (listener, config) = peer_config().await;
             let (commands_tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+
             let peer = task::spawn(async move {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut ws_client = accept_async(stream).await.unwrap();
@@ -2044,14 +2052,14 @@ mod tests {
             let _ = commands.recv().await.unwrap();
 
             handler.epoch = 1;
-            handler.frame(0, protocol_error(1, None, 27)).await;
+            handler.frame(0, protocol_error(1, None, 18)).await;
             assert!(handler.pending.contains_key(&1));
             assert!(handler.blocked.is_empty());
             assert!(events.try_recv().is_err());
             assert_eq!(handler.sequences.get(&7), Some(&4));
 
             handler.epoch = 0;
-            handler.frame(0, protocol_error(1, Some(7), 27)).await;
+            handler.frame(0, protocol_error(1, Some(7), 18)).await;
             assert!(handler.pending.contains_key(&1));
             assert!(handler.blocked.is_empty());
             assert!(events.try_recv().is_err());
@@ -2060,7 +2068,7 @@ mod tests {
                 vec![ticker_topic.clone()]
             );
 
-            handler.frame(0, protocol_error(1, None, 27)).await;
+            handler.frame(0, protocol_error(1, None, 18)).await;
             assert!(handler.pending.is_empty());
             assert_eq!(
                 handler.blocked.get(&ticker_topic),
@@ -2077,8 +2085,8 @@ mod tests {
                         id: Some(1),
                         sid: None,
                         msg: KalshiServerError {
-                            code: 27,
-                            msg: "rate limit exceeded".into(),
+                            code: 18,
+                            msg: "Command timeout".into(),
                         },
                     },
                 }
@@ -2094,7 +2102,7 @@ mod tests {
                 vec![ticker_topic.clone()]
             );
 
-            handler.frame(0, protocol_error(1, None, 27)).await;
+            handler.frame(0, protocol_error(1, None, 18)).await;
             assert!(events.try_recv().is_err());
             assert_eq!(handler.blocked.get(&ticker_topic), Some(&Some(ticker)));
             assert!(handler.pending.is_empty());
@@ -2109,6 +2117,7 @@ mod tests {
 
     #[rstest]
     #[case::authentication_required(9)]
+    #[case::channel_error(10)]
     #[case::subscription_buffer_overflow(25)]
     #[tokio::test]
     async fn terminal_protocol_errors_stay_connection_wide(#[case] code: u32) {

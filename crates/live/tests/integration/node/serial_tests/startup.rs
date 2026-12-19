@@ -14,14 +14,39 @@
 // -------------------------------------------------------------------------------------------------
 
 use indexmap::IndexMap;
-use nautilus_common::msgbus::{TypedHandler, TypedIntoHandler};
+use nautilus_common::{
+    cache::{
+        CacheConfig,
+        database::{CacheDatabaseAdapter, CacheDatabaseFactory},
+    },
+    live::runner::get_system_event_sender,
+    messages::{
+        ExecutionReport, SystemEvent,
+        system::{SocketState, SocketStateChange, SocketStateChanged},
+    },
+    msgbus::{TypedHandler, TypedIntoHandler},
+};
 use nautilus_data::DataClientAdapter;
 use nautilus_model::{
     events::order::spec::OrderSubmittedSpec, identifiers::Symbol, instruments::Equity,
 };
 use nautilus_testkit::{cache::TestCacheDatabaseControl, components::StateStrategy};
+use ustr::Ustr;
 
-use super::{super::super::startup::add_startup_margin_account, *};
+use super::{
+    super::{
+        super::startup::add_startup_margin_account,
+        startup_execution::{
+            StartupReadiness, run_until_started, startup_execution_node,
+            startup_node_with_gated_client, startup_node_with_readiness_gate,
+            trace_startup_execution,
+        },
+    },
+    *,
+};
+use crate::dispatch_fixtures::{
+    stub_accepted_batch_event, stub_exec_event, stub_trading_command_message,
+};
 
 #[rstest]
 #[case::two_then_three([2, 3], false)]
@@ -626,14 +651,7 @@ mod signals {
         time::Instant,
     };
 
-    use nautilus_common::{
-        cache::{
-            CacheConfig,
-            database::{CacheDatabaseAdapter, CacheDatabaseFactory},
-        },
-        runner::get_data_cmd_sender,
-        testing::wait_until_async,
-    };
+    use nautilus_common::{runner::get_data_cmd_sender, testing::wait_until_async};
 
     use super::*;
     use crate::dispatch_fixtures::{stub_data_command, stub_data_event};
@@ -927,7 +945,13 @@ mod signals {
         node.run().await.unwrap();
 
         assert_eq!(node.state(), NodeState::Stopped);
+        assert!(!node.has_runner());
         assert!(closed.get());
+        let error = node.run().await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Runner already consumed - run() called twice",
+        );
 
         if pending {
             assert_eq!(node.kernel().ts_started(), None);
@@ -1010,4 +1034,635 @@ mod signals {
         );
         Ok(())
     }
+}
+
+#[derive(Debug)]
+pub(super) struct StartupSocketActor {
+    core: DataActorCore,
+    received: Rc<RefCell<Vec<SocketStateChanged>>>,
+}
+
+impl StartupSocketActor {
+    pub(super) fn new(received: Rc<RefCell<Vec<SocketStateChanged>>>) -> Self {
+        Self {
+            core: DataActorCore::new(DataActorConfig {
+                actor_id: Some(ActorId::from("SOCKET-STARTUP-ACTOR")),
+                ..Default::default()
+            }),
+            received,
+        }
+    }
+}
+
+impl DataActor for StartupSocketActor {
+    fn on_start(&mut self) -> anyhow::Result<()> {
+        self.subscribe_socket_state(None, None, None);
+        Ok(())
+    }
+
+    fn on_socket_state(&mut self, event: &SocketStateChanged) -> anyhow::Result<()> {
+        self.received.borrow_mut().push(event.clone());
+        Ok(())
+    }
+}
+
+nautilus_actor!(StartupSocketActor);
+
+#[rstest]
+#[tokio::test]
+async fn test_startup_passes_configured_reconciliation_instruments() {
+    let (release, gate) = tokio::sync::oneshot::channel();
+
+    let scope = [
+        InstrumentId::from("ETH-PERP.VENUE"),
+        InstrumentId::from("BTC-PERP.VENUE"),
+    ];
+
+    let mut config = LiveNodeConfig::default();
+    config.exec_engine.reconciliation_instrument_ids =
+        Some(scope.iter().map(ToString::to_string).collect());
+    let (mut node, trace) = startup_node_with_gated_client(config, gate);
+    release.send(()).unwrap();
+    node.start().await.unwrap();
+
+    assert_eq!(
+        *trace.borrow(),
+        ["ETH-PERP.VENUE", "BTC-PERP.VENUE", "query"]
+    );
+    node.stop().await.unwrap();
+    node.dispose();
+}
+
+#[derive(Clone, Copy)]
+enum ReadinessResult {
+    Applied,
+    Timeout,
+    Stop,
+}
+
+#[rstest]
+#[case::applied(ReadinessResult::Applied)]
+#[case::timeout(ReadinessResult::Timeout)]
+#[case::stop(ReadinessResult::Stop)]
+#[tokio::test]
+async fn test_startup_services_execution_arriving_during_readiness(
+    #[case] expected: ReadinessResult,
+    #[values(false, true)] integrated: bool,
+) {
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let (connected, connect_returned) = tokio::sync::oneshot::channel();
+    let applied = Rc::new(Cell::new(false));
+    let readiness = StartupReadiness {
+        connect_returned: Some(connected),
+        applied: applied.clone(),
+    };
+    let timeout = if matches!(expected, ReadinessResult::Timeout) {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_secs(2)
+    };
+    let config = LiveNodeConfig {
+        timeout_connection: timeout,
+        ..Default::default()
+    };
+    let (mut node, trace) = startup_node_with_readiness_gate(config, gate, Some(readiness));
+    let handle = node.handle();
+    let cache = node.kernel().cache();
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let instrument_id = instrument.id();
+    let follow_up = InstrumentAny::CurrencyPair(currency_pair_btcusdt());
+    let follow_up_id = follow_up.id();
+
+    trace_startup_execution(&trace, {
+        let cache = cache.clone();
+        move |report| {
+            let ExecutionReport::Fill(fill) = report else {
+                panic!("Expected a fill report");
+            };
+            assert_eq!(fill.instrument_id, instrument_id);
+            let cache = cache.borrow();
+            assert!(cache.instrument(&fill.instrument_id).is_some());
+            assert!(cache.instrument(&follow_up_id).is_none());
+        }
+    });
+
+    msgbus::subscribe_instruments(
+        msgbus::switchboard::get_instrument_topic(instrument_id).into(),
+        msgbus::TypedHandler::from(move |_: &InstrumentAny| {
+            get_data_event_sender()
+                .send(DataEvent::Data(follow_up.clone().into()))
+                .unwrap();
+        }),
+        None,
+    );
+
+    if matches!(expected, ReadinessResult::Applied) {
+        let handle = handle.clone();
+        msgbus::subscribe_instruments(
+            msgbus::switchboard::get_instrument_topic(follow_up_id).into(),
+            msgbus::TypedHandler::from(move |_: &InstrumentAny| {
+                assert_ne!(handle.state(), NodeState::Starting);
+            }),
+            None,
+        );
+    }
+
+    let sender = get_exec_event_sender();
+    let start = async {
+        if integrated {
+            node.run_with_mode(NodeRunMode::Hosted).await
+        } else {
+            node.start().await
+        }
+    };
+    let drive = async {
+        release.send(()).unwrap();
+        connect_returned.await.unwrap();
+        assert_eq!(handle.state(), NodeState::Starting);
+        assert!(!applied.get());
+        assert!(cache.borrow().instrument(&instrument_id).is_none());
+        let ExecutionEvent::Report(ExecutionReport::Fill(mut fill)) = stub_exec_event() else {
+            unreachable!();
+        };
+        fill.instrument_id = instrument_id;
+        get_data_event_sender()
+            .send(DataEvent::Data(instrument.into()))
+            .unwrap();
+        sender
+            .send(ExecutionEvent::Report(ExecutionReport::Fill(fill)))
+            .unwrap();
+        sender.send(stub_accepted_batch_event()).unwrap();
+        while trace.borrow().len() < 4 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            trace.borrow().as_slice(),
+            [
+                "Submitted O-001",
+                "report",
+                "Accepted O-017",
+                "Accepted O-023"
+            ],
+        );
+
+        match expected {
+            ReadinessResult::Applied => {
+                applied.set(true);
+                if integrated {
+                    while !handle.is_running() {
+                        tokio::task::yield_now().await;
+                    }
+                    handle.stop();
+                }
+            }
+            ReadinessResult::Stop => handle.stop(),
+            ReadinessResult::Timeout => {}
+        }
+    };
+
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(biased; start, drive)
+    })
+    .await
+    .unwrap();
+    match expected {
+        ReadinessResult::Applied => {
+            result.unwrap();
+            assert_eq!(trace.borrow().last().map(String::as_str), Some("query"));
+            if !integrated {
+                assert!(cache.borrow().instrument(&follow_up_id).is_none());
+                node.stop().await.unwrap();
+            }
+            assert!(cache.borrow().instrument(&follow_up_id).is_some());
+        }
+        ReadinessResult::Timeout => {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("readiness"), "{error:#}");
+            assert_eq!(trace.borrow().len(), 4);
+        }
+        ReadinessResult::Stop => {
+            result.unwrap();
+            assert_eq!(trace.borrow().len(), 4);
+        }
+    }
+    node.dispose();
+}
+
+#[rstest]
+#[case::standalone(None)]
+#[case::hosted(Some(NodeRunMode::Hosted))]
+#[case::owned(Some(NodeRunMode::Owned))]
+#[tokio::test]
+async fn test_startup_execution_order_before_mass_status(#[case] mode: Option<NodeRunMode>) {
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let (mut node, trace) = startup_execution_node(LiveNodeConfig::default(), gate);
+    let handle = node.handle();
+
+    let start = async {
+        match mode {
+            Some(mode) => node.run_with_mode(mode).await,
+            None => node.start().await,
+        }
+    };
+
+    let drive = async {
+        release.send(()).unwrap();
+
+        if mode.is_some() {
+            while !handle.is_running() {
+                tokio::task::yield_now().await;
+            }
+
+            handle.stop();
+        }
+    };
+
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(biased; start, drive)
+    })
+    .await
+    .unwrap();
+
+    result.unwrap();
+    assert_eq!(
+        *trace.borrow(),
+        [
+            "Submitted O-001",
+            "report",
+            "Accepted O-017",
+            "Accepted O-023",
+            "query"
+        ]
+    );
+
+    if mode.is_none() {
+        node.stop().await.unwrap();
+    }
+
+    node.dispose();
+}
+
+#[tokio::test]
+async fn test_integrated_startup_drop_closes_receivers() {
+    let (_release, gate) = tokio::sync::oneshot::channel();
+    let (mut node, trace) = startup_execution_node(LiveNodeConfig::default(), gate);
+    let handle = node.handle();
+    let sender = get_exec_event_sender();
+    let mut run = Box::pin(node.run_with_mode(NodeRunMode::Hosted));
+    assert!(futures_util::poll!(&mut run).is_pending());
+    assert_eq!(handle.state(), NodeState::Starting);
+    assert!(!sender.is_closed());
+    drop(run);
+
+    assert!(sender.is_closed());
+    assert!(trace.borrow().is_empty());
+    let error = node.run_with_mode(NodeRunMode::Hosted).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Runner already consumed - run() called twice"
+    );
+    node.dispose();
+}
+
+#[rstest]
+#[case::retry(false)]
+#[case::stop_requested(true)]
+#[tokio::test]
+async fn test_hosted_run_after_cache_preparation_drop(#[case] stop_requested: bool) {
+    let config = LiveNodeConfig {
+        delay_post_stop: Duration::ZERO,
+        ..Default::default()
+    };
+
+    let mut node = LiveNodeBuilder::from_config(config)
+        .unwrap()
+        .with_cache_database_factory(Box::new(RetryCacheFactory::default()))
+        .build()
+        .unwrap();
+    let handle = node.handle();
+    let mut run = Box::pin(node.run_with_mode(NodeRunMode::Hosted));
+    assert!(futures_util::poll!(&mut run).is_pending());
+    assert_eq!(handle.state(), NodeState::Idle);
+
+    if stop_requested {
+        handle.stop();
+    }
+
+    drop(run);
+
+    assert!(node.has_pending_cache_database());
+    assert_eq!(node.has_runner(), !stop_requested);
+
+    if stop_requested {
+        let error = node.run_with_mode(NodeRunMode::Hosted).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Runner already consumed - run() called twice",
+        );
+        assert!(node.has_pending_cache_database());
+        assert_eq!(node.state(), NodeState::Idle);
+    } else {
+        run_until_started(&mut node, NodeRunMode::Hosted).await;
+        assert!(!node.has_pending_cache_database());
+        assert_eq!(node.state(), NodeState::Stopped);
+    }
+
+    node.dispose();
+}
+
+#[derive(Debug, Default)]
+struct RetryCacheFactory {
+    attempted: AtomicBool,
+}
+
+#[async_trait]
+impl CacheDatabaseFactory for RetryCacheFactory {
+    async fn create(
+        &self,
+        _: TraderId,
+        _: UUID4,
+        _: CacheConfig,
+    ) -> anyhow::Result<Box<dyn CacheDatabaseAdapter>> {
+        if !self.attempted.swap(true, Ordering::Relaxed) {
+            return std::future::pending().await;
+        }
+
+        let (database, _) = TestCacheDatabaseControl::create();
+        Ok(Box::new(database))
+    }
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_standalone_startup_defers_timers_and_commands(
+    #[values(false, true)] fail_reconciliation: bool,
+) {
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let mut config = LiveNodeConfig::default();
+    if fail_reconciliation {
+        config.timeout_reconciliation = Duration::ZERO;
+    }
+
+    let (mut node, _) = startup_execution_node(config, gate);
+
+    let observed = Rc::new(RefCell::new(Vec::new()));
+    let timers = observed.clone();
+    let engine = node.kernel().exec_engine.clone();
+    nautilus_common::runner::get_time_event_sender().send(TimeEventMessage::new(
+        TimeEvent::new("connect".into(), UUID4::new(), 17.into(), 23.into()),
+        TimeEventCallback::RustLocal(Rc::new(move |_| {
+            let _engine = engine.borrow();
+            timers.borrow_mut().push("timer");
+        })),
+    ));
+
+    let commands = observed.clone();
+    msgbus::register_trading_command_endpoint(
+        MessagingSwitchboard::exec_engine_execute(),
+        TypedIntoHandler::from(move |_: TradingCommand| commands.borrow_mut().push("command")),
+    );
+    nautilus_common::runner::get_trading_cmd_sender().execute(stub_trading_command_message());
+
+    let result = {
+        let mut start = Box::pin(node.start());
+        assert!(futures_util::poll!(&mut start).is_pending());
+        assert!(observed.borrow().is_empty());
+        release.send(()).unwrap();
+        start.await
+    };
+
+    assert!(observed.borrow().is_empty());
+
+    if fail_reconciliation {
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Startup reconciliation timeout reached"
+        );
+    } else {
+        result.unwrap();
+        assert_eq!(
+            node.stop().await.unwrap_err().to_string(),
+            "Trading commands remain at the shutdown deadline"
+        );
+        assert_eq!(*observed.borrow(), ["timer", "command"]);
+    }
+
+    node.dispose();
+}
+
+#[tokio::test]
+async fn test_standalone_startup_defers_custom_data_until_stop() {
+    use nautilus_model::data::{CustomData, stubs::stub_custom_data};
+
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let (mut node, _) = startup_execution_node(LiveNodeConfig::default(), gate);
+    let engine = node.kernel().exec_engine.clone();
+    let data = stub_custom_data(17, 42, None, None);
+    let received = Rc::new(Cell::new(0));
+    let observed = received.clone();
+    msgbus::subscribe_any(
+        msgbus::switchboard::get_custom_topic(&data.data_type).into(),
+        ShareableMessageHandler::from_typed(move |_: &CustomData| {
+            let _engine = engine.borrow();
+            observed.set(observed.get() + 1);
+        }),
+        None,
+    );
+
+    {
+        let mut start = Box::pin(node.start());
+        assert!(futures_util::poll!(&mut start).is_pending());
+        get_exec_event_sender()
+            .send(ExecutionEvent::Data(data))
+            .unwrap();
+        assert!(futures_util::poll!(&mut start).is_pending());
+        assert_eq!(received.get(), 0);
+        release.send(()).unwrap();
+        start.await.unwrap();
+    }
+
+    assert_eq!(received.get(), 0);
+    node.stop().await.unwrap();
+    assert_eq!(received.get(), 1);
+    node.dispose();
+}
+
+#[tokio::test]
+async fn test_run_after_cancelled_start_preserves_custom_data_order() {
+    use nautilus_model::data::{CustomData, stubs::stub_custom_data};
+
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let (mut node, _) = startup_execution_node(LiveNodeConfig::default(), gate);
+    let first = stub_custom_data(17, 42, None, None);
+    let second = stub_custom_data(18, 43, None, None);
+    let (handler, received) =
+        nautilus_common::msgbus::stubs::get_any_saving_handler::<CustomData>(None);
+    msgbus::subscribe_any(
+        msgbus::switchboard::get_custom_topic(&first.data_type).into(),
+        handler,
+        None,
+    );
+
+    let mut start = Box::pin(node.start());
+    assert!(futures_util::poll!(&mut start).is_pending());
+    let sender = get_exec_event_sender();
+    sender.send(ExecutionEvent::Data(first.clone())).unwrap();
+    assert!(futures_util::poll!(&mut start).is_pending());
+    drop(start);
+    assert!(received.get_messages().is_empty());
+
+    sender.send(ExecutionEvent::Data(second.clone())).unwrap();
+    release.send(()).unwrap();
+    run_until_started(&mut node, NodeRunMode::Hosted).await;
+    assert_eq!(received.get_messages(), [first, second]);
+    node.dispose();
+}
+
+#[cfg(not(madsim))]
+#[tokio::test(start_paused = true)]
+async fn test_standalone_startup_retry_applies_fill_after_queued_instrument() {
+    let (release, gate) = tokio::sync::oneshot::channel();
+
+    let config = LiveNodeConfig {
+        timeout_connection: Duration::from_secs(1),
+        exec_engine: LiveExecutionEngineConfig {
+            reconciliation: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let (mut node, _) = startup_node_with_gated_client(config, gate);
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let client_order_id = ClientOrderId::from("O-RECENT-FILL");
+    let venue_order_id = VenueOrderId::from("V-RECENT-FILL");
+    add_accepted_test_order(
+        &node,
+        client_order_id,
+        venue_order_id,
+        ClientId::from("TEST-RECENT-FILL"),
+    );
+
+    let fill = reconciliation_fill_report(
+        client_order_id,
+        venue_order_id,
+        TradeId::from("T-RECENT-FILL"),
+        Price::from("100.0"),
+        Money::zero(instrument.quote_currency()),
+        UnixNanos::default(),
+    );
+
+    let mut start = Box::pin(node.start());
+    assert!(futures_util::poll!(&mut start).is_pending());
+    get_data_event_sender()
+        .send(DataEvent::Data(instrument.into()))
+        .unwrap();
+    get_exec_event_sender()
+        .send(ExecutionEvent::Report(ExecutionReport::Fill(Box::new(
+            fill.clone(),
+        ))))
+        .unwrap();
+    let error = start.await.unwrap_err();
+    assert!(error.to_string().contains("exec-connect"), "{error}");
+    assert_eq!(node.state(), NodeState::Stopped);
+    assert!(
+        node.kernel()
+            .cache
+            .borrow()
+            .instrument(&fill.instrument_id)
+            .is_none()
+    );
+
+    release.send(()).unwrap();
+    node.start().await.unwrap();
+
+    {
+        let cache = node.kernel().cache.borrow();
+        let order = cache.order(&client_order_id).unwrap();
+        assert_eq!(order.filled_qty(), fill.last_qty);
+        assert_eq!(order.trade_ids(), vec![&fill.trade_id]);
+    }
+
+    node.stop().await.unwrap();
+    node.dispose();
+}
+
+#[tokio::test]
+async fn test_standalone_startup_retry_discards_cancelled_socket_change() {
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let (mut node, _) = startup_execution_node(LiveNodeConfig::default(), gate);
+    let received = Rc::new(RefCell::new(Vec::new()));
+    node.add_actor(StartupSocketActor::new(received.clone()))
+        .unwrap();
+    get_system_event_sender()
+        .send(SystemEvent::SocketState(SocketStateChange::new(
+            ClientId::from("TEST"),
+            Some(Venue::from("VENUE")),
+            Ustr::from("execution"),
+            SocketState::Connected,
+        )))
+        .unwrap();
+    let mut start = Box::pin(node.start());
+    assert!(futures_util::poll!(&mut start).is_pending());
+    drop(start);
+    release.send(()).unwrap();
+    node.start().await.unwrap();
+    assert_eq!(node.state(), NodeState::Running);
+    assert!(received.borrow().is_empty());
+    node.stop().await.unwrap();
+    node.dispose();
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_standalone_startup_stop_publishes_disconnect(
+    #[values(false, true)] during_exec_connect: bool,
+) {
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let (mut node, _) = startup_execution_node(LiveNodeConfig::default(), gate);
+    let handle = node.handle();
+    let states = Rc::new(RefCell::new(Vec::new()));
+    let observed = states.clone();
+    let client_id = ClientId::from("TEST");
+    msgbus::subscribe_any(
+        MessagingSwitchboard::socket_state_changed_pattern(Some(client_id), Some("execution")),
+        ShareableMessageHandler::from_typed(move |change: &SocketStateChanged| {
+            observed.borrow_mut().push(change.state);
+
+            if change.state == SocketState::Connected {
+                handle.stop();
+            }
+        }),
+        None,
+    );
+
+    let mut start = Box::pin(node.start());
+
+    if during_exec_connect {
+        assert!(futures_util::poll!(&mut start).is_pending());
+    }
+
+    get_system_event_sender()
+        .send(SystemEvent::SocketState(SocketStateChange::new(
+            client_id,
+            Some(Venue::from("VENUE")),
+            Ustr::from("execution"),
+            SocketState::Connected,
+        )))
+        .unwrap();
+    release.send(()).unwrap();
+    start.await.unwrap();
+
+    if during_exec_connect {
+        assert_eq!(node.state(), NodeState::Running);
+        assert!(states.borrow().is_empty());
+        node.stop().await.unwrap();
+    }
+
+    assert_eq!(node.state(), NodeState::Stopped);
+    assert_eq!(
+        *states.borrow(),
+        [SocketState::Connected, SocketState::Disconnected]
+    );
+    node.dispose();
 }

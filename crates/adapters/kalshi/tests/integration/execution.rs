@@ -23,7 +23,7 @@ use nautilus_common::{
         GeneratePositionStatusReports, QueryOrder,
     },
 };
-use nautilus_core::{Params, UUID4, UnixNanos, time::get_atomic_clock_realtime};
+use nautilus_core::{UUID4, UnixNanos, params::Params, time::get_atomic_clock_realtime};
 use nautilus_kalshi::{
     common::consts::KALSHI_VENUE,
     config::KalshiExecutionClientConfig,
@@ -44,6 +44,7 @@ use nautilus_model::{
     },
     instruments::{BinaryOption, InstrumentAny},
     orders::{Order, builder::OrderTestBuilder},
+    reports::OrderStatusReport,
     types::{Currency, Price, Quantity},
 };
 use nautilus_network::dst::net::TcpListener;
@@ -510,6 +511,7 @@ async fn targeted_report_direct_get(#[case] mode: &str, #[case] error: &str) {
         let (listener, address) = http::bind_peer(0).await;
         let status = if mode == "unauthorized" { 401 } else { 200 };
         let (completed, completion) = tokio::sync::oneshot::channel();
+
         let peer = tokio::spawn(async move {
             rest::quota_discovery(&listener).await;
             let request = rest::reply(&listener, status, body).await;
@@ -528,6 +530,7 @@ async fn targeted_report_direct_get(#[case] mode: &str, #[case] error: &str) {
         );
         let client_a = ClientOrderId::from("client-a");
         let order_a = VenueOrderId::from("order-a");
+
         if matches!(mode, "venue_only" | "cached_order_venue_id") {
             cache_report_order(
                 &mut cache.borrow_mut(),
@@ -536,6 +539,7 @@ async fn targeted_report_direct_get(#[case] mode: &str, #[case] error: &str) {
                 (mode == "venue_only").then(|| client.client_id()),
             );
         }
+
         if mode == "cached_order_venue_id" {
             set_cached_report_venue(
                 &mut cache.borrow_mut(),
@@ -558,8 +562,9 @@ async fn targeted_report_direct_get(#[case] mode: &str, #[case] error: &str) {
         let result = client.generate_order_status_report(&command).await;
         completed.send(()).unwrap();
         peer.await.unwrap();
+
         if error.is_empty() {
-            assert_targeted_report(result.unwrap().unwrap(), instrument.id);
+            assert_targeted_report(&result.unwrap().unwrap(), instrument.id);
         } else {
             let actual = result.unwrap_err().to_string();
             assert!(actual.contains(error), "{actual}");
@@ -577,6 +582,9 @@ async fn targeted_report_direct_get(#[case] mode: &str, #[case] error: &str) {
 #[case::unresolved_ambiguous("unresolved_ambiguous", "ambiguous")]
 #[case::archive_only("archive_only", "")]
 #[case::direct_404_missing("direct_404_missing", "")]
+#[case::direct_404_ambiguous("direct_404_ambiguous", "ambiguous")]
+#[case::direct_404_venue_only_found("direct_404_venue_only_found", "")]
+#[case::direct_404_venue_only_missing("direct_404_venue_only_missing", "")]
 #[case::direct_404_wrong_venue("direct_404_wrong_venue", "identity mismatch")]
 #[case::direct_404_incomplete("direct_404_incomplete", "page budget exhausted")]
 #[tokio::test]
@@ -585,6 +593,7 @@ async fn targeted_report_bounded_fallback(#[case] mode: &str, #[case] error: &st
         let mut f = report_fixtures();
         let direct = !mode.starts_with("unresolved_");
         let mut replies = Vec::new();
+
         if direct {
             let body = if mode == "archive_only" {
                 serde_json::json!({"error": {"code": "not_found"}})
@@ -605,6 +614,25 @@ async fn targeted_report_bounded_fallback(#[case] mode: &str, #[case] error: &st
                 other["ticker"] = "OTHER-MARKET".into();
                 archive = f["orders"].clone();
             }
+            "unresolved_missing" => {
+                f["orders"]["orders"][0]["order_id"] = "order-b".into();
+                f["orders"]["orders"][0]["client_order_id"] = "other-client".into();
+                live = f["orders"].clone();
+            }
+            "direct_404_ambiguous"
+            | "direct_404_venue_only_found"
+            | "direct_404_venue_only_missing" => {
+                if mode != "direct_404_venue_only_missing" {
+                    live = f["orders"].clone();
+                }
+                let mut other = f["orders"]["orders"][0].clone();
+                other["order_id"] = "order-b".into();
+                other["status"] = "canceled".into();
+                other["remaining_count_fp"] = "0.00".into();
+                other["created_time"] = "2026-10-15T01:01:01Z".into();
+                other["last_update_time"] = "2026-10-15T07:07:07Z".into();
+                live["orders"].as_array_mut().unwrap().push(other);
+            }
             "archive_only" => archive = f["orders"].clone(),
             "direct_404_wrong_venue" => {
                 f["orders"]["orders"][0]["order_id"] = "order-b".into();
@@ -620,6 +648,7 @@ async fn targeted_report_bounded_fallback(#[case] mode: &str, #[case] error: &st
 
         let (listener, address) = http::bind_peer(0).await;
         let (completed, completion) = tokio::sync::oneshot::channel();
+
         let peer = tokio::spawn(async move {
             rest::quota_discovery(&listener).await;
             for (target, status, body) in replies {
@@ -632,6 +661,7 @@ async fn targeted_report_bounded_fallback(#[case] mode: &str, #[case] error: &st
 
         let (client, instrument, cache) = report_client(address, direct, true);
         let client_order_id = "client-a".into();
+
         if !direct {
             cache_report_order(
                 &mut cache.borrow_mut(),
@@ -640,27 +670,28 @@ async fn targeted_report_bounded_fallback(#[case] mode: &str, #[case] error: &st
                 Some(client.client_id()),
             );
         }
+
         let command = GenerateOrderStatusReport::new(
             UUID4::new(),
             UnixNanos::from(1),
             Some(instrument.id),
-            Some(client_order_id),
+            (!mode.starts_with("direct_404_venue_only_")).then_some(client_order_id),
             direct.then(|| "order-a".into()),
-            Some(Params::new(
-                [("max_pages".into(), 1.into())].into_iter().collect(),
-            )),
+            Some(Params::new([("max_pages".into(), 1.into())].into())),
             None,
         );
+
         let result = client.generate_order_status_report(&command).await;
         completed.send(()).unwrap();
         peer.await.unwrap();
+
         if !error.is_empty() {
             let actual = result.unwrap_err().to_string();
             assert!(actual.contains(error), "{actual}");
         } else if mode.ends_with("_missing") {
             assert_eq!(result.unwrap(), None);
         } else {
-            assert_targeted_report(result.unwrap().unwrap(), instrument.id);
+            assert_targeted_report(&result.unwrap().unwrap(), instrument.id);
         }
         assert!(!client.is_connected());
         assert!(!client.provides_bulk_position_coverage(instrument.id));
@@ -762,6 +793,7 @@ async fn targeted_report_propagates_transport_failure() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (listener, address) = http::bind_peer(0).await;
         let (completed, completion) = tokio::sync::oneshot::channel();
+
         let peer = tokio::spawn(async move {
             rest::quota_discovery(&listener).await;
             for _ in 0..3 {
@@ -809,7 +841,7 @@ fn set_cached_report_venue(
     venue: VenueOrderId,
     account: AccountId,
 ) {
-    // Mutate the order in place to exercise its venue ID independently of the indexes.
+    // Mutate the order in place to exercise its venue ID independently of the indexes
     let mut order = cache.order_mut(&client).unwrap();
     let accepted = OrderAccepted::new(
         order.trader_id(),
@@ -826,10 +858,7 @@ fn set_cached_report_venue(
     order.apply(OrderEventAny::Accepted(accepted)).unwrap();
 }
 
-fn assert_targeted_report(
-    report: nautilus_model::reports::OrderStatusReport,
-    instrument: InstrumentId,
-) {
+fn assert_targeted_report(report: &OrderStatusReport, instrument: InstrumentId) {
     assert_eq!(report.venue_order_id, VenueOrderId::from("order-a"));
     assert_eq!(
         report.client_order_id,
@@ -1047,6 +1076,18 @@ async fn aggregate_reports_omit_unfilled_external_orders(
         };
 
         let requests = peer.await.unwrap();
+
+        if !mass {
+            assert!(requests[0].contains("/portfolio/orders?"));
+            if canceled {
+                assert!(!requests[0].contains("status="));
+                assert!(requests[1].contains("/historical/orders?"));
+            } else {
+                assert!(requests[0].contains("status=resting"));
+                assert!(requests[1].contains("/historical/cutoff "));
+            }
+        }
+
         let fills = &requests[requests.len() - 2..];
         if !mass {
             assert!(requests[requests.len() - 3].contains("/historical/cutoff "));
@@ -1677,23 +1718,50 @@ async fn open_order_reports_reject_invalid_live_pages(#[case] kind: &str, #[case
 async fn bulk_order_filters_keep_open_orders_without_history_bounds() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let f = report_fixtures();
+        let canceled_at = jiff::Timestamp::now();
+        let start = nautilus_core::datetime::try_datetime_to_unix_nanos(canceled_at).unwrap();
+        let mut open_orders = f["orders"].clone();
+        let mut canceled = open_orders["orders"][0].clone();
+        canceled["order_id"] = "canceled-order".into();
+        canceled["client_order_id"] = "canceled-client".into();
+        canceled["status"] = "canceled".into();
+        canceled["remaining_count_fp"] = "0.00".into();
+        canceled["last_update_time"] = canceled_at.to_string().into();
+        open_orders["orders"].as_array_mut().unwrap().push(canceled);
+
         let (listener, address) = http::bind_peer(0).await;
+        let (client, instrument, _) = report_client(address, true, true);
+        let ticker = format!("ticker={}", instrument.id.symbol);
+
         let peer = tokio::spawn(async move {
             rest::quota_discovery(&listener).await;
-            for _ in 0..5 {
-                rest::reply(&listener, 200, f["orders"].clone()).await;
+            let request = rest::reply(&listener, 200, open_orders).await;
+            let target = request.split_ascii_whitespace().nth(1).unwrap();
+            let (path, query) = target.split_once('?').unwrap();
+            assert_eq!(path, "/custom/v3/portfolio/orders");
+            let query: Vec<_> = query.split('&').collect();
+            assert!(query.contains(&"status=resting"), "{target}");
+            assert!(query.contains(&"exchange_index=3"), "{target}");
+            assert!(query.contains(&"subaccount=0"), "{target}");
+            assert!(query.contains(&ticker.as_str()), "{target}");
+            assert!(!target.contains("min_ts="), "{target}");
+
+            for _ in 0..2 {
+                let live = rest::reply(&listener, 200, f["orders"].clone()).await;
+                assert!(live.starts_with("GET /custom/v3/portfolio/orders?"));
+                assert!(!live.contains("status="));
+                let archive = rest::reply(&listener, 200, f["orders"].clone()).await;
+                assert!(archive.starts_with("GET /custom/v3/historical/orders?"));
             }
         });
 
-        let (client, instrument, _) = report_client(address, true, true);
-        let start = Some(get_atomic_clock_realtime().get_time_ns());
         let report = client
             .generate_order_status_reports(&GenerateOrderStatusReports::new(
                 UUID4::new(),
                 UnixNanos::from(1),
                 true,
                 Some(instrument.id),
-                start,
+                Some(start),
                 None,
                 None,
                 None,
@@ -1702,6 +1770,7 @@ async fn bulk_order_filters_keep_open_orders_without_history_bounds() {
             .unwrap();
         assert_eq!(report.len(), 1);
         assert_eq!(report[0].venue_order_id, VenueOrderId::from("order-a"));
+        assert_eq!(report[0].order_status, OrderStatus::PartiallyFilled);
         let mut foreign = instrument.id;
         foreign.symbol = Symbol::from("ANOTHER-MARKET");
         let empty = client

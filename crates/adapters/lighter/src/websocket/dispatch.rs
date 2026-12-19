@@ -35,13 +35,15 @@ use std::{
 use ahash::{AHashMap, AHashSet, RandomState};
 use anyhow::Context;
 use dashmap::{DashMap, DashSet, mapref::entry::Entry, try_result::TryResult};
-use nautilus_common::messages::execution::ModifyOrder;
+use nautilus_common::{cache::fifo::FifoCacheMap, messages::execution::ModifyOrder};
 use nautilus_core::{
     AtomicTime, UUID4, UnixNanos,
     datetime::{MILLISECONDS_IN_SECOND, NANOSECONDS_IN_MILLISECOND, SECONDS_IN_DAY},
     string::secret::SecretString,
 };
-use nautilus_execution::reconciliation::inferred_reconciliation_trade_ids;
+use nautilus_execution::reconciliation::{
+    inferred_reconciliation_trade_ids, is_inferred_reconciliation_trade_id_format,
+};
 use nautilus_model::{
     enums::{ContingencyType, OrderSide, OrderStatus, OrderType, TimeInForce},
     events::{AccountState, OrderEventAny, OrderFilled},
@@ -582,9 +584,9 @@ impl OrderIdentity {
 
 pub(crate) fn fills_for_order<'a>(
     report: &'a OrderStatusReport,
-    fills: &'a [FillReport],
+    fills: impl IntoIterator<Item = &'a FillReport>,
 ) -> impl Iterator<Item = &'a FillReport> {
-    fills.iter().filter(|fill| {
+    fills.into_iter().filter(move |fill| {
         fill.venue_order_id == report.venue_order_id
             && fill.account_id == report.account_id
             && fill.instrument_id == report.instrument_id
@@ -865,11 +867,48 @@ impl RetiredOrderCache {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum TradeDedupSource {
     Live,
+    LiveUnowned(UnownedTrade),
     Reconciliation,
 }
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct UnownedTrade {
+    pub(crate) fill: Arc<FillReport>,
+    pub(crate) paired_status: Option<Arc<OrderStatusReport>>,
+    pub(crate) position_before: Option<Decimal>,
+}
+
+impl UnownedTrade {
+    pub(crate) fn signed_qty(&self) -> Decimal {
+        fill_signed_qty(&self.fill)
+    }
+}
+
+pub(crate) fn fill_signed_qty(fill: &FillReport) -> Decimal {
+    let qty = fill.last_qty.as_decimal();
+    match fill.order_side {
+        OrderSide::Buy => qty,
+        OrderSide::Sell => -qty,
+    }
+}
+
+impl TradeDedupSource {
+    pub(crate) fn is_live(&self) -> bool {
+        !matches!(self, Self::Reconciliation)
+    }
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct UnownedOrder {
+    pub(crate) native_qty: Decimal,
+    pub(crate) booked_qty: Decimal,
+    pub(crate) pending_status: Option<Arc<OrderStatusReport>>,
+}
+
+type UnownedOrderKey = (VenueOrderId, InstrumentId, Option<OrderSide>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PendingOrderAction {
@@ -1048,8 +1087,14 @@ impl TradeDedupCache {
 
     fn insert(&self, trade_id: TradeId, source: TradeDedupSource) -> Option<TradeDedupSource> {
         let mut inner = self.inner.lock();
-        if let Some((existing, _)) = inner.entries.get(&trade_id) {
-            return Some(*existing);
+        if let Some((existing, _)) = inner.entries.get_mut(&trade_id) {
+            if matches!(source, TradeDedupSource::Reconciliation)
+                && matches!(existing, TradeDedupSource::LiveUnowned(_))
+            {
+                return Some(std::mem::replace(existing, TradeDedupSource::Live));
+            }
+
+            return Some(existing.clone());
         }
 
         let seq = inner.next_seq;
@@ -1068,6 +1113,20 @@ impl TradeDedupCache {
         }
 
         None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VenueOrderBinding {
+    Local(VenueOrderId),
+    Observed(VenueOrderId),
+}
+
+impl VenueOrderBinding {
+    fn venue_order_id(self) -> VenueOrderId {
+        match self {
+            Self::Local(id) | Self::Observed(id) => id,
+        }
     }
 }
 
@@ -1117,7 +1176,7 @@ struct PositionSnapshot {
 pub(crate) struct WsDispatchState {
     pub(crate) cloid_map: Arc<DashMap<i64, ClientOrderId>>,
     retired_orders: Arc<RetiredOrderCache>,
-    pub(crate) venue_id_map: Arc<DashMap<ClientOrderId, VenueOrderId>>,
+    pub(crate) venue_id_map: Arc<DashMap<ClientOrderId, VenueOrderBinding>>,
     pub(crate) nonce_manager: Arc<NonceManager>,
     last_account_state: Arc<Mutex<Option<AccountState>>>,
     pub(crate) active_markets: Arc<DashSet<i64>>,
@@ -1126,6 +1185,9 @@ pub(crate) struct WsDispatchState {
     order_restorations: Arc<DashMap<VenueOrderId, OrderAny>>,
     create_registry: Arc<Mutex<()>>,
     seen_trade_ids: Arc<TradeDedupCache>,
+    pub(crate) unowned_orders:
+        Arc<Mutex<FifoCacheMap<UnownedOrderKey, UnownedOrder, REPLAY_CACHE_CAPACITY>>>,
+    pub(crate) startup_evidence_changed: Arc<tokio::sync::Notify>,
     triggered_emitted: Arc<DashSet<ClientOrderId>>,
     order_snapshots: Arc<DashMap<ClientOrderId, OrderShapeSnapshot>>,
     pub(crate) order_events: Arc<Mutex<AHashMap<ClientOrderId, DeferredOrderEvents>>>,
@@ -1347,6 +1409,8 @@ impl WsDispatchState {
             order_restorations: Arc::new(DashMap::new()),
             create_registry: Arc::new(Mutex::new(())),
             seen_trade_ids: Arc::new(TradeDedupCache::new(REPLAY_CACHE_CAPACITY)),
+            unowned_orders: Arc::new(Mutex::new(FifoCacheMap::new())),
+            startup_evidence_changed: Arc::new(tokio::sync::Notify::new()),
             triggered_emitted: Arc::new(DashSet::new()),
             order_snapshots: Arc::new(DashMap::new()),
             order_events: Arc::new(Mutex::new(AHashMap::new())),
@@ -1871,6 +1935,7 @@ impl WsDispatchState {
         command_id: UUID4,
         emit_cancel_rejected: bool,
     ) {
+        let _events = self.order_events.lock();
         let action = PendingOrderAction::cancel(emit_cancel_rejected);
 
         let mut state =
@@ -2140,7 +2205,8 @@ impl WsDispatchState {
             return false;
         }
 
-        self.venue_id_map.insert(*cloid, venue_order_id);
+        self.venue_id_map
+            .insert(*cloid, VenueOrderBinding::Local(venue_order_id));
         true
     }
 
@@ -2379,9 +2445,47 @@ impl WsDispatchState {
     /// First-time check for a trade id: returns `true` if `trade_id` is new
     /// and inserts it, returns `false` if it was already routed.
     pub(crate) fn mark_trade_seen(&self, trade_id: TradeId) -> bool {
-        self.seen_trade_ids
+        let inserted = self
+            .seen_trade_ids
             .insert(trade_id, TradeDedupSource::Live)
-            .is_none()
+            .is_none();
+
+        if inserted {
+            self.startup_evidence_changed.notify_waiters();
+        }
+
+        inserted
+    }
+
+    pub(crate) fn mark_unowned_trade_seen(
+        &self,
+        fill: &FillReport,
+        paired_status: Option<Arc<OrderStatusReport>>,
+        position_before: Option<Decimal>,
+    ) {
+        self.seen_trade_ids.insert(
+            fill.trade_id,
+            TradeDedupSource::LiveUnowned(UnownedTrade {
+                fill: Arc::new(fill.clone()),
+                paired_status,
+                position_before,
+            }),
+        );
+
+        self.startup_evidence_changed.notify_waiters();
+    }
+
+    pub(crate) fn unowned_live_trades(&self) -> Vec<(TradeId, UnownedTrade)> {
+        self.seen_trade_ids
+            .inner
+            .lock()
+            .entries
+            .iter()
+            .filter_map(|(trade_id, (source, _))| match source {
+                TradeDedupSource::LiveUnowned(trade) => Some((*trade_id, trade.clone())),
+                _ => None,
+            })
+            .collect()
     }
 
     pub(crate) fn trade_source(&self, trade_id: TradeId) -> Option<TradeDedupSource> {
@@ -2390,7 +2494,7 @@ impl WsDispatchState {
             .lock()
             .entries
             .get(&trade_id)
-            .map(|(source, _)| *source)
+            .map(|(source, _)| source.clone())
     }
 
     /// Record a reconciliation fill and return its prior delivery source.
@@ -2472,8 +2576,56 @@ impl WsDispatchState {
         self.order_restorations.clear();
 
         for order in orders {
-            self.seed_order_restoration(order);
+            if order.strategy_id().is_external() {
+                self.seed_unowned_order(&order);
+            } else {
+                self.seed_order_restoration(order);
+            }
         }
+    }
+
+    fn seed_unowned_order(&self, order: &OrderAny) {
+        let Some(venue_order_id) = order.venue_order_id() else {
+            return;
+        };
+
+        let trade_ids = order.trade_ids();
+
+        let key = (
+            venue_order_id,
+            order.instrument_id(),
+            Some(order.order_side()),
+        );
+
+        let mut orders = self.unowned_orders.lock();
+        if orders.contains_key(&key) {
+            return;
+        }
+
+        let has_inferred = trade_ids
+            .iter()
+            .any(|id| is_inferred_reconciliation_trade_id_format(id));
+
+        for trade_id in trade_ids
+            .into_iter()
+            .filter(|id| !is_inferred_reconciliation_trade_id_format(id))
+        {
+            self.mark_trade_reconciled(*trade_id);
+        }
+
+        let booked_qty = order.filled_qty().as_decimal();
+        orders.insert(
+            key,
+            UnownedOrder {
+                native_qty: if has_inferred {
+                    Decimal::ZERO
+                } else {
+                    booked_qty
+                },
+                booked_qty,
+                pending_status: None,
+            },
+        );
     }
 
     pub(crate) fn seed_order_restoration(&self, order: OrderAny) {
@@ -2554,6 +2706,12 @@ impl WsDispatchState {
             (order.client_order_id() == *cloid && order.parent_order_id().is_some())
                 .then(|| order.value().clone())
         })
+    }
+
+    pub(crate) fn seeded_order_venue_id(&self, cloid: ClientOrderId) -> Option<VenueOrderId> {
+        self.order_restorations
+            .iter()
+            .find_map(|order| (order.client_order_id() == cloid).then_some(*order.key()))
     }
 
     pub(crate) fn restore_cached_order(
@@ -2671,14 +2829,15 @@ impl WsDispatchState {
         } else {
             if let Some(existing) = self.venue_id_map.get(&cloid) {
                 anyhow::ensure!(
-                    *existing.value() == venue_order_id,
+                    existing.venue_order_id() == venue_order_id,
                     "active Lighter order {cloid} conflicts with venue order ID {venue_order_id}",
                 );
             }
 
             match self.cloid_map.entry(client_order_index) {
                 dashmap::mapref::entry::Entry::Vacant(entry) => {
-                    self.venue_id_map.insert(cloid, venue_order_id);
+                    self.venue_id_map
+                        .insert(cloid, VenueOrderBinding::Local(venue_order_id));
                     self.order_identities.insert(cloid, identity);
                     entry.insert(cloid);
                     self.order_snapshots.insert(cloid, snapshot);
@@ -2687,7 +2846,8 @@ impl WsDispatchState {
                     }
                 }
                 dashmap::mapref::entry::Entry::Occupied(_) => {
-                    self.venue_id_map.insert(cloid, venue_order_id);
+                    self.venue_id_map
+                        .insert(cloid, VenueOrderBinding::Local(venue_order_id));
                     self.order_identities.insert(cloid, identity);
                     self.order_snapshots.insert(cloid, snapshot);
                 }
@@ -2710,7 +2870,7 @@ impl WsDispatchState {
         venue_order_id: VenueOrderId,
     ) -> Option<ClientOrderId> {
         if let Some(cloid) = self.venue_id_map.iter().find_map(|entry| {
-            (*entry.value() == venue_order_id
+            (entry.venue_order_id() == venue_order_id
                 && self.order_identity(entry.key()).is_some_and(|identity| {
                     identity.client_order_index == raw_client_id.parse::<i64>().unwrap_or(-1)
                 }))
@@ -2757,7 +2917,7 @@ impl WsDispatchState {
         venue_order_id: VenueOrderId,
     ) -> Option<ClientOrderId> {
         if let Some(cloid) = self.venue_id_map.iter().find_map(|entry| {
-            (*entry.value() == venue_order_id
+            (entry.venue_order_id() == venue_order_id
                 && self
                     .order_identity(entry.key())
                     .is_some_and(|identity| identity.client_order_index == index))
@@ -2766,6 +2926,23 @@ impl WsDispatchState {
             return Some(cloid);
         }
 
+        self.resolve_registered_cloid(index, venue_order_id)
+    }
+
+    pub(crate) fn resolve_local_order_binding(
+        &self,
+        index: i64,
+        venue_order_id: VenueOrderId,
+    ) -> Option<ClientOrderId> {
+        local_order_cloid_for_venue(&self.venue_id_map, venue_order_id)
+            .or_else(|| self.resolve_registered_cloid(index, venue_order_id))
+    }
+
+    fn resolve_registered_cloid(
+        &self,
+        index: i64,
+        venue_order_id: VenueOrderId,
+    ) -> Option<ClientOrderId> {
         if let Some(cloid) = self.cloid_map.get(&index).map(|entry| *entry.value())
             && self
                 .order_identity(&cloid)
@@ -2931,7 +3108,7 @@ impl WsDispatchState {
         let venue_id = VenueOrderId::new(venue_id);
         self.venue_id_map
             .iter()
-            .find_map(|entry| (*entry.value() == venue_id).then_some(*entry.key()))
+            .find_map(|entry| (entry.venue_order_id() == venue_id).then_some(*entry.key()))
             .unwrap_or_else(|| ClientOrderId::new(venue_id.as_str()))
     }
 
@@ -3003,7 +3180,21 @@ impl WsDispatchState {
 
     /// Look up the venue-assigned [`VenueOrderId`] for a Nautilus cloid.
     pub(crate) fn lookup_venue_order_id(&self, cloid: &ClientOrderId) -> Option<VenueOrderId> {
-        self.venue_id_map.get(cloid).map(|e| *e.value())
+        self.venue_id_map
+            .get(cloid)
+            .map(|entry| entry.venue_order_id())
+    }
+
+    pub(crate) fn pending_order_cloid_for_venue(
+        &self,
+        venue_order_id: VenueOrderId,
+    ) -> Option<ClientOrderId> {
+        self.pending_order_actions.iter().find_map(|pending| {
+            let cloid = *pending.key();
+            (cloid.as_str() != venue_order_id.as_str()
+                && self.lookup_venue_order_id(&cloid) == Some(venue_order_id))
+            .then_some(cloid)
+        })
     }
 
     /// Cache the most recent [`AccountState`] from the WS feed so
@@ -3057,6 +3248,7 @@ impl WsDispatchState {
         let mut snapshot = self.position_snapshot.lock();
         let removed = replace_position_reports(&mut snapshot.reports, reports, retained);
         snapshot.skipped_market_ids = Some(skipped_market_ids.iter().copied().collect());
+        self.startup_evidence_changed.notify_waiters();
         removed
     }
 
@@ -3071,6 +3263,7 @@ impl WsDispatchState {
     ) -> Vec<InstrumentId> {
         let mut snapshot = self.position_snapshot.lock();
         let removed = update_position_reports(&mut snapshot.reports, reports, closed);
+
         if let Some(skipped) = snapshot.skipped_market_ids.as_mut() {
             for market_id in covered_market_ids {
                 skipped.remove(market_id);
@@ -3079,6 +3272,7 @@ impl WsDispatchState {
             skipped.extend(skipped_market_ids.iter().copied());
         }
 
+        self.startup_evidence_changed.notify_waiters();
         removed
     }
 
@@ -3150,19 +3344,43 @@ fn positive_client_order_index(value: u32) -> i64 {
     i64::from((value & CLOID_INDEX_MAX).max(1))
 }
 
-/// Drops the `ClientOrderId → VenueOrderId` mapping for an order that has
-/// reached a terminal status, since cancel/modify can no longer act on it.
+/// Drops terminal order bindings by the reported client ID and exact venue ID.
 ///
 /// The dispatch path separately moves terminal identity into the bounded
 /// replay cache. That cache keeps the probed client index available when a
 /// terminal status arrives before its trailing `account_all_trades` frame.
 pub(crate) fn evict_terminal_mappings(
     report: &OrderStatusReport,
-    venue_id_map: &Arc<DashMap<ClientOrderId, VenueOrderId>>,
+    venue_id_map: &Arc<DashMap<ClientOrderId, VenueOrderBinding>>,
 ) {
-    if let Some(cloid) = &report.client_order_id {
-        venue_id_map.remove(cloid);
+    let venue_order_id = report.venue_order_id;
+    let local = VenueOrderBinding::Local(venue_order_id);
+
+    let removed = report.client_order_id.and_then(|cloid| {
+        venue_id_map.remove_if(&cloid, |_, binding| {
+            binding.venue_order_id() == venue_order_id
+        })
+    });
+
+    let fallback = ClientOrderId::new(venue_order_id.as_str());
+    venue_id_map.remove_if(&fallback, |_, binding| {
+        *binding == VenueOrderBinding::Observed(venue_order_id)
+    });
+
+    if removed.is_none_or(|(_, binding)| binding != local)
+        && let Some(cloid) = local_order_cloid_for_venue(venue_id_map, venue_order_id)
+    {
+        venue_id_map.remove_if(&cloid, |_, binding| *binding == local);
     }
+}
+
+fn local_order_cloid_for_venue(
+    venue_id_map: &DashMap<ClientOrderId, VenueOrderBinding>,
+    venue_order_id: VenueOrderId,
+) -> Option<ClientOrderId> {
+    venue_id_map.iter().find_map(|entry| {
+        (*entry.value() == VenueOrderBinding::Local(venue_order_id)).then_some(*entry.key())
+    })
 }
 
 /// Process-global instrument cache used by the HTTP report-gen path.
@@ -5203,18 +5421,21 @@ mod tests {
     }
 
     #[rstest]
-    fn evict_terminal_mappings_drops_venue_id_map_only() {
+    #[case::reported_cloid(true)]
+    #[case::missing_cloid(false)]
+    fn evict_terminal_mappings_drops_venue_id_map_only(#[case] reported_cloid: bool) {
         // cloid_map is intentionally retained so a trailing
         // account_all_trades frame can still translate its numeric
         // client_order_index back to the original cloid even after the
         // terminal-status frame arrived first.
         let cloid_map: Arc<DashMap<i64, ClientOrderId>> = Arc::new(DashMap::new());
-        let venue_id_map: Arc<DashMap<ClientOrderId, VenueOrderId>> = Arc::new(DashMap::new());
+        let venue_id_map: Arc<DashMap<ClientOrderId, VenueOrderBinding>> = Arc::new(DashMap::new());
         let original = cloid("MY-ORDER-001");
         cloid_map.insert(42, original);
-        venue_id_map.insert(original, voi("281476929510110"));
+        venue_id_map.insert(original, VenueOrderBinding::Local(voi("281476929510110")));
 
-        let report = stub_canceled_status_report("MY-ORDER-001");
+        let mut report = stub_canceled_status_report("MY-ORDER-001");
+        report.client_order_id = reported_cloid.then_some(original);
         evict_terminal_mappings(&report, &venue_id_map);
 
         assert!(
@@ -5225,13 +5446,19 @@ mod tests {
     }
 
     #[rstest]
-    fn evict_terminal_mappings_no_op_for_missing_cloid() {
-        let venue_id_map: Arc<DashMap<ClientOrderId, VenueOrderId>> = Arc::new(DashMap::new());
-        let mut report = stub_canceled_status_report("MY-ORDER-001");
-        report.client_order_id = None;
+    fn evict_terminal_mappings_preserves_other_venue_binding() {
+        let venue_id_map: Arc<DashMap<ClientOrderId, VenueOrderBinding>> = Arc::new(DashMap::new());
+        let cloid = cloid("MY-ORDER-001");
+        let binding = VenueOrderBinding::Local(voi("281476929510111"));
+        venue_id_map.insert(cloid, binding);
 
+        let report = stub_canceled_status_report("MY-ORDER-001");
         evict_terminal_mappings(&report, &venue_id_map);
-        assert_eq!(venue_id_map.len(), 0);
+
+        assert_eq!(
+            venue_id_map.get(&cloid).map(|entry| *entry.value()),
+            Some(binding)
+        );
     }
 
     #[rstest]

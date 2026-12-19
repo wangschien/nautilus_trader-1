@@ -45,10 +45,13 @@ use nautilus_common::live::get_runtime;
 use nautilus_common::{
     clients::{ExecutionClient, ExecutionReportTask},
     enums::{LogColor, LogLevel},
-    live::runner::{get_exec_event_sender, try_get_exec_event_sender},
+    live::{
+        runner::{get_exec_event_sender, try_get_data_event_sender, try_get_exec_event_sender},
+        sender::EventSender,
+    },
     log_debug,
     messages::{
-        ExecutionReport,
+        DataEvent, ExecutionReport,
         execution::{
             BatchCancelOrders, BatchModifyOrders, CancelAllOrders, CancelOrder,
             GenerateFillReports, GenerateOrderStatusReport, GenerateOrderStatusReports,
@@ -107,34 +110,40 @@ use crate::{
         credential::{Credential, scrub_auth},
         deployment,
         enums::{
-            LighterAccountTier, LighterCancelAllTimeInForce, LighterGroupingType,
-            LighterOrderStatus, LighterPositionMarginMode, LighterProductType,
-            LighterSelfTradeBehaviorMode, LighterSelfTradeEqualityMode, LighterTxStatus,
-            LighterTxType,
+            LighterAccountTier, LighterCancelAllTimeInForce, LighterDeployment,
+            LighterGroupingType, LighterOrderStatus, LighterPositionMarginMode, LighterProductType,
+            LighterSelfTradeBehaviorMode, LighterSelfTradeEqualityMode, LighterTradeType,
+            LighterTxStatus, LighterTxType,
         },
         parse::{
             parse_optional_millis_to_nanos, parse_price_from_ticks, parse_quantity_from_ticks,
             quantity_from_decimal,
         },
         rate_limit::{LighterTxRateLimiter, await_tx_quota, build_tx_rate_limiter, resolve_quota},
+        settlement::{BinaryOptionCloseBarrier, CloseBarrierRegistration},
         symbol::{
-            MARKET_ID_INFO_KEY, MarketRegistry, format_venue_symbol,
-            product_type_from_instrument_id,
+            MARKET_ID_INFO_KEY, MarketRegistry, binary_option_market_id_from_instrument_id,
+            format_binary_option_instrument_id_with_venue, format_instrument_id_with_venue,
+            format_venue_symbol, product_type_from_instrument_id,
         },
     },
     config::{
-        LighterExecutionClientConfig, validate_execution_venue, validate_execution_ws_url,
-        validate_market_order_slippage_bps, validate_proxy_url, validate_scheduled_cancel_timeout,
+        LighterBinaryOptionsConfig, LighterExecutionClientConfig,
+        validate_binary_options_for_deployment, validate_execution_venue,
+        validate_execution_ws_url, validate_market_order_slippage_bps, validate_proxy_url,
+        validate_scheduled_cancel_timeout,
     },
     http::{
         client::{LIGHTER_REST_PAGE_SIZE, LighterHttpClient, LighterRawHttpClient},
         error::LighterHttpError,
         models::{
-            LighterAccountDetail, LighterOrder, LighterSendTxRequest, LighterTrade, LighterTx,
+            LighterAccountDetail, LighterBinaryOptionPositions, LighterOrder, LighterSendTxRequest,
+            LighterTrade, LighterTx,
         },
         query::{
             LighterAccountActiveOrdersQuery, LighterAccountInactiveOrdersQuery,
-            LighterSortDirection, LighterTradeSortBy, LighterTradesQuery,
+            LighterOrderMarketType, LighterSortDirection, LighterTradeMarketType,
+            LighterTradeSortBy, LighterTradesQuery,
         },
     },
     signing::{
@@ -154,8 +163,9 @@ use crate::{
             DeferredOrderEvents, LIGHTER_INSTRUMENT_CACHE, MAX_RECONCILIATION_PAGES,
             ObservedChildFill, OrderIdentity, OrderReportLookup, OrderShapeSnapshot,
             PendingOrderAction, PendingSendTx, PendingSendTxKind, PendingTerminal,
-            TradeDedupSource, WsDispatchState, cache_instruments_for_reports, collect_order,
-            collect_order_while_pending, derive_market_order_price_ticks, evict_terminal_mappings,
+            TradeDedupSource, UnownedOrder, UnownedTrade, VenueOrderBinding, WsDispatchState,
+            cache_instruments_for_reports, collect_order, collect_order_while_pending,
+            derive_market_order_price_ticks, evict_terminal_mappings, fill_signed_qty,
             fills_for_order, lookup_create_order_status_report, nautilus_to_lighter_order_type,
             nautilus_to_lighter_tif, order_expiry_for, parse_http_order_to_report, price_to_ticks,
             quantity_to_ticks, tx_hash_matches, validate_day_order_expiry,
@@ -223,6 +233,8 @@ const NONCE_REFRESH_RETRY_MAX_DELAY: Duration = Duration::from_secs(30);
 // endpoint cannot stall connect for the HTTP retry budget.
 const ACCOUNT_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(10);
 const REFERRAL_ATTRIBUTION_TIMEOUT: Duration = Duration::from_secs(10);
+const BINARY_OPTIONS_STARTUP_RECOVERY_TIMEOUT: Duration = Duration::from_secs(10);
+const BINARY_OPTIONS_STARTUP_HISTORY_MAX_PAGES: usize = 5;
 
 /// Attribution window for a bare venue error frame. The frame carries no
 /// `tx_hash` or cloid; if the oldest pending sendTx was submitted within
@@ -264,6 +276,8 @@ pub struct LighterExecutionClient {
     dispatch: WsDispatchState,
     nonce_recovery_inflight: Arc<AtomicBool>,
     auth_refresh_notify: Arc<tokio::sync::Notify>,
+    binary_option_close_barrier: Arc<Mutex<BinaryOptionCloseBarrier>>,
+    binary_option_close_registration: Option<CloseBarrierRegistration>,
 }
 
 impl LighterExecutionClient {
@@ -302,6 +316,7 @@ impl LighterExecutionClient {
         validate_execution_venue(config.venue)?;
         validate_execution_ws_url(config.base_url_ws.as_deref())?;
         validate_proxy_url(config.proxy_url.as_ref())?;
+        validate_binary_options_for_deployment(config.deployment, config.binary_options.as_ref())?;
         anyhow::ensure!(
             core.venue == config.resolved_venue(),
             "Lighter execution core venue {} does not match configured venue {}",
@@ -400,13 +415,33 @@ impl LighterExecutionClient {
             dispatch: WsDispatchState::new(),
             nonce_recovery_inflight: Arc::new(AtomicBool::new(false)),
             auth_refresh_notify: Arc::new(tokio::sync::Notify::new()),
+            binary_option_close_barrier: Arc::new(Mutex::new(BinaryOptionCloseBarrier::default())),
+            binary_option_close_registration: None,
         })
+    }
+
+    fn ensure_binary_option_close_barrier_registered(&mut self) {
+        if self.binary_options_config().is_some()
+            && self.binary_option_close_registration.is_none()
+            && let Some(sender) = try_get_data_event_sender()
+        {
+            self.binary_option_close_registration = Some(CloseBarrierRegistration::new(
+                sender,
+                &self.binary_option_close_barrier,
+            ));
+        }
     }
 
     /// Returns a reference to the configuration.
     #[must_use]
     pub fn config(&self) -> &LighterExecutionClientConfig {
         &self.config
+    }
+
+    fn binary_options_config(&self) -> Option<&LighterBinaryOptionsConfig> {
+        (self.config.deployment == LighterDeployment::Lighter)
+            .then_some(self.config.binary_options.as_ref())
+            .flatten()
     }
 
     /// Returns `true` when the client holds resolved Lighter credentials.
@@ -807,17 +842,37 @@ impl LighterExecutionClient {
             .fetch_instrument_details(None)
             .await
             .context("failed to request Lighter instruments")?;
-        let instruments = self
+        let mut instruments = self
             .http_client
             .parse_instrument_details(&response, false)?;
+
+        if let Some(bo_config) = self.binary_options_config() {
+            let events = self
+                .http_client
+                .fetch_binary_option_events(bo_config)
+                .await
+                .context("failed to request Lighter binary option events")?;
+            let binary_options =
+                self.http_client
+                    .parse_binary_option_events(&events, Some(bo_config), false)?;
+            instruments.extend(binary_options);
+        }
+
         let count = instruments.len();
+        let data_sender = try_get_data_event_sender();
+
         for (instrument, _) in instruments {
             let current = LIGHTER_INSTRUMENT_CACHE
                 .get(&instrument.id())
                 .filter(|cached| cached.ts_init() > requested_at)
                 .map(|cached| cached.value().clone())
                 .unwrap_or(instrument);
-            Self::apply_instrument(&self.registry, &self.ws_client, current);
+            let is_binary_option = matches!(current, InstrumentAny::BinaryOption(_));
+            Self::apply_instrument(&self.registry, &self.ws_client, current.clone());
+            if is_binary_option && let Some(sender) = &data_sender {
+                let data = current.into();
+                let _ = sender.send(DataEvent::Data(data));
+            }
         }
 
         log::debug!(
@@ -955,6 +1010,206 @@ impl LighterExecutionClient {
                 );
             }
             None => {}
+        }
+    }
+
+    async fn recover_account_binary_options(&self, detail: Option<&LighterAccountDetail>) {
+        if self.binary_options_config().is_none() {
+            return;
+        }
+
+        let mut missing_ids = Vec::new();
+
+        match detail.and_then(|detail| detail.bo_positions.as_ref()) {
+            Some(LighterBinaryOptionPositions::Positions(positions)) => {
+                for pos in positions {
+                    if pos.market_id > 0 && self.registry.instrument_id(pos.market_id).is_none() {
+                        missing_ids.push(pos.market_id);
+                    }
+                }
+            }
+            Some(LighterBinaryOptionPositions::Malformed(_)) => {
+                log::warn!(
+                    "Lighter account detail returned malformed bo_positions; skipping binary option position recovery",
+                );
+            }
+            None => {}
+        }
+
+        let Some(credential) = self.credential.as_ref() else {
+            return;
+        };
+
+        let data_sender = try_get_data_event_sender();
+        let result = tokio::time::timeout(
+            BINARY_OPTIONS_STARTUP_RECOVERY_TIMEOUT,
+            self.recover_account_binary_options_inner(
+                credential,
+                data_sender.as_ref(),
+                &mut missing_ids,
+            ),
+        )
+        .await;
+
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                log::warn!(
+                    "Failed to recover Lighter binary option instruments during connect: {e:?}",
+                );
+            }
+            Err(_) => {
+                log::warn!("Timed out recovering Lighter binary option instruments during connect");
+            }
+        }
+    }
+
+    async fn recover_account_binary_options_inner(
+        &self,
+        credential: &Credential,
+        data_sender: Option<&EventSender<DataEvent>>,
+        missing_ids: &mut Vec<i64>,
+    ) -> anyhow::Result<()> {
+        // Recover known held bo_positions markets first so slow history probes cannot starve them.
+        if !missing_ids.is_empty() {
+            if let Err(e) = recover_binary_option_markets(
+                &self.http_client,
+                &self.registry,
+                &self.ws_client,
+                data_sender,
+                missing_ids,
+                None,
+                None,
+            )
+            .await
+            {
+                log::warn!(
+                    "Failed to recover held Lighter binary option markets during connect: {e:?}",
+                );
+            }
+
+            missing_ids.clear();
+        }
+
+        if let Ok(auth) = build_auth_token_for(credential) {
+            self.seed_bo_markets_from_inactive_orders(credential, &auth, missing_ids)
+                .await;
+            self.seed_bo_markets_from_trades(credential, &auth, missing_ids)
+                .await;
+        }
+
+        if missing_ids.is_empty() {
+            return Ok(());
+        }
+
+        recover_binary_option_markets(
+            &self.http_client,
+            &self.registry,
+            &self.ws_client,
+            data_sender,
+            missing_ids,
+            None,
+            None,
+        )
+        .await
+    }
+
+    async fn seed_bo_markets_from_inactive_orders(
+        &self,
+        credential: &Credential,
+        auth: &SecretString,
+        missing_ids: &mut Vec<i64>,
+    ) {
+        let mut cursor: Option<String> = None;
+        let mut seen_cursors = AHashSet::new();
+
+        for _ in 0..BINARY_OPTIONS_STARTUP_HISTORY_MAX_PAGES {
+            let inactive_query = Zeroizing::new(LighterAccountInactiveOrdersQuery {
+                authorization: None,
+                auth: Some(auth.clone()),
+                account_index: credential.account_index(),
+                market_id: None,
+                market_type: Some(LighterOrderMarketType::BinaryOptions),
+                ask_filter: None,
+                between_timestamps: None,
+                cursor: cursor.clone(),
+                limit: LIGHTER_REST_PAGE_SIZE,
+            });
+
+            let Ok(inactive) = self
+                .http_client
+                .get_account_inactive_orders(&inactive_query)
+                .await
+            else {
+                return;
+            };
+
+            for order in &inactive.orders {
+                if order.market_index > 0
+                    && self.registry.instrument_id(order.market_index).is_none()
+                {
+                    missing_ids.push(order.market_index);
+                }
+            }
+
+            match inactive.next_cursor {
+                Some(next) if !next.is_empty() && seen_cursors.insert(next.clone()) => {
+                    cursor = Some(next);
+                }
+                _ => break,
+            }
+        }
+    }
+
+    async fn seed_bo_markets_from_trades(
+        &self,
+        credential: &Credential,
+        auth: &SecretString,
+        missing_ids: &mut Vec<i64>,
+    ) {
+        let trades_query = Zeroizing::new(LighterTradesQuery {
+            authorization: None,
+            auth: Some(auth.clone()),
+            account_index: Some(credential.account_index()),
+            market_id: None,
+            sort_by: LighterTradeSortBy::Timestamp,
+            sort_dir: Some(LighterSortDirection::Desc),
+            cursor: None,
+            limit: LIGHTER_REST_PAGE_SIZE,
+            ..Default::default()
+        });
+
+        let Ok(trades) = self.http_client.get_trades(&trades_query).await else {
+            return;
+        };
+
+        for trade in &trades.trades {
+            if is_binary_option_trade(trade)
+                && trade.market_id > 0
+                && self.registry.instrument_id(trade.market_id).is_none()
+            {
+                missing_ids.push(trade.market_id);
+            }
+        }
+    }
+
+    async fn recover_startup_bo_markets(&self, startup_markets: &AHashSet<InstrumentId>) {
+        if self.binary_options_config().is_none() {
+            return;
+        }
+
+        let data_sender = try_get_data_event_sender();
+
+        for &instrument_id in startup_markets {
+            recover_binary_option_instrument_if_needed(
+                &self.http_client,
+                &self.registry,
+                &self.ws_client,
+                data_sender.as_ref(),
+                instrument_id,
+                None,
+            )
+            .await;
         }
     }
 
@@ -1695,7 +1950,11 @@ impl LighterExecutionClient {
                                 | NautilusWsMessage::Bar(_)
                                 | NautilusWsMessage::MarkPrice(_)
                                 | NautilusWsMessage::IndexPrice(_)
-                                | NautilusWsMessage::FundingRate(_),
+                                | NautilusWsMessage::FundingRate(_)
+                                | NautilusWsMessage::BinaryOptionMarketStats { .. }
+                                | NautilusWsMessage::BinaryOptionMarketStatsSubscriptionFailed {
+                                    ..
+                                },
                             ) => {}
                             None => {
                                 log::debug!("Lighter execution next_event returned None");
@@ -2286,13 +2545,13 @@ impl LighterExecutionClient {
                 )
             })?;
 
-        self.core.cache().try_order(&cmd.client_order_id)?;
+        let cache = self.core.cache();
+        let order = cache.try_order(&cmd.client_order_id)?;
 
         // Lighter cancel_order targets a single order by venue order_id.
-        // The map is populated on the first OrderStatusReport for the cloid.
         let voi = cmd
             .venue_order_id
-            .or_else(|| self.dispatch.lookup_venue_order_id(&cmd.client_order_id))
+            .or_else(|| self.order_venue_id_for_command(&order))
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "cannot cancel Lighter order {}: venue order_id not yet known \
@@ -2305,6 +2564,11 @@ impl LighterExecutionClient {
             .as_str()
             .parse()
             .with_context(|| format!("Lighter venue_order_id `{voi}` is not an integer index"))?;
+
+        {
+            let _events = self.dispatch.order_events.lock();
+            self.bind_cached_order_venue_id(&order, voi);
+        }
 
         Ok(CancelOrderPlan {
             command_id: Some(cmd.command_id),
@@ -2504,16 +2768,25 @@ impl LighterExecutionClient {
             .lock()
             .contains_key(&cmd.client_order_id);
 
-        let publication_pending = self
-            .dispatch
-            .order_identity(&cmd.client_order_id)
-            .is_some_and(|identity| {
-                identity
-                    .publication_pending(self.core.cache().order(&cmd.client_order_id).as_deref())
-            });
+        let identity = self.dispatch.order_identity(&cmd.client_order_id);
+
+        let publication_pending = identity.as_ref().is_some_and(|identity| {
+            identity.publication_pending(self.core.cache().order(&cmd.client_order_id).as_deref())
+        });
 
         if !terminal_pending && !publication_pending && self.dispatch.set_pending_modify_action(cmd)
         {
+            if identity.is_none() {
+                let cache = self.core.cache();
+                if let Some(order) = cache.order_ref(&cmd.client_order_id)
+                    && let Some(venue_order_id) = cmd
+                        .venue_order_id
+                        .or_else(|| self.order_venue_id_for_command(&order))
+                {
+                    self.bind_cached_order_venue_id(&order, venue_order_id);
+                }
+            }
+
             return true;
         }
 
@@ -2560,9 +2833,10 @@ impl LighterExecutionClient {
                 )
             })?;
 
+        let order = self.core.cache().try_order_owned(&cmd.client_order_id)?;
         let voi = cmd
             .venue_order_id
-            .or_else(|| self.dispatch.lookup_venue_order_id(&cmd.client_order_id))
+            .or_else(|| self.order_venue_id_for_command(&order))
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "cannot modify Lighter order {}: venue order_id not yet known \
@@ -2576,7 +2850,6 @@ impl LighterExecutionClient {
             .parse()
             .with_context(|| format!("Lighter venue_order_id `{voi}` is not an integer index"))?;
 
-        let order = self.core.cache().try_order_owned(&cmd.client_order_id)?;
         let instrument = self
             .core
             .cache()
@@ -2733,6 +3006,32 @@ impl LighterExecutionClient {
             trigger_price: trigger_price_ticks,
             order_version,
         })
+    }
+
+    fn order_venue_id_for_command(&self, order: &OrderAny) -> Option<VenueOrderId> {
+        let cloid = order.client_order_id();
+        let mapped = self.dispatch.lookup_venue_order_id(&cloid)?;
+        let confirmed = self
+            .dispatch
+            .order_identity(&cloid)
+            .and_then(|identity| identity.venue_order_id())
+            .or_else(|| order.venue_order_id());
+
+        Some(confirmed.unwrap_or(mapped))
+    }
+
+    fn bind_cached_order_venue_id(&self, order: &OrderAny, venue_order_id: VenueOrderId) {
+        let cloid = order.client_order_id();
+
+        if order.venue_order_id() == Some(venue_order_id)
+            && order.account_id() == Some(self.core.account_id)
+            && !order.is_closed()
+            && self.dispatch.order_identity(&cloid).is_none()
+        {
+            self.dispatch
+                .venue_id_map
+                .insert(cloid, VenueOrderBinding::Local(venue_order_id));
+        }
     }
 
     /// Submit Lighter's native `UpdateLeverage` tx (`tx_type = 20`).
@@ -5769,8 +6068,12 @@ fn confirm_modify_order(
 
     if let (Some(version), Some(venue_order_id)) = (owned_version, venue_order_id) {
         identity.record_order_version(venue_order_id, Some(version));
+
         if requested_version.is_some() {
-            context.dispatch.venue_id_map.insert(cloid, venue_order_id);
+            context
+                .dispatch
+                .venue_id_map
+                .insert(cloid, VenueOrderBinding::Local(venue_order_id));
         }
     }
 
@@ -7072,15 +7375,52 @@ impl LighterExecutionClient {
         }
 
         let mut market_index = registry.market_index(&id);
-        if let Some(product_type) = product_type_from_instrument_id(&id)
+
+        let product_type = match &instrument {
+            InstrumentAny::CryptoPerpetual(_) => Some(LighterProductType::Perp),
+            InstrumentAny::CurrencyPair(_) => Some(LighterProductType::Spot),
+            InstrumentAny::BinaryOption(_) => Some(LighterProductType::BinaryOptions),
+            _ => product_type_from_instrument_id(&id),
+        };
+
+        if let Some(product_type) = product_type
             && let Some(venue_index) = instrument
                 .info()
                 .and_then(|info| info.get_i64(MARKET_ID_INFO_KEY))
-            && venue_index >= 0
             && market_index != Some(venue_index)
         {
-            registry.insert(venue_index, format_venue_symbol(&id), product_type);
-            market_index = Some(venue_index);
+            let valid_index = match product_type {
+                LighterProductType::BinaryOptions => venue_index > 0,
+                _ => venue_index >= 0,
+            };
+
+            if valid_index {
+                let raw_symbol = instrument.raw_symbol();
+
+                let (venue_symbol, expected_id) = match product_type {
+                    LighterProductType::BinaryOptions => (
+                        raw_symbol.as_str(),
+                        format_binary_option_instrument_id_with_venue(
+                            raw_symbol.as_str(),
+                            venue_index,
+                            registry.venue(),
+                        ),
+                    ),
+                    _ => {
+                        let symbol = format_venue_symbol(&id);
+
+                        (
+                            symbol,
+                            format_instrument_id_with_venue(symbol, product_type, registry.venue()),
+                        )
+                    }
+                };
+
+                if expected_id == id {
+                    registry.insert(venue_index, venue_symbol, product_type);
+                    market_index = Some(venue_index);
+                }
+            }
         }
 
         if let Some(market_index) = market_index {
@@ -7092,6 +7432,10 @@ impl LighterExecutionClient {
 
 #[async_trait(?Send)]
 impl ExecutionClient for LighterExecutionClient {
+    fn provides_bulk_position_coverage(&self, instrument_id: InstrumentId) -> bool {
+        product_type_from_instrument_id(&instrument_id) != Some(LighterProductType::BinaryOptions)
+    }
+
     fn is_connected(&self) -> bool {
         self.core.is_connected()
     }
@@ -7144,6 +7488,8 @@ impl ExecutionClient for LighterExecutionClient {
         self.emitter.set_sender(sender);
         self.subscribe_applied_fills();
 
+        self.ensure_binary_option_close_barrier_registered();
+
         if self.core.is_started() {
             return Ok(());
         }
@@ -7193,6 +7539,7 @@ impl ExecutionClient for LighterExecutionClient {
 
     async fn connect(&mut self) -> anyhow::Result<()> {
         self.subscribe_instruments();
+        self.ensure_binary_option_close_barrier_registered();
 
         if self.core.is_connected() && self.pending_tasks.is_open() {
             return Ok(());
@@ -7264,6 +7611,9 @@ impl ExecutionClient for LighterExecutionClient {
             )
             .await;
         }
+
+        self.recover_account_binary_options(account_detail.as_ref())
+            .await;
 
         if let Err(e) = self.submit_integrator_auto_approval().await {
             // Bail on venue 21149 ("integrator is not approved") so the
@@ -7700,18 +8050,16 @@ impl ExecutionClient for LighterExecutionClient {
         let cancellation_token = self.cancellation_token.clone();
         let client_order_id = cmd.client_order_id;
         let venue_order_id = cmd.venue_order_id;
+        let instrument_id = cmd.instrument_id;
+        let bo_ws_client = self
+            .binary_options_config()
+            .is_some()
+            .then(|| self.ws_client.clone());
+        let data_sender = try_get_data_event_sender();
         let child_context = self.child_probe_context();
         let collection_context = child_context.clone();
         let lookup_registry = Arc::clone(&registry);
         let collection_dispatch = dispatch.clone();
-
-        let lookup = OrderReportLookup::new(
-            &registry,
-            &dispatch,
-            cmd.instrument_id,
-            cmd.client_order_id.as_ref(),
-            cmd.venue_order_id.as_ref(),
-        );
 
         Some(ExecutionReportTask::new(
             async move {
@@ -7727,7 +8075,18 @@ impl ExecutionClient for LighterExecutionClient {
                     return Ok(None);
                 }
 
-                let lookup = lookup?;
+                let lookup = resolve_order_report_lookup(
+                    &http,
+                    &lookup_registry,
+                    bo_ws_client.as_ref(),
+                    data_sender.as_ref(),
+                    &collection_dispatch,
+                    instrument_id,
+                    client_order_id.as_ref(),
+                    venue_order_id.as_ref(),
+                )
+                .await?;
+
                 verify_key.await?;
                 let order = collect_order_for_report(
                     &http,
@@ -7862,7 +8221,7 @@ impl ExecutionClient for LighterExecutionClient {
     ) -> Option<ExecutionReportTask<Vec<FillReport>>> {
         let client = self.report_client();
         let verify_key = self.verify_report_api_key();
-        let instruments = self.report_instruments(cmd.instrument_id);
+        let mut instruments = self.report_instruments(cmd.instrument_id);
         let core = self.core.clone();
         let dispatch = self.dispatch.clone();
         let cancellation_token = self.cancellation_token.clone();
@@ -7874,7 +8233,7 @@ impl ExecutionClient for LighterExecutionClient {
                 verify_key.await?;
                 let mut markets = BTreeSet::new();
                 let result = client
-                    .collect_fill_reports(&command, &instruments, &mut markets)
+                    .collect_fill_reports(&command, &mut instruments, &mut markets, None)
                     .await;
                 Ok((markets, result))
             },
@@ -7941,6 +8300,21 @@ impl ExecutionClient for LighterExecutionClient {
         }
 
         self.bind_order_report_child(cmd);
+
+        if self.binary_options_config().is_some()
+            && let Some(instrument_id) = cmd.instrument_id
+        {
+            let data_sender = try_get_data_event_sender();
+            recover_binary_option_instrument_if_needed(
+                &self.http_client,
+                &self.registry,
+                &self.ws_client,
+                data_sender.as_ref(),
+                instrument_id,
+                None,
+            )
+            .await;
+        }
 
         let lookup = OrderReportLookup::new(
             &self.registry,
@@ -8043,7 +8417,7 @@ impl ExecutionClient for LighterExecutionClient {
         cmd: GenerateFillReports,
     ) -> anyhow::Result<Vec<FillReport>> {
         self.verify_report_api_key().await?;
-        let reports = self.paginate_fill_reports(&cmd).await?.reports;
+        let reports = self.paginate_fill_reports(&cmd, None).await?.reports;
         Self::log_report_receipt(reports.len(), "FillReport", cmd.log_receipt_level);
         Ok(reports)
     }
@@ -8064,6 +8438,14 @@ impl ExecutionClient for LighterExecutionClient {
     async fn generate_mass_status(
         &self,
         lookback_mins: Option<u64>,
+    ) -> anyhow::Result<Option<ExecutionMassStatus>> {
+        self.generate_startup_mass_status(lookback_mins, &[]).await
+    }
+
+    async fn generate_startup_mass_status(
+        &self,
+        lookback_mins: Option<u64>,
+        instrument_ids: &[InstrumentId],
     ) -> anyhow::Result<Option<ExecutionMassStatus>> {
         self.verify_report_api_key().await?;
         let ts_init = self.clock.get_time_ns();
@@ -8106,160 +8488,61 @@ impl ExecutionClient for LighterExecutionClient {
         let position_cmd =
             GeneratePositionStatusReports::new(UUID4::new(), ts_init, None, None, None, None, None);
 
-        let mut fills = fill_reports_for_mass_status(self.paginate_fill_reports(&fill_cmd).await)
-            .context("Lighter fill reconciliation failed")?;
-        let fill_reports = &fills.reports;
-        let withheld_instruments = &mut fills.withheld_instruments;
-        Self::log_report_receipt(fill_reports.len(), "FillReport", fill_cmd.log_receipt_level);
+        let startup_markets: AHashSet<_> = instrument_ids.iter().copied().collect();
+        let (initial_reports, _, initial_coverage) = self.cached_position_reports(&position_cmd)?;
+        let initial_positions = (initial_reports, initial_coverage);
+        let (mut order_reports, mut fills, mut reports_complete) = self
+            .collect_mass_status_reports(&order_cmd, &fill_cmd, &startup_markets)
+            .await?;
 
-        // Preserve successful reports if a later market or history page fails.
-        // Retry the active leg only when the failed request produced nothing.
-        let order_result = self
-            .collect_order_reports(&order_cmd, Some(fill_reports))
-            .await;
+        // Retention can cut through trades with the same timestamp
+        let retained_start = fills
+            .oldest_served
+            .and_then(|oldest| oldest.checked_add(DurationNanos::new(1)));
 
-        let (mut order_reports, mut reports_complete) = match order_result {
-            Ok(reports) => (reports, true),
-            Err(e) => {
-                withheld_instruments.extend(withheld_order_instruments(&e));
-                log::warn!(
-                    "Lighter order report generation failed: {}",
-                    scrub_auth(&format!("{e:#}")),
-                );
-                let partial = partial_order_reports(&e);
-                let reports = if partial.is_empty() {
-                    let mut active_cmd = GenerateOrderStatusReports::new(
-                        UUID4::new(),
-                        ts_init,
-                        true,
-                        None,
-                        None,
-                        None,
-                        None,
-                        None,
-                    );
-
-                    active_cmd.log_receipt_level = LogLevel::Debug;
-                    let active_result = self
-                        .collect_order_reports(&active_cmd, Some(fill_reports))
-                        .await;
-
-                    match active_result {
-                        Ok(reports) => reports,
-                        Err(e) => {
-                            withheld_instruments.extend(withheld_order_instruments(&e));
-                            log::warn!(
-                                "Lighter active order report generation incomplete: {}",
-                                scrub_auth(&format!("{e:#}")),
-                            );
-                            partial_order_reports(&e)
-                        }
-                    }
-                } else {
-                    partial
-                };
-
-                (reports, false)
-            }
+        let history_start = match (lookback_start, retained_start) {
+            (Some(start), _) if fills.covers_window => Some(start),
+            (Some(start), Some(oldest)) => Some(start.max(oldest)),
+            (_, oldest) => oldest,
         };
 
-        let mut reported_orders: AHashSet<VenueOrderId> = order_reports
-            .iter()
-            .map(|report| report.venue_order_id)
-            .collect();
-        let mut fill_markets: Vec<i64> = fill_reports
-            .iter()
-            .filter(|report| !reported_orders.contains(&report.venue_order_id))
-            .filter_map(|report| self.registry.market_index(&report.instrument_id))
-            .collect::<AHashSet<_>>()
+        let mut position_result = self
+            .startup_positions(
+                &position_cmd,
+                &initial_positions,
+                history_start,
+                &startup_markets,
+                &mut order_reports,
+                &mut fills,
+            )
+            .await?;
+        // Omit binary option orders and fills from startup mass status until position and
+        // settlement reconciliation are implemented, preventing phantom open exposure.
+        order_reports.retain(|report| !is_binary_option_instrument(report.instrument_id));
+
+        let fill_reports: Vec<_> = fills
+            .reports
             .into_iter()
+            .filter(|report| !is_binary_option_instrument(report.instrument_id))
             .collect();
-        fill_markets.sort_unstable();
-        for market_index in fill_markets {
-            let Some(instrument_id) = self.registry.instrument_id(market_index) else {
-                reports_complete = false;
-                continue;
-            };
-
-            let mut order_cmd = GenerateOrderStatusReports::new(
-                UUID4::new(),
-                ts_init,
-                false,
-                Some(instrument_id),
-                lookback_start,
-                None,
-                None,
-                None,
-            );
-
-            order_cmd.log_receipt_level = LogLevel::Debug;
-            let order_result = self
-                .collect_order_reports(&order_cmd, Some(fill_reports))
-                .await;
-            reports_complete &= order_result.is_ok();
-            let reports = match order_result {
-                Ok(reports) => reports,
-                Err(e) => {
-                    withheld_instruments.extend(withheld_order_instruments(&e));
-                    log::warn!(
-                        "Lighter order report generation failed: {}",
-                        scrub_auth(&format!("{e:#}")),
-                    );
-                    partial_order_reports(&e)
-                }
-            };
-
-            reported_orders.extend(reports.iter().map(|report| report.venue_order_id));
-            order_reports.extend(reports);
-        }
-
-        if fill_reports
-            .iter()
-            .any(|report| !reported_orders.contains(&report.venue_order_id))
-        {
-            reports_complete = false;
-        }
-
-        let FillSweep {
-            reports: mut fill_reports,
-            withheld_instruments,
-            ..
-        } = self.recheck_mass_status_reports(&mut order_reports, fills, &mut reports_complete);
-        for fill_report in &mut fill_reports {
-            if let Some(client_order_id) = order_reports
-                .iter()
-                .find(|order_report| order_report.venue_order_id == fill_report.venue_order_id)
-                .and_then(|order_report| order_report.client_order_id)
-            {
-                fill_report.client_order_id = Some(client_order_id);
-            }
-        }
 
         self.publish_terminal_fill_bundles(&mut order_reports, &fill_reports)?;
 
-        let position_result = self.cached_position_reports(&position_cmd);
-        let (mut position_reports, mut position_coverage) = match position_result {
-            Ok((reports, complete, coverage)) => {
-                reports_complete &= complete;
-                (reports, coverage)
-            }
-            Err(e) => {
-                reports_complete = false;
-                log::warn!("Lighter position report generation failed: {e:#}");
-                (Vec::new(), None)
-            }
-        };
+        position_result
+            .0
+            .retain(|report| !fills.withheld_instruments.contains(&report.instrument_id));
 
-        position_reports.retain(|report| !withheld_instruments.contains(&report.instrument_id));
-
-        if let Some(skipped) = &mut position_coverage {
+        if let Some(skipped) = &mut position_result.2 {
             skipped.extend(
-                withheld_instruments
+                fills
+                    .withheld_instruments
                     .iter()
                     .filter_map(|id| self.registry.market_index(id)),
             );
         }
 
+        let (mut position_reports, positions_complete, position_coverage) = position_result;
+        reports_complete &= positions_complete && fills.withheld_instruments.is_empty();
         Self::log_report_receipt(
             position_reports.len(),
             "PositionStatusReport",
@@ -8267,58 +8550,16 @@ impl ExecutionClient for LighterExecutionClient {
         );
 
         if lookback_start.is_some() {
-            let touched_instruments: AHashSet<InstrumentId> = order_reports
+            let touched = order_reports
                 .iter()
                 .map(|report| report.instrument_id)
-                .chain(fill_reports.iter().map(|report| report.instrument_id))
-                .collect();
-            let position_instruments: AHashSet<InstrumentId> = position_reports
-                .iter()
-                .map(|report| report.instrument_id)
-                .collect();
-            let cache = self.core.cache();
-            let mut touched_instruments: Vec<InstrumentId> =
-                touched_instruments.into_iter().collect();
-            touched_instruments.sort_unstable();
-            for instrument_id in touched_instruments {
-                let Some(instrument) = cache.instrument(&instrument_id) else {
-                    reports_complete = false;
-                    continue;
-                };
-
-                if !matches!(instrument, InstrumentAny::CryptoPerpetual(_)) {
-                    continue;
-                }
-
-                let Some(market_id) = self.registry.market_index(&instrument_id) else {
-                    reports_complete = false;
-                    continue;
-                };
-
-                if !position_coverage
-                    .as_ref()
-                    .is_some_and(|skipped| !skipped.contains(&market_id))
-                {
-                    reports_complete = false;
-                    continue;
-                }
-
-                if position_instruments.contains(&instrument_id) {
-                    continue;
-                }
-
-                position_reports.push(PositionStatusReport::new(
-                    self.core.account_id,
-                    instrument_id,
-                    PositionSide::Flat,
-                    Quantity::zero(instrument.size_precision()),
-                    ts_init,
-                    ts_init,
-                    Some(UUID4::new()),
-                    None,
-                    None,
-                ));
-            }
+                .chain(fill_reports.iter().map(|report| report.instrument_id));
+            reports_complete &= self.add_flat_mass_status_positions(
+                &mut position_reports,
+                position_coverage.as_ref(),
+                touched,
+                ts_init,
+            );
         }
 
         let mut mass_status = ExecutionMassStatus::new(
@@ -8359,9 +8600,23 @@ impl Drop for AppliedFillSubscription {
 // market have already been evicted by newer trades in other markets.
 struct FillSweep {
     reports: Vec<FillReport>,
-    order_versions: AHashMap<TradeId, Option<u64>>,
+    trade_metadata: AHashMap<TradeId, RestTradeMetadata>,
     covers_window: bool,
+    oldest_served: Option<UnixNanos>,
     withheld_instruments: AHashSet<InstrumentId>,
+}
+
+#[derive(Clone, Debug)]
+struct RestTradeMetadata {
+    order_version: Option<u64>,
+    position_before: Option<Decimal>,
+}
+
+struct StartupTradeRecovery {
+    cutoff: UnixNanos,
+    history_start: Option<UnixNanos>,
+    deadline: tokio::time::Instant,
+    attempted: AHashSet<VenueOrderId>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -8370,6 +8625,286 @@ struct IncompleteOrderReports {
     reports: Vec<OrderStatusReport>,
     withheld_instruments: AHashSet<InstrumentId>,
     detail: String,
+}
+
+fn fill_in_startup_window(
+    fill: &FillReport,
+    ts_start: UnixNanos,
+    initial: Option<&PositionStatusReport>,
+    current: Decimal,
+    position_before: Option<Decimal>,
+) -> bool {
+    if let (Some(initial), Some(before)) = (initial, position_before) {
+        let opening = initial.signed_decimal_qty;
+        let after = before + fill_signed_qty(fill);
+        if current == after && opening == after {
+            return false;
+        }
+    }
+
+    fill.ts_event >= ts_start
+}
+
+fn position_change_fills(
+    fills: &mut [(&FillReport, Option<Decimal>)],
+    opening: Decimal,
+    mut current: Decimal,
+) -> Option<AHashSet<TradeId>> {
+    if opening == current {
+        return None;
+    }
+
+    fills.sort_unstable_by_key(|(fill, _)| std::cmp::Reverse(fill.ts_event));
+    let mut matched = AHashSet::new();
+    let mut ordered = fills.iter().peekable();
+    while let Some(&(fill, before)) = ordered.next() {
+        let before = before?;
+        if before + fill_signed_qty(fill) != current
+            || ordered
+                .peek()
+                .is_some_and(|(next, _)| next.ts_event == fill.ts_event)
+        {
+            return None;
+        }
+
+        matched.insert(fill.trade_id);
+        if before == opening {
+            return Some(matched);
+        }
+
+        current = before;
+    }
+
+    None
+}
+
+fn rest_position_changes(
+    fills: &[&FillReport],
+    metadata: &AHashMap<TradeId, RestTradeMetadata>,
+    baseline: &AHashMap<InstrumentId, &PositionStatusReport>,
+    positions: &[PositionStatusReport],
+    live: &AHashMap<InstrumentId, Option<&UnownedTrade>>,
+    included: &AHashMap<InstrumentId, UnixNanos>,
+) -> AHashMap<InstrumentId, AHashSet<TradeId>> {
+    let mut by_market = AHashMap::new();
+
+    for &fill in fills {
+        let id = fill.instrument_id;
+
+        let Some(initial) = baseline.get(&id) else {
+            continue;
+        };
+
+        let opening = initial.signed_decimal_qty;
+        let opening = match (live.get(&id), included.get(&id)) {
+            (None, _) => opening,
+            (Some(_), Some(ts)) if fill.ts_event > *ts => opening,
+            (Some(Some(trade)), None)
+                if trade.position_before == Some(opening)
+                    && fill.ts_event >= trade.fill.ts_event =>
+            {
+                opening + trade.signed_qty()
+            }
+            _ => continue,
+        };
+
+        let before = metadata
+            .get(&fill.trade_id)
+            .and_then(|trade| trade.position_before);
+        let (_, fills) = by_market.entry(id).or_insert_with(|| (opening, Vec::new()));
+        fills.push((fill, before));
+    }
+
+    by_market
+        .into_iter()
+        .filter_map(|(id, (opening, mut fills))| {
+            let current = position_exposure(positions, id);
+            position_change_fills(&mut fills, opening, current).map(|matched| (id, matched))
+        })
+        .collect()
+}
+
+fn single_startup_trades(
+    live: &AHashMap<TradeId, UnownedTrade>,
+) -> AHashMap<InstrumentId, Option<&UnownedTrade>> {
+    let mut by_market = AHashMap::new();
+    for trade in live.values() {
+        by_market
+            .entry(trade.fill.instrument_id)
+            .and_modify(|single| *single = None)
+            .or_insert(Some(trade));
+    }
+
+    by_market
+}
+
+fn startup_trades_by_market(
+    live: &AHashMap<TradeId, UnownedTrade>,
+) -> AHashMap<InstrumentId, Vec<&UnownedTrade>> {
+    let mut by_market = AHashMap::new();
+    for trade in live.values() {
+        by_market
+            .entry(trade.fill.instrument_id)
+            .or_insert_with(Vec::new)
+            .push(trade);
+    }
+
+    by_market
+}
+
+fn startup_trade_chain(mut trades: Vec<&UnownedTrade>) -> Option<(Decimal, Decimal, UnixNanos)> {
+    trades.sort_unstable_by_key(|trade| trade.fill.ts_event);
+    let (first, rest) = trades.split_first()?;
+    let before = first.position_before?;
+    let mut after = before + first.signed_qty();
+    let mut timestamp = first.fill.ts_event;
+    for trade in rest {
+        if trade.fill.ts_event == timestamp || trade.position_before != Some(after) {
+            return None;
+        }
+
+        after += trade.signed_qty();
+        timestamp = trade.fill.ts_event;
+    }
+
+    Some((before, after, timestamp))
+}
+
+fn position_exposure(reports: &[PositionStatusReport], instrument: InstrumentId) -> Decimal {
+    reports
+        .iter()
+        .find(|report| report.instrument_id == instrument)
+        .map_or(Decimal::ZERO, |report| report.signed_decimal_qty)
+}
+
+fn combine_startup_fills(
+    orders: &[OrderStatusReport],
+    executed: &mut AHashMap<InstrumentId, Decimal>,
+    live: &mut AHashMap<TradeId, UnownedTrade>,
+    included: &AHashMap<InstrumentId, UnixNanos>,
+) -> Vec<Arc<FillReport>> {
+    if included.is_empty()
+        && !live
+            .values()
+            .any(|trade| executed.contains_key(&trade.fill.instrument_id))
+    {
+        return Vec::new();
+    }
+
+    let orders: AHashMap<_, _> = orders
+        .iter()
+        .map(|order| (order.venue_order_id, order))
+        .collect();
+
+    let unpaired: AHashSet<_> = live
+        .values()
+        .filter(|trade| {
+            orders.get(&trade.fill.venue_order_id).is_none_or(|order| {
+                fills_for_order(order, std::iter::once(trade.fill.as_ref()))
+                    .next()
+                    .is_none()
+            })
+        })
+        .map(|trade| trade.fill.instrument_id)
+        .collect();
+
+    let mut combined = Vec::new();
+    live.retain(|_, trade| {
+        let market = trade.fill.instrument_id;
+        if unpaired.contains(&market) {
+            return true;
+        }
+
+        if !included.contains_key(&market) {
+            let Some(exposure) = executed.get_mut(&market) else {
+                return true;
+            };
+
+            *exposure += trade.signed_qty();
+        }
+
+        combined.push(Arc::clone(&trade.fill));
+        false
+    });
+
+    combined
+}
+
+fn startup_status_revision(report: &OrderStatusReport) -> (UnixNanos, bool, Decimal) {
+    (
+        report.ts_last,
+        report.order_status.is_closed(),
+        report.filled_qty.as_decimal(),
+    )
+}
+
+fn startup_order_needs_history(
+    report: &OrderStatusReport,
+    recovery: &StartupTradeRecovery,
+    streamed_orders: &AHashSet<VenueOrderId>,
+) -> bool {
+    let older = recovery
+        .history_start
+        .is_none_or(|start| report.ts_accepted < start);
+    older
+        && (startup_has_current_terminal(report, recovery.cutoff, streamed_orders)
+            || (report.order_status == OrderStatus::PartiallyFilled
+                && streamed_orders.contains(&report.venue_order_id)))
+}
+
+fn startup_has_current_terminal(
+    report: &OrderStatusReport,
+    cutoff: UnixNanos,
+    streamed_orders: &AHashSet<VenueOrderId>,
+) -> bool {
+    report.order_status == OrderStatus::Filled
+        && (report.ts_last >= cutoff || streamed_orders.contains(&report.venue_order_id))
+}
+
+fn merge_startup_order_status(
+    current: &mut OrderStatusReport,
+    streamed: &OrderStatusReport,
+    ts_start: UnixNanos,
+    recover_partial: bool,
+) -> bool {
+    if streamed.order_status != OrderStatus::Filled
+        && !(recover_partial && streamed.order_status == OrderStatus::PartiallyFilled)
+    {
+        return false;
+    }
+
+    if !current.order_status.is_closed()
+        && streamed.filled_qty >= current.filled_qty
+        && startup_status_revision(streamed) > startup_status_revision(current)
+    {
+        let client_order_id = current.client_order_id.or(streamed.client_order_id);
+        *current = streamed.clone();
+        current.client_order_id = client_order_id;
+        return true;
+    }
+
+    current.order_status == OrderStatus::Filled
+        && streamed.order_status == OrderStatus::Filled
+        && streamed.ts_init >= ts_start
+}
+
+fn startup_fills_missing<'a>(
+    report: &'a OrderStatusReport,
+    order: Option<&OrderAny>,
+    fills: impl Iterator<Item = &'a FillReport>,
+) -> bool {
+    let mut seen = AHashSet::new();
+
+    let native: Decimal = fills_for_order(report, fills)
+        .filter(|fill| {
+            order.is_none_or(|order| !order.trade_ids().contains(&&fill.trade_id))
+                && seen.insert(fill.trade_id)
+        })
+        .map(|fill| fill.last_qty.as_decimal())
+        .sum();
+
+    let booked = order.map_or(Decimal::ZERO, |order| order.filled_qty().as_decimal());
+    report.filled_qty.as_decimal() > native + booked
 }
 
 fn incomplete_order_reports(
@@ -8412,8 +8947,9 @@ fn fill_reports_for_mass_status(result: anyhow::Result<FillSweep>) -> anyhow::Re
             );
             Ok(FillSweep {
                 reports: Vec::new(),
-                order_versions: AHashMap::new(),
+                trade_metadata: AHashMap::new(),
                 covers_window: false,
+                oldest_served: None,
                 withheld_instruments: AHashSet::new(),
             })
         }
@@ -8422,6 +8958,1224 @@ fn fill_reports_for_mass_status(result: anyhow::Result<FillSweep>) -> anyhow::Re
 }
 
 impl LighterExecutionClient {
+    fn add_flat_mass_status_positions(
+        &self,
+        position_reports: &mut Vec<PositionStatusReport>,
+        position_coverage: Option<&AHashSet<i64>>,
+        touched: impl Iterator<Item = InstrumentId>,
+        ts_init: UnixNanos,
+    ) -> bool {
+        let touched_instruments: AHashSet<_> = touched.collect();
+        if touched_instruments.is_empty() {
+            return true;
+        }
+
+        let position_instruments: AHashSet<InstrumentId> = position_reports
+            .iter()
+            .map(|report| report.instrument_id)
+            .collect();
+        let cache = self.core.cache();
+        let mut touched_instruments: Vec<InstrumentId> = touched_instruments.into_iter().collect();
+        let mut complete = true;
+        touched_instruments.sort_unstable();
+
+        for instrument_id in touched_instruments {
+            let Some(instrument) = cache.instrument(&instrument_id) else {
+                complete = false;
+                continue;
+            };
+
+            if !matches!(instrument, InstrumentAny::CryptoPerpetual(_)) {
+                continue;
+            }
+
+            let Some(market_id) = self.registry.market_index(&instrument_id) else {
+                complete = false;
+                continue;
+            };
+
+            if !position_coverage.is_some_and(|skipped| !skipped.contains(&market_id)) {
+                complete = false;
+                continue;
+            }
+
+            if position_instruments.contains(&instrument_id) {
+                continue;
+            }
+
+            position_reports.push(PositionStatusReport::new(
+                self.core.account_id,
+                instrument_id,
+                PositionSide::Flat,
+                Quantity::zero(instrument.size_precision()),
+                ts_init,
+                ts_init,
+                Some(UUID4::new()),
+                None,
+                None,
+            ));
+        }
+
+        complete
+    }
+
+    async fn collect_mass_status_reports(
+        &self,
+        order_cmd: &GenerateOrderStatusReports,
+        fill_cmd: &GenerateFillReports,
+        startup_markets: &AHashSet<InstrumentId>,
+    ) -> anyhow::Result<(Vec<OrderStatusReport>, FillSweep, bool)> {
+        let mut fills = fill_reports_for_mass_status(
+            self.paginate_fill_reports(fill_cmd, Some(startup_markets))
+                .await,
+        )
+        .context("Lighter fill reconciliation failed")?;
+
+        // Retain settled binary option recovery above, then omit binary option fills from
+        // mass-status order fan-out until position and settlement reconciliation land.
+        fills
+            .reports
+            .retain(|report| !is_binary_option_instrument(report.instrument_id));
+        fills
+            .withheld_instruments
+            .retain(|id| !is_binary_option_instrument(*id));
+
+        let fill_reports = &fills.reports;
+        let withheld_instruments = &mut fills.withheld_instruments;
+        Self::log_report_receipt(fill_reports.len(), "FillReport", fill_cmd.log_receipt_level);
+
+        self.recover_startup_bo_markets(startup_markets).await;
+
+        let mut order_scope = if startup_markets.is_empty() {
+            vec![None]
+        } else {
+            startup_markets
+                .iter()
+                .filter(|id| {
+                    !is_binary_option_instrument(**id) && self.registry.market_index(id).is_some()
+                })
+                .map(|id| Some(*id))
+                .collect::<Vec<_>>()
+        };
+
+        order_scope.sort_unstable();
+
+        let mut order_reports = Vec::new();
+        let mut reports_complete = true;
+
+        for instrument_id in order_scope {
+            let mut order_cmd = order_cmd.clone();
+            order_cmd.instrument_id = instrument_id;
+            let (reports, complete) = self
+                .collect_mass_status_orders(&order_cmd, fill_reports, withheld_instruments)
+                .await;
+            order_reports.extend(reports);
+            reports_complete &= complete;
+        }
+
+        let mut reported_orders: AHashSet<VenueOrderId> = order_reports
+            .iter()
+            .map(|report| report.venue_order_id)
+            .collect();
+        let mut fill_markets: Vec<i64> = fill_reports
+            .iter()
+            .filter(|report| !reported_orders.contains(&report.venue_order_id))
+            .filter_map(|report| self.registry.market_index(&report.instrument_id))
+            .collect::<AHashSet<_>>()
+            .into_iter()
+            .collect();
+        fill_markets.sort_unstable();
+
+        for market_index in fill_markets {
+            let Some(instrument_id) = self.registry.instrument_id(market_index) else {
+                reports_complete = false;
+                continue;
+            };
+
+            let mut market_cmd = GenerateOrderStatusReports::new(
+                UUID4::new(),
+                order_cmd.ts_init,
+                false,
+                Some(instrument_id),
+                order_cmd.start,
+                None,
+                None,
+                None,
+            );
+
+            market_cmd.log_receipt_level = LogLevel::Debug;
+            let order_result = self
+                .collect_order_reports(&market_cmd, Some(fill_reports))
+                .await;
+            reports_complete &= order_result.is_ok();
+
+            let reports = match order_result {
+                Ok(reports) => reports,
+                Err(e) => {
+                    withheld_instruments.extend(withheld_order_instruments(&e));
+                    log::warn!(
+                        "Lighter order report generation failed: {}",
+                        scrub_auth(&format!("{e:#}")),
+                    );
+                    partial_order_reports(&e)
+                }
+            };
+
+            reported_orders.extend(reports.iter().map(|report| report.venue_order_id));
+            order_reports.extend(reports);
+        }
+
+        if fill_reports
+            .iter()
+            .any(|report| !reported_orders.contains(&report.venue_order_id))
+        {
+            reports_complete = false;
+        }
+
+        let mut fills =
+            self.recheck_mass_status_reports(&mut order_reports, fills, &mut reports_complete);
+        let mut client_orders = AHashMap::new();
+        for report in &order_reports {
+            client_orders
+                .entry(report.venue_order_id)
+                .or_insert(report.client_order_id);
+        }
+
+        for fill_report in &mut fills.reports {
+            if let Some(client_order_id) = client_orders
+                .get(&fill_report.venue_order_id)
+                .copied()
+                .flatten()
+            {
+                fill_report.client_order_id = Some(client_order_id);
+            }
+        }
+
+        if !startup_markets.is_empty() {
+            order_reports.retain(|report| startup_markets.contains(&report.instrument_id));
+            fills
+                .withheld_instruments
+                .retain(|id| startup_markets.contains(id));
+        }
+
+        Ok((order_reports, fills, reports_complete))
+    }
+
+    async fn collect_mass_status_orders(
+        &self,
+        order_cmd: &GenerateOrderStatusReports,
+        fill_reports: &[FillReport],
+        withheld_instruments: &mut AHashSet<InstrumentId>,
+    ) -> (Vec<OrderStatusReport>, bool) {
+        // Preserve successful reports if a later market or history page fails.
+        // Retry the active leg only when the failed request produced nothing.
+        let order_result = self
+            .collect_order_reports(order_cmd, Some(fill_reports))
+            .await;
+
+        match order_result {
+            Ok(reports) => (reports, true),
+            Err(e) => {
+                withheld_instruments.extend(withheld_order_instruments(&e));
+                log::warn!(
+                    "Lighter order report generation failed: {}",
+                    scrub_auth(&format!("{e:#}")),
+                );
+                let partial = partial_order_reports(&e);
+                let reports = if partial.is_empty() {
+                    let mut active_cmd = GenerateOrderStatusReports::new(
+                        UUID4::new(),
+                        order_cmd.ts_init,
+                        true,
+                        order_cmd.instrument_id,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+
+                    active_cmd.log_receipt_level = LogLevel::Debug;
+                    let active_result = self
+                        .collect_order_reports(&active_cmd, Some(fill_reports))
+                        .await;
+
+                    match active_result {
+                        Ok(reports) => reports,
+                        Err(e) => {
+                            withheld_instruments.extend(withheld_order_instruments(&e));
+                            log::warn!(
+                                "Lighter active order report generation incomplete: {}",
+                                scrub_auth(&format!("{e:#}")),
+                            );
+                            partial_order_reports(&e)
+                        }
+                    }
+                } else {
+                    partial
+                };
+
+                (reports, false)
+            }
+        }
+    }
+
+    async fn recover_startup_trade_history(
+        &self,
+        recovery: &mut StartupTradeRecovery,
+        live: &AHashMap<TradeId, UnownedTrade>,
+        streamed_orders: &AHashSet<VenueOrderId>,
+        orders: &[OrderStatusReport],
+        fills: &mut FillSweep,
+    ) -> bool {
+        if tokio::time::Instant::now() >= recovery.deadline {
+            return false;
+        }
+
+        let candidates = {
+            let cache = self.core.cache();
+            orders
+                .iter()
+                .filter(|report| {
+                    !recovery.attempted.contains(&report.venue_order_id)
+                        && startup_order_needs_history(report, recovery, streamed_orders)
+                })
+                .filter(|report| {
+                    let order = cache
+                        .client_order_id(&report.venue_order_id)
+                        .and_then(|id| cache.order(id));
+                    order
+                        .as_ref()
+                        .is_none_or(|order| order.strategy_id().is_external())
+                        && !report
+                            .client_order_id
+                            .is_some_and(|id| self.dispatch.order_identity(&id).is_some())
+                        && startup_fills_missing(
+                            report,
+                            order.as_deref(),
+                            fills
+                                .reports
+                                .iter()
+                                .chain(live.values().map(|trade| trade.fill.as_ref())),
+                        )
+                })
+                .collect::<Vec<_>>()
+        };
+
+        if candidates.is_empty() {
+            return false;
+        }
+
+        let Some(context) = self.child_probe_context() else {
+            return false;
+        };
+
+        let deadline = recovery.deadline;
+
+        let lookup = async {
+            for report in candidates {
+                if !recovery.attempted.insert(report.venue_order_id) {
+                    continue;
+                }
+
+                if let Err(e) = self
+                    .collect_startup_order_trades(report, fills, &context)
+                    .await
+                {
+                    log::warn!(
+                        "Lighter startup trade lookup failed for {}: {}",
+                        report.venue_order_id,
+                        scrub_auth(&format!("{e:#}")),
+                    );
+                }
+            }
+        };
+
+        if tokio::time::timeout_at(deadline, lookup).await.is_err() {
+            log::warn!("Lighter startup trade lookup timed out");
+        }
+
+        true
+    }
+
+    async fn collect_startup_order_trades(
+        &self,
+        report: &OrderStatusReport,
+        fills: &mut FillSweep,
+        context: &AckedOrderProbeContext,
+    ) -> anyhow::Result<()> {
+        let market_index = self
+            .registry
+            .market_index(&report.instrument_id)
+            .context("missing Lighter market for startup trade lookup")?;
+
+        let instrument = self
+            .core
+            .cache()
+            .instrument(&report.instrument_id)
+            .cloned()
+            .or_else(|| {
+                LIGHTER_INSTRUMENT_CACHE
+                    .get(&report.instrument_id)
+                    .map(|entry| entry.value().clone())
+            })
+            .context("missing Lighter instrument for startup trade lookup")?;
+        let order_index = report.venue_order_id.as_str().parse()?;
+        let account_index = context.credential.account_index();
+        let trades = collect_order_trades(market_index, order_index, context).await?;
+        for trade in trades {
+            let mut fill = parse_ws_fill_report(
+                &trade,
+                account_index,
+                &instrument,
+                report.account_id,
+                report.ts_init,
+            )?
+            .context("startup trade does not belong to the Lighter account")?;
+            anyhow::ensure!(
+                fills_for_order(report, std::iter::once(&fill))
+                    .next()
+                    .is_some(),
+                "startup trade does not match Lighter order {}",
+                report.venue_order_id,
+            );
+            fill.client_order_id = report.client_order_id.or(fill.client_order_id);
+
+            if let Entry::Vacant(entry) = fills.trade_metadata.entry(fill.trade_id) {
+                let user_is_bidder = trade.bid_account_id == account_index;
+                entry.insert(RestTradeMetadata {
+                    order_version: trade_order_version(&trade, user_is_bidder),
+                    position_before: trade_position_before(&trade, user_is_bidder),
+                });
+
+                fills.reports.push(fill);
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn startup_positions(
+        &self,
+        cmd: &GeneratePositionStatusReports,
+        initial: &(Vec<PositionStatusReport>, Option<AHashSet<i64>>),
+        history_start: Option<UnixNanos>,
+        scope: &AHashSet<InstrumentId>,
+        orders: &mut Vec<OrderStatusReport>,
+        fills: &mut FillSweep,
+    ) -> anyhow::Result<(Vec<PositionStatusReport>, bool, Option<AHashSet<i64>>)> {
+        let mut recovery = StartupTradeRecovery {
+            cutoff: UnixNanos::from_seconds(cmd.ts_init.as_seconds()),
+            history_start,
+            deadline: tokio::time::Instant::now() + TERMINAL_FILL_DELAY,
+            attempted: AHashSet::new(),
+        };
+
+        loop {
+            let notifier = self.dispatch.startup_evidence_changed.notified();
+            tokio::pin!(notifier);
+            notifier.as_mut().enable();
+
+            let rest_count = fills.reports.len();
+            fills.reports.retain(|fill| {
+                !matches!(
+                    self.dispatch.trade_source(fill.trade_id),
+                    Some(TradeDedupSource::Live)
+                )
+            });
+
+            let (mut positions, mut complete, mut coverage) = self.cached_position_reports(cmd)?;
+            if fills.reports.len() != rest_count {
+                self.retain_mass_status_orders(orders, fills, &mut complete);
+            }
+
+            let mut live_fills = self.startup_live_fills(scope);
+            let streamed_orders = self.recover_startup_orders(
+                orders,
+                &fills.reports,
+                &live_fills,
+                scope,
+                cmd.ts_init,
+                &recovery,
+            );
+
+            if self
+                .recover_startup_trade_history(
+                    &mut recovery,
+                    &live_fills,
+                    &streamed_orders,
+                    orders,
+                    fills,
+                )
+                .await
+            {
+                continue;
+            }
+
+            let mut included =
+                self.startup_included_positions(initial, coverage.as_ref(), &live_fills);
+            let (mut executed, unmatched) = self.startup_rest_executions(
+                cmd.ts_init,
+                initial,
+                &positions,
+                orders,
+                fills,
+                &live_fills,
+                &included,
+            );
+            self.retain_startup_inclusions(
+                &mut included,
+                &initial.0,
+                &positions,
+                &executed,
+                &fills.reports,
+                &live_fills,
+            );
+
+            let paired = combine_startup_fills(orders, &mut executed, &mut live_fills, &included);
+            let paired_ids: AHashSet<_> = paired.iter().map(|fill| fill.trade_id).collect();
+            let opening =
+                self.startup_opening_positions(initial, &positions, coverage.as_ref(), &live_fills);
+            let queued = live_fills
+                .values()
+                .map(|trade| trade.fill.instrument_id)
+                .collect();
+
+            let gap = unmatched
+                .or_else(|| {
+                    self.startup_order_gap(
+                        &recovery,
+                        orders,
+                        fills
+                            .reports
+                            .iter()
+                            .filter(|fill| !paired_ids.contains(&fill.trade_id))
+                            .chain(paired.iter().map(AsRef::as_ref)),
+                        &live_fills,
+                        &streamed_orders,
+                    )
+                })
+                .or_else(|| {
+                    self.startup_position_gap(
+                        &initial.0,
+                        &positions,
+                        coverage.as_ref(),
+                        &executed,
+                        &queued,
+                        scope,
+                    )
+                })
+                .or_else(|| {
+                    self.startup_queued_position_gap(
+                        initial,
+                        &positions,
+                        coverage.as_ref(),
+                        &live_fills,
+                        &opening,
+                    )
+                });
+
+            if let Some(instrument) = gap {
+                anyhow::ensure!(
+                    tokio::time::Instant::now() < recovery.deadline,
+                    "Lighter startup requires matching position and trade evidence for {instrument}",
+                );
+                let _ = tokio::time::timeout_at(recovery.deadline, notifier).await;
+                continue;
+            }
+
+            let touched = paired.iter().map(|fill| fill.instrument_id);
+            complete &= self.add_flat_mass_status_positions(
+                &mut positions,
+                coverage.as_ref(),
+                touched,
+                cmd.ts_init,
+            );
+            fills
+                .reports
+                .retain(|fill| !paired_ids.contains(&fill.trade_id));
+            fills
+                .reports
+                .extend(paired.iter().map(|fill| fill.as_ref().clone()));
+
+            if !queued.is_empty() {
+                complete = false;
+                self.retain_startup_history(orders, fills, &live_fills)?;
+                positions.retain(|report| !queued.contains(&report.instrument_id));
+                positions.extend(opening.into_iter().cloned());
+
+                if let Some(coverage) = &mut coverage {
+                    for market in &queued {
+                        if let Some(market_id) = self.registry.market_index(market) {
+                            coverage.insert(market_id);
+                        }
+                    }
+                }
+            }
+
+            if !scope.is_empty() {
+                positions.retain(|report| scope.contains(&report.instrument_id));
+            }
+
+            return Ok((positions, complete, coverage));
+        }
+    }
+
+    fn retain_startup_inclusions(
+        &self,
+        included: &mut AHashMap<InstrumentId, UnixNanos>,
+        initial: &[PositionStatusReport],
+        positions: &[PositionStatusReport],
+        executed: &AHashMap<InstrumentId, Decimal>,
+        fills: &[FillReport],
+        live: &AHashMap<TradeId, UnownedTrade>,
+    ) {
+        included.retain(|market, streamed_at| {
+            let unchanged =
+                position_exposure(initial, *market) == position_exposure(positions, *market);
+
+            match executed.get(market) {
+                Some(delta) if delta.is_zero() => true,
+                Some(_) if unchanged => self
+                    .startup_rest_fills(fills, live)
+                    .filter(|fill| fill.instrument_id == *market)
+                    .any(|fill| fill.ts_event >= *streamed_at),
+                Some(_) => true,
+                None => unchanged,
+            }
+        });
+    }
+
+    fn recover_startup_orders(
+        &self,
+        orders: &mut Vec<OrderStatusReport>,
+        fills: &[FillReport],
+        live: &AHashMap<TradeId, UnownedTrade>,
+        scope: &AHashSet<InstrumentId>,
+        ts_start: UnixNanos,
+        recovery: &StartupTradeRecovery,
+    ) -> AHashSet<VenueOrderId> {
+        let unowned = self.dispatch.unowned_orders.lock();
+        let mut streamed_orders: AHashSet<_> = live
+            .values()
+            .map(|trade| trade.fill.venue_order_id)
+            .collect();
+
+        if unowned.is_empty() && live.is_empty() {
+            return streamed_orders;
+        }
+
+        let mut bundled = AHashMap::<_, &OrderStatusReport>::new();
+
+        for report in live
+            .values()
+            .filter_map(|trade| trade.paired_status.as_deref())
+        {
+            let key = (
+                report.venue_order_id,
+                report.instrument_id,
+                report.order_side,
+            );
+
+            bundled
+                .entry(key)
+                .and_modify(|current| {
+                    if startup_status_revision(report) > startup_status_revision(current) {
+                        *current = report;
+                    }
+                })
+                .or_insert(report);
+        }
+
+        let latest = |key: (VenueOrderId, InstrumentId, Option<OrderSide>), account_id| {
+            let pending = unowned
+                .get(&key)
+                .and_then(|order| order.pending_status.as_deref());
+            pending
+                .into_iter()
+                .chain(bundled.get(&key).copied())
+                .filter(|report| report.account_id == account_id)
+                .max_by_key(|report| startup_status_revision(report))
+        };
+
+        let updated: Vec<_> = orders
+            .iter_mut()
+            .filter_map(|current| {
+                let key = (
+                    current.venue_order_id,
+                    current.instrument_id,
+                    current.order_side,
+                );
+
+                let report = latest(key, current.account_id)?;
+                let recover_partial =
+                    startup_order_needs_history(report, recovery, &streamed_orders);
+                merge_startup_order_status(current, report, ts_start, recover_partial)
+                    .then_some(current.venue_order_id)
+            })
+            .collect();
+
+        streamed_orders.extend(updated);
+
+        let mut reported: AHashSet<_> = orders.iter().map(|report| report.venue_order_id).collect();
+
+        let pending = unowned
+            .iter()
+            .filter_map(|(_, order)| order.pending_status.as_deref())
+            .filter(|report| {
+                !is_binary_option_instrument(report.instrument_id)
+                    && report.order_status == OrderStatus::Filled
+                    && report.ts_init >= ts_start
+                    && report.account_id == self.core.account_id
+                    && (scope.is_empty() || scope.contains(&report.instrument_id))
+            });
+
+        orders.extend(
+            pending
+                .filter(|report| reported.insert(report.venue_order_id))
+                .inspect(|report| {
+                    streamed_orders.insert(report.venue_order_id);
+                })
+                .cloned(),
+        );
+
+        for fill in fills
+            .iter()
+            .chain(live.values().map(|trade| trade.fill.as_ref()))
+        {
+            if reported.contains(&fill.venue_order_id) {
+                continue;
+            }
+
+            let key = (
+                fill.venue_order_id,
+                fill.instrument_id,
+                Some(fill.order_side),
+            );
+
+            let Some(report) = latest(key, fill.account_id) else {
+                continue;
+            };
+
+            if report.order_status == OrderStatus::Filled && report.ts_init >= ts_start {
+                streamed_orders.insert(report.venue_order_id);
+            }
+
+            reported.insert(fill.venue_order_id);
+            orders.push(report.clone());
+        }
+
+        streamed_orders
+    }
+
+    fn retain_startup_history(
+        &self,
+        orders: &mut Vec<OrderStatusReport>,
+        fills: &mut FillSweep,
+        live: &AHashMap<TradeId, UnownedTrade>,
+    ) -> anyhow::Result<()> {
+        let mut by_order = AHashMap::new();
+
+        for trade in live.values() {
+            let status = trade
+                .paired_status
+                .as_ref()
+                .map(|status| (status.ts_last, status.order_status.is_closed()));
+            let (paired_status, qty, latest_trade) = by_order
+                .entry((trade.fill.venue_order_id, trade.fill.instrument_id))
+                .or_insert((status, Decimal::ZERO, trade.fill.ts_event));
+            *paired_status = paired_status
+                .zip(status)
+                .map(|(previous, current)| previous.max(current));
+            *qty += trade.fill.last_qty.as_decimal();
+            *latest_trade = (*latest_trade).max(trade.fill.ts_event);
+        }
+
+        fills
+            .reports
+            .retain(|fill| !live.contains_key(&fill.trade_id));
+        let cache = self.core.cache();
+
+        for mut report in std::mem::take(orders) {
+            let Some(&(paired_status, queued_qty, last_trade)) =
+                by_order.get(&(report.venue_order_id, report.instrument_id))
+            else {
+                orders.push(report);
+                continue;
+            };
+
+            let order = cache
+                .client_order_id(&report.venue_order_id)
+                .and_then(|id| cache.order(id));
+
+            let replay_qty: Decimal = fills_for_order(&report, &fills.reports)
+                .filter(|fill| {
+                    order
+                        .as_ref()
+                        .is_none_or(|order| !order.trade_ids().contains(&&fill.trade_id))
+                })
+                .map(|fill| fill.last_qty.as_decimal())
+                .sum();
+
+            let booked = order
+                .as_ref()
+                .map_or(Decimal::ZERO, |order| order.filled_qty().as_decimal());
+
+            let (previous_ts, previous_closed) = paired_status.unwrap_or((last_trade, false));
+            let terminal_ts = report.ts_last;
+            let previous_ts = if terminal_ts == UnixNanos::from_seconds(terminal_ts.as_seconds()) {
+                UnixNanos::from_seconds(previous_ts.as_seconds())
+            } else {
+                previous_ts
+            };
+
+            if matches!(
+                report.order_status,
+                OrderStatus::Canceled | OrderStatus::Expired
+            ) && (previous_ts, previous_closed) < (terminal_ts, true)
+                && report.filled_qty.as_decimal() == booked + replay_qty + queued_qty
+            {
+                let event = ExecutionReport::Order(Box::new(report.clone()));
+                self.emitter.try_send_execution_report(event)?;
+            }
+
+            if replay_qty.is_zero() && (paired_status.is_some() || order.is_some()) {
+                continue;
+            }
+
+            retain_order_shape(&mut report);
+
+            if !replay_qty.is_zero() {
+                let filled_qty =
+                    Quantity::from_decimal_dp(booked + replay_qty, report.filled_qty.precision)?;
+                anyhow::ensure!(
+                    filled_qty < report.quantity,
+                    "Lighter earlier fills leave no room for the queued trade on {}",
+                    report.venue_order_id,
+                );
+                report.filled_qty = filled_qty;
+                report.order_status = OrderStatus::PartiallyFilled;
+            }
+
+            orders.push(report);
+        }
+
+        Ok(())
+    }
+
+    fn startup_queued_position_gap(
+        &self,
+        initial: &(Vec<PositionStatusReport>, Option<AHashSet<i64>>),
+        positions: &[PositionStatusReport],
+        coverage: Option<&AHashSet<i64>>,
+        live: &AHashMap<TradeId, UnownedTrade>,
+        opening_positions: &[&PositionStatusReport],
+    ) -> Option<InstrumentId> {
+        let cache = self.core.cache();
+        startup_trades_by_market(live)
+            .into_iter()
+            .find_map(|(id, trades)| {
+                let is_non_perp =
+                    cache.instrument(&id).is_some_and(|instrument| {
+                        matches!(
+                            instrument,
+                            InstrumentAny::CurrencyPair(_) | InstrumentAny::BinaryOption(_)
+                        )
+                    }) || LIGHTER_INSTRUMENT_CACHE.get(&id).is_some_and(|instrument| {
+                        matches!(
+                            instrument.value(),
+                            InstrumentAny::CurrencyPair(_) | InstrumentAny::BinaryOption(_)
+                        )
+                    });
+
+                if is_non_perp {
+                    return None;
+                }
+
+                let initial_covered = self.covers_startup_market(initial.1.as_ref(), id);
+                let covered = self.covers_startup_market(coverage, id);
+                let opening = position_exposure(&initial.0, id);
+                let current = position_exposure(positions, id);
+                let qty: Decimal = trades.iter().map(|trade| trade.signed_qty()).sum();
+                if opening_positions
+                    .iter()
+                    .any(|report| report.instrument_id == id)
+                {
+                    let disagrees = covered && current != opening && current != opening + qty;
+                    return disagrees.then_some(id);
+                }
+
+                let cached: Decimal = cache
+                    .positions_open_refs(None, Some(&id), None, Some(&self.core.account_id), None)
+                    .into_iter()
+                    .map(|position| position.signed_decimal_qty())
+                    .sum();
+
+                if current != cached {
+                    return (!covered || current != cached + qty).then_some(id);
+                }
+
+                let agrees = (initial_covered && opening == cached) || (covered && qty.is_zero());
+                let starts_at_cache = trades.len() == 1
+                    || startup_trade_chain(trades).is_some_and(|(before, _, _)| before == cached);
+                (!(agrees && starts_at_cache)).then_some(id)
+            })
+    }
+
+    fn startup_opening_positions<'a>(
+        &self,
+        initial: &'a (Vec<PositionStatusReport>, Option<AHashSet<i64>>),
+        positions: &[PositionStatusReport],
+        coverage: Option<&AHashSet<i64>>,
+        live: &AHashMap<TradeId, UnownedTrade>,
+    ) -> Vec<&'a PositionStatusReport> {
+        initial
+            .0
+            .iter()
+            .filter(|report| {
+                let id = report.instrument_id;
+                if !self.covers_startup_market(initial.1.as_ref(), id) {
+                    return false;
+                }
+
+                let mut fills = live.values().filter(|trade| trade.fill.instrument_id == id);
+
+                let Some(first) = fills.next() else {
+                    return false;
+                };
+
+                let opening = report.signed_decimal_qty;
+                if fills.clone().next().is_none()
+                    && let Some(before) = first.position_before
+                {
+                    return opening == before;
+                }
+
+                let delta =
+                    fills.map(UnownedTrade::signed_qty).sum::<Decimal>() + first.signed_qty();
+                !delta.is_zero()
+                    && self.covers_startup_market(coverage, id)
+                    && position_exposure(positions, id) == opening + delta
+            })
+            .collect()
+    }
+
+    fn startup_included_positions(
+        &self,
+        initial: &(Vec<PositionStatusReport>, Option<AHashSet<i64>>),
+        coverage: Option<&AHashSet<i64>>,
+        live: &AHashMap<TradeId, UnownedTrade>,
+    ) -> AHashMap<InstrumentId, UnixNanos> {
+        let cache = self.core.cache();
+        startup_trades_by_market(live)
+            .into_iter()
+            .filter_map(|(id, trades)| {
+                let (before, after, timestamp) = startup_trade_chain(trades)?;
+
+                let covered = cache.instrument(&id).is_some_and(|instrument| {
+                    matches!(instrument, InstrumentAny::CryptoPerpetual(_))
+                }) && self.covers_startup_market(initial.1.as_ref(), id)
+                    && self.covers_startup_market(coverage, id);
+
+                (covered && before != after && position_exposure(&initial.0, id) == after)
+                    .then_some((id, timestamp))
+            })
+            .collect()
+    }
+
+    fn startup_live_fills(
+        &self,
+        scope: &AHashSet<InstrumentId>,
+    ) -> AHashMap<TradeId, UnownedTrade> {
+        let _events = self.dispatch.order_events.lock();
+        let cache = self.core.cache();
+        self.dispatch
+            .unowned_live_trades()
+            .into_iter()
+            .filter(|(_, trade)| !is_binary_option_instrument(trade.fill.instrument_id))
+            .filter(|(_, trade)| scope.is_empty() || scope.contains(&trade.fill.instrument_id))
+            .filter(|(trade_id, trade)| {
+                cache
+                    .client_order_id(&trade.fill.venue_order_id)
+                    .and_then(|id| cache.order(id))
+                    .is_none_or(|order| {
+                        order.account_id() != Some(self.core.account_id)
+                            || order.instrument_id() != trade.fill.instrument_id
+                            || !order.trade_ids().contains(&trade_id)
+                    })
+            })
+            .collect()
+    }
+
+    fn startup_order_gap<'a>(
+        &self,
+        recovery: &StartupTradeRecovery,
+        orders: &[OrderStatusReport],
+        fills: impl Iterator<Item = &'a FillReport>,
+        live: &'a AHashMap<TradeId, UnownedTrade>,
+        streamed_orders: &AHashSet<VenueOrderId>,
+    ) -> Option<InstrumentId> {
+        let cache = self.core.cache();
+        let live_orders: AHashSet<_> = live
+            .values()
+            .map(|trade| (trade.fill.venue_order_id, trade.fill.instrument_id))
+            .collect();
+        let mut fills_by_order = AHashMap::new();
+        for fill in fills.chain(live.values().map(|trade| trade.fill.as_ref())) {
+            fills_by_order
+                .entry(fill.venue_order_id)
+                .or_insert_with(Vec::new)
+                .push(fill);
+        }
+
+        orders.iter().find_map(|report| {
+            let recent = report.ts_last >= recovery.cutoff;
+
+            if report.filled_qty.is_zero()
+                || report
+                    .client_order_id
+                    .is_some_and(|id| self.dispatch.order_identity(&id).is_some())
+            {
+                return None;
+            }
+
+            let order = cache
+                .client_order_id(&report.venue_order_id)
+                .and_then(|id| cache.order(id));
+
+            if order
+                .as_ref()
+                .is_some_and(|order| !order.strategy_id().is_external())
+            {
+                return None;
+            }
+
+            let covered = recovery
+                .history_start
+                .is_some_and(|start| report.ts_accepted >= start);
+
+            let needs_native_fills = match report.order_status {
+                OrderStatus::Filled
+                    if startup_has_current_terminal(report, recovery.cutoff, streamed_orders) =>
+                {
+                    true
+                }
+                OrderStatus::Canceled | OrderStatus::Expired
+                    if streamed_orders.contains(&report.venue_order_id) =>
+                {
+                    true
+                }
+                OrderStatus::PartiallyFilled
+                    if startup_order_needs_history(report, recovery, streamed_orders) =>
+                {
+                    true
+                }
+                _ if live_orders.contains(&(report.venue_order_id, report.instrument_id)) => false,
+                OrderStatus::Filled => covered,
+                OrderStatus::PartiallyFilled if recent => {
+                    covered
+                        || order.as_ref().is_some_and(|order| {
+                            order.is_open() && report.ts_last >= order.ts_last()
+                        })
+                }
+                _ => recent && covered,
+            };
+
+            if !needs_native_fills {
+                return None;
+            }
+
+            let matching_order_fills = fills_by_order
+                .get(&report.venue_order_id)
+                .into_iter()
+                .flatten()
+                .copied();
+
+            startup_fills_missing(report, order.as_deref(), matching_order_fills)
+                .then_some(report.instrument_id)
+        })
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "startup evidence ties native fills to their orders and both position snapshots"
+    )]
+    fn startup_rest_executions(
+        &self,
+        ts_start: UnixNanos,
+        initial: &(Vec<PositionStatusReport>, Option<AHashSet<i64>>),
+        positions: &[PositionStatusReport],
+        orders: &[OrderStatusReport],
+        fills: &FillSweep,
+        live_fills: &AHashMap<TradeId, UnownedTrade>,
+        included: &AHashMap<InstrumentId, UnixNanos>,
+    ) -> (AHashMap<InstrumentId, Decimal>, Option<InstrumentId>) {
+        let cache = self.core.cache();
+        let orders: AHashMap<_, _> = orders.iter().map(|r| (r.venue_order_id, r)).collect();
+        let baseline: AHashMap<_, _> = initial
+            .0
+            .iter()
+            .filter(|report| self.covers_startup_market(initial.1.as_ref(), report.instrument_id))
+            .map(|report| (report.instrument_id, report))
+            .collect();
+        let mut executed = AHashMap::<InstrumentId, Decimal>::new();
+        let mut unmatched = None;
+        let mut earlier = AHashMap::<InstrumentId, Decimal>::new();
+        let live_markets = single_startup_trades(live_fills);
+        let retained_markets: AHashSet<_> = initial
+            .0
+            .iter()
+            .map(|report| report.instrument_id)
+            .collect();
+
+        let rest_fills: Vec<_> = self
+            .startup_rest_fills(&fills.reports, live_fills)
+            .collect();
+        let transitions = rest_position_changes(
+            &rest_fills,
+            &fills.trade_metadata,
+            &baseline,
+            positions,
+            &live_markets,
+            included,
+        );
+
+        for fill in rest_fills {
+            let id = fill.instrument_id;
+
+            let order = cache
+                .client_order_id(&fill.venue_order_id)
+                .and_then(|id| cache.order(id))
+                .filter(|order| {
+                    order.account_id() == Some(fill.account_id)
+                        && order.instrument_id() == id
+                        && order.order_side() == fill.order_side
+                });
+
+            if order
+                .as_ref()
+                .is_some_and(|order| order.trade_ids().contains(&&fill.trade_id))
+            {
+                continue;
+            }
+
+            let position_before = fills
+                .trade_metadata
+                .get(&fill.trade_id)
+                .and_then(|metadata| metadata.position_before);
+            let exposure = position_exposure(positions, id);
+
+            let recent = transitions.get(&id).map_or_else(
+                || {
+                    fill_in_startup_window(
+                        fill,
+                        ts_start,
+                        baseline.get(&id).copied(),
+                        exposure,
+                        position_before,
+                    )
+                },
+                |matched| matched.contains(&fill.trade_id),
+            );
+
+            let has_order = order.is_some()
+                || orders.get(&fill.venue_order_id).is_some_and(|report| {
+                    fills_for_order(report, std::iter::once(fill))
+                        .next()
+                        .is_some()
+                });
+
+            if !has_order {
+                unmatched = (recent || fill.ts_event >= ts_start)
+                    .then_some(id)
+                    .or(unmatched);
+                continue;
+            }
+
+            if recent {
+                *executed.entry(id).or_default() += fill_signed_qty(fill);
+            } else if !retained_markets.contains(&id)
+                && !live_markets.contains_key(&id)
+                && !exposure.is_zero()
+            {
+                *earlier.entry(id).or_default() += fill_signed_qty(fill);
+            }
+        }
+
+        for (instrument, qty) in earlier {
+            executed.entry(instrument).or_insert(qty);
+        }
+
+        (executed, unmatched)
+    }
+
+    fn startup_rest_fills<'a>(
+        &'a self,
+        fills: &'a [FillReport],
+        live_fills: &'a AHashMap<TradeId, UnownedTrade>,
+    ) -> impl Iterator<Item = &'a FillReport> {
+        let cache = self.core.cache();
+        fills.iter().filter(move |fill| {
+            !live_fills.contains_key(&fill.trade_id)
+                && cache
+                    .instrument(&fill.instrument_id)
+                    .is_some_and(|instrument| {
+                        matches!(instrument, InstrumentAny::CryptoPerpetual(_))
+                    })
+        })
+    }
+
+    fn covers_startup_market(&self, coverage: Option<&AHashSet<i64>>, id: InstrumentId) -> bool {
+        self.registry
+            .market_index(&id)
+            .is_some_and(|market| coverage.is_some_and(|skipped| !skipped.contains(&market)))
+    }
+
+    fn startup_position_gap(
+        &self,
+        initial: &[PositionStatusReport],
+        positions: &[PositionStatusReport],
+        coverage: Option<&AHashSet<i64>>,
+        executed: &AHashMap<InstrumentId, Decimal>,
+        queued: &AHashSet<InstrumentId>,
+        scope: &AHashSet<InstrumentId>,
+    ) -> Option<InstrumentId> {
+        let cache = self.core.cache();
+        let mut check: AHashSet<_> = executed.keys().copied().collect();
+
+        for position in initial.iter().chain(positions) {
+            let id = position.instrument_id;
+            if position_exposure(initial, id) != position_exposure(positions, id)
+                && self.registry.market_index(&id).is_some_and(|market| {
+                    coverage.is_some_and(|skipped| !skipped.contains(&market))
+                })
+            {
+                check.insert(id);
+            }
+        }
+
+        check
+            .into_iter()
+            .filter(|id| scope.is_empty() || scope.contains(id))
+            .find(|id| {
+                let initial_qty = position_exposure(initial, *id);
+                let exposure = position_exposure(positions, *id);
+                let cached: Decimal = cache
+                    .positions_open_refs(None, Some(id), None, Some(&self.core.account_id), None)
+                    .into_iter()
+                    .map(|position| position.signed_decimal_qty())
+                    .sum();
+                let covered = self.covers_startup_market(coverage, *id);
+
+                let Some(change) = executed.get(id).copied() else {
+                    return !queued.contains(id) && exposure != cached;
+                };
+
+                !covered
+                    || queued.contains(id)
+                    || (exposure != cached + change && exposure != initial_qty + change)
+            })
+    }
+
     fn verify_report_api_key(&self) -> impl Future<Output = anyhow::Result<()>> + use<> {
         let unverified = self
             .credential
@@ -8443,7 +10197,9 @@ impl LighterExecutionClient {
         cmd: &GenerateOrderStatusReports,
         fills: Option<&[FillReport]>,
     ) -> anyhow::Result<Vec<OrderStatusReport>> {
-        let sweep = self.report_client().collect_order_status_reports(cmd).await;
+        let mut client = self.report_client();
+        client.exclude_binary_options = fills.is_some();
+        let sweep = client.collect_order_status_reports(cmd).await;
         if let Some(context) = self.child_probe_context() {
             request_child_report_recoveries(&self.core, &context, &sweep, fills);
             if fills.is_none() {
@@ -8462,7 +10218,16 @@ impl LighterExecutionClient {
     ) -> FillSweep {
         let mut fills = filter_fill_reports(&self.core, &self.dispatch, fills);
         *reports_complete &= fills.covers_window;
+        self.retain_mass_status_orders(orders, &mut fills, reports_complete);
+        fills
+    }
 
+    fn retain_mass_status_orders(
+        &self,
+        orders: &mut Vec<OrderStatusReport>,
+        fills: &mut FillSweep,
+        reports_complete: &mut bool,
+    ) {
         orders.retain(|report| {
             if order_report_ready(&self.core, &self.dispatch, report, &fills.reports) {
                 return true;
@@ -8472,8 +10237,6 @@ impl LighterExecutionClient {
             fills.withheld_instruments.insert(report.instrument_id);
             false
         });
-
-        fills
     }
 
     fn publish_terminal_fill_bundles(
@@ -8551,9 +10314,16 @@ impl LighterExecutionClient {
                 .and_then(|identity| identity.venue_order_id())
         });
 
+        let market_index = self.registry.market_index(&peer.instrument_id())?;
+
         // Lighter accepts the registered client index before the peer's venue ID arrives.
         let venue_index = match venue_order_id {
-            Some(venue) => venue.as_str().parse().ok()?,
+            Some(venue) => {
+                let index = venue.as_str().parse().ok()?;
+                let _events = self.dispatch.order_events.lock();
+                self.bind_cached_order_venue_id(&peer, venue);
+                index
+            }
             None => {
                 let identity = self.dispatch.order_identity(peer_id)?;
                 let original = self.dispatch.order_identity(&order.client_order_id())?;
@@ -8573,7 +10343,7 @@ impl LighterExecutionClient {
                 strategy_id: peer.strategy_id(),
                 instrument_id: peer.instrument_id(),
                 venue_order_id,
-                market_index: self.registry.market_index(&peer.instrument_id())?,
+                market_index,
                 venue_index,
             },
         ])
@@ -8617,12 +10387,16 @@ impl LighterExecutionClient {
     fn order_report_client(&self) -> LighterReportClient {
         LighterReportClient {
             http_client: self.http_client.clone(),
+            ws_client: self.ws_client.clone(),
+            data_sender: try_get_data_event_sender(),
             credential: self.credential.clone(),
             account_id: self.core.account_id,
             registry: Arc::clone(&self.registry),
             clock: self.clock,
             markets: self.dispatch.active_markets.clone(),
             dispatch: self.dispatch.clone(),
+            binary_options_enabled: self.binary_options_config().is_some(),
+            exclude_binary_options: false,
         }
     }
 
@@ -8631,7 +10405,7 @@ impl LighterExecutionClient {
         instrument_id: Option<InstrumentId>,
     ) -> AHashMap<InstrumentId, InstrumentAny> {
         let cache = self.core.cache();
-        match instrument_id {
+        let mut map: AHashMap<InstrumentId, InstrumentAny> = match instrument_id {
             Some(instrument_id) => cache
                 .instrument(&instrument_id)
                 .map(|instrument| (instrument_id, instrument.clone()))
@@ -8642,7 +10416,27 @@ impl LighterExecutionClient {
                 .into_iter()
                 .map(|instrument| (instrument.id(), instrument.clone()))
                 .collect(),
+        };
+
+        match instrument_id {
+            Some(instrument_id) => {
+                if !map.contains_key(&instrument_id)
+                    && let Some(instrument) = LIGHTER_INSTRUMENT_CACHE.get(&instrument_id)
+                {
+                    map.insert(instrument_id, instrument.value().clone());
+                }
+            }
+            None => {
+                for entry in LIGHTER_INSTRUMENT_CACHE.iter() {
+                    if entry.key().venue == self.core.venue {
+                        map.entry(*entry.key())
+                            .or_insert_with(|| entry.value().clone());
+                    }
+                }
+            }
         }
+
+        map
     }
 
     fn cached_position_reports(
@@ -8652,12 +10446,17 @@ impl LighterExecutionClient {
         cached_position_reports(&self.core, &self.dispatch, &self.registry, cmd)
     }
 
-    async fn paginate_fill_reports(&self, cmd: &GenerateFillReports) -> anyhow::Result<FillSweep> {
-        let client = self.report_client();
-        let instruments = self.report_instruments(cmd.instrument_id);
+    async fn paginate_fill_reports(
+        &self,
+        cmd: &GenerateFillReports,
+        changed_markets: Option<&AHashSet<InstrumentId>>,
+    ) -> anyhow::Result<FillSweep> {
+        let mut client = self.report_client();
+        client.exclude_binary_options = changed_markets.is_some();
+        let mut instruments = self.report_instruments(cmd.instrument_id);
         let mut markets = BTreeSet::new();
         let result = client
-            .collect_fill_reports(cmd, &instruments, &mut markets)
+            .collect_fill_reports(cmd, &mut instruments, &mut markets, changed_markets)
             .await;
         let result = finish_fill_reports(&self.core, &self.dispatch, markets, result);
 
@@ -8700,12 +10499,16 @@ fn bind_modify_target(dispatch: &WsDispatchState, plan: &ModifyOrderPlan) -> any
 
 struct LighterReportClient {
     http_client: LighterHttpClient,
+    ws_client: LighterWebSocketClient,
+    data_sender: Option<EventSender<DataEvent>>,
     credential: Option<Credential>,
     account_id: AccountId,
     registry: Arc<MarketRegistry>,
     clock: &'static AtomicTime,
     markets: Arc<dashmap::DashSet<i64>>,
     dispatch: WsDispatchState,
+    binary_options_enabled: bool,
+    exclude_binary_options: bool,
 }
 
 #[derive(Default)]
@@ -8734,6 +10537,18 @@ impl LighterReportClient {
             .credential
             .as_ref()
             .context("Lighter query_order requires credentials")?;
+
+        if self.binary_options_enabled {
+            recover_binary_option_instrument_if_needed(
+                &self.http_client,
+                &self.registry,
+                &self.ws_client,
+                self.data_sender.as_ref(),
+                cmd.instrument_id,
+                None,
+            )
+            .await;
+        }
 
         let lookup = OrderReportLookup::new(
             &self.registry,
@@ -8800,6 +10615,7 @@ impl LighterReportClient {
         record_observed_order_version(order, &self.dispatch, &self.registry, credential);
         if let Some(context) = child_context {
             self.buffer_terminal_modify_query(cmd, order, venue_order_id);
+
             if recover_modify_from_order(order, context) {
                 return Ok(());
             }
@@ -8864,6 +10680,12 @@ impl LighterReportClient {
             ..Default::default()
         };
 
+        if self.exclude_binary_options && cmd.instrument_id.is_none() {
+            sweep
+                .markets
+                .retain(|market_id| !is_binary_option_market(&self.registry, *market_id));
+        }
+
         sweep.error = self.collect_orders(cmd, &mut sweep).await.err();
         sweep
     }
@@ -8906,6 +10728,14 @@ impl LighterReportClient {
         sweep
             .markets
             .extend(self.markets.iter().map(|market| *market));
+        self.recover_order_report_bo_markets(cmd.instrument_id, &sweep.markets)
+            .await;
+
+        if self.exclude_binary_options && cmd.instrument_id.is_none() {
+            sweep
+                .markets
+                .retain(|market_id| !is_binary_option_market(&self.registry, *market_id));
+        }
 
         let market_indices = match cmd.instrument_id {
             Some(id) => match self.registry.market_index(&id) {
@@ -8942,6 +10772,52 @@ impl LighterReportClient {
         }
 
         Ok(())
+    }
+
+    async fn recover_order_report_bo_markets(
+        &self,
+        instrument_id: Option<InstrumentId>,
+        markets: &BTreeSet<i64>,
+    ) {
+        if !self.binary_options_enabled {
+            return;
+        }
+
+        if let Some(id) = instrument_id {
+            recover_binary_option_instrument_if_needed(
+                &self.http_client,
+                &self.registry,
+                &self.ws_client,
+                self.data_sender.as_ref(),
+                id,
+                None,
+            )
+            .await;
+            return;
+        }
+
+        let missing_ids: Vec<i64> = markets
+            .iter()
+            .copied()
+            .filter(|&market_id| market_id > 0 && self.registry.instrument_id(market_id).is_none())
+            .collect();
+
+        if !missing_ids.is_empty()
+            && let Err(e) = recover_binary_option_markets(
+                &self.http_client,
+                &self.registry,
+                &self.ws_client,
+                self.data_sender.as_ref(),
+                &missing_ids,
+                None,
+                None,
+            )
+            .await
+        {
+            log::warn!(
+                "Failed to recover Lighter binary option instruments for order reports: {e:?}",
+            );
+        }
     }
 
     async fn collect_orders_active(
@@ -8982,6 +10858,10 @@ impl LighterReportClient {
             };
 
             for order in &active.orders {
+                if self.exclude_binary_options && is_binary_option_order(order) {
+                    continue;
+                }
+
                 let report = match validate_order_report_owner(order, credential).and_then(|()| {
                     sweep.markets.insert(order.market_index);
                     record_child_order_fills(&self.dispatch, &self.registry, credential, order);
@@ -9025,6 +10905,12 @@ impl LighterReportClient {
             .markets
             .extend(self.markets.iter().map(|market| *market));
 
+        if self.exclude_binary_options && cmd.instrument_id.is_none() {
+            sweep
+                .markets
+                .retain(|market_id| !is_binary_option_market(&self.registry, *market_id));
+        }
+
         let inactive_markets: Vec<i64> = match cmd.instrument_id {
             Some(id) => self.registry.market_index(&id).map_or_default(|m| vec![m]),
             None => sweep.markets.iter().copied().collect::<Vec<_>>(),
@@ -9039,6 +10925,7 @@ impl LighterReportClient {
             let mut pages = 0_usize;
             loop {
                 pages += 1;
+
                 if pages > MAX_RECONCILIATION_PAGES {
                     anyhow::bail!(
                         "Lighter inactive-order reconciliation exceeded {MAX_RECONCILIATION_PAGES} pages for market_index={market_id}",
@@ -9108,7 +10995,12 @@ impl LighterReportClient {
         let mut inactive_errors = Vec::new();
 
         for order in orders {
+            if self.exclude_binary_options && is_binary_option_order(order) {
+                continue;
+            }
+
             record_child_order_fills(&self.dispatch, &self.registry, credential, order);
+
             if parse_optional_order_timestamp(order.updated_at)
                 .is_ok_and(|ts| outside_report_window(ts, cmd.start, cmd.end))
             {
@@ -9161,21 +11053,26 @@ impl LighterReportClient {
     async fn collect_fill_reports(
         &self,
         cmd: &GenerateFillReports,
-        instruments: &AHashMap<InstrumentId, InstrumentAny>,
+        instruments: &mut AHashMap<InstrumentId, InstrumentAny>,
         markets: &mut BTreeSet<i64>,
+        scope: Option<&AHashSet<InstrumentId>>,
     ) -> anyhow::Result<FillSweep> {
         let Some(credential) = &self.credential else {
             log::warn!("Lighter generate_fill_reports: no credentials");
             return Ok(FillSweep {
                 reports: Vec::new(),
-                order_versions: AHashMap::new(),
+                trade_metadata: AHashMap::new(),
                 covers_window: true,
+                oldest_served: None,
                 withheld_instruments: AHashSet::new(),
             });
         };
 
+        let ws_client = self.binary_options_enabled.then_some(&self.ws_client);
         collect_fill_reports(
             &self.http_client,
+            ws_client,
+            self.data_sender.as_ref(),
             &self.registry,
             &self.dispatch,
             credential,
@@ -9185,8 +11082,269 @@ impl LighterReportClient {
             instruments,
             markets,
             None,
+            scope,
+            self.exclude_binary_options,
         )
         .await
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "order report lookup resolves optional binary option recovery before building lookup"
+)]
+async fn resolve_order_report_lookup(
+    http_client: &LighterHttpClient,
+    registry: &Arc<MarketRegistry>,
+    ws_client: Option<&LighterWebSocketClient>,
+    data_sender: Option<&EventSender<DataEvent>>,
+    dispatch: &WsDispatchState,
+    instrument_id: Option<InstrumentId>,
+    client_order_id: Option<&ClientOrderId>,
+    venue_order_id: Option<&VenueOrderId>,
+) -> anyhow::Result<OrderReportLookup> {
+    if let Some(ws_client) = ws_client
+        && let Some(instrument_id) = instrument_id
+    {
+        recover_binary_option_instrument_if_needed(
+            http_client,
+            registry,
+            ws_client,
+            data_sender,
+            instrument_id,
+            None,
+        )
+        .await;
+    }
+
+    OrderReportLookup::new(
+        registry,
+        dispatch,
+        instrument_id,
+        client_order_id,
+        venue_order_id,
+    )
+}
+
+fn is_binary_option_trade(trade: &LighterTrade) -> bool {
+    trade.market_kind.is_some_and(|kind| {
+        kind.as_str()
+            .eq_ignore_ascii_case(LighterTradeMarketType::BinaryOptions.as_ref())
+    })
+}
+
+fn is_binary_option_order(order: &LighterOrder) -> bool {
+    order.market_kind.is_some_and(|kind| {
+        kind.as_str()
+            .eq_ignore_ascii_case(LighterTradeMarketType::BinaryOptions.as_ref())
+    })
+}
+
+fn is_binary_option_settlement_trade(registry: &MarketRegistry, trade: &LighterTrade) -> bool {
+    trade.trade_type == LighterTradeType::MarketSettlement
+        && (is_binary_option_trade(trade) || is_binary_option_market(registry, trade.market_id))
+}
+
+fn scope_includes_market_id(
+    registry: &MarketRegistry,
+    scope: &AHashSet<InstrumentId>,
+    market_id: i64,
+) -> bool {
+    scope.iter().any(|id| {
+        id.venue == registry.venue()
+            && registry
+                .market_index(id)
+                .or_else(|| binary_option_market_id_from_instrument_id(id))
+                == Some(market_id)
+    })
+}
+
+async fn recover_binary_option_instrument_if_needed(
+    http_client: &LighterHttpClient,
+    registry: &MarketRegistry,
+    ws_client: &LighterWebSocketClient,
+    data_sender: Option<&EventSender<DataEvent>>,
+    instrument_id: InstrumentId,
+    local_instruments: Option<&mut AHashMap<InstrumentId, InstrumentAny>>,
+) {
+    if instrument_id.venue != registry.venue() {
+        return;
+    }
+
+    let Some(market_id) = binary_option_market_id_from_instrument_id(&instrument_id) else {
+        return;
+    };
+
+    let needs_registry = registry.market_index(&instrument_id).is_none();
+    let needs_local = local_instruments
+        .as_deref()
+        .is_some_and(|local| !local.contains_key(&instrument_id));
+
+    if !needs_registry && !needs_local {
+        return;
+    }
+
+    let Some(recovery_config) = LighterBinaryOptionsConfig::for_recovery_market_ids(&[market_id])
+    else {
+        return;
+    };
+
+    let events = match http_client
+        .fetch_binary_option_events(&recovery_config)
+        .await
+    {
+        Ok(events) => events,
+        Err(e) => {
+            log::warn!("Failed to recover Lighter binary option instrument {instrument_id}: {e:?}");
+            return;
+        }
+    };
+
+    let parsed =
+        match http_client.parse_binary_option_events(&events, Some(&recovery_config), false) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                log::warn!(
+                    "Failed to parse Lighter binary option instrument {instrument_id}: {e:?}"
+                );
+                return;
+            }
+        };
+
+    if let Some((instrument, _)) = parsed
+        .into_iter()
+        .find(|(instrument, _)| instrument.id() == instrument_id)
+    {
+        LighterExecutionClient::apply_instrument(registry, ws_client, instrument.clone());
+        let fallback_sender;
+
+        let sender = match data_sender {
+            Some(sender) => Some(sender),
+            None => {
+                fallback_sender = try_get_data_event_sender();
+                fallback_sender.as_ref()
+            }
+        };
+
+        if let Some(sender) = sender {
+            let data = instrument.clone().into();
+            let _ = sender.send(DataEvent::Data(data));
+        }
+
+        if let Some(local) = local_instruments {
+            local.insert(instrument_id, instrument);
+        }
+    }
+}
+
+async fn recover_binary_option_markets(
+    http_client: &LighterHttpClient,
+    registry: &MarketRegistry,
+    ws_client: &LighterWebSocketClient,
+    data_sender: Option<&EventSender<DataEvent>>,
+    market_ids: &[i64],
+    allowed_ids: Option<&AHashSet<InstrumentId>>,
+    mut local_instruments: Option<&mut AHashMap<InstrumentId, InstrumentAny>>,
+) -> anyhow::Result<()> {
+    let Some(recovery_config) = LighterBinaryOptionsConfig::for_recovery_market_ids(market_ids)
+    else {
+        return Ok(());
+    };
+
+    let events = http_client
+        .fetch_binary_option_events(&recovery_config)
+        .await?;
+    let parsed = http_client.parse_binary_option_events(&events, Some(&recovery_config), false)?;
+    let fallback_sender;
+
+    let sender = match data_sender {
+        Some(sender) => Some(sender),
+        None => {
+            fallback_sender = try_get_data_event_sender();
+            fallback_sender.as_ref()
+        }
+    };
+
+    for (instrument, _) in parsed {
+        let id = instrument.id();
+
+        if allowed_ids.is_some_and(|ids| !ids.contains(&id)) {
+            continue;
+        }
+
+        LighterExecutionClient::apply_instrument(registry, ws_client, instrument.clone());
+        if let Some(sender) = sender {
+            let data = instrument.clone().into();
+            let _ = sender.send(DataEvent::Data(data));
+        }
+
+        if let Some(local) = local_instruments.as_deref_mut() {
+            local.insert(id, instrument);
+        }
+    }
+
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "fill pagination passes scope, time bounds, and dedup state for on-demand recovery"
+)]
+async fn recover_missing_bo_trade_markets(
+    http_client: &LighterHttpClient,
+    registry: &MarketRegistry,
+    ws_client: &LighterWebSocketClient,
+    data_sender: Option<&EventSender<DataEvent>>,
+    trades: &[LighterTrade],
+    instruments: &mut AHashMap<InstrumentId, InstrumentAny>,
+    attempted: &mut AHashSet<i64>,
+    scope: Option<&AHashSet<InstrumentId>>,
+    start: Option<UnixNanos>,
+    end: Option<UnixNanos>,
+) {
+    let mut missing_bo_ids = Vec::new();
+
+    for trade in trades {
+        if !is_binary_option_trade(trade) || trade.market_id <= 0 {
+            continue;
+        }
+
+        if scope.is_some_and(|ids| !scope_includes_market_id(registry, ids, trade.market_id)) {
+            continue;
+        }
+
+        let outside_window = parse_optional_millis_to_nanos(trade.timestamp)
+            .ok()
+            .flatten()
+            .is_some_and(|ts| outside_report_window(ts, start, end));
+
+        if outside_window {
+            continue;
+        }
+
+        let missing_instrument = match registry.instrument_id(trade.market_id) {
+            Some(id) => !instruments.contains_key(&id),
+            None => true,
+        };
+
+        if missing_instrument && attempted.insert(trade.market_id) {
+            missing_bo_ids.push(trade.market_id);
+        }
+    }
+
+    if !missing_bo_ids.is_empty()
+        && let Err(e) = recover_binary_option_markets(
+            http_client,
+            registry,
+            ws_client,
+            data_sender,
+            &missing_bo_ids,
+            scope,
+            Some(instruments),
+        )
+        .await
+    {
+        log::warn!("Failed to recover Lighter binary option instruments for fill history: {e:?}",);
     }
 }
 
@@ -9196,16 +11354,34 @@ impl LighterReportClient {
 )]
 async fn collect_fill_reports(
     http_client: &LighterHttpClient,
+    ws_client: Option<&LighterWebSocketClient>,
+    data_sender: Option<&EventSender<DataEvent>>,
     registry: &Arc<MarketRegistry>,
     dispatch: &WsDispatchState,
     credential: &Credential,
     account_id: AccountId,
     clock: &AtomicTime,
     cmd: &GenerateFillReports,
-    instruments: &AHashMap<InstrumentId, InstrumentAny>,
+    instruments: &mut AHashMap<InstrumentId, InstrumentAny>,
     markets: &mut BTreeSet<i64>,
     order_index: Option<i64>,
+    scope: Option<&AHashSet<InstrumentId>>,
+    exclude_binary_options: bool,
 ) -> anyhow::Result<FillSweep> {
+    if let Some(ws_client) = ws_client
+        && let Some(instrument_id) = cmd.instrument_id
+    {
+        recover_binary_option_instrument_if_needed(
+            http_client,
+            registry,
+            ws_client,
+            data_sender,
+            instrument_id,
+            Some(instruments),
+        )
+        .await;
+    }
+
     let market_id = match cmd.instrument_id {
         Some(instrument_id) => Some(registry.market_index(&instrument_id).ok_or_else(|| {
             anyhow::anyhow!("no Lighter market_index for fill instrument {instrument_id}",)
@@ -9218,12 +11394,14 @@ async fn collect_fill_reports(
 
     let ts_init = clock.get_time_ns();
     let mut reports = Vec::new();
-    let mut order_versions = AHashMap::new();
+    let mut trade_metadata = AHashMap::new();
     let mut cursor: Option<String> = None;
     let mut seen_cursors = AHashSet::new();
+    let mut attempted_bo_recovery = AHashSet::new();
     let mut pages = 0_usize;
     let mut oldest_served: Option<UnixNanos> = None;
     let mut covers_window = true;
+    let scope = scope.filter(|ids| !ids.is_empty());
 
     loop {
         pages += 1;
@@ -9263,7 +11441,40 @@ async fn collect_fill_reports(
             }
         };
 
+        if let Some(ws_client) = ws_client {
+            recover_missing_bo_trade_markets(
+                http_client,
+                registry,
+                ws_client,
+                data_sender,
+                &response.trades,
+                instruments,
+                &mut attempted_bo_recovery,
+                scope,
+                cmd.start,
+                cmd.end,
+            )
+            .await;
+        }
+
         for trade in &response.trades {
+            // Skip binary option trades during startup mass status after instrument recovery
+            // so an unrecoverable or ineligible binary option book cannot abort perp/spot fills.
+            if exclude_binary_options
+                && (is_binary_option_trade(trade)
+                    || is_binary_option_market(registry, trade.market_id))
+            {
+                continue;
+            }
+
+            if scope.is_some_and(|ids| {
+                !registry
+                    .instrument_id(trade.market_id)
+                    .is_some_and(|id| ids.contains(&id))
+            }) {
+                continue;
+            }
+
             let outside_window = parse_optional_millis_to_nanos(trade.timestamp)
                 .ok()
                 .flatten()
@@ -9283,7 +11494,7 @@ async fn collect_fill_reports(
                 continue;
             };
 
-            let Entry::Vacant(version) = order_versions.entry(report.trade_id) else {
+            let Entry::Vacant(metadata) = trade_metadata.entry(report.trade_id) else {
                 log::debug!(
                     "Lighter duplicate trade {} ignored within HTTP fill pagination",
                     report.trade_id,
@@ -9291,10 +11502,12 @@ async fn collect_fill_reports(
                 continue;
             };
 
-            version.insert(trade_order_version(
-                trade,
-                trade.bid_account_id == credential.account_index(),
-            ));
+            let user_is_bidder = trade.bid_account_id == credential.account_index();
+            metadata.insert(RestTradeMetadata {
+                order_version: trade_order_version(trade, user_is_bidder),
+                position_before: trade_position_before(trade, user_is_bidder),
+            });
+
             markets.insert(trade.market_id);
             reports.push(report);
         }
@@ -9349,8 +11562,9 @@ async fn collect_fill_reports(
 
     Ok(FillSweep {
         reports,
-        order_versions,
+        trade_metadata,
         covers_window,
+        oldest_served,
         withheld_instruments: AHashSet::new(),
     })
 }
@@ -9369,6 +11583,11 @@ fn collect_scoped_fill_report(
     ts_init: UnixNanos,
     outside_window: bool,
 ) -> anyhow::Result<Option<FillReport>> {
+    // Binary option settlement rows have zero order IDs and are not order fills.
+    if is_binary_option_settlement_trade(registry, trade) {
+        return Ok(None);
+    }
+
     let instrument_id = registry.instrument_id(trade.market_id);
 
     let user_is_bidder = trade.bid_account_id == account_index;
@@ -9424,6 +11643,14 @@ fn trade_order_version(trade: &LighterTrade, user_is_bidder: bool) -> Option<u64
     }
 }
 
+fn trade_position_before(trade: &LighterTrade, user_is_bidder: bool) -> Option<Decimal> {
+    if user_is_bidder == trade.is_maker_ask {
+        trade.taker_position_size_before
+    } else {
+        trade.maker_position_size_before
+    }
+}
+
 fn cached_position_reports(
     core: &ExecutionClientCore,
     dispatch: &WsDispatchState,
@@ -9433,7 +11660,28 @@ fn cached_position_reports(
     // Lighter has no REST position source. The latest complete WebSocket
     // snapshot is authoritative, while a skipped row keeps the retained
     // cache available only as explicitly incomplete mass-status data.
-    let (mut reports, mut coverage) = dispatch.snapshot_positions_with_coverage();
+    let (reports, coverage) = dispatch.snapshot_positions_with_coverage();
+    filter_position_snapshot(core, dispatch, registry, cmd, reports, coverage)
+}
+
+fn is_binary_option_instrument(instrument_id: InstrumentId) -> bool {
+    product_type_from_instrument_id(&instrument_id) == Some(LighterProductType::BinaryOptions)
+}
+
+fn is_binary_option_market(registry: &MarketRegistry, market_id: i64) -> bool {
+    registry
+        .instrument_id(market_id)
+        .is_some_and(is_binary_option_instrument)
+}
+
+fn filter_position_snapshot(
+    core: &ExecutionClientCore,
+    dispatch: &WsDispatchState,
+    registry: &Arc<MarketRegistry>,
+    cmd: &GeneratePositionStatusReports,
+    mut reports: Vec<PositionStatusReport>,
+    mut coverage: Option<AHashSet<i64>>,
+) -> anyhow::Result<(Vec<PositionStatusReport>, bool, Option<AHashSet<i64>>)> {
     let pending = execution_instruments_pending(core, dispatch);
     reports.retain(|report| !pending.contains(&report.instrument_id));
     if let Some(skipped) = &mut coverage {
@@ -9441,6 +11689,14 @@ fn cached_position_reports(
     }
 
     let complete = match cmd.instrument_id {
+        Some(instrument_id)
+            if product_type_from_instrument_id(&instrument_id)
+                == Some(LighterProductType::BinaryOptions) =>
+        {
+            anyhow::bail!(
+                "Lighter binary option position reports are not yet supported: {instrument_id}",
+            );
+        }
         Some(instrument_id) => {
             let market_id = registry.market_index(&instrument_id).ok_or_else(|| {
                 anyhow::anyhow!(
@@ -9515,6 +11771,7 @@ fn dispatch_query_order_report(
     let cloid = &cmd.client_order_id;
     let identity = dispatch.order_identity(cloid);
     let pending_modify = dispatch.has_pending_modify(cloid);
+
     if dispatch.terminals_pending.lock().contains_key(cloid)
         || events.get(cloid).is_some_and(|deferred| {
             deferred
@@ -9542,7 +11799,13 @@ fn dispatch_query_order_report(
                 return;
             }
 
-            if is_unowned_child_cancel(dispatch, index, &report) {
+            if is_unowned_child_cancel(dispatch, index, &report)
+                || is_unowned_plain_child_cancel(&report, || {
+                    dispatch
+                        .resolve_local_order_binding(index, report.venue_order_id)
+                        .is_some()
+                })
+            {
                 return;
             }
 
@@ -9652,7 +11915,7 @@ async fn query_unanswered_create(
     let trades = if filled {
         let trades = tokio::time::timeout(
             TERMINAL_RECOVERY_TIMEOUT,
-            collect_terminal_trades(order.market_index, order.order_index, context),
+            collect_order_trades(order.market_index, order.order_index, context),
         )
         .await
         .context("Lighter filled-order trade lookup timed out")??;
@@ -9813,7 +12076,9 @@ fn finish_order_reports(
         }
 
         let report = dispatch.translate_order_cloid(report);
-        if is_unowned_child_cancel(dispatch, client_order_index, &report) {
+        if is_unowned_child_cancel(dispatch, client_order_index, &report)
+            || is_unowned_plain_child_cancel(&report, || pending_cloid.is_some())
+        {
             continue;
         }
 
@@ -9865,15 +12130,25 @@ fn is_unowned_child_cancel(
     client_order_index: i64,
     report: &OrderStatusReport,
 ) -> bool {
-    // Unactivated children carry no reconstructible quantity after their parent is canceled
-    report.order_status == OrderStatus::Canceled
-        && report.cancel_reason.as_deref() == LighterOrderStatus::CanceledChild.as_cancel_reason()
-        && report.parent_order_id.is_some()
-        && report.quantity.is_zero()
-        && report.filled_qty.is_zero()
+    report.cancel_reason.as_deref() == LighterOrderStatus::CanceledChild.as_cancel_reason()
+        && is_zero_qty_child_cancel(report)
         && dispatch
             .resolve_client_order_index_for_venue(client_order_index, report.venue_order_id)
             .is_none()
+}
+
+fn is_unowned_plain_child_cancel(
+    report: &OrderStatusReport,
+    is_owned: impl FnOnce() -> bool,
+) -> bool {
+    report.cancel_reason.is_none() && is_zero_qty_child_cancel(report) && !is_owned()
+}
+
+fn is_zero_qty_child_cancel(report: &OrderStatusReport) -> bool {
+    report.order_status == OrderStatus::Canceled
+        && report.parent_order_id.is_some()
+        && report.quantity.is_zero()
+        && report.filled_qty.is_zero()
 }
 
 fn finish_fill_reports(
@@ -9896,7 +12171,10 @@ fn filter_fill_reports(
 ) -> FillSweep {
     let mut reports = Vec::with_capacity(sweep.reports.len());
     for mut report in sweep.reports {
-        let order_version = sweep.order_versions.remove(&report.trade_id).flatten();
+        let order_version = sweep
+            .trade_metadata
+            .get(&report.trade_id)
+            .and_then(|metadata| metadata.order_version);
         report.client_order_id = defer_reconciled_fill(core, dispatch, &report, order_version);
 
         if report.client_order_id.as_ref().is_some_and(|cloid| {
@@ -9914,10 +12192,11 @@ fn filter_fill_reports(
             continue;
         }
 
-        if matches!(
-            dispatch.trade_source(report.trade_id),
-            Some(TradeDedupSource::Live)
-        ) {
+        if dispatch
+            .trade_source(report.trade_id)
+            .as_ref()
+            .is_some_and(TradeDedupSource::is_live)
+        {
             log::debug!(
                 "Lighter trade {} ignored in HTTP fill reports after live delivery",
                 report.trade_id
@@ -10188,6 +12467,7 @@ fn order_report_shape_ready(
     };
 
     let pending = order_shape_pending(core, dispatch, &cloid);
+
     if let Some(identity) = dispatch.order_identity(&cloid)
         && identity.child_fill_baseline().is_some()
         && (core
@@ -10244,6 +12524,7 @@ fn order_shape_pending_for_report(
     fill_report: bool,
 ) -> bool {
     let events = dispatch.order_events.lock();
+
     if dispatch.has_pending_modify(cloid) {
         return true;
     }
@@ -10589,6 +12870,7 @@ fn prepare_group_bodies(
 
     let expiry = plans[child_start].order_expiry;
     let parent_side = plans[0].order.order_side();
+
     for child in &mut plans[child_start..] {
         anyhow::ensure!(
             is_lighter_conditional_order(child.order.order_type()) && child.order.is_reduce_only(),
@@ -10713,6 +12995,10 @@ async fn collect_active_markets_from_inactive_orders(
             .context("failed to seed Lighter active markets from inactive orders")?;
 
         for order in &response.orders {
+            if client.exclude_binary_options && is_binary_option_order(order) {
+                continue;
+            }
+
             record_child_order_fills(&client.dispatch, &client.registry, credential, order);
 
             if cmd.end.is_some_and(|end| {
@@ -11058,6 +13344,7 @@ fn refresh_swept_terminal(dispatch: &WsDispatchState, order: &LighterOrder) {
     };
 
     let _events = dispatch.order_events.lock();
+
     if let Some(terminal) = dispatch.terminals_pending.lock().get_mut(&cloid) {
         refresh_held_terminal(terminal, order);
     }
@@ -11071,48 +13358,238 @@ fn dispatch_unowned_order(
     account_id: AccountId,
     ts_init: UnixNanos,
 ) {
-    match parse_ws_order_status_report(order, instrument, account_id, ts_init) {
-        Ok(mut report) => {
-            report = dispatch.apply_order_contingencies(order, report);
-            report = dispatch.translate_order_cloid(report);
-            report = dispatch.preserve_pending_order_status(report);
-            if is_unowned_child_cancel(dispatch, order.client_order_index, &report) {
-                return;
-            }
-
-            if report
-                .client_order_id
-                .and_then(|id| dispatch.order_identity(&id))
-                .is_some_and(|identity| {
-                    !identity.report_fills_covered(&report, &[]) || identity.has_publication()
-                })
-            {
-                return;
-            }
-
-            if let Some(cloid) = &report.client_order_id {
-                dispatch.venue_id_map.insert(*cloid, report.venue_order_id);
-            }
-
-            if report.order_status.is_closed() {
-                evict_terminal_mappings(&report, &dispatch.venue_id_map);
-            }
-
-            log::debug!(
-                "Lighter OrderStatusReport: voi={} status={:?} cloid={:?}",
-                report.venue_order_id,
-                report.order_status,
-                report.client_order_id,
-            );
-            emitter.send_order_status_report(report);
-        }
+    let report = match parse_ws_order_status_report(order, instrument, account_id, ts_init) {
+        Ok(report) => report,
         Err(e) => {
             log::error!(
                 "Failed to parse Lighter order status report: error={e}, order_id={}",
                 order.order_id,
             );
+            return;
         }
+    };
+
+    if let Some(report) = prepare_unowned_order_report(order, report, dispatch) {
+        log::debug!(
+            "Lighter OrderStatusReport: voi={} status={:?} cloid={:?}",
+            report.venue_order_id,
+            report.order_status,
+            report.client_order_id,
+        );
+        publish_unowned_status(report, dispatch, emitter);
     }
+}
+
+fn prepare_unowned_order_report(
+    order: &LighterOrder,
+    report: OrderStatusReport,
+    dispatch: &WsDispatchState,
+) -> Option<OrderStatusReport> {
+    let report = dispatch.apply_order_contingencies(order, report);
+    let mut report = dispatch.translate_order_cloid(report);
+    let (mut cloid, mut binding) = unowned_report_binding(&report, dispatch);
+
+    let unowned_plain_cancel = is_unowned_plain_child_cancel(&report, || {
+        if matches!(binding, UnownedOrderBinding::Confirmed(Some(_))) {
+            return true;
+        }
+
+        let Some(local_cloid) =
+            dispatch.resolve_local_order_binding(order.client_order_index, report.venue_order_id)
+        else {
+            return false;
+        };
+
+        cloid = Some(local_cloid);
+        binding = unowned_order_binding(dispatch, local_cloid, report.venue_order_id);
+        matches!(binding, UnownedOrderBinding::Confirmed(_))
+    });
+
+    if matches!(binding, UnownedOrderBinding::Confirmed(_)) {
+        report.client_order_id = cloid;
+        report = dispatch.preserve_pending_order_status(report);
+    }
+
+    let unowned_cancel = unowned_plain_cancel
+        || is_unowned_child_cancel(dispatch, order.client_order_index, &report);
+
+    if matches!(&binding, UnownedOrderBinding::Confirmed(Some(identity))
+        if !identity.report_fills_covered(&report, &[]) || identity.has_publication())
+    {
+        return None;
+    }
+
+    if matches!(binding, UnownedOrderBinding::Conflicting) {
+        report.client_order_id = None;
+    }
+
+    if report.order_status.is_closed() {
+        evict_terminal_mappings(&report, &dispatch.venue_id_map);
+    } else if let Some(cloid) = report.client_order_id {
+        dispatch
+            .venue_id_map
+            .entry(cloid)
+            .or_insert(VenueOrderBinding::Observed(report.venue_order_id));
+    }
+
+    (!unowned_cancel).then_some(report)
+}
+
+fn unowned_report_binding(
+    report: &OrderStatusReport,
+    dispatch: &WsDispatchState,
+) -> (Option<ClientOrderId>, UnownedOrderBinding) {
+    let venue_order_id = report.venue_order_id;
+    let fallback = ClientOrderId::new(venue_order_id.as_str());
+    let mut cloid = report.client_order_id;
+    if cloid.is_none_or(|cloid| cloid == fallback) {
+        cloid = dispatch
+            .pending_order_cloid_for_venue(venue_order_id)
+            .or(cloid)
+            .or_else(|| report.order_status.is_closed().then_some(fallback));
+    }
+
+    let binding = cloid.map_or(UnownedOrderBinding::Unbound, |cloid| {
+        unowned_order_binding(dispatch, cloid, venue_order_id)
+    });
+
+    (cloid, binding)
+}
+
+enum UnownedOrderBinding {
+    Confirmed(Option<OrderIdentity>),
+    Unbound,
+    Conflicting,
+}
+
+fn unowned_order_binding(
+    dispatch: &WsDispatchState,
+    cloid: ClientOrderId,
+    venue_order_id: VenueOrderId,
+) -> UnownedOrderBinding {
+    let identity = dispatch.order_identity(&cloid);
+    let bound_venue_id = match &identity {
+        Some(identity) => identity.venue_order_id(),
+        None => dispatch
+            .seeded_order_venue_id(cloid)
+            .or_else(|| dispatch.lookup_venue_order_id(&cloid)),
+    };
+
+    if bound_venue_id == Some(venue_order_id) {
+        UnownedOrderBinding::Confirmed(identity)
+    } else if identity.is_some()
+        || bound_venue_id.is_some()
+        || dispatch.pending_order_action(&cloid).is_some()
+    {
+        UnownedOrderBinding::Conflicting
+    } else {
+        UnownedOrderBinding::Unbound
+    }
+}
+
+fn publish_unowned_status(
+    report: OrderStatusReport,
+    dispatch: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+) {
+    let key = (
+        report.venue_order_id,
+        report.instrument_id,
+        report.order_side,
+    );
+
+    let mut orders = dispatch.unowned_orders.lock();
+    if !orders.contains_key(&key) {
+        orders.insert(key, UnownedOrder::default());
+    }
+
+    let state = orders.get_mut(&key).expect("unowned order state exists");
+    if let Some(pending) = &state.pending_status
+        && pending.ts_last > report.ts_last
+    {
+        return;
+    }
+
+    if report.filled_qty.as_decimal() <= state.native_qty.max(state.booked_qty) {
+        state.pending_status = None;
+        emitter.send_order_status_report(report);
+    } else {
+        state.pending_status = Some(Arc::new(report));
+        dispatch.startup_evidence_changed.notify_waiters();
+    }
+}
+
+fn retain_order_shape(report: &mut OrderStatusReport) {
+    report.order_status = OrderStatus::Accepted;
+    report.filled_qty = Quantity::zero(report.filled_qty.precision);
+    report.avg_px = None;
+}
+
+fn revalidate_unowned_report_cloid(
+    report: &mut Arc<OrderStatusReport>,
+    dispatch: &WsDispatchState,
+) {
+    if let Some(cloid) = report.client_order_id
+        && matches!(
+            unowned_order_binding(dispatch, cloid, report.venue_order_id),
+            UnownedOrderBinding::Conflicting,
+        )
+    {
+        Arc::make_mut(report).client_order_id = None;
+    }
+}
+
+fn publish_unowned_fill(
+    fill: &FillReport,
+    position_before: Option<Decimal>,
+    dispatch: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+) -> anyhow::Result<()> {
+    if dispatch.trade_source(fill.trade_id).is_some() {
+        return Ok(());
+    }
+
+    let key = (
+        fill.venue_order_id,
+        fill.instrument_id,
+        Some(fill.order_side),
+    );
+
+    let mut orders = dispatch.unowned_orders.lock();
+    if !orders.contains_key(&key) {
+        orders.insert(key, UnownedOrder::default());
+    }
+
+    let state = orders.get_mut(&key).expect("unowned order state exists");
+    let native_qty = state.native_qty + fill.last_qty.as_decimal();
+    let mut routed = None;
+
+    let event = if let Some(pending) = &mut state.pending_status {
+        revalidate_unowned_report_cloid(pending, dispatch);
+
+        let covered = native_qty.max(state.booked_qty) >= pending.filled_qty.as_decimal();
+        let mut status = Box::new(pending.as_ref().clone());
+
+        if !covered {
+            // A status with missing trade evidence can only supply the external order shape
+            retain_order_shape(&mut status);
+        }
+
+        routed = Some(covered);
+        ExecutionReport::OrderWithFills(status, vec![fill.clone()])
+    } else {
+        ExecutionReport::Fill(Box::new(fill.clone()))
+    };
+
+    emitter.try_send_execution_report(event)?;
+    let paired_status = state.pending_status.clone();
+    dispatch.mark_unowned_trade_seen(fill, paired_status, position_before);
+    state.native_qty = native_qty;
+    if routed == Some(true) {
+        state.pending_status = None;
+    }
+
+    Ok(())
 }
 
 #[expect(
@@ -11131,7 +13608,9 @@ fn dispatch_owned_order(
     trader_id: TraderId,
     ts_init: UnixNanos,
 ) {
-    dispatch.venue_id_map.insert(cloid, venue_order_id);
+    dispatch
+        .venue_id_map
+        .insert(cloid, VenueOrderBinding::Local(venue_order_id));
 
     // Pre-compute the parser's Open-frame context: accepted gate,
     // triggered gate, and shape diff against the stored snapshot.
@@ -11251,6 +13730,11 @@ fn dispatch_lighter_trade(
     account_index: Option<i64>,
     ts_init: UnixNanos,
 ) {
+    // Binary option settlement rows have zero order IDs and are not order fills.
+    if is_binary_option_settlement_trade(registry, trade) {
+        return;
+    }
+
     let mut events = dispatch.order_events.lock();
 
     let Some(account_index) = account_index else {
@@ -11338,8 +13822,9 @@ fn dispatch_lighter_trade(
                     report.client_order_id,
                 );
 
-                if dispatch.mark_trade_seen(trade_id) {
-                    emitter.send_fill_report(report);
+                let position_before = trade_position_before(trade, user_is_bidder);
+                if let Err(e) = publish_unowned_fill(&report, position_before, dispatch, emitter) {
+                    log::warn!("{e}");
                 }
             }
             Ok(None) => {}
@@ -11580,6 +14065,7 @@ fn spawn_child_recovery(
 
         let deferred = events.entry(cloid).or_default();
         deferred.record_child_recovery_fills(ObservedChildFill::Order(reported_filled_qty));
+
         if deferred.recovery_epoch == Some(epoch) || context.dispatch.has_pending_modify(&cloid) {
             return;
         }
@@ -11687,6 +14173,7 @@ async fn recover_child_order(
 
     let instrument = {
         let mut events = context.dispatch.order_events.lock();
+
         if child_recovery_invalidated(epoch, context, &identity) {
             return Ok(true);
         }
@@ -11746,17 +14233,22 @@ async fn recover_child_order(
         None,
     );
 
+    let mut instruments = instruments;
     let sweep = collect_fill_reports(
         &context.http_client,
+        None,
+        None,
         &context.registry,
         &context.dispatch,
         &context.credential,
         context.account_id,
         context.clock,
         &command,
-        &instruments,
+        &mut instruments,
         &mut BTreeSet::new(),
         Some(order.order_index),
+        None,
+        false,
     )
     .await?;
 
@@ -11897,6 +14389,7 @@ fn publish_child_recovery(
     publish_child_updates(&children, &terminals, emitter);
 
     fills.sort_by_key(|(fill, sequence)| (fill.ts_event, *sequence));
+
     for (fill, _) in fills {
         if dispatch.mark_trade_seen(fill.trade_id) {
             dispatch_lighter_fill(fill, emitter, dispatch, events);
@@ -12161,6 +14654,7 @@ fn on_applied_fill(
     }
 
     let Some(identity) = dispatch.order_identity(&fill.client_order_id) else {
+        apply_unowned_fill_evidence(core, dispatch, emitter, fill);
         return;
     };
 
@@ -12197,6 +14691,53 @@ fn on_applied_fill(
     }
 }
 
+fn apply_unowned_fill_evidence(
+    core: &ExecutionClientCore,
+    dispatch: &WsDispatchState,
+    emitter: &ExecutionEventEmitter,
+    fill: &OrderFilled,
+) {
+    let cache = core.cache();
+
+    let Some(order) = cache.order(&fill.client_order_id).filter(|order| {
+        order.venue_order_id() == Some(fill.venue_order_id) && order.is_duplicate_fill(fill)
+    }) else {
+        return;
+    };
+
+    let _events = dispatch.order_events.lock();
+    let new_native = !is_inferred_reconciliation_trade_id_format(&fill.trade_id)
+        && dispatch.mark_trade_reconciled(fill.trade_id).is_none();
+
+    let key = (
+        fill.venue_order_id,
+        fill.instrument_id,
+        Some(fill.order_side),
+    );
+
+    let mut orders = dispatch.unowned_orders.lock();
+    if !orders.contains_key(&key) {
+        orders.insert(key, UnownedOrder::default());
+    }
+
+    let state = orders.get_mut(&key).expect("unowned order state exists");
+    state.booked_qty = order.filled_qty().as_decimal();
+    if new_native {
+        state.native_qty += fill.last_qty.as_decimal();
+    }
+
+    if state.pending_status.as_ref().is_some_and(|status| {
+        status.filled_qty.as_decimal() <= state.native_qty.max(state.booked_qty)
+    }) {
+        let mut status = state
+            .pending_status
+            .take()
+            .expect("covered order status exists");
+        revalidate_unowned_report_cloid(&mut status, dispatch);
+        emitter.send_order_status_report(Arc::unwrap_or_clone(status));
+    }
+}
+
 fn dispatch_lighter_fill(
     filled: OrderFilled,
     emitter: &ExecutionEventEmitter,
@@ -12211,6 +14752,7 @@ fn dispatch_lighter_fill(
     }
 
     ensure_fill_triggered(&filled, emitter, dispatch);
+
     match take_covered_terminal(cloid, false, dispatch, events) {
         Some((identity, terminal)) if terminal.order.status == LighterOrderStatus::Filled => {
             publish_terminal(cloid, terminal, &identity, dispatch, emitter);
@@ -12371,6 +14913,7 @@ async fn run_terminal_recovery(
     let drain = async {
         for _ in 0..ACKED_ORDER_PROBE_ATTEMPTS {
             recover_terminals(&context, true).await;
+
             if context.dispatch.terminals_pending.lock().is_empty() {
                 break;
             }
@@ -12796,7 +15339,7 @@ async fn recover_terminal_trades(
 ) -> anyhow::Result<()> {
     let trades = tokio::time::timeout(
         TERMINAL_RECOVERY_TIMEOUT,
-        collect_terminal_trades(market_index, order_index, context),
+        collect_order_trades(market_index, order_index, context),
     )
     .await
     .context("Lighter terminal trade lookup timed out")??;
@@ -12805,7 +15348,7 @@ async fn recover_terminal_trades(
     Ok(())
 }
 
-async fn collect_terminal_trades(
+async fn collect_order_trades(
     market_index: i64,
     order_index: i64,
     context: &AckedOrderProbeContext,
@@ -13171,7 +15714,7 @@ mod tests {
             InstrumentId, OrderListId, PositionId, StrategyId, Symbol, TradeId, TraderId,
             VenueOrderId,
         },
-        instruments::CryptoPerpetual,
+        instruments::{CryptoPerpetual, stubs::currency_pair_ethusdt},
         orders::{LimitOrder, OrderList, OrderTestBuilder, stubs::TestOrderEventStubs},
         position::Position,
         types::{Currency, Money, Price},
@@ -13286,6 +15829,7 @@ mod tests {
             transport_backend: TransportBackend::default(),
             use_gtd,
             scheduled_cancel_timeout_secs: None,
+            binary_options: None,
         }
     }
 
@@ -13499,16 +16043,18 @@ mod tests {
 
         let complete = fill_reports_for_mass_status(Ok(FillSweep {
             reports: Vec::new(),
-            order_versions: AHashMap::new(),
+            trade_metadata: AHashMap::new(),
             covers_window: true,
+            oldest_served: None,
             withheld_instruments: AHashSet::new(),
         }))
         .expect("complete fill sweep");
 
         let partial = fill_reports_for_mass_status(Ok(FillSweep {
             reports: Vec::new(),
-            order_versions: AHashMap::new(),
+            trade_metadata: AHashMap::new(),
             covers_window: false,
+            oldest_served: None,
             withheld_instruments: withheld.clone(),
         }))
         .expect("partial fill sweep");
@@ -14375,14 +16921,16 @@ mod tests {
     ) -> (InstrumentId, ClientOrderId) {
         let instrument_id = order.instrument_id();
         let client_order_id = order.client_order_id();
+        let trader_id = order.trader_id();
+        let strategy_id = order.strategy_id();
         cache
             .borrow_mut()
             .add_order(order, None, client_id, false)
             .unwrap();
 
         let accepted = OrderEventAny::Accepted(OrderAccepted::new(
-            trader_id(),
-            strategy_id(),
+            trader_id,
+            strategy_id,
             instrument_id,
             client_order_id,
             venue_order_id,
@@ -15443,6 +17991,7 @@ mod tests {
             let existing_cloid = ClientOrderId::from(format!("EXISTING-{attempt}"));
             client.dispatch.cloid_map.insert(index, existing_cloid);
             existing.push((index, existing_cloid));
+
             index = if index == i64::from(i32::MAX) {
                 0
             } else {
@@ -16359,6 +18908,7 @@ mod tests {
             .reduce_only(order.is_reduce_only())
             .quote_quantity(true)
             .order_list_id(order.order_list_id().unwrap());
+
         if let Some(price) = order.trigger_price() {
             builder.trigger_price(price);
         }
@@ -16376,6 +18926,7 @@ mod tests {
         }
 
         orders[index] = builder.build();
+
         for order in &orders {
             cache_order(&cache, order.clone());
         }
@@ -16437,6 +18988,7 @@ mod tests {
                 .contingency_type(ContingencyType::Oco)
                 .linked_order_ids(order.linked_order_ids().unwrap().to_vec())
                 .time_in_force(tifs[index]);
+
             if tifs[index] == TimeInForce::Gtd {
                 builder.expire_time(UnixNanos::from_millis(
                     1_700_000_600_000 + gtd_offset_ms * index as u64,
@@ -16645,6 +19197,9 @@ mod tests {
     #[case::filled(LighterOrderStatus::CanceledChild, "0.0000", "0.0200", true, false)]
     #[case::no_parent(LighterOrderStatus::CanceledChild, "0.0000", "0.0000", false, false)]
     #[case::other_cancel(LighterOrderStatus::CanceledOco, "0.0000", "0.0000", true, false)]
+    #[case::plain_activated(LighterOrderStatus::Canceled, "0.0400", "0.0000", true, false)]
+    #[case::plain_filled(LighterOrderStatus::Canceled, "0.0000", "0.0200", true, false)]
+    #[case::plain_parentless(LighterOrderStatus::Canceled, "0.0000", "0.0000", false, false)]
     fn unowned_child_cancel_filters_only_unactivated_children(
         #[case] status: LighterOrderStatus,
         #[case] initial: &str,
@@ -16702,7 +19257,32 @@ mod tests {
             Some(TEST_ACCOUNT_INDEX_I64),
             UnixNanos::from(4),
         );
-        let events = drain_events(&mut rx);
+        let mut events = drain_events(&mut rx);
+
+        if !raw.filled_base_amount.is_zero() {
+            assert!(events.is_empty());
+
+            let fill = reconciliation_fill_report(
+                client.registry.instrument_id(raw.market_index).unwrap(),
+                raw.client_order_index,
+                VenueOrderId::new(&raw.order_id),
+                "CHILD-NATIVE-FILL",
+            );
+            let mut fill = fill;
+            fill.last_qty = Quantity::from_decimal(raw.filled_base_amount).unwrap();
+            publish_unowned_fill(&fill, None, &client.dispatch, &client.emitter).unwrap();
+            events = drain_events(&mut rx);
+
+            let [ExecutionEvent::Report(ExecutionReport::OrderWithFills(order, fills))] =
+                events.as_slice()
+            else {
+                panic!("expected the canceled child with its native trade");
+            };
+
+            assert_eq!(order.order_status, OrderStatus::Canceled);
+            assert_eq!(fills, &[fill]);
+        }
+
         assert_eq!(reports.len(), usize::from(!filtered));
         assert_eq!(events.len(), usize::from(!filtered));
 
@@ -16730,19 +19310,315 @@ mod tests {
     }
 
     #[rstest]
-    #[case::normal_index(42)]
-    #[case::zero_index(0)]
-    fn unowned_child_cancel_preserves_known_children(#[case] index: i64) {
-        let (client, cache, _rx) = create_execution_client();
+    #[case::plain(LighterOrderStatus::Canceled, Some(OrderStatus::Canceled), None)]
+    #[case::child(LighterOrderStatus::CanceledChild, None, None)]
+    #[case::oco(
+        LighterOrderStatus::CanceledOco,
+        Some(OrderStatus::Canceled),
+        Some(OrderStatus::Canceled)
+    )]
+    #[case::post_only(
+        LighterOrderStatus::CanceledPostOnly,
+        Some(OrderStatus::Rejected),
+        Some(OrderStatus::Rejected)
+    )]
+    #[case::expiry(
+        LighterOrderStatus::CanceledExpired,
+        Some(OrderStatus::Expired),
+        Some(OrderStatus::Expired)
+    )]
+    #[tokio::test]
+    async fn unowned_zero_qty_child_cancel_report_paths(
+        #[case] status: LighterOrderStatus,
+        #[case] returned_status: Option<OrderStatus>,
+        #[case] emitted_status: Option<OrderStatus>,
+        #[values(LighterOrderKind::StopLoss, LighterOrderKind::TakeProfit)] kind: LighterOrderKind,
+    ) {
+        let (mut client, cache, mut rx) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let venue = VenueOrderId::from("281477004");
+        let cloid = ClientOrderId::new(venue.as_str());
+        let index = client.dispatch.derive_client_order_index(&cloid);
+        let mut raw = reconciliation_raw_order(index, venue, status);
+        raw.order_type = kind;
+        raw.time_in_force = LighterOrderTimeInForce::ImmediateOrCancel;
+        raw.trigger_status = LighterTriggerStatus::ParentOrder;
+        raw.trigger_price = Decimal::from(2200);
+        raw.reduce_only = true;
+        raw.initial_base_amount = Decimal::ZERO;
+        raw.remaining_base_amount = Decimal::ZERO;
+        raw.base_size = 0;
+        raw.parent_order_index = 281_477_001;
+        raw.parent_order_id = "281477001".to_string();
+        raw.to_cancel_order_id_0 = "281477005".to_string();
+
+        let response = raw.clone();
+        let app = Router::new().route(
+            "/api/v1/accountOrders",
+            get(move || {
+                let response = response.clone();
+                async move { axum::Json(serde_json::json!({"code":200,"orders":[response]})) }
+            }),
+        );
+
+        let server = serve_child_reports(&mut client, app).await;
+
+        let report_cmd = GenerateOrderStatusReport::new(
+            UUID4::new(),
+            UnixNanos::from(2),
+            Some(instrument_id),
+            Some(cloid),
+            Some(venue),
+            None,
+            None,
+        );
+
+        let query_cmd = QueryOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            instrument_id,
+            cloid,
+            Some(venue),
+            UUID4::new(),
+            UnixNanos::from(2),
+            None,
+            None,
+        );
+
+        let direct_report = client
+            .generate_order_status_report(&report_cmd)
+            .await
+            .unwrap();
+        let task = client
+            .generate_order_status_report_task(&report_cmd)
+            .unwrap();
+        task.collection.await;
+        let task_report = (task.finish)().unwrap();
+        let child_context = client.child_probe_context();
+        client
+            .order_report_client()
+            .query_order(&query_cmd, &client.emitter, child_context.as_ref())
+            .await
+            .unwrap();
+        let query_events = drain_events(&mut rx);
+
+        let mut dispatch_frame = |order: &LighterOrder, ts_init| {
+            dispatch_lighter_order(
+                order,
+                &client.dispatch,
+                &client.emitter,
+                &client.registry,
+                account_id(),
+                Some(TEST_ACCOUNT_INDEX_I64),
+                ts_init,
+            );
+            drain_events(&mut rx)
+        };
+
+        let ws_events = dispatch_frame(&raw, UnixNanos::from(4));
+        server.abort();
+
+        let event_report = |events: Vec<ExecutionEvent>| match events.as_slice() {
+            [] => None,
+            [ExecutionEvent::Report(ExecutionReport::Order(report))] => Some((**report).clone()),
+            _ => panic!("expected at most one order report: {events:?}"),
+        };
+
+        for (path, report, expected_status) in [
+            ("direct", direct_report, returned_status),
+            ("task", task_report, returned_status),
+            ("query", event_report(query_events), emitted_status),
+            ("websocket", event_report(ws_events), emitted_status),
+        ] {
+            assert_eq!(
+                report.as_ref().map(|report| report.order_status),
+                expected_status,
+                "{path}"
+            );
+
+            if let Some(report) = report {
+                assert_eq!(report.client_order_id, Some(cloid));
+                assert_eq!(report.venue_order_id, venue);
+                assert_eq!(report.cancel_reason.as_deref(), status.as_cancel_reason());
+                assert_eq!(report.quantity, Quantity::zero(4));
+                assert_eq!(report.filled_qty, Quantity::zero(4));
+                assert_eq!(
+                    report.parent_order_id,
+                    Some(ClientOrderId::from("281477001"))
+                );
+            }
+        }
+
+        if status == LighterOrderStatus::Canceled {
+            let mut pending = raw.clone();
+            pending.status = LighterOrderStatus::Pending;
+            let events = dispatch_frame(&pending, UnixNanos::from(5));
+            let report = event_report(events).unwrap();
+            assert_eq!(report.order_status, OrderStatus::Accepted);
+            assert_eq!(report.quantity, Quantity::zero(4));
+            assert_eq!(client.dispatch.lookup_venue_order_id(&cloid), Some(venue));
+
+            let events = dispatch_frame(&raw, UnixNanos::from(6));
+            assert!(events.is_empty(), "unexpected terminal report: {events:?}");
+            assert_eq!(client.dispatch.lookup_venue_order_id(&cloid), None);
+        }
+    }
+
+    #[rstest]
+    #[case::planned(false, false, LighterOrderStatus::Canceled, "0.0000")]
+    #[case::registered(true, false, LighterOrderStatus::Canceled, "0.0000")]
+    #[case::oco_peer(false, true, LighterOrderStatus::Canceled, "0.0000")]
+    #[case::oco_reason(false, true, LighterOrderStatus::CanceledOco, "0.0000")]
+    #[case::oco_activated(false, true, LighterOrderStatus::Canceled, "0.0400")]
+    fn websocket_evicts_cache_bound_child_cancel(
+        #[case] registered: bool,
+        #[case] oco_peer: bool,
+        #[case] status: LighterOrderStatus,
+        #[case] quantity: &str,
+    ) {
+        let (client, cache, mut rx) = create_execution_client();
         let instrument = register_test_instrument(&client, &cache);
         let orders = test_native_group(
             instrument,
             LighterGroupingType::OneTriggersOneCancelsTheOther,
         );
         let child = orders[1].clone();
+        let cloid = child.client_order_id();
         let venue = VenueOrderId::from("281477004");
-        cache_accepted_order(&cache, child.clone(), venue, Some(client_id()));
-        let mut raw = reconciliation_raw_order(index, venue, LighterOrderStatus::CanceledChild);
+        cache_accepted_order(&cache, child, venue, Some(client_id()));
+
+        let (cancel_cloid, cancel_venue) = if oco_peer {
+            let peer = orders[2].clone();
+            let peer_cloid = peer.client_order_id();
+            let peer_venue = VenueOrderId::from("281477005");
+            cache_accepted_order(&cache, peer, peer_venue, Some(client_id()));
+            (peer_cloid, peer_venue)
+        } else {
+            (cloid, venue)
+        };
+
+        let cancel = CancelOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            instrument,
+            cancel_cloid,
+            Some(cancel_venue),
+            UUID4::new(),
+            UnixNanos::from(2),
+            None,
+            None,
+        );
+
+        let index = client.dispatch.derive_client_order_index(&cloid);
+        let fallback = ClientOrderId::new(venue.as_str());
+        let mut raw = reconciliation_raw_order(index, venue, LighterOrderStatus::Pending);
+        raw.order_type = LighterOrderKind::StopLossLimit;
+        raw.initial_base_amount = quantity.parse().unwrap();
+        raw.remaining_base_amount = raw.initial_base_amount;
+        raw.parent_order_id = "281477001".to_string();
+
+        let mut dispatch_frame = |raw: &LighterOrder, ts_init| {
+            dispatch_lighter_order(
+                raw,
+                &client.dispatch,
+                &client.emitter,
+                &client.registry,
+                account_id(),
+                Some(TEST_ACCOUNT_INDEX_I64),
+                ts_init,
+            );
+            drain_events(&mut rx)
+        };
+
+        let events = dispatch_frame(&raw, UnixNanos::from(2));
+
+        let [ExecutionEvent::Report(ExecutionReport::Order(report))] = events.as_slice() else {
+            panic!("expected the observed working child: {events:?}");
+        };
+
+        assert_eq!(report.client_order_id, Some(fallback));
+        assert_eq!(report.order_status, OrderStatus::Accepted);
+        assert_eq!(
+            client.dispatch.lookup_venue_order_id(&fallback),
+            Some(venue)
+        );
+
+        if oco_peer {
+            let plans = client.prepare_oco_cancel_plans(&cancel).unwrap();
+            assert_eq!(plans.len(), 2);
+            assert_eq!(plans[1].client_order_id, cloid);
+            assert_eq!(plans[1].venue_order_id, Some(venue));
+        } else {
+            client.prepare_cancel_order_plan(&cancel).unwrap();
+        }
+
+        if registered {
+            client
+                .dispatch
+                .register_cancel_command(cloid, cancel.command_id, true);
+        }
+
+        raw.status = status;
+        let events = dispatch_frame(&raw, UnixNanos::from(3));
+
+        let [ExecutionEvent::Report(ExecutionReport::Order(report))] = events.as_slice() else {
+            panic!("expected the cache-bound child cancellation: {events:?}");
+        };
+
+        let expected_cloid =
+            if status == LighterOrderStatus::Canceled && raw.initial_base_amount.is_zero() {
+                cloid
+            } else {
+                fallback
+            };
+
+        assert_eq!(report.client_order_id, Some(expected_cloid));
+        assert_eq!(report.venue_order_id, venue);
+        assert_eq!(report.order_status, OrderStatus::Canceled);
+        assert_eq!(report.cancel_reason.as_deref(), status.as_cancel_reason());
+        assert_eq!(report.quantity, Quantity::from(quantity));
+        assert_eq!(report.filled_qty, Quantity::zero(4));
+        assert_eq!(client.dispatch.pending_order_action(&cloid), None);
+        assert_eq!(client.dispatch.lookup_venue_order_id(&cloid), None);
+        assert_eq!(client.dispatch.lookup_venue_order_id(&fallback), None);
+    }
+
+    #[rstest]
+    #[case::normal_index(Some(42))]
+    #[case::zero_index(Some(0))]
+    #[case::dispatch_only(None)]
+    fn unowned_child_cancel_preserves_known_children(
+        #[case] cache_index: Option<i64>,
+        #[values(LighterOrderStatus::CanceledChild, LighterOrderStatus::Canceled)]
+        status: LighterOrderStatus,
+    ) {
+        let (client, cache, mut rx) = create_execution_client();
+        let instrument = register_test_instrument(&client, &cache);
+        let orders = test_native_group(
+            instrument,
+            LighterGroupingType::OneTriggersOneCancelsTheOther,
+        );
+        let mut child = orders[1].clone();
+        let child_id = child.client_order_id();
+        let venue = VenueOrderId::from("281477004");
+        let index = if let Some(index) = cache_index {
+            cache_accepted_order(&cache, child.clone(), venue, Some(client_id()));
+            index
+        } else {
+            cache_order(&cache, child.clone());
+
+            // Keep the translated quantity at zero so the report reaches the ownership filter
+            child.set_quantity(Quantity::zero(4));
+            let index = client.dispatch.register_create_identity(&child).unwrap();
+            let identity = client.dispatch.order_identity(&child_id).unwrap();
+            assert!(identity.bind_confirmed_venue_order_id(venue));
+            assert_eq!(cache.borrow().client_order_id(&venue), None);
+            index
+        };
+
+        let mut raw = reconciliation_raw_order(index, venue, status);
         raw.order_type = LighterOrderKind::StopLossLimit;
         raw.initial_base_amount = Decimal::ZERO;
         raw.remaining_base_amount = Decimal::ZERO;
@@ -16756,6 +19632,17 @@ mod tests {
             &client.dispatch,
         )
         .unwrap();
+
+        let mut swept_orders = Vec::new();
+
+        if cache_index.is_none() {
+            let mut echoed_index = report.clone();
+            echoed_index.venue_order_id = VenueOrderId::from("281477006");
+            echoed_index.report_id = UUID4::new();
+            swept_orders.push((index, echoed_index, None));
+        }
+
+        swept_orders.push((index, report, None));
 
         let cmd = GenerateOrderStatusReports::new(
             UUID4::new(),
@@ -16772,7 +19659,7 @@ mod tests {
             &client.core,
             &client.dispatch,
             OrderReportSweep {
-                orders: vec![(index, report, None)],
+                orders: swept_orders,
                 ..Default::default()
             },
             &cmd,
@@ -16780,27 +19667,74 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(reports.len(), 1);
-        assert_eq!(reports[0].venue_order_id, venue);
-        assert_eq!(reports[0].order_status, OrderStatus::Canceled);
+        let [report] = reports.as_slice() else {
+            panic!("expected one owned child cancellation: {reports:?}");
+        };
+
+        assert_eq!(report.venue_order_id, venue);
+        assert_eq!(report.order_status, OrderStatus::Canceled);
+        let expected_reason = (status == LighterOrderStatus::CanceledChild).then_some("child");
+        assert_eq!(report.cancel_reason.as_deref(), expected_reason);
+        assert_eq!(report.filled_qty, Quantity::zero(4));
         assert_eq!(
             client
                 .dispatch
                 .resolve_client_order_index_for_venue(index, venue),
-            Some(child.client_order_id()),
+            Some(child_id),
         );
 
         if index != 0 {
-            assert_eq!(reports[0].quantity, child.quantity());
-            assert_eq!(reports[0].client_order_id, Some(child.client_order_id()));
+            let expected_qty = cache_index.map_or(Quantity::zero(4), |_| child.quantity());
+            assert_eq!(report.quantity, expected_qty);
+            assert_eq!(report.client_order_id, Some(child_id));
+            assert_eq!(report.parent_order_id, Some(orders[0].client_order_id()));
             assert_eq!(
-                reports[0].parent_order_id,
-                Some(orders[0].client_order_id())
-            );
-            assert_eq!(
-                reports[0].linked_order_ids,
+                report.linked_order_ids,
                 Some(vec![orders[2].client_order_id()])
             );
+        }
+
+        if cache_index.is_none() {
+            client.dispatch.retire_order_identity(&child_id);
+
+            let query = QueryOrder::new(
+                trader_id(),
+                Some(client_id()),
+                strategy_id(),
+                instrument,
+                ClientOrderId::new(venue.as_str()),
+                Some(venue),
+                UUID4::new(),
+                UnixNanos::from(2),
+                None,
+                None,
+            );
+
+            let queried = Some((index, report.clone()));
+            dispatch_query_order_report(queried, &query, &client.dispatch, &client.emitter);
+            dispatch_lighter_order(
+                &raw,
+                &client.dispatch,
+                &client.emitter,
+                &client.registry,
+                account_id(),
+                Some(TEST_ACCOUNT_INDEX_I64),
+                UnixNanos::from(2),
+            );
+            let events = drain_events(&mut rx);
+
+            let [
+                ExecutionEvent::Report(ExecutionReport::Order(query_report)),
+                ExecutionEvent::Report(ExecutionReport::Order(ws_report)),
+            ] = events.as_slice()
+            else {
+                panic!("expected query and WebSocket cancellation reports: {events:?}");
+            };
+
+            let mut expected = report.clone();
+            expected.report_id = ws_report.report_id;
+            assert_eq!(query_report.as_ref(), report);
+            assert_eq!(ws_report.as_ref(), &expected);
         }
     }
 
@@ -16819,7 +19753,7 @@ mod tests {
             VenueOrderId::from("281477003"),
         ];
 
-        let history = native_group_canceled_orders(&orders, &venues);
+        let mut history = native_group_canceled_orders(&orders, &venues);
         for (i, (order, raw)) in orders.iter().zip(&history).enumerate() {
             cache_accepted_order(&cache, order.clone(), venues[i], Some(client_id()));
             let cached = cache
@@ -16897,6 +19831,28 @@ mod tests {
                 Some(TEST_ACCOUNT_INDEX_I64),
                 UnixNanos::from(3),
             );
+        }
+
+        for (index, venue, sibling, kind) in [
+            (45, "281477005", "281477006", LighterOrderKind::StopLoss),
+            (46, "281477006", "281477005", LighterOrderKind::TakeProfit),
+        ] {
+            let mut raw = reconciliation_raw_order(
+                index,
+                VenueOrderId::from(venue),
+                LighterOrderStatus::Canceled,
+            );
+            raw.order_type = kind;
+            raw.time_in_force = LighterOrderTimeInForce::ImmediateOrCancel;
+            raw.trigger_status = LighterTriggerStatus::ParentOrder;
+            raw.reduce_only = true;
+            raw.initial_base_amount = Decimal::ZERO;
+            raw.remaining_base_amount = Decimal::ZERO;
+            raw.base_size = 0;
+            raw.parent_order_index = 281_477_004;
+            raw.parent_order_id = "281477004".to_string();
+            raw.to_cancel_order_id_0 = sibling.to_string();
+            history.push(raw);
         }
 
         let app = Router::new()
@@ -17918,10 +20874,10 @@ mod tests {
             let accepted = TestOrderEventStubs::accepted(&order, account, venue_order_id);
             cache_order(&cache, order.clone());
             cache.borrow_mut().update_order(&accepted).unwrap();
-            client
-                .dispatch
-                .venue_id_map
-                .insert(order.client_order_id(), venue_order_id);
+            client.dispatch.venue_id_map.insert(
+                order.client_order_id(),
+                VenueOrderBinding::Local(venue_order_id),
+            );
 
             let event = if open {
                 OrderEventAny::PendingCancel(OrderPendingCancel::new(
@@ -21782,6 +24738,453 @@ mod tests {
     }
 
     #[rstest]
+    #[case::working_cancel(
+        LighterOrderStatus::Open,
+        PendingOrderAction::Cancel,
+        Some(OrderStatus::Accepted)
+    )]
+    #[case::working_modify(
+        LighterOrderStatus::Open,
+        PendingOrderAction::Modify,
+        Some(OrderStatus::Accepted)
+    )]
+    #[case::terminal_cancel(
+        LighterOrderStatus::Canceled,
+        PendingOrderAction::Cancel,
+        Some(OrderStatus::Canceled)
+    )]
+    #[case::terminal_modify(
+        LighterOrderStatus::Canceled,
+        PendingOrderAction::Modify,
+        Some(OrderStatus::Canceled)
+    )]
+    #[case::filtered_child(LighterOrderStatus::CanceledChild, PendingOrderAction::Cancel, None)]
+    fn unowned_order_report_keeps_distinct_order_pending_action(
+        #[case] status: LighterOrderStatus,
+        #[case] action: PendingOrderAction,
+        #[case] report_status: Option<OrderStatus>,
+    ) {
+        let mut rig = dispatcher_rig("UNOWNED-PENDING");
+        rig.cloid = ClientOrderId::new("281476929510110");
+        register_identity(&rig);
+        let mut raw = dispatcher_test_order(&rig, status);
+        let external_venue_id = VenueOrderId::new(&raw.order_id);
+        let local_venue_id = VenueOrderId::new("281476929510111");
+        let local = rig.dispatch.order_identity(&rig.cloid).unwrap();
+        assert!(local.bind_confirmed_venue_order_id(local_venue_id));
+        rig.dispatch
+            .venue_id_map
+            .insert(rig.cloid, VenueOrderBinding::Local(local_venue_id));
+
+        if action == PendingOrderAction::Modify {
+            let command = ModifyOrder::new(
+                trader_id(),
+                Some(client_id()),
+                strategy_id(),
+                rig.instrument_id,
+                rig.cloid,
+                Some(local_venue_id),
+                Some(Quantity::from("0.0100")),
+                None,
+                None,
+                UUID4::new(),
+                UnixNanos::from(1),
+                None,
+                None,
+            );
+
+            assert!(rig.dispatch.set_pending_modify_action(&command));
+        } else {
+            rig.dispatch.set_pending_order_action(rig.cloid, action);
+            rig.dispatch
+                .set_pending_cancel_nonce(&rig.cloid, 3, 42, true);
+        }
+
+        if status == LighterOrderStatus::CanceledChild {
+            raw.order_type = LighterOrderKind::StopLossLimit;
+            raw.initial_base_amount = Decimal::ZERO;
+            raw.remaining_base_amount = Decimal::ZERO;
+            raw.parent_order_id = "281476929510109".to_string();
+        }
+
+        dispatch_lighter_order(
+            &raw,
+            &rig.dispatch,
+            &rig.emitter,
+            &rig.registry,
+            account_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
+            UnixNanos::from(2),
+        );
+
+        assert_eq!(rig.dispatch.pending_order_action(&rig.cloid), Some(action));
+        assert_eq!(
+            rig.dispatch.pending_cancel_nonce(&rig.cloid),
+            (action == PendingOrderAction::Cancel).then_some((3, 42)),
+        );
+        let events = drain_events(&mut rig.rx);
+        if let Some(status) = report_status {
+            let [ExecutionEvent::Report(EngineExecutionReport::Order(report))] = events.as_slice()
+            else {
+                panic!("expected one external order report, was {events:?}");
+            };
+
+            assert_eq!(report.venue_order_id, external_venue_id);
+            assert_eq!(report.order_status, status);
+            assert_eq!(report.client_order_id, None);
+        } else {
+            assert!(events.is_empty(), "unexpected reports: {events:?}");
+        }
+
+        assert_eq!(
+            rig.dispatch.lookup_venue_order_id(&rig.cloid),
+            Some(local_venue_id),
+        );
+    }
+
+    #[rstest]
+    fn buffered_unowned_order_report_checks_binding_when_fill_arrives() {
+        let mut rig = dispatcher_rig("BUFFERED-UNOWNED");
+        let mut raw = dispatcher_test_order(&rig, LighterOrderStatus::Canceled);
+        raw.filled_base_amount = Decimal::from_str("0.0025").unwrap();
+        raw.remaining_base_amount = Decimal::from_str("0.0025").unwrap();
+        let external_venue_id = VenueOrderId::new(&raw.order_id);
+        let local_venue_id = VenueOrderId::new("281476929510111");
+        let cloid = ClientOrderId::new(&raw.order_id);
+
+        dispatch_lighter_order(
+            &raw,
+            &rig.dispatch,
+            &rig.emitter,
+            &rig.registry,
+            account_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
+            UnixNanos::from(1),
+        );
+        assert!(drain_events(&mut rig.rx).is_empty());
+
+        rig.dispatch
+            .venue_id_map
+            .insert(cloid, VenueOrderBinding::Local(local_venue_id));
+        rig.dispatch
+            .register_cancel_command(cloid, UUID4::new(), true);
+        let mut fill = reconciliation_fill_report(
+            rig.instrument_id,
+            raw.client_order_index,
+            external_venue_id,
+            "BUFFERED-EXTERNAL-FILL",
+        );
+        fill.last_qty = Quantity::from("0.0025");
+        fill.client_order_id = Some(cloid);
+
+        publish_unowned_fill(&fill, None, &rig.dispatch, &rig.emitter).unwrap();
+
+        let events = drain_events(&mut rig.rx);
+
+        let [ExecutionEvent::Report(EngineExecutionReport::OrderWithFills(report, fills))] =
+            events.as_slice()
+        else {
+            panic!("expected the external terminal order with its fill, was {events:?}");
+        };
+
+        assert_eq!(report.client_order_id, None);
+        assert_eq!(report.venue_order_id, external_venue_id);
+        assert_eq!(report.order_status, OrderStatus::Canceled);
+        assert_eq!(report.filled_qty, fill.last_qty);
+
+        let Some(TradeDedupSource::LiveUnowned(trade)) = rig.dispatch.trade_source(fill.trade_id)
+        else {
+            panic!("expected retained external fill evidence");
+        };
+
+        assert_eq!(trade.paired_status.as_ref().unwrap().client_order_id, None);
+        assert_eq!(fills, &[fill]);
+        assert_eq!(
+            rig.dispatch.pending_order_action(&cloid),
+            Some(PendingOrderAction::Cancel)
+        );
+        assert_eq!(
+            rig.dispatch.lookup_venue_order_id(&cloid),
+            Some(local_venue_id)
+        );
+    }
+
+    #[rstest]
+    fn buffered_unowned_order_report_checks_binding_when_fill_is_applied() {
+        let (client, cache, mut rx) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let venue_id = VenueOrderId::new("281476929510110");
+        let mut raw = reconciliation_raw_order(42, venue_id, LighterOrderStatus::Canceled);
+        raw.filled_base_amount = Decimal::from_str("0.0025").unwrap();
+        raw.remaining_base_amount = Decimal::from_str("0.0025").unwrap();
+        dispatch_lighter_order(
+            &raw,
+            &client.dispatch,
+            &client.emitter,
+            &client.registry,
+            account_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
+            UnixNanos::from(1),
+        );
+        assert!(drain_events(&mut rx).is_empty());
+
+        let colliding_cloid = ClientOrderId::new(venue_id.as_str());
+        let local_venue_id = VenueOrderId::new("281476929510111");
+        client
+            .dispatch
+            .venue_id_map
+            .insert(colliding_cloid, VenueOrderBinding::Local(local_venue_id));
+        client
+            .dispatch
+            .register_cancel_command(colliding_cloid, UUID4::new(), true);
+
+        let mut factory = test_order_factory();
+        let order = test_limit_order(&mut factory, instrument_id, "APPLIED-EXTERNAL");
+        let (_, cloid) = cache_accepted_order(&cache, order, venue_id, Some(client_id()));
+
+        let fill = OrderFilled::new(
+            trader_id(),
+            strategy_id(),
+            instrument_id,
+            cloid,
+            venue_id,
+            account_id(),
+            TradeId::new("BUFFERED-APPLIED-FILL"),
+            OrderSide::Buy,
+            OrderType::Limit,
+            Quantity::from("0.0025"),
+            Price::from("2352.74"),
+            Currency::from("USDC"),
+            LiquiditySide::Maker,
+            UUID4::new(),
+            UnixNanos::from(2),
+            UnixNanos::from(2),
+            true,
+            None,
+            Some(Money::from("0 USDC")),
+            None,
+        );
+
+        cache
+            .borrow_mut()
+            .update_order(&OrderEventAny::Filled(fill.clone()))
+            .unwrap();
+        on_applied_fill(&client.core, &client.dispatch, &client.emitter, &fill);
+
+        let events = drain_events(&mut rx);
+
+        let [ExecutionEvent::Report(EngineExecutionReport::Order(report))] = events.as_slice()
+        else {
+            panic!("expected one external order report, was {events:?}");
+        };
+
+        assert_eq!(report.venue_order_id, venue_id);
+        assert_eq!(report.client_order_id, None);
+        assert_eq!(report.filled_qty, fill.last_qty);
+        assert_eq!(report.order_status, OrderStatus::Canceled);
+        assert_eq!(
+            client.dispatch.pending_order_action(&colliding_cloid),
+            Some(PendingOrderAction::Cancel)
+        );
+    }
+
+    #[rstest]
+    #[case::working(
+        LighterOrderStatus::Open,
+        OrderStatus::PendingCancel,
+        Some(PendingOrderAction::Cancel),
+        true
+    )]
+    #[case::terminal(LighterOrderStatus::Canceled, OrderStatus::Canceled, None, true)]
+    #[case::terminal_without_cloid(
+        LighterOrderStatus::Canceled,
+        OrderStatus::Canceled,
+        None,
+        false
+    )]
+    fn cached_order_venue_binding_reconciles_pending_cancel_on_websocket(
+        #[case] status: LighterOrderStatus,
+        #[case] expected_status: OrderStatus,
+        #[case] expected_action: Option<PendingOrderAction>,
+        #[case] has_cloid: bool,
+        #[values(false, true)] distinct_cloid: bool,
+    ) {
+        let (client, cache, mut rx) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let venue_id = VenueOrderId::new("281476929510110");
+
+        let index = if has_cloid { 42 } else { 0 };
+        let raw = reconciliation_raw_order(index, venue_id, status);
+        let other_venue_id = VenueOrderId::new("281476929510111");
+        let mut factory = test_order_factory();
+
+        let order = test_limit_order(
+            &mut factory,
+            instrument_id,
+            if distinct_cloid {
+                other_venue_id.as_str()
+            } else {
+                venue_id.as_str()
+            },
+        );
+
+        let cloid = order.client_order_id();
+        let command_id = UUID4::new();
+        cache_pending_cancel_order(&cache, order, venue_id, Some(command_id));
+
+        if distinct_cloid {
+            client
+                .dispatch
+                .venue_id_map
+                .insert(cloid, VenueOrderBinding::Local(other_venue_id));
+        }
+
+        let command = CancelOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            instrument_id,
+            cloid,
+            (!distinct_cloid).then_some(venue_id),
+            command_id,
+            UnixNanos::from(1),
+            None,
+            None,
+        );
+
+        let plan = client.prepare_cancel_order_plan(&command).unwrap();
+        client
+            .dispatch
+            .register_cancel_command(cloid, command_id, true);
+
+        if distinct_cloid {
+            let unrelated =
+                reconciliation_raw_order(42, other_venue_id, LighterOrderStatus::Canceled);
+            dispatch_lighter_order(
+                &unrelated,
+                &client.dispatch,
+                &client.emitter,
+                &client.registry,
+                account_id(),
+                Some(TEST_ACCOUNT_INDEX_I64),
+                UnixNanos::from(2),
+            );
+            let reports = drain_events(&mut rx);
+
+            let [ExecutionEvent::Report(EngineExecutionReport::Order(report))] = reports.as_slice()
+            else {
+                panic!("expected one unrelated order report, was {reports:?}");
+            };
+
+            assert_eq!(report.client_order_id, None);
+            assert_eq!(report.venue_order_id, other_venue_id);
+            assert_eq!(
+                client.dispatch.pending_order_action(&cloid),
+                Some(PendingOrderAction::Cancel)
+            );
+        }
+
+        dispatch_lighter_order(
+            &raw,
+            &client.dispatch,
+            &client.emitter,
+            &client.registry,
+            account_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
+            UnixNanos::from(2),
+        );
+
+        let events = drain_events(&mut rx);
+
+        let [ExecutionEvent::Report(EngineExecutionReport::Order(report))] = events.as_slice()
+        else {
+            panic!("expected one external order report, was {events:?}");
+        };
+
+        assert_eq!(plan.venue_order_id, Some(venue_id));
+        assert_eq!(report.client_order_id, Some(cloid));
+        assert_eq!(report.venue_order_id, venue_id);
+        assert_eq!(report.order_status, expected_status);
+        assert_eq!(
+            client.dispatch.pending_order_action(&cloid),
+            expected_action
+        );
+        assert_eq!(
+            client.dispatch.lookup_venue_order_id(&cloid),
+            expected_action.map(|_| venue_id)
+        );
+    }
+
+    #[rstest]
+    fn cached_order_venue_binding_preserves_pending_modify_on_websocket(
+        #[values(false, true)] distinct_cloid: bool,
+    ) {
+        let (client, cache, mut rx) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let venue_id = VenueOrderId::new("281476929510110");
+        let raw = reconciliation_raw_order(42, venue_id, LighterOrderStatus::Open);
+        let mut factory = test_order_factory();
+
+        let order = test_limit_order(
+            &mut factory,
+            instrument_id,
+            if distinct_cloid {
+                "CACHE-BOUND-MODIFY"
+            } else {
+                venue_id.as_str()
+            },
+        );
+
+        let (_, cloid) = cache_accepted_order(&cache, order, venue_id, Some(client_id()));
+
+        let command = ModifyOrder::new(
+            trader_id(),
+            Some(client_id()),
+            strategy_id(),
+            instrument_id,
+            cloid,
+            Some(venue_id),
+            Some(Quantity::from("0.0220")),
+            Some(Price::from("2456.78")),
+            None,
+            UUID4::new(),
+            UnixNanos::from(1),
+            None,
+            None,
+        );
+
+        assert!(client.admit_modify_order(&command));
+        let plan = client.prepare_modify_order_plan(&command).unwrap();
+        dispatch_lighter_order(
+            &raw,
+            &client.dispatch,
+            &client.emitter,
+            &client.registry,
+            account_id(),
+            Some(TEST_ACCOUNT_INDEX_I64),
+            UnixNanos::from(2),
+        );
+
+        let events = drain_events(&mut rx);
+
+        let [ExecutionEvent::Report(EngineExecutionReport::Order(report))] = events.as_slice()
+        else {
+            panic!("expected one external order report, was {events:?}");
+        };
+
+        assert_eq!(plan.venue_order_id, Some(venue_id));
+        assert_eq!(report.client_order_id, Some(cloid));
+        assert_eq!(report.venue_order_id, venue_id);
+        assert_eq!(report.price, Some(Price::from("2352.74")));
+        assert_eq!(report.order_status, OrderStatus::PendingUpdate);
+        assert!(client.dispatch.has_pending_modify(&cloid));
+        assert_eq!(
+            client.dispatch.lookup_venue_order_id(&cloid),
+            Some(venue_id)
+        );
+    }
+
+    #[rstest]
     fn same_index_external_order_waits_for_create_submission_ownership() {
         let mut rig = dispatcher_rig("EPOCH-ORDER");
         register_unowned_identity(&rig);
@@ -21870,10 +25273,7 @@ mod tests {
         }
 
         assert_eq!(
-            rig.dispatch
-                .venue_id_map
-                .get(&rig.cloid)
-                .map(|entry| *entry),
+            rig.dispatch.lookup_venue_order_id(&rig.cloid),
             Some(local_venue_order_id),
         );
         assert_eq!(
@@ -22188,14 +25588,20 @@ mod tests {
     }
 
     #[rstest]
-    #[case(OrderType::Limit)]
-    #[case(OrderType::StopLimit)]
-    #[case(OrderType::StopMarket)]
+    #[case::limit(OrderType::Limit, false)]
+    #[case::stop_limit(OrderType::StopLimit, false)]
+    #[case::stop_market(OrderType::StopMarket, false)]
+    #[case::limit_after_collision(OrderType::Limit, true)]
     fn cached_order_restores_before_first_fill(
         #[case] kind: OrderType,
+        #[case] collision: bool,
         #[values(false, true)] retired: bool,
     ) {
         let mut rig = dispatcher_rig("CACHED-FIRST-FILL");
+        if collision {
+            rig.cloid = ClientOrderId::new("281476929510110");
+        }
+
         let trade = dispatcher_test_trade(&rig, true);
         rig.dispatch.forget_cloid(trade.bid_client_id);
         let venue = VenueOrderId::new(trade.bid_id_str.as_deref().unwrap());
@@ -22232,6 +25638,22 @@ mod tests {
             )))
             .unwrap();
         rig.dispatch.seed_order_restorations(vec![order.clone()]);
+        if collision {
+            let external_venue = VenueOrderId::new(rig.cloid.as_str());
+            let raw = reconciliation_raw_order(42, external_venue, LighterOrderStatus::Open);
+            dispatch_reduce_frame(&rig, &raw, false);
+            let reports = drain_events(&mut rig.rx);
+
+            let [ExecutionEvent::Report(EngineExecutionReport::Order(report))] = reports.as_slice()
+            else {
+                panic!("expected one external order report, was {reports:?}");
+            };
+
+            assert_eq!(report.client_order_id, None);
+            assert_eq!(report.venue_order_id, external_venue);
+            assert_eq!(rig.dispatch.lookup_venue_order_id(&rig.cloid), None);
+        }
+
         if retired {
             rig.dispatch
                 .restore_reconciled_order(&order, trade.bid_client_id, venue, true)
@@ -22469,6 +25891,7 @@ mod tests {
         let original = dispatcher_test_trade(&rig, true);
         let mut malformed = original.clone();
         malformed.timestamp = -1;
+
         for trade in [&original, &malformed, &original] {
             dispatch_lighter_trade(
                 trade,
@@ -22496,11 +25919,25 @@ mod tests {
             .count();
 
         assert_eq!(fills, 1);
-        assert_eq!(
-            rig.dispatch
-                .trade_source(parse_lighter_trade_id(&original).unwrap()),
-            Some(TradeDedupSource::Live),
-        );
+        let source = rig
+            .dispatch
+            .trade_source(parse_lighter_trade_id(&original).unwrap())
+            .unwrap();
+
+        if tracked {
+            assert_eq!(source, TradeDedupSource::Live);
+        } else {
+            let [ExecutionEvent::Report(ExecutionReport::Fill(report))] = events.as_slice() else {
+                panic!("expected one external fill report");
+            };
+
+            let TradeDedupSource::LiveUnowned(trade) = source else {
+                panic!("expected the queued external fill");
+            };
+
+            assert_eq!(trade.fill.as_ref(), report.as_ref());
+            assert_eq!(trade.paired_status, None);
+        }
     }
 
     #[rstest]
@@ -22894,8 +26331,9 @@ mod tests {
             BTreeSet::new(),
             Ok(FillSweep {
                 reports: vec![fill.clone()],
-                order_versions: AHashMap::new(),
+                trade_metadata: AHashMap::new(),
                 covers_window: true,
+                oldest_served: None,
                 withheld_instruments: AHashSet::new(),
             }),
         )
@@ -22940,8 +26378,9 @@ mod tests {
             BTreeSet::new(),
             Ok(FillSweep {
                 reports: vec![fill.clone()],
-                order_versions: AHashMap::new(),
+                trade_metadata: AHashMap::new(),
                 covers_window: true,
+                oldest_served: None,
                 withheld_instruments: AHashSet::new(),
             }),
         )
@@ -22963,8 +26402,9 @@ mod tests {
             BTreeSet::new(),
             Ok(FillSweep {
                 reports: vec![fill.clone()],
-                order_versions: AHashMap::new(),
+                trade_metadata: AHashMap::new(),
                 covers_window: true,
+                oldest_served: None,
                 withheld_instruments: AHashSet::new(),
             }),
         )
@@ -23697,16 +27137,27 @@ mod tests {
 
         let unbound = reconciliation_fill_report(instrument_id, 43, venue_order_id, "19209006920");
         let bound = reconciliation_fill_report(instrument_id, 42, venue_order_id, "19209006921");
-        let order_versions =
-            AHashMap::from([(unbound.trade_id, Some(92)), (bound.trade_id, Some(91))]);
+
+        let trade_metadata = [(unbound.trade_id, 92), (bound.trade_id, 91)]
+            .into_iter()
+            .map(|(id, version)| {
+                let metadata = RestTradeMetadata {
+                    order_version: Some(version),
+                    position_before: None,
+                };
+
+                (id, metadata)
+            })
+            .collect();
 
         let sweep = filter_fill_reports(
             &client.core,
             &client.dispatch,
             FillSweep {
                 reports: vec![unbound, bound],
-                order_versions,
+                trade_metadata,
                 covers_window: true,
+                oldest_served: None,
                 withheld_instruments: AHashSet::new(),
             },
         );
@@ -27015,6 +30466,7 @@ mod tests {
         );
         let event = recv_order_event(&mut rx).await;
         cache.borrow_mut().update_order(&event).unwrap();
+
         match event {
             OrderEventAny::CancelRejected(event) => {
                 assert_eq!(event.causation_id, Some(cause));
@@ -28804,8 +32256,9 @@ mod tests {
             BTreeSet::new(),
             Ok(FillSweep {
                 reports: vec![report.clone()],
-                order_versions: AHashMap::new(),
+                trade_metadata: AHashMap::new(),
                 covers_window: true,
+                oldest_served: None,
                 withheld_instruments: AHashSet::new(),
             }),
         )
@@ -30700,8 +34153,9 @@ mod tests {
                 &rig.dispatch,
                 FillSweep {
                     reports: vec![report],
-                    order_versions: AHashMap::new(),
+                    trade_metadata: AHashMap::new(),
                     covers_window: true,
+                    oldest_served: None,
                     withheld_instruments: AHashSet::new(),
                 },
             );
@@ -31299,8 +34753,9 @@ mod tests {
                 BTreeSet::new(),
                 Ok(FillSweep {
                     reports: vec![report.clone()],
-                    order_versions: AHashMap::new(),
+                    trade_metadata: AHashMap::new(),
                     covers_window: true,
+                    oldest_served: None,
                     withheld_instruments: AHashSet::new(),
                 }),
             )
@@ -31329,8 +34784,9 @@ mod tests {
                 BTreeSet::new(),
                 Ok(FillSweep {
                     reports: vec![report.clone()],
-                    order_versions: AHashMap::new(),
+                    trade_metadata: AHashMap::new(),
                     covers_window: true,
+                    oldest_served: None,
                     withheld_instruments: AHashSet::new(),
                 }),
             )
@@ -31642,6 +35098,7 @@ mod tests {
         client.registry = rig.registry.clone();
         client.emitter = rig.emitter.clone();
         let context = acked_probe_context(&client);
+
         client
             .terminal_recovery_handle
             .spawn(run_terminal_recovery(
@@ -31898,6 +35355,7 @@ mod tests {
         client.emitter = rig.emitter.clone();
         client.subscribe_applied_fills();
         let context = acked_probe_context(&client);
+
         client
             .terminal_recovery_handle
             .spawn(run_terminal_recovery(
@@ -32153,6 +35611,2688 @@ mod tests {
         let _ = server.await;
     }
 
+    #[rstest]
+    #[case::rest(false, false, false, false)]
+    #[case::status_first(true, true, false, false)]
+    #[case::trade_first(true, false, false, false)]
+    #[case::late_trade(true, true, true, false)]
+    #[case::position_first(true, true, false, true)]
+    #[tokio::test(start_paused = true)]
+    async fn mass_status_reconciles_resting_order_filled_during_startup(
+        #[case] queued: bool,
+        #[case] status_first: bool,
+        #[case] late: bool,
+        #[case] position_first: bool,
+    ) {
+        let mut rig = dispatcher_rig("STARTUP-FILL");
+        let (open, terminal, trade) = startup_sell_fill(&rig);
+        let venue_order_id = VenueOrderId::new(&open.order_id);
+        let trade_id = parse_lighter_trade_id(&trade).unwrap();
+        let instrument = LIGHTER_INSTRUMENT_CACHE
+            .get(&rig.instrument_id)
+            .unwrap()
+            .value()
+            .clone();
+        let cache = Rc::new(RefCell::new(Cache::default()));
+        cache.borrow_mut().add_instrument(instrument).unwrap();
+        cache
+            .borrow_mut()
+            .add_account(AccountAny::Margin(test_margin_account()))
+            .unwrap();
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::default()));
+        let engine = RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None));
+        let mut client = create_execution_client_with_cache(cache.clone());
+        client.registry = rig.registry.clone();
+        client.dispatch = rig.dispatch.clone();
+        client.emitter = rig.emitter.clone();
+
+        let ts_fill = UnixNanos::from_millis(trade.timestamp as u64);
+        set_startup_test_clock(&mut client, ts_fill);
+
+        let position = PositionStatusReport::new(
+            account_id(),
+            rig.instrument_id,
+            PositionSide::Short,
+            Quantity::from("0.0050"),
+            ts_fill,
+            ts_fill,
+            None,
+            None,
+            Some(trade.price),
+        );
+
+        let cloid = (!queued)
+            .then(|| cache_startup_resting_order(&mut rig, &cache, &engine, &open, venue_order_id));
+        let dispatch = client.dispatch.clone();
+        dispatch.replace_position_snapshot(&[], &[], &[]);
+
+        if status_first {
+            dispatch_reduce_frame(&rig, &terminal, false);
+            assert!(drain_events(&mut rig.rx).is_empty());
+        }
+
+        if late {
+            tokio::time::advance(TERMINAL_FILL_DELAY).await;
+        }
+
+        let emitter = rig.emitter.clone();
+        let registry = rig.registry.clone();
+        let trade_frame = trade.clone();
+        let terminal_frame = terminal.clone();
+        let trades = (!position_first).then_some(trade).into_iter().collect();
+
+        let server = startup_fill_server(&mut client, vec![terminal], trades, move || {
+            if !queued || position_first {
+                dispatch.replace_position_snapshot(std::slice::from_ref(&position), &[], &[]);
+            }
+
+            if !queued {
+                return;
+            }
+
+            let dispatch = dispatch.clone();
+            let emitter = emitter.clone();
+            let registry = registry.clone();
+            let trade_frame = trade_frame.clone();
+            let terminal_frame = terminal_frame.clone();
+
+            let publish = move || {
+                replay_startup_trade(
+                    &trade_frame,
+                    (!status_first).then_some(&terminal_frame),
+                    &dispatch,
+                    &emitter,
+                    &registry,
+                    ts_fill,
+                );
+            };
+
+            if position_first {
+                tokio::spawn(async move {
+                    tokio::time::sleep(TERMINAL_FILL_DELAY / 2).await;
+                    publish();
+                });
+            } else {
+                publish();
+            }
+        })
+        .await;
+
+        let mass = client
+            .generate_mass_status(Some(60))
+            .await
+            .unwrap()
+            .unwrap();
+        server.abort();
+        let _ = server.await;
+
+        assert_startup_mass_status(&mass, queued, !status_first, venue_order_id, trade_id);
+        engine
+            .borrow_mut()
+            .register_client(Box::new(client))
+            .unwrap();
+        let mut manager =
+            ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default()).unwrap();
+        manager.reconcile_execution_mass_status(&mass, &engine);
+
+        let paired_status = status_first.then_some(OrderStatus::Filled);
+
+        replay_startup_execution(&mut rig, &engine, paired_status, trade_id);
+
+        let cache = cache.borrow();
+        let orders = cache.orders_refs(None, None, None, None, None);
+        assert_eq!(orders.len(), 1);
+        let order = &orders[0];
+        assert_eq!(order.venue_order_id(), Some(venue_order_id));
+
+        if let Some(cloid) = cloid {
+            assert_eq!(order.client_order_id(), cloid);
+        }
+
+        assert_eq!(order.order_type(), OrderType::Limit);
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert_eq!(order.trade_ids(), vec![&trade_id]);
+
+        let fills: Vec<_> = order
+            .events_ref()
+            .iter()
+            .filter_map(|event| match event {
+                OrderEventAny::Filled(fill) => Some((fill.last_qty, fill.commission)),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(
+            fills,
+            [(
+                Quantity::from("0.0050"),
+                Some(Money::from("0.00230568 USDC"))
+            )]
+        );
+        let positions = cache.positions_open_refs(None, None, None, None, None);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].signed_decimal_qty(), Decimal::new(-50, 4));
+    }
+
+    fn replay_startup_trade(
+        trade: &LighterTrade,
+        terminal: Option<&LighterOrder>,
+        dispatch: &WsDispatchState,
+        emitter: &ExecutionEventEmitter,
+        registry: &Arc<MarketRegistry>,
+        ts_fill: UnixNanos,
+    ) {
+        let publish_trade = || {
+            dispatch_lighter_trade(
+                trade,
+                dispatch,
+                emitter,
+                registry,
+                account_id(),
+                trader_id(),
+                Some(TEST_ACCOUNT_INDEX_I64),
+                ts_fill,
+            );
+        };
+
+        publish_trade();
+
+        if let Some(terminal) = terminal {
+            dispatch_lighter_order(
+                terminal,
+                dispatch,
+                emitter,
+                registry,
+                account_id(),
+                Some(TEST_ACCOUNT_INDEX_I64),
+                ts_fill,
+            );
+        }
+
+        publish_trade();
+    }
+
+    fn assert_startup_mass_status(
+        mass: &ExecutionMassStatus,
+        queued: bool,
+        expects_shape: bool,
+        venue_order_id: VenueOrderId,
+        trade_id: TradeId,
+    ) {
+        if queued {
+            assert!(!mass.reports_complete());
+
+            if expects_shape {
+                assert_eq!(
+                    mass.order_reports()[&venue_order_id].order_status,
+                    OrderStatus::Accepted
+                );
+                assert_eq!(
+                    mass.order_reports()[&venue_order_id].filled_qty,
+                    Quantity::from("0.0000")
+                );
+            } else {
+                assert!(mass.order_reports().is_empty());
+            }
+
+            assert!(mass.fill_reports().is_empty());
+            assert!(mass.position_reports().is_empty());
+        } else {
+            assert_eq!(
+                mass.order_reports()[&venue_order_id].order_status,
+                OrderStatus::Filled
+            );
+            assert_eq!(mass.fill_reports()[&venue_order_id][0].trade_id, trade_id);
+        }
+    }
+
+    fn replay_startup_execution(
+        rig: &mut DispatcherRig,
+        engine: &RefCell<ExecutionEngine>,
+        paired_status: Option<OrderStatus>,
+        trade_id: TradeId,
+    ) {
+        let events = drain_events(&mut rig.rx);
+
+        if let Some(expected) = paired_status {
+            let [ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills))] =
+                events.as_slice()
+            else {
+                panic!("expected one bundled execution report");
+            };
+
+            assert_eq!(report.order_status, expected);
+            assert_eq!(fills[0].trade_id, trade_id);
+        }
+
+        for event in events {
+            let ExecutionEvent::Report(report) = event else {
+                panic!("expected WebSocket execution report");
+            };
+
+            engine.borrow_mut().reconcile_execution_report(&report);
+        }
+    }
+
+    #[rstest]
+    #[case::late_native(false, false, false)]
+    #[case::late_native_with_collision(false, true, false)]
+    #[case::standalone_then_bundled_with_collision(false, true, true)]
+    #[case::booked_rest(true, false, false)]
+    #[tokio::test(start_paused = true)]
+    async fn external_cancel_after_partial_fill_preserves_terminal(
+        #[case] booked: bool,
+        #[case] collision: bool,
+        #[case] standalone_first: bool,
+    ) {
+        let mut rig = dispatcher_rig("EXTERNAL-TERMINAL");
+        let (_, mut terminal, mut trade) = startup_sell_fill(&rig);
+        terminal.status = LighterOrderStatus::Canceled;
+        terminal.initial_base_amount = trade.size * Decimal::TWO;
+
+        let first = standalone_first.then(|| {
+            let index = 42;
+            terminal.client_order_index = index;
+            terminal.client_order_id = index.to_string();
+            trade.ask_client_id = index;
+            trade.ask_client_id_str = Some(index.to_string());
+
+            let mut first = trade.clone();
+            first.size = Decimal::from_str("0.0010").unwrap();
+            first.usd_amount = first.size * first.price;
+            trade.trade_id += 1;
+            trade.trade_id_str = Some(trade.trade_id.to_string());
+            trade.timestamp += 1;
+            trade.size -= first.size;
+            trade.usd_amount = trade.size * trade.price;
+            terminal.updated_at = trade.timestamp;
+            first
+        });
+
+        let venue_order_id = VenueOrderId::new(&terminal.order_id);
+        let trade_id = parse_lighter_trade_id(&trade).unwrap();
+        let ts = UnixNanos::from_millis(trade.timestamp as u64);
+        let instrument = LIGHTER_INSTRUMENT_CACHE
+            .get(&rig.instrument_id)
+            .unwrap()
+            .value()
+            .clone();
+        let (mut client, cache, _) = create_execution_client();
+        client.dispatch = rig.dispatch.clone();
+        client.emitter = rig.emitter.clone();
+        client.subscribe_applied_fills();
+        cache
+            .borrow_mut()
+            .add_instrument(instrument.clone())
+            .unwrap();
+        cache
+            .borrow_mut()
+            .add_account(AccountAny::Margin(test_margin_account()))
+            .unwrap();
+
+        let colliding_cloid = ClientOrderId::new(venue_order_id.as_str());
+        let local_venue_id = VenueOrderId::new("281476929510119");
+
+        if collision {
+            let mut factory = test_order_factory();
+            let local = test_limit_order(&mut factory, rig.instrument_id, colliding_cloid.as_str());
+            cache_pending_cancel_order(&cache, local, local_venue_id, None);
+            rig.dispatch
+                .venue_id_map
+                .insert(colliding_cloid, VenueOrderBinding::Local(local_venue_id));
+            rig.dispatch
+                .register_cancel_command(colliding_cloid, UUID4::new(), true);
+        }
+
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::default()));
+        let engine = RefCell::new(ExecutionEngine::new(clock, cache.clone(), None));
+        engine
+            .borrow_mut()
+            .register_client(Box::new(client))
+            .unwrap();
+
+        if let Some(first) = &first {
+            replay_startup_trade(first, None, &rig.dispatch, &rig.emitter, &rig.registry, ts);
+            replay_startup_execution(
+                &mut rig,
+                &engine,
+                None,
+                parse_lighter_trade_id(first).unwrap(),
+            );
+            let cache = cache.borrow();
+            let cloid = cache.client_order_id(&venue_order_id).unwrap();
+            let order = cache.order(cloid).unwrap();
+            assert!(order.is_fill_report_order());
+            assert_eq!(order.filled_qty(), Quantity::from("0.0010"));
+        }
+
+        if booked {
+            let mut order =
+                parse_ws_order_status_report(&terminal, &instrument, account_id(), ts).unwrap();
+            order.order_status = OrderStatus::PartiallyFilled;
+            let fill = parse_ws_fill_report(
+                &trade,
+                TEST_ACCOUNT_INDEX_I64,
+                &instrument,
+                account_id(),
+                ts,
+            )
+            .unwrap()
+            .unwrap();
+            engine
+                .borrow_mut()
+                .reconcile_execution_report(&ExecutionReport::OrderWithFills(
+                    Box::new(order),
+                    vec![fill],
+                ));
+        }
+
+        dispatch_reduce_frame(&rig, &terminal, false);
+
+        if !booked {
+            assert!(drain_events(&mut rig.rx).is_empty());
+            tokio::time::advance(TERMINAL_FILL_DELAY).await;
+            replay_startup_trade(&trade, None, &rig.dispatch, &rig.emitter, &rig.registry, ts);
+        }
+
+        replay_startup_execution(
+            &mut rig,
+            &engine,
+            (!booked).then_some(OrderStatus::Canceled),
+            trade_id,
+        );
+
+        let assert_external_order = |cache: &Cache| {
+            let order = cache
+                .order(cache.client_order_id(&venue_order_id).unwrap())
+                .unwrap();
+            assert_eq!(order.filled_qty(), Quantity::from("0.0050"));
+
+            if let Some(first) = &first {
+                let actual: Vec<_> = order
+                    .events()
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        OrderEventAny::Filled(fill) => {
+                            Some((fill.trade_id, fill.last_qty, fill.commission))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+
+                let expected = [first, &trade].map(|trade| {
+                    let fill = parse_ws_fill_report(
+                        trade,
+                        TEST_ACCOUNT_INDEX_I64,
+                        &instrument,
+                        account_id(),
+                        ts,
+                    )
+                    .unwrap()
+                    .unwrap();
+                    (fill.trade_id, fill.last_qty, Some(fill.commission))
+                });
+
+                assert_eq!(actual, expected);
+            } else {
+                assert_eq!(order.status(), OrderStatus::Canceled);
+                assert_eq!(order.trade_ids(), vec![&trade_id]);
+            }
+
+            order.client_order_id()
+        };
+
+        let external_cloid = assert_external_order(&cache.borrow());
+
+        if collision {
+            let mut replay = parse_ws_fill_report(
+                &trade,
+                TEST_ACCOUNT_INDEX_I64,
+                &instrument,
+                account_id(),
+                ts,
+            )
+            .unwrap()
+            .unwrap();
+            replay.client_order_id = Some(colliding_cloid);
+            engine.borrow_mut().reconcile_fill_report(&replay);
+            let cache = cache.borrow();
+            assert_eq!(assert_external_order(&cache), external_cloid);
+            let local = cache.order(&colliding_cloid).unwrap();
+            assert_ne!(external_cloid, colliding_cloid);
+            assert_eq!(local.venue_order_id(), Some(local_venue_id));
+            assert_eq!(local.status(), OrderStatus::PendingCancel);
+            assert_eq!(local.filled_qty(), Quantity::from("0.0000"));
+            assert!(local.trade_ids().is_empty());
+            assert_eq!(
+                rig.dispatch.pending_order_action(&colliding_cloid),
+                Some(PendingOrderAction::Cancel)
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::matching(false, false)]
+    #[case::changed_without_trade(true, false)]
+    #[case::flat_with_history(false, true)]
+    #[tokio::test(start_paused = true)]
+    async fn mass_status_retains_native_history_before_queued_close(
+        #[case] position_gap: bool,
+        #[case] flat_with_history: bool,
+    ) {
+        let mut rig = dispatcher_rig("STARTUP-COLD-CLOSE");
+        let (_, terminal, mut close) = startup_sell_fill(&rig);
+        close.taker_position_size_before = Some(if flat_with_history {
+            Decimal::ZERO
+        } else {
+            Decimal::ONE
+        });
+
+        let close_id = parse_lighter_trade_id(&close).unwrap();
+        let close_order = VenueOrderId::new(&terminal.order_id);
+        let earlier = startup_prior_open(&rig, close.timestamp - 2_000);
+        let open_id = parse_lighter_trade_id(&earlier.1).unwrap();
+        let open_order = VenueOrderId::new(&earlier.0.order_id);
+
+        let (mut client, cache, _) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        cache
+            .borrow_mut()
+            .add_account(AccountAny::Margin(test_margin_account()))
+            .unwrap();
+        client.dispatch = rig.dispatch.clone();
+        client.emitter = rig.emitter.clone();
+
+        let ts_fill = UnixNanos::from_millis(close.timestamp as u64);
+        let ts_baseline = UnixNanos::from_millis(close.timestamp as u64 - 1_000);
+        set_startup_test_clock(&mut client, ts_fill);
+
+        let initial = PositionStatusReport::new(
+            account_id(),
+            instrument_id,
+            PositionSide::Long,
+            Quantity::from("1.0000"),
+            ts_baseline,
+            ts_baseline,
+            None,
+            None,
+            Some(earlier.1.price),
+        );
+
+        let baseline = (!flat_with_history)
+            .then_some(initial)
+            .into_iter()
+            .collect::<Vec<_>>();
+        rig.dispatch.replace_position_snapshot(&baseline, &[], &[]);
+        dispatch_reduce_frame(&rig, &terminal, false);
+        let dispatch = rig.dispatch.clone();
+        let emitter = rig.emitter.clone();
+        let registry = rig.registry.clone();
+        let mut fills = vec![close.clone(), earlier.1];
+        let mut orders = vec![terminal, earlier.0];
+
+        if flat_with_history {
+            let historical_close = startup_prior_close(&rig, close.timestamp - 1_500);
+            orders.push(historical_close.0);
+            fills.push(historical_close.1);
+        }
+
+        let next_position = match (flat_with_history, position_gap) {
+            (true, _) => Some((PositionSide::Short, "0.0050")),
+            (_, true) => Some((PositionSide::Long, "1.0050")),
+            _ => None,
+        };
+
+        let server = startup_fill_server(&mut client, orders, fills, move || {
+            if let Some((side, quantity)) = next_position {
+                let latest = PositionStatusReport::new(
+                    account_id(),
+                    instrument_id,
+                    side,
+                    Quantity::from(quantity),
+                    ts_fill,
+                    ts_fill,
+                    None,
+                    None,
+                    Some(close.price),
+                );
+
+                dispatch.replace_position_snapshot(&[latest], &[], &[]);
+            }
+
+            replay_startup_trade(&close, None, &dispatch, &emitter, &registry, ts_fill);
+        })
+        .await;
+
+        let mass = client.generate_mass_status(Some(60)).await;
+        server.abort();
+        let _ = server.await;
+
+        if position_gap {
+            assert_eq!(
+                mass.unwrap_err().to_string(),
+                format!(
+                    "Lighter startup requires matching position and trade evidence for {instrument_id}"
+                )
+            );
+            return;
+        }
+
+        let mass = mass.unwrap().unwrap();
+
+        let historical_orders = if flat_with_history { 2 } else { 1 };
+        assert_eq!(mass.order_reports().len(), historical_orders);
+        assert_eq!(mass.fill_reports().len(), historical_orders);
+        assert_eq!(mass.fill_reports()[&open_order][0].trade_id, open_id);
+        let baseline_qty = mass
+            .position_reports()
+            .get(&instrument_id)
+            .map(|reports| reports[0].quantity);
+        assert_eq!(
+            baseline_qty,
+            (!flat_with_history).then(|| Quantity::from("1.0000"))
+        );
+
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::default()));
+        let engine = RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None));
+        engine
+            .borrow_mut()
+            .register_client(Box::new(client))
+            .unwrap();
+        let mut manager =
+            ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default()).unwrap();
+        manager.reconcile_execution_mass_status(&mass, &engine);
+        replay_startup_execution(&mut rig, &engine, Some(OrderStatus::Filled), close_id);
+
+        let cache = cache.borrow();
+        assert_eq!(
+            cache
+                .order(cache.client_order_id(&open_order).unwrap())
+                .unwrap()
+                .trade_ids(),
+            vec![&open_id]
+        );
+        assert_eq!(
+            cache
+                .order(cache.client_order_id(&close_order).unwrap())
+                .unwrap()
+                .trade_ids(),
+            vec![&close_id]
+        );
+        let positions = cache.positions_open_refs(None, None, None, None, None);
+        assert_eq!(positions.len(), 1);
+
+        let exposure = if flat_with_history {
+            Decimal::new(-50, 4)
+        } else {
+            Decimal::new(9950, 4)
+        };
+
+        assert_eq!(positions[0].signed_decimal_qty(), exposure);
+    }
+
+    #[rstest]
+    #[case::later_timestamp(100, true, false, false, None)]
+    #[case::same_timestamp(0, true, false, false, None)]
+    #[case::fill_first_cold(100, false, false, false, None)]
+    #[case::fill_first_warm(100, false, true, false, None)]
+    #[case::whole_second_cancel(100, false, false, true, None)]
+    #[case::earlier_rest_fill(100, false, false, false, Some(true))]
+    #[case::missing_earlier_fill(100, false, false, false, Some(false))]
+    #[tokio::test(start_paused = true)]
+    async fn mass_status_preserves_newer_rest_cancel_after_queued_fill(
+        #[case] delay_ms: i64,
+        #[case] status_first: bool,
+        #[case] warm: bool,
+        #[case] whole_second_cancel: bool,
+        #[case] earlier_rest_fill: Option<bool>,
+    ) {
+        let mut rig = dispatcher_rig("STARTUP-QUEUED-CANCEL");
+        let (mut open, mut cancel, mut trade) = startup_sell_fill(&rig);
+        cancel.status = LighterOrderStatus::Canceled;
+        cancel.initial_base_amount = trade.size * Decimal::TWO;
+        cancel.remaining_base_amount = trade.size;
+        if whole_second_cancel {
+            let second = trade.timestamp.div_euclid(1_000);
+            trade.timestamp = second * 1_000 + 750;
+            cancel.updated_at = second;
+        } else {
+            cancel.updated_at += delay_ms;
+        }
+
+        let mut rest_trades = Vec::new();
+        let mut trade_ids = Vec::new();
+        let mut opening = Vec::new();
+
+        if let Some(available) = earlier_rest_fill {
+            trade.taker_position_size_before = Some(-trade.size);
+            let mut earlier = trade.clone();
+            earlier.trade_id -= 1;
+            earlier.trade_id_str = Some(earlier.trade_id.to_string());
+            earlier.timestamp -= if available { 1_000 } else { 7_200_000 };
+            earlier.taker_position_size_before = Some(Decimal::ZERO);
+            let ts_earlier = UnixNanos::from_millis(earlier.timestamp as u64);
+            opening.push(PositionStatusReport::new(
+                account_id(),
+                rig.instrument_id,
+                PositionSide::Short,
+                Quantity::from("0.0050"),
+                ts_earlier,
+                ts_earlier,
+                None,
+                None,
+                Some(earlier.price),
+            ));
+            trade_ids.push(parse_lighter_trade_id(&earlier).unwrap());
+            cancel.created_at = earlier.timestamp - 1_000;
+            rest_trades.extend(available.then_some(earlier));
+            cancel.initial_base_amount += trade.size;
+            cancel.filled_base_amount += trade.size;
+            cancel.filled_quote_amount += trade.usd_amount;
+        }
+
+        open.initial_base_amount = cancel.initial_base_amount;
+        open.remaining_base_amount = open.initial_base_amount;
+        let mut partial = cancel.clone();
+        partial.status = LighterOrderStatus::Open;
+        partial.updated_at = trade.timestamp;
+        let venue_order_id = VenueOrderId::new(&cancel.order_id);
+        trade_ids.push(parse_lighter_trade_id(&trade).unwrap());
+        rest_trades.push(trade.clone());
+
+        let (mut client, cache, _) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        cache
+            .borrow_mut()
+            .add_account(AccountAny::Margin(test_margin_account()))
+            .unwrap();
+        client.dispatch = rig.dispatch.clone();
+        client.emitter = rig.emitter.clone();
+        let ts_fill = UnixNanos::from_millis(trade.timestamp as u64);
+        set_startup_test_clock(&mut client, ts_fill);
+        client
+            .dispatch
+            .replace_position_snapshot(&opening, &[], &[]);
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::default()));
+        let engine = RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None));
+        if warm {
+            cache_startup_resting_order(&mut rig, &cache, &engine, &open, venue_order_id);
+        }
+
+        if status_first {
+            dispatch_reduce_frame(&rig, &partial, false);
+        }
+
+        let dispatch = rig.dispatch.clone();
+        let registry = rig.registry.clone();
+        let emitter = rig.emitter.clone();
+        let server = startup_fill_server(&mut client, vec![cancel], rest_trades, move || {
+            replay_startup_trade(&trade, None, &dispatch, &emitter, &registry, ts_fill);
+        })
+        .await;
+
+        let mass = client.generate_mass_status(Some(60)).await;
+        server.abort();
+        let _ = server.await;
+
+        if earlier_rest_fill == Some(false) {
+            assert_eq!(
+                mass.unwrap_err().to_string(),
+                format!(
+                    "Lighter startup requires matching position and trade evidence for {instrument_id}"
+                )
+            );
+            return;
+        }
+
+        let mass = mass.unwrap().unwrap();
+        engine
+            .borrow_mut()
+            .register_client(Box::new(client))
+            .unwrap();
+        let mut manager =
+            ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default()).unwrap();
+        let result = manager.reconcile_execution_mass_status(&mass, &engine);
+        assert!(result.unresolved_positions.is_empty());
+
+        for event in drain_events(&mut rig.rx) {
+            let ExecutionEvent::Report(report) = event else {
+                panic!("expected a Lighter execution report");
+            };
+
+            manager.reconcile_execution_report(&report, &engine);
+        }
+
+        let cache = cache.borrow();
+        let order = cache
+            .order(cache.client_order_id(&venue_order_id).unwrap())
+            .unwrap();
+        assert_eq!(order.status(), OrderStatus::Canceled);
+        assert_eq!(order.trade_ids(), trade_ids.iter().collect::<Vec<_>>());
+
+        let expected_qty = if earlier_rest_fill.is_some() {
+            "0.0100"
+        } else {
+            "0.0050"
+        };
+
+        assert_eq!(order.filled_qty(), Quantity::from(expected_qty));
+        let positions = cache.positions_open_refs(None, Some(&instrument_id), None, None, None);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(
+            positions[0].signed_decimal_qty(),
+            -Quantity::from(expected_qty).as_decimal(),
+        );
+    }
+
+    #[rstest]
+    #[case::streamed_only(false, true, Decimal::ZERO, (1, false), "0.0100", true)]
+    #[case::streamed_also_in_rest(true, true, Decimal::ZERO, (1, false), "0.0100", true)]
+    #[case::streamed_order_missing_in_rest(false, false, Decimal::ZERO, (1, false), "0.0100", true)]
+    #[case::opening_includes_streamed(false, true, Decimal::new(-50, 4), (1, false), "0.0100", true)]
+    #[case::position_returns_to_opening(false, true, Decimal::ONE, (-1, false), "1.0000", true)]
+    #[case::queued_then_offsetting_rest(false, true, Decimal::ONE, (100, true), "1.0000", true)]
+    #[case::queued_then_offsetting_rest_same_ms(false, true, Decimal::ONE, (0, true), "1.0000", true)]
+    #[case::snapshot_still_predates_later_rest(false, true, Decimal::ONE, (1, false), "1.0000", false)]
+    #[case::position_missing_trade(false, true, Decimal::ZERO, (1, false), "0.0050", false)]
+    #[tokio::test(start_paused = true)]
+    async fn mass_status_reconciles_rest_and_queued_fills_on_same_market(
+        #[case] also_in_rest: bool,
+        #[case] streamed_order_in_rest: bool,
+        #[case] opening_exposure: Decimal,
+        #[case] rest_timing: (i64, bool),
+        #[case] position_qty: &str,
+        #[case] expect_complete_position: bool,
+    ) {
+        let (rest_offset_ms, queued_starts_round_trip) = rest_timing;
+        let mut rig = dispatcher_rig("STARTUP-MIXED-FILLS");
+        let (_, mut streamed_order, mut streamed_trade) = startup_sell_fill(&rig);
+        let mut rest_order = streamed_order.clone();
+        rest_order.order_index += 1;
+        rest_order.order_id = rest_order.order_index.to_string();
+        rest_order.updated_at += rest_offset_ms;
+        let mut rest_trade = streamed_trade.clone();
+        rest_trade.trade_id += 1;
+        rest_trade.trade_id_str = Some(rest_trade.trade_id.to_string());
+        rest_trade.ask_id = rest_order.order_index;
+        rest_trade.ask_id_str = Some(rest_order.order_id.clone());
+        rest_trade.timestamp = rest_order.updated_at;
+
+        let round_trip = opening_exposure > Decimal::ZERO;
+        if round_trip {
+            startup_round_trip_trades(
+                &mut streamed_order,
+                &mut streamed_trade,
+                &mut rest_trade,
+                queued_starts_round_trip,
+            );
+        } else if !opening_exposure.is_zero() {
+            streamed_trade.taker_position_size_before = Some(Decimal::ZERO);
+            rest_trade.taker_position_size_before = Some(Decimal::new(-50, 4));
+        }
+
+        let expected_trades = [
+            (
+                VenueOrderId::new(&streamed_order.order_id),
+                parse_lighter_trade_id(&streamed_trade).unwrap(),
+            ),
+            (
+                VenueOrderId::new(&rest_order.order_id),
+                parse_lighter_trade_id(&rest_trade).unwrap(),
+            ),
+        ];
+
+        let (mut client, cache, _) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        cache
+            .borrow_mut()
+            .add_account(AccountAny::Margin(test_margin_account()))
+            .unwrap();
+        client.dispatch = rig.dispatch.clone();
+        client.emitter = rig.emitter.clone();
+        let ts_fill = UnixNanos::from_millis(streamed_trade.timestamp as u64);
+
+        let side = if round_trip {
+            PositionSide::Long
+        } else {
+            PositionSide::Short
+        };
+
+        if opening_exposure.is_zero() {
+            set_startup_test_clock(&mut client, ts_fill);
+            client.dispatch.replace_position_snapshot(&[], &[], &[]);
+        } else {
+            let ts_snapshot = if round_trip {
+                UnixNanos::from_millis(rest_trade.timestamp as u64)
+            } else {
+                UnixNanos::from_millis(ts_fill.as_millis() + 1_000)
+            };
+
+            set_startup_test_clock(&mut client, ts_snapshot);
+
+            let opening = PositionStatusReport::new(
+                account_id(),
+                instrument_id,
+                side,
+                Quantity::from_decimal_dp(opening_exposure.abs(), 4).unwrap(),
+                ts_snapshot,
+                ts_snapshot,
+                None,
+                None,
+                Some(streamed_trade.price),
+            );
+
+            client
+                .dispatch
+                .replace_position_snapshot(&[opening], &[], &[]);
+        }
+
+        dispatch_reduce_frame(&rig, &streamed_order, false);
+
+        let dispatch = rig.dispatch.clone();
+        let registry = rig.registry.clone();
+        let emitter = rig.emitter.clone();
+        let ts_position = ts_fill.max(UnixNanos::from_millis(rest_trade.timestamp as u64));
+
+        let position = PositionStatusReport::new(
+            account_id(),
+            instrument_id,
+            side,
+            Quantity::from(position_qty),
+            ts_position,
+            ts_position,
+            None,
+            None,
+            Some(rest_trade.price),
+        );
+
+        let mut rest_fills = vec![rest_trade];
+        if also_in_rest {
+            rest_fills.push(streamed_trade.clone());
+        }
+
+        let mut rest_orders = vec![rest_order];
+        if streamed_order_in_rest {
+            rest_orders.push(streamed_order);
+        }
+
+        let server = startup_fill_server(&mut client, rest_orders, rest_fills, move || {
+            replay_startup_trade(
+                &streamed_trade,
+                None,
+                &dispatch,
+                &emitter,
+                &registry,
+                ts_fill,
+            );
+            dispatch.replace_position_snapshot(std::slice::from_ref(&position), &[], &[]);
+        })
+        .await;
+
+        let mass = client.generate_mass_status(Some(60)).await;
+        server.abort();
+        let _ = server.await;
+
+        if !expect_complete_position {
+            assert_eq!(
+                mass.unwrap_err().to_string(),
+                format!(
+                    "Lighter startup requires matching position and trade evidence for {instrument_id}"
+                )
+            );
+            return;
+        }
+
+        let mass = mass.unwrap().unwrap();
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::default()));
+        let engine = RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None));
+        engine
+            .borrow_mut()
+            .register_client(Box::new(client))
+            .unwrap();
+        let mut manager =
+            ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default()).unwrap();
+        let result = manager.reconcile_execution_mass_status(&mass, &engine);
+        assert!(result.unresolved_positions.is_empty());
+        replay_startup_execution(
+            &mut rig,
+            &engine,
+            Some(OrderStatus::Filled),
+            expected_trades[0].1,
+        );
+
+        let cache = cache.borrow();
+        for (venue_order_id, trade_id) in &expected_trades {
+            let order = cache
+                .order(cache.client_order_id(venue_order_id).unwrap())
+                .unwrap();
+            assert_eq!(order.status(), OrderStatus::Filled);
+            assert_eq!(order.trade_ids(), vec![trade_id]);
+        }
+
+        let positions = cache.positions_open_refs(None, Some(&instrument_id), None, None, None);
+        assert_eq!(positions.len(), 1);
+
+        assert_eq!(positions[0].side, side);
+        assert_eq!(positions[0].quantity, Quantity::from(position_qty));
+
+        if queued_starts_round_trip {
+            let opening = &positions[0].events[0];
+            assert_eq!(opening.order_side, OrderSide::Buy);
+            assert_eq!(opening.last_qty, Quantity::from("1.0000"));
+            assert_startup_round_trip_fills(&cache, &mass, &expected_trades);
+        }
+    }
+
+    fn startup_round_trip_trades(
+        streamed_order: &mut LighterOrder,
+        streamed_trade: &mut LighterTrade,
+        rest_trade: &mut LighterTrade,
+        queued_starts_round_trip: bool,
+    ) {
+        streamed_order.is_ask = false;
+        streamed_order.side = Some(LighterOrderSide::Buy);
+        streamed_trade.ask_account_id = streamed_trade.bid_account_id;
+        streamed_trade.bid_account_id = TEST_ACCOUNT_INDEX_I64;
+        streamed_trade.bid_id = streamed_order.order_index;
+        streamed_trade.bid_id_str = Some(streamed_order.order_id.clone());
+        streamed_trade.bid_client_id = 0;
+        streamed_trade.bid_client_id_str = Some("0".to_string());
+
+        let (before_buy, before_sell) = if queued_starts_round_trip {
+            (Decimal::ONE, Decimal::new(10050, 4))
+        } else {
+            (Decimal::new(9950, 4), Decimal::ONE)
+        };
+
+        streamed_trade.maker_position_size_before = Some(before_buy);
+        rest_trade.taker_position_size_before = Some(before_sell);
+    }
+
+    fn assert_startup_round_trip_fills(
+        cache: &Cache,
+        mass: &ExecutionMassStatus,
+        expected_trades: &[(VenueOrderId, TradeId); 2],
+    ) {
+        let fill_reports = mass.fill_reports();
+
+        let expected_commissions = [
+            Money::from("0.00032938 USDC"),
+            Money::from("0.00230568 USDC"),
+        ];
+
+        for ((venue_order_id, trade_id), commission) in
+            expected_trades.iter().zip(expected_commissions)
+        {
+            let [report] = fill_reports[venue_order_id].as_slice() else {
+                panic!("expected one native fill for {venue_order_id}");
+            };
+
+            assert_eq!(report.trade_id, *trade_id);
+            assert_eq!(report.commission, commission);
+
+            let order = cache
+                .order(cache.client_order_id(venue_order_id).unwrap())
+                .unwrap();
+
+            let fill = order
+                .events()
+                .iter()
+                .find_map(|event| match event {
+                    OrderEventAny::Filled(fill) => Some(fill),
+                    _ => None,
+                })
+                .unwrap();
+
+            assert_eq!(fill.trade_id, *trade_id);
+            assert_eq!(fill.last_qty, Quantity::from("0.0050"));
+            assert_eq!(fill.commission, Some(commission));
+        }
+    }
+
+    #[rstest]
+    #[case::snapshot_includes_trade(Some(Decimal::ONE), Some(Decimal::new(9950, 4)), false)]
+    #[case::snapshot_includes_close(Some(Decimal::new(50, 4)), Some(Decimal::ZERO), false)]
+    #[case::snapshot_includes_two_closing_fills(
+        Some(Decimal::new(50, 4)),
+        Some(Decimal::ZERO),
+        true
+    )]
+    #[case::ambiguous_two_closing_fills(None, None, true)]
+    #[case::no_opening_evidence(None, None, false)]
+    #[tokio::test(start_paused = true)]
+    async fn mass_status_checks_queued_fill_against_position_before_trade(
+        #[case] position_before: Option<Decimal>,
+        #[case] expected_exposure: Option<Decimal>,
+        #[case] two_fills: bool,
+    ) {
+        let mut rig = dispatcher_rig("STARTUP-FILL-IN-POSITION");
+        let (_, mut terminal, mut trade) = startup_sell_fill(&rig);
+        trade.taker_position_size_before = position_before;
+        let trade_id = parse_lighter_trade_id(&trade).unwrap();
+        let mut trades = Vec::new();
+
+        if two_fills {
+            let mut earlier = trade.clone();
+            earlier.trade_id -= 1;
+            earlier.trade_id_str = Some(earlier.trade_id.to_string());
+            earlier.timestamp -= 1;
+            earlier.taker_position_size_before = position_before.map(|before| before + trade.size);
+            terminal.initial_base_amount *= Decimal::TWO;
+            terminal.filled_base_amount *= Decimal::TWO;
+            terminal.filled_quote_amount *= Decimal::TWO;
+            trades.push(earlier);
+        }
+
+        trades.push(trade);
+        let trade_ids = trades
+            .iter()
+            .map(|trade| parse_lighter_trade_id(trade).unwrap())
+            .collect::<Vec<_>>();
+        let venue_order_id = VenueOrderId::new(&terminal.order_id);
+        let (mut client, cache, _) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        cache
+            .borrow_mut()
+            .add_account(AccountAny::Margin(test_margin_account()))
+            .unwrap();
+        client.dispatch = rig.dispatch.clone();
+        client.emitter = rig.emitter.clone();
+        let ts_fill = UnixNanos::from_millis(trades[0].timestamp as u64);
+        set_startup_test_clock(&mut client, ts_fill);
+
+        let exposure = if two_fills {
+            Decimal::ZERO
+        } else {
+            expected_exposure.unwrap_or(Decimal::new(9950, 4))
+        };
+
+        let position = PositionStatusReport::new(
+            account_id(),
+            instrument_id,
+            PositionSide::Long,
+            Quantity::from_decimal_dp(exposure, 4).unwrap(),
+            ts_fill,
+            ts_fill,
+            None,
+            None,
+            Some(trades[0].price),
+        );
+
+        let snapshot: Vec<_> = (!exposure.is_zero())
+            .then_some(position)
+            .into_iter()
+            .collect();
+        client
+            .dispatch
+            .replace_position_snapshot(&snapshot, &[], &[]);
+        dispatch_reduce_frame(&rig, &terminal, false);
+
+        for trade in &trades {
+            replay_startup_trade(
+                trade,
+                None,
+                &rig.dispatch,
+                &rig.emitter,
+                &rig.registry,
+                ts_fill,
+            );
+        }
+
+        let server = startup_fill_server(&mut client, vec![terminal], Vec::new(), || {}).await;
+        let lookback = (!exposure.is_zero() || two_fills).then_some(60);
+        let mass = client.generate_mass_status(lookback).await;
+        server.abort();
+        let _ = server.await;
+
+        let Some(expected_exposure) = expected_exposure else {
+            assert_eq!(
+                mass.unwrap_err().to_string(),
+                format!(
+                    "Lighter startup requires matching position and trade evidence for {instrument_id}"
+                )
+            );
+            return;
+        };
+
+        let mass = mass.unwrap().unwrap();
+        assert_eq!(
+            mass.fill_reports()[&venue_order_id]
+                .iter()
+                .map(|fill| fill.trade_id)
+                .collect::<AHashSet<_>>(),
+            trade_ids.iter().copied().collect::<AHashSet<_>>()
+        );
+        assert_eq!(
+            mass.position_reports()[&instrument_id][0].signed_decimal_qty,
+            expected_exposure,
+        );
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::default()));
+        let engine = RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None));
+        engine
+            .borrow_mut()
+            .register_client(Box::new(client))
+            .unwrap();
+        let mut manager =
+            ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default()).unwrap();
+        let result = manager.reconcile_execution_mass_status(&mass, &engine);
+        assert!(result.unresolved_positions.is_empty());
+        replay_startup_execution(
+            &mut rig,
+            &engine,
+            (!two_fills).then_some(OrderStatus::Filled),
+            trade_id,
+        );
+
+        let cache = cache.borrow();
+        let order = cache
+            .order(cache.client_order_id(&venue_order_id).unwrap())
+            .unwrap();
+        assert_eq!(order.trade_ids(), trade_ids.iter().collect::<Vec<_>>());
+        assert_eq!(
+            order
+                .events_ref()
+                .iter()
+                .filter_map(|event| match event {
+                    OrderEventAny::Filled(fill) => Some(fill.commission),
+                    _ => None,
+                })
+                .collect::<Vec<_>>(),
+            vec![Some(Money::from("0.00230568 USDC")); trade_ids.len()]
+        );
+        let positions = cache.positions_open_refs(None, Some(&instrument_id), None, None, None);
+        assert_eq!(positions.len(), usize::from(!expected_exposure.is_zero()));
+        let exposure: Decimal = positions
+            .iter()
+            .map(|position| position.signed_decimal_qty())
+            .sum();
+        assert_eq!(exposure, expected_exposure);
+    }
+
+    #[rstest]
+    fn startup_queued_spot_fill_needs_no_venue_position() {
+        let (client, cache, _) = create_execution_client();
+        let mut spot = currency_pair_ethusdt();
+        spot.id = InstrumentId::from("ETH-USDT.LIGHTER");
+        let instrument = InstrumentAny::CurrencyPair(spot);
+        let instrument_id = instrument.id();
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument_id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1.00000"))
+            .price(Price::from("2352.73"))
+            .build();
+        let opening = TestOrderEventStubs::filled(
+            &order,
+            &instrument,
+            Some(TradeId::new("SPOT-OPENING")),
+            Some(PositionId::new("SPOT-POSITION")),
+            Some(Price::from("2352.73")),
+            Some(Quantity::from("1.00000")),
+            Some(LiquiditySide::Taker),
+            None,
+            Some(UnixNanos::from(1)),
+            Some(account_id()),
+        );
+
+        let OrderEventAny::Filled(opening) = opening else {
+            unreachable!()
+        };
+
+        let position = Position::new(&instrument, opening);
+        cache.borrow_mut().add_instrument(instrument).unwrap();
+        cache
+            .borrow_mut()
+            .add_position(&position, OmsType::Netting)
+            .unwrap();
+
+        let trade_id = TradeId::new("SPOT-ADDING");
+
+        let fill = FillReport::new(
+            account_id(),
+            instrument_id,
+            VenueOrderId::new("SPOT-ORDER"),
+            trade_id,
+            OrderSide::Buy,
+            Quantity::from("1.00000"),
+            Price::from("2352.73"),
+            Money::zero(Currency::from("USDT")),
+            LiquiditySide::Taker,
+            None,
+            None,
+            UnixNanos::from(2),
+            UnixNanos::from(2),
+            None,
+        );
+
+        let live = AHashMap::from_iter([(
+            trade_id,
+            UnownedTrade {
+                fill: Arc::new(fill),
+                paired_status: None,
+                position_before: None,
+            },
+        )]);
+
+        let coverage = AHashSet::new();
+
+        let gap = client.startup_queued_position_gap(
+            &(Vec::new(), Some(coverage)),
+            &[],
+            None,
+            &live,
+            &[],
+        );
+
+        assert_eq!(gap, None);
+    }
+
+    fn startup_prior_open(rig: &DispatcherRig, timestamp: i64) -> (LighterOrder, LighterTrade) {
+        let mut trade = dispatcher_test_trade(rig, true);
+        trade.trade_id += 1;
+        trade.trade_id_str = Some(trade.trade_id.to_string());
+        trade.timestamp = timestamp;
+        trade.size = Decimal::ONE;
+        trade.usd_amount = trade.size * trade.price;
+        trade.bid_client_id = 0;
+        trade.bid_client_id_str = Some("0".to_string());
+
+        let mut order = dispatcher_test_order(rig, LighterOrderStatus::Filled);
+        order.order_index = trade.bid_id;
+        order.order_id = order.order_index.to_string();
+        order.client_order_index = 0;
+        order.client_order_id = "0".to_string();
+        order.initial_base_amount = trade.size;
+        order.filled_base_amount = trade.size;
+        order.filled_quote_amount = trade.usd_amount;
+        order.remaining_base_amount = Decimal::ZERO;
+        order.created_at = timestamp - 1_000;
+        order.updated_at = timestamp;
+
+        (order, trade)
+    }
+
+    fn startup_prior_close(rig: &DispatcherRig, timestamp: i64) -> (LighterOrder, LighterTrade) {
+        let (_, mut order, mut trade) = startup_sell_fill(rig);
+        order.order_index += 1;
+        order.order_id = order.order_index.to_string();
+        order.initial_base_amount = Decimal::ONE;
+        order.filled_base_amount = Decimal::ONE;
+        order.filled_quote_amount = trade.price;
+        order.created_at = timestamp - 100;
+        order.updated_at = timestamp;
+        trade.trade_id += 2;
+        trade.trade_id_str = Some(trade.trade_id.to_string());
+        trade.ask_id = order.order_index;
+        trade.ask_id_str = Some(order.order_id.clone());
+        trade.timestamp = timestamp;
+        trade.size = Decimal::ONE;
+        trade.usd_amount = trade.price;
+
+        (order, trade)
+    }
+
+    #[rstest]
+    #[case::current(0, Some(60), None, true)]
+    #[case::earlier_covered(10_000, Some(60), None, true)]
+    #[case::earlier_retained(10_000, None, Some(30_000), true)]
+    #[case::at_retention_boundary(10_000, None, Some(2_000), false)]
+    #[case::earlier_unknown_coverage(10_000, None, None, false)]
+    #[tokio::test(start_paused = true)]
+    async fn mass_status_requires_native_trade_for_covered_filled_order(
+        #[case] delay_ms: u64,
+        #[case] lookback_mins: Option<u64>,
+        #[case] retained_age_ms: Option<i64>,
+        #[case] expect_missing_trade: bool,
+    ) {
+        let (mut client, cache, _) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let rig = dispatcher_rig("REST-STATUS-FIRST");
+        let (_, terminal, trade) = startup_sell_fill(&rig);
+        let ts_fill = UnixNanos::from_millis(trade.timestamp as u64);
+        set_startup_test_clock(
+            &mut client,
+            UnixNanos::from_millis(ts_fill.as_millis() + delay_ms),
+        );
+
+        let position = PositionStatusReport::new(
+            account_id(),
+            instrument_id,
+            PositionSide::Short,
+            Quantity::from("0.0050"),
+            ts_fill,
+            ts_fill,
+            None,
+            None,
+            Some(trade.price),
+        );
+
+        client
+            .dispatch
+            .replace_position_snapshot(&[position], &[], &[]);
+
+        let venue_order_id = VenueOrderId::new(&terminal.order_id);
+        let mut orders = vec![terminal];
+        let mut trades = Vec::new();
+
+        if let Some(retained_age_ms) = retained_age_ms {
+            let (earlier, trade) = startup_prior_open(&rig, trade.timestamp - retained_age_ms);
+            orders.push(earlier);
+            trades.push(trade);
+        }
+
+        let server = startup_fill_server(&mut client, orders, trades, || {}).await;
+        let mass = client.generate_mass_status(lookback_mins).await;
+        server.abort();
+        let _ = server.await;
+
+        if expect_missing_trade {
+            assert_eq!(
+                mass.unwrap_err().to_string(),
+                format!(
+                    "Lighter startup requires matching position and trade evidence for {instrument_id}"
+                )
+            );
+        } else {
+            let mass = mass.unwrap().unwrap();
+            assert_eq!(
+                mass.order_reports()[&venue_order_id].order_status,
+                OrderStatus::Filled
+            );
+            assert!(!mass.fill_reports().contains_key(&venue_order_id));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mass_status_requires_native_trade_when_cached_external_order_partially_fills() {
+        let mut rig = dispatcher_rig("REST-OLD-ORDER-PARTIAL");
+        let (mut open, mut partial, trade) = startup_sell_fill(&rig);
+        open.created_at = trade.timestamp - 7_200_000;
+        open.updated_at = open.created_at;
+        open.initial_base_amount = trade.size * Decimal::TWO;
+        open.remaining_base_amount = open.initial_base_amount;
+        partial.status = LighterOrderStatus::Open;
+        partial.created_at = open.created_at;
+        partial.initial_base_amount = open.initial_base_amount;
+        partial.remaining_base_amount = trade.size;
+        let venue_order_id = VenueOrderId::new(&open.order_id);
+        let (mut client, cache, _) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        cache
+            .borrow_mut()
+            .add_account(AccountAny::Margin(test_margin_account()))
+            .unwrap();
+        client.dispatch = rig.dispatch.clone();
+        client.emitter = rig.emitter.clone();
+        let ts_fill = UnixNanos::from_millis(trade.timestamp as u64);
+        set_startup_test_clock(&mut client, ts_fill);
+        client.dispatch.replace_position_snapshot(&[], &[], &[]);
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::default()));
+        let engine = RefCell::new(ExecutionEngine::new(clock, cache.clone(), None));
+        cache_startup_resting_order(&mut rig, &cache, &engine, &open, venue_order_id);
+        let server = startup_fill_server(&mut client, vec![partial], Vec::new(), || {}).await;
+        let mass = client.generate_mass_status(Some(60)).await;
+        server.abort();
+        let _ = server.await;
+
+        assert_eq!(
+            mass.unwrap_err().to_string(),
+            format!(
+                "Lighter startup requires matching position and trade evidence for {instrument_id}"
+            )
+        );
+    }
+
+    #[rstest]
+    #[case::historical(120 * 60 * 1_000, false)]
+    #[case::within_lookback(30 * 60 * 1_000, true)]
+    #[tokio::test(start_paused = true)]
+    async fn mass_status_uses_order_history_for_partial_cancel(
+        #[case] order_age_ms: i64,
+        #[case] expect_missing_trade: bool,
+    ) {
+        let (mut client, cache, _) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let rig = dispatcher_rig("REST-PARTIAL-CANCEL");
+        let (_, mut terminal, trade) = startup_sell_fill(&rig);
+        terminal.status = LighterOrderStatus::Canceled;
+        terminal.initial_base_amount = trade.size * Decimal::TWO;
+        terminal.remaining_base_amount = trade.size;
+        terminal.created_at = terminal.updated_at - order_age_ms;
+        let venue_order_id = VenueOrderId::new(&terminal.order_id);
+        let ts_cancel = UnixNanos::from_millis(terminal.updated_at as u64);
+        set_startup_test_clock(&mut client, ts_cancel);
+        client.dispatch.replace_position_snapshot(&[], &[], &[]);
+
+        let server = startup_fill_server(&mut client, vec![terminal], Vec::new(), || {}).await;
+        let mass = client.generate_mass_status(Some(60)).await;
+        server.abort();
+        let _ = server.await;
+
+        if expect_missing_trade {
+            assert_eq!(
+                mass.unwrap_err().to_string(),
+                format!(
+                    "Lighter startup requires matching position and trade evidence for {instrument_id}"
+                )
+            );
+        } else {
+            let mass = mass.unwrap().unwrap();
+            let reports = mass.order_reports();
+            assert_eq!(reports[&venue_order_id].order_status, OrderStatus::Canceled);
+            assert_eq!(
+                reports[&venue_order_id].filled_qty,
+                Quantity::from("0.0050")
+            );
+            assert!(mass.fill_reports().is_empty());
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mass_status_matches_rest_trade_to_streamed_order() {
+        let mut rig = dispatcher_rig("STARTUP-WS-ORDER");
+        let (_, terminal, trade) = startup_sell_fill(&rig);
+        let venue_order_id = VenueOrderId::new(&terminal.order_id);
+        let trade_id = parse_lighter_trade_id(&trade).unwrap();
+        let ts_fill = UnixNanos::from_millis(trade.timestamp as u64);
+        let (mut client, cache, _) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        client.dispatch = rig.dispatch.clone();
+        client.emitter = rig.emitter.clone();
+        set_startup_test_clock(&mut client, ts_fill);
+        client.dispatch.replace_position_snapshot(&[], &[], &[]);
+
+        let position = PositionStatusReport::new(
+            account_id(),
+            instrument_id,
+            PositionSide::Short,
+            Quantity::from("0.0050"),
+            ts_fill,
+            ts_fill,
+            None,
+            None,
+            Some(trade.price),
+        );
+
+        let dispatch = client.dispatch.clone();
+        dispatch_reduce_frame(&rig, &terminal, false);
+        assert!(drain_events(&mut rig.rx).is_empty());
+
+        let server = startup_fill_server(&mut client, Vec::new(), vec![trade], move || {
+            dispatch.replace_position_snapshot(std::slice::from_ref(&position), &[], &[]);
+        })
+        .await;
+
+        let mass = client.generate_mass_status(Some(60)).await;
+        server.abort();
+        let _ = server.await;
+
+        let mass = mass.unwrap().unwrap();
+        assert_eq!(
+            mass.order_reports()[&venue_order_id].order_status,
+            OrderStatus::Filled
+        );
+        assert_eq!(mass.fill_reports()[&venue_order_id][0].trade_id, trade_id);
+        assert_eq!(
+            mass.position_reports()[&instrument_id][0].signed_decimal_qty,
+            Decimal::new(-50, 4),
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mass_status_preserves_late_native_trade_for_older_filled_order() {
+        let (mut client, cache, _) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let mut rig = dispatcher_rig("OLDER-REST-STATUS-FIRST");
+        client.dispatch = rig.dispatch.clone();
+        client.emitter = rig.emitter.clone();
+        cache
+            .borrow_mut()
+            .add_account(AccountAny::Margin(test_margin_account()))
+            .unwrap();
+
+        let (_, terminal, trade) = startup_sell_fill(&rig);
+        let venue_order_id = VenueOrderId::new(&terminal.order_id);
+        let trade_id = parse_lighter_trade_id(&trade).unwrap();
+        let ts_fill = UnixNanos::from_millis(trade.timestamp as u64);
+        set_startup_test_clock(
+            &mut client,
+            UnixNanos::from_millis(ts_fill.as_millis() + 10_000),
+        );
+
+        let position = PositionStatusReport::new(
+            account_id(),
+            instrument_id,
+            PositionSide::Short,
+            Quantity::from("0.0050"),
+            ts_fill,
+            ts_fill,
+            None,
+            None,
+            Some(trade.price),
+        );
+
+        client
+            .dispatch
+            .replace_position_snapshot(&[position], &[], &[]);
+        dispatch_reduce_frame(&rig, &terminal, false);
+        assert!(drain_events(&mut rig.rx).is_empty());
+
+        let ts_init = client.clock.get_time_ns();
+        let lookback_start = ts_init.saturating_sub(DurationNanos::try_from_mins(60).unwrap());
+        let command =
+            GeneratePositionStatusReports::new(UUID4::new(), ts_init, None, None, None, None, None);
+        let (reports, _, coverage) = client.cached_position_reports(&command).unwrap();
+        let initial = (reports, coverage);
+        let scope = AHashSet::new();
+        let mut orders = vec![
+            parse_http_order_to_report(
+                &terminal,
+                &client.registry,
+                account_id(),
+                ts_init,
+                &client.dispatch,
+            )
+            .unwrap(),
+        ];
+
+        let mut fills = FillSweep {
+            reports: Vec::new(),
+            trade_metadata: AHashMap::new(),
+            covers_window: true,
+            oldest_served: None,
+            withheld_instruments: AHashSet::new(),
+        };
+
+        let (positions, complete, _) = {
+            let mut startup = std::pin::pin!(client.startup_positions(
+                &command,
+                &initial,
+                Some(lookback_start),
+                &scope,
+                &mut orders,
+                &mut fills,
+            ));
+            assert!(futures_util::poll!(startup.as_mut()).is_pending());
+
+            replay_startup_trade(
+                &trade,
+                None,
+                &rig.dispatch,
+                &rig.emitter,
+                &rig.registry,
+                ts_fill,
+            );
+            startup.await.unwrap()
+        };
+
+        let mut mass = ExecutionMassStatus::new(
+            client.core.client_id,
+            client.core.account_id,
+            client.core.venue,
+            ts_init,
+            None,
+        );
+
+        mass.set_report_window(Some(lookback_start), complete);
+        mass.add_order_reports(orders);
+        mass.add_fill_reports(fills.reports);
+        mass.add_position_reports(positions);
+        assert_startup_mass_status(&mass, true, false, venue_order_id, trade_id);
+
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::default()));
+        let engine = RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None));
+        engine
+            .borrow_mut()
+            .register_client(Box::new(client))
+            .unwrap();
+        let mut manager =
+            ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default()).unwrap();
+        manager.reconcile_execution_mass_status(&mass, &engine);
+        replay_startup_execution(&mut rig, &engine, Some(OrderStatus::Filled), trade_id);
+
+        let cache = cache.borrow();
+        let orders = cache.orders_refs(None, None, None, None, None);
+        assert_eq!(orders.len(), 1);
+        let order = &orders[0];
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert_eq!(order.venue_order_id(), Some(venue_order_id));
+        assert_eq!(order.trade_ids(), vec![&trade_id]);
+
+        let OrderEventAny::Filled(fill) = order.last_event() else {
+            panic!("expected the native fill as the final order event");
+        };
+
+        assert_eq!(fill.commission, Some(Money::from("0.00230568 USDC")));
+        let positions = cache.positions_open_refs(None, None, None, None, None);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].signed_decimal_qty(), Decimal::new(-50, 4));
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum StartupFillEvidence {
+        Queued,
+        StatusOnly,
+        DuringWait,
+        BeforeCutoff,
+        PendingWithoutRest,
+        DuplicateRestReports,
+        StalledHistory,
+        Working,
+    }
+
+    #[rstest]
+    #[case::queued(false, true, (false, false), StartupFillEvidence::Queued)]
+    #[case::in_snapshot(true, true, (false, false), StartupFillEvidence::Queued)]
+    #[case::missing_history(false, false, (false, false), StartupFillEvidence::Queued)]
+    #[case::stale_rest_order(false, true, (true, false), StartupFillEvidence::Queued)]
+    #[case::failed_bulk_trade_query(false, true, (false, true), StartupFillEvidence::Queued)]
+    #[case::failed_bulk_and_missing_history(false, false, (false, true), StartupFillEvidence::Queued)]
+    #[case::status_without_trade(true, true, (true, false), StartupFillEvidence::StatusOnly)]
+    #[case::status_and_trade_during_wait(false, true, (true, false), StartupFillEvidence::DuringWait)]
+    #[case::older_venue_timestamp(false, true, (false, false), StartupFillEvidence::BeforeCutoff)]
+    #[case::pending_without_rest(true, true, (true, false), StartupFillEvidence::PendingWithoutRest)]
+    #[case::duplicate_rest_reports(false, true, (true, false), StartupFillEvidence::DuplicateRestReports)]
+    #[case::stalled_history(false, false, (false, false), StartupFillEvidence::StalledHistory)]
+    #[case::working(false, true, (false, false), StartupFillEvidence::Working)]
+    #[case::working_missing_history(false, false, (false, false), StartupFillEvidence::Working)]
+    #[case::working_stale_rest(false, true, (true, false), StartupFillEvidence::Working)]
+    #[case::working_stale_rest_missing_history(false, false, (true, false), StartupFillEvidence::Working)]
+    #[tokio::test(start_paused = true)]
+    async fn mass_status_recovers_earlier_fill_for_older_order(
+        #[case] snapshot_includes_fill: bool,
+        #[case] history_available: bool,
+        #[case] rest_state: (bool, bool),
+        #[case] evidence: StartupFillEvidence,
+    ) {
+        let mut rig = dispatcher_rig("STARTUP-OLDER-ORDER-PARTIAL");
+        let (mut client, cache, _) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        client.dispatch = rig.dispatch.clone();
+        client.emitter = rig.emitter.clone();
+        let working = evidence == StartupFillEvidence::Working;
+        if working {
+            client.subscribe_applied_fills();
+        }
+
+        cache
+            .borrow_mut()
+            .add_account(AccountAny::Margin(test_margin_account()))
+            .unwrap();
+
+        let (_, mut terminal, mut trade) = startup_sell_fill(&rig);
+        terminal.client_order_index = 777;
+        terminal.client_order_id = "777".to_string();
+        trade.ask_client_id = 777;
+        trade.ask_client_id_str = Some(terminal.client_order_id.clone());
+        terminal.created_at = trade.timestamp - 7_200_000;
+        terminal.initial_base_amount = trade.size * Decimal::TWO;
+        terminal.filled_base_amount = terminal.initial_base_amount;
+        terminal.filled_quote_amount = trade.usd_amount * Decimal::TWO;
+
+        let later_cancel = working.then(|| {
+            terminal.status = LighterOrderStatus::Open;
+            terminal.initial_base_amount *= Decimal::TWO;
+            terminal.remaining_base_amount = terminal.filled_base_amount;
+            let mut cancel = terminal.clone();
+            cancel.status = LighterOrderStatus::Canceled;
+            cancel.updated_at += 1_000;
+            cancel
+        });
+
+        trade.taker_position_size_before = Some(-trade.size);
+        let mut earlier = trade.clone();
+        earlier.trade_id -= 1;
+        earlier.trade_id_str = Some(earlier.trade_id.to_string());
+        earlier.timestamp -= 4_200_000;
+        earlier.taker_position_size_before = Some(Decimal::ZERO);
+
+        let trade_ids = [
+            parse_lighter_trade_id(&earlier).unwrap(),
+            parse_lighter_trade_id(&trade).unwrap(),
+        ];
+
+        let venue_order_id = VenueOrderId::new(&terminal.order_id);
+        let ts_fill = UnixNanos::from_millis(trade.timestamp as u64);
+        let ts_start = if evidence == StartupFillEvidence::BeforeCutoff {
+            UnixNanos::from_millis(ts_fill.as_millis() + 2_000)
+        } else {
+            ts_fill
+        };
+
+        set_startup_test_clock(&mut client, ts_start);
+
+        let quantity = if snapshot_includes_fill {
+            "0.0100"
+        } else {
+            "0.0050"
+        };
+
+        let position = PositionStatusReport::new(
+            account_id(),
+            instrument_id,
+            PositionSide::Short,
+            Quantity::from(quantity),
+            ts_fill,
+            ts_fill,
+            None,
+            None,
+            Some(trade.price),
+        );
+
+        client
+            .dispatch
+            .replace_position_snapshot(&[position], &[], &[]);
+        client.dispatch.note_active_market(terminal.market_index);
+        let reads = Arc::new(AtomicUsize::new(0));
+        let app = startup_older_order_routes(
+            &rig,
+            terminal,
+            earlier,
+            trade,
+            history_available,
+            rest_state,
+            evidence,
+            reads.clone(),
+            ts_fill,
+        );
+        let server = serve_child_reports(&mut client, app).await;
+        let start = tokio::time::Instant::now();
+        let mass = client
+            .generate_startup_mass_status(Some(60), &[instrument_id])
+            .await;
+        let elapsed = start.elapsed();
+        server.abort();
+        let _ = server.await;
+
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+
+        if evidence == StartupFillEvidence::StalledHistory {
+            assert_eq!(elapsed, TERMINAL_FILL_DELAY);
+        }
+
+        if !history_available {
+            assert_eq!(
+                mass.unwrap_err().to_string(),
+                format!(
+                    "Lighter startup requires matching position and trade evidence for {instrument_id}"
+                )
+            );
+            return;
+        }
+
+        let mass = mass.unwrap().unwrap();
+        let cloid = Some(ClientOrderId::new(venue_order_id.as_str()));
+        assert_eq!(mass.order_reports()[&venue_order_id].client_order_id, cloid);
+        assert!(
+            mass.fill_reports()[&venue_order_id]
+                .iter()
+                .all(|fill| fill.client_order_id == cloid)
+        );
+        reconcile_older_startup_order(
+            client,
+            &cache,
+            &mut rig,
+            &mass,
+            venue_order_id,
+            trade_ids,
+            later_cancel.as_ref(),
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "fixture controls independent REST and WebSocket startup observations"
+    )]
+    fn startup_older_order_routes(
+        rig: &DispatcherRig,
+        terminal: LighterOrder,
+        earlier: LighterTrade,
+        trade: LighterTrade,
+        history_available: bool,
+        rest_state: (bool, bool),
+        evidence: StartupFillEvidence,
+        reads: Arc<AtomicUsize>,
+        ts_fill: UnixNanos,
+    ) -> Router {
+        let order_index = terminal.order_id.clone();
+        let dispatch = rig.dispatch.clone();
+        let registry = rig.registry.clone();
+        let emitter = rig.emitter.clone();
+        let queued = trade.clone();
+        let (stale_rest_order, bulk_query_fails) = rest_state;
+        let instrument_id = rig.instrument_id;
+        let mut stale = terminal.clone();
+        stale.status = LighterOrderStatus::Open;
+        stale.filled_base_amount = earlier.size;
+        stale.filled_quote_amount = earlier.usd_amount;
+        stale.remaining_base_amount = stale.initial_base_amount - earlier.size;
+        stale.updated_at = earlier.timestamp;
+
+        let active = match evidence {
+            StartupFillEvidence::Working if !stale_rest_order => Some(terminal.clone()),
+            StartupFillEvidence::PendingWithoutRest => None,
+            _ => stale_rest_order.then_some(stale),
+        };
+
+        let include_inactive = match evidence {
+            StartupFillEvidence::Working => false,
+            StartupFillEvidence::DuplicateRestReports => true,
+            _ => !stale_rest_order,
+        };
+
+        Router::new()
+            .route(
+                "/api/v1/trades",
+                get(move |Query(query): Query<AHashMap<String, String>>| {
+                    let order_index = order_index.clone();
+                    let reads = reads.clone();
+                    let earlier = earlier.clone();
+                    let trade = trade.clone();
+
+                    async move {
+                        let trades = if let Some(target) = query.get("order_index") {
+                            assert_eq!(target, &order_index);
+                            reads.fetch_add(1, Ordering::Relaxed);
+
+                            if evidence == StartupFillEvidence::StalledHistory {
+                                std::future::pending::<()>().await;
+                            }
+
+                            let mut trades = vec![trade];
+                            trades.extend(history_available.then_some(earlier));
+                            trades
+                        } else if bulk_query_fails {
+                            return axum::http::StatusCode::BAD_REQUEST.into_response();
+                        } else {
+                            vec![earlier]
+                        };
+
+                        axum::Json(serde_json::json!({"code": 200, "trades": trades}))
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/accountActiveOrders",
+                get(move || {
+                    let orders = active.clone();
+
+                    async move {
+                        axum::Json(serde_json::json!({"code": 200, "orders": orders.as_slice()}))
+                    }
+                }),
+            )
+            .route(
+                "/api/v1/accountInactiveOrders",
+                get(move || {
+                    let streamed = terminal.clone();
+                    let queued = queued.clone();
+                    let dispatch = dispatch.clone();
+                    let changed_dispatch = dispatch.clone();
+                    let price = queued.price;
+                    let emitter = emitter.clone();
+                    let registry = registry.clone();
+                    let orders = include_inactive
+                        .then(|| terminal.clone())
+                        .into_iter()
+                        .collect::<Vec<_>>();
+
+                    async move {
+                        let publish = move || {
+                            dispatch_lighter_order(
+                                &streamed,
+                                &dispatch,
+                                &emitter,
+                                &registry,
+                                account_id(),
+                                Some(TEST_ACCOUNT_INDEX_I64),
+                                get_atomic_clock_realtime().get_time_ns(),
+                            );
+
+                            if !matches!(
+                                evidence,
+                                StartupFillEvidence::StatusOnly
+                                    | StartupFillEvidence::PendingWithoutRest
+                            ) {
+                                replay_startup_trade(
+                                    &queued, None, &dispatch, &emitter, &registry, ts_fill,
+                                );
+                            }
+                        };
+
+                        if evidence == StartupFillEvidence::DuringWait {
+                            let current = PositionStatusReport::new(
+                                account_id(),
+                                instrument_id,
+                                PositionSide::Short,
+                                Quantity::from("0.0100"),
+                                ts_fill,
+                                ts_fill,
+                                None,
+                                None,
+                                Some(price),
+                            );
+
+                            tokio::spawn(async move {
+                                tokio::time::sleep(TERMINAL_FILL_DELAY / 4).await;
+                                publish();
+                            });
+
+                            // The fixture publishes the changed exposure before delayed order evidence.
+                            changed_dispatch.replace_position_snapshot(&[current], &[], &[]);
+                        } else {
+                            publish();
+                        }
+
+                        axum::Json(serde_json::json!({"code": 200, "orders": orders}))
+                    }
+                }),
+            )
+    }
+
+    fn reconcile_older_startup_order(
+        client: LighterExecutionClient,
+        cache: &Rc<RefCell<Cache>>,
+        rig: &mut DispatcherRig,
+        mass: &ExecutionMassStatus,
+        venue_order_id: VenueOrderId,
+        trade_ids: [TradeId; 2],
+        later_cancel: Option<&LighterOrder>,
+    ) {
+        let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::default()));
+        let engine = RefCell::new(ExecutionEngine::new(clock.clone(), cache.clone(), None));
+        engine
+            .borrow_mut()
+            .register_client(Box::new(client))
+            .unwrap();
+        let mut manager =
+            ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default()).unwrap();
+        let result = manager.reconcile_execution_mass_status(mass, &engine);
+        assert!(result.unresolved_positions.is_empty());
+
+        for event in drain_events(&mut rig.rx) {
+            let ExecutionEvent::Report(report) = event else {
+                panic!("expected a Lighter execution report");
+            };
+
+            manager.reconcile_execution_report(&report, &engine);
+        }
+
+        if let Some(cancel) = later_cancel {
+            {
+                let cache = cache.borrow();
+                let order = cache
+                    .order(cache.client_order_id(&venue_order_id).unwrap())
+                    .unwrap();
+                assert_eq!(order.status(), OrderStatus::PartiallyFilled);
+                assert_eq!(order.filled_qty(), Quantity::from("0.0100"));
+            }
+
+            dispatch_reduce_frame(rig, cancel, false);
+            replay_startup_execution(rig, &engine, None, trade_ids[1]);
+        }
+
+        let cache = cache.borrow();
+        let order = cache
+            .order(cache.client_order_id(&venue_order_id).unwrap())
+            .unwrap();
+
+        let status = if later_cancel.is_some() {
+            OrderStatus::Canceled
+        } else {
+            OrderStatus::Filled
+        };
+
+        assert_eq!(order.status(), status);
+        assert_eq!(order.filled_qty(), Quantity::from("0.0100"));
+        assert_eq!(order.trade_ids(), trade_ids.iter().collect::<Vec<_>>());
+
+        let fills = order
+            .events()
+            .iter()
+            .filter_map(|event| match event {
+                OrderEventAny::Filled(fill) => Some(fill.commission),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+
+        assert_eq!(fills, vec![Some(Money::from("0.00230568 USDC")); 2]);
+        let positions = cache.positions_open_refs(None, Some(&rig.instrument_id), None, None, None);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].signed_decimal_qty(), Decimal::new(-100, 4));
+    }
+
+    #[rstest]
+    #[case::opening_without_coverage(false, false)]
+    #[case::opening_with_stale_position(true, false)]
+    #[case::coverage_restored(false, true)]
+    #[tokio::test(start_paused = true)]
+    async fn mass_status_requires_position_evidence_for_new_rest_fill(
+        #[case] covered: bool,
+        #[case] restore: bool,
+    ) {
+        let (mut client, cache, _) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let rig = dispatcher_rig("STARTUP-REST");
+        let (_, terminal, trade) = startup_sell_fill(&rig);
+        let venue_order_id = VenueOrderId::new(&terminal.order_id);
+        let trade_id = parse_lighter_trade_id(&trade).unwrap();
+        let ts_fill = UnixNanos::from_millis(trade.timestamp as u64);
+        set_startup_test_clock(&mut client, ts_fill);
+        client.dispatch.replace_position_snapshot(&[], &[], &[]);
+        let dispatch = client.dispatch.clone();
+
+        let server = startup_fill_server(
+            &mut client,
+            vec![terminal],
+            vec![trade.clone()],
+            move || {
+                if !covered {
+                    dispatch.invalidate_position_snapshot();
+                }
+
+                if restore {
+                    let dispatch = dispatch.clone();
+
+                    tokio::spawn(async move {
+                        tokio::time::sleep(TERMINAL_FILL_DELAY / 2).await;
+
+                        let position = PositionStatusReport::new(
+                            account_id(),
+                            instrument_id,
+                            PositionSide::Short,
+                            Quantity::from("0.0050"),
+                            ts_fill,
+                            ts_fill,
+                            None,
+                            None,
+                            Some(trade.price),
+                        );
+
+                        dispatch.replace_position_snapshot(&[position], &[], &[]);
+                    });
+                }
+            },
+        )
+        .await;
+
+        let mass = client.generate_mass_status(Some(60)).await;
+        server.abort();
+        let _ = server.await;
+
+        if restore {
+            let mass = mass.unwrap().unwrap();
+            assert_eq!(mass.fill_reports()[&venue_order_id][0].trade_id, trade_id);
+            assert_eq!(
+                mass.position_reports()[&instrument_id][0].signed_decimal_qty,
+                Decimal::new(-50, 4)
+            );
+        } else {
+            assert_eq!(
+                mass.unwrap_err().to_string(),
+                format!(
+                    "Lighter startup requires matching position and trade evidence for {instrument_id}"
+                )
+            );
+        }
+    }
+
+    #[rstest]
+    #[case::excluded_market_failure(false)]
+    #[case::active_order_retry(true)]
+    #[tokio::test(start_paused = true)]
+    async fn startup_mass_status_scopes_order_requests(#[case] retry_active: bool) {
+        let (mut client, cache, _) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let rig = dispatcher_rig("STARTUP-ORDER-SCOPE");
+        let (_, terminal, trade) = startup_sell_fill(&rig);
+        let market = terminal.market_index;
+        let excluded_market = market + 1;
+        client
+            .registry
+            .insert(excluded_market, "BTC", LighterProductType::Perp);
+        client.dispatch.note_active_market(market);
+        client.dispatch.note_active_market(excluded_market);
+        client.dispatch.replace_position_snapshot(&[], &[], &[]);
+        set_startup_test_clock(&mut client, UnixNanos::from_millis(trade.timestamp as u64));
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+
+        let app =
+            Router::new()
+                .route(
+                    "/api/v1/trades",
+                    get(|| async { axum::Json(serde_json::json!({"code": 200, "trades": []})) }),
+                )
+                .route(
+                    "/api/v1/accountActiveOrders",
+                    get({
+                        let requests = requests.clone();
+                        move |Query(query): Query<AHashMap<String, i64>>| {
+                            let requested = query["market_id"];
+                            let mut requests = requests.lock();
+                            let first = requests.is_empty();
+                            requests.push(("active", requested));
+                            async move {
+                                if requested != market || first && retry_active {
+                                    axum::http::StatusCode::BAD_REQUEST.into_response()
+                                } else {
+                                    axum::Json(serde_json::json!({"code": 200, "orders": []}))
+                                        .into_response()
+                                }
+                            }
+                        }
+                    }),
+                )
+                .route(
+                    "/api/v1/accountInactiveOrders",
+                    get({
+                        let requests = requests.clone();
+                        move |Query(query): Query<AHashMap<String, String>>| {
+                            requests
+                                .lock()
+                                .push(("inactive", query["market_id"].parse().unwrap()));
+                            let terminal = terminal.clone();
+
+                            async move {
+                                axum::Json(serde_json::json!({"code": 200, "orders": [terminal]}))
+                            }
+                        }
+                    }),
+                );
+
+        let server = serve_child_reports(&mut client, app).await;
+        let result = client
+            .generate_startup_mass_status(Some(60), &[instrument_id])
+            .await;
+        server.abort();
+        let _ = server.await;
+
+        if retry_active {
+            assert!(!result.unwrap().unwrap().reports_complete());
+            assert_eq!(*requests.lock(), [("active", market), ("active", market)]);
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                format!(
+                    "Lighter startup requires matching position and trade evidence for {instrument_id}"
+                ),
+            );
+            assert_eq!(*requests.lock(), [("active", market), ("inactive", market)]);
+        }
+    }
+
+    #[rstest]
+    #[case::pre_trade_snapshot("1.0000", true)]
+    #[case::post_trade_snapshot("0.9950", false)]
+    fn startup_rest_fill_uses_venue_exposure_across_receipt_times(
+        #[case] opening: &str,
+        #[case] expected: bool,
+    ) {
+        let rig = dispatcher_rig("STARTUP-REST-LATE-RECEIPT");
+        let (_, _, trade) = startup_sell_fill(&rig);
+        let instrument = LIGHTER_INSTRUMENT_CACHE.get(&rig.instrument_id).unwrap();
+        let ts_fill = UnixNanos::from_millis(trade.timestamp as u64);
+        let ts_receipt = UnixNanos::from_millis(ts_fill.as_millis() + 1_000);
+        let fill = parse_ws_fill_report(
+            &trade,
+            TEST_ACCOUNT_INDEX_I64,
+            instrument.value(),
+            account_id(),
+            ts_receipt,
+        )
+        .unwrap()
+        .unwrap();
+
+        let initial = PositionStatusReport::new(
+            account_id(),
+            rig.instrument_id,
+            PositionSide::Long,
+            Quantity::from(opening),
+            ts_receipt,
+            ts_receipt,
+            None,
+            None,
+            Some(trade.price),
+        );
+
+        let current = Decimal::new(9950, 4);
+
+        let mut fills = [(&fill, Some(Decimal::ONE))];
+        let matched = position_change_fills(&mut fills, initial.signed_decimal_qty, current);
+        let relevant = matched.is_some_and(|trades| trades.contains(&fill.trade_id));
+
+        assert_eq!(relevant, expected);
+    }
+
+    #[rstest]
+    fn startup_rest_position_change_matches_only_latest_trade_sequence() {
+        let rig = dispatcher_rig("STARTUP-REPEATED-EXPOSURE");
+        let venue_order_id = VenueOrderId::new("440");
+
+        let observed = [
+            ("1", OrderSide::Sell, "0.2", Decimal::ONE),
+            ("2", OrderSide::Sell, "0.2", Decimal::new(8, 1)),
+            ("3", OrderSide::Buy, "0.4", Decimal::new(6, 1)),
+            ("4", OrderSide::Sell, "0.2", Decimal::ONE),
+            ("5", OrderSide::Sell, "0.2", Decimal::new(8, 1)),
+        ];
+
+        let reports: Vec<_> = observed
+            .into_iter()
+            .enumerate()
+            .map(|(index, (trade_id, side, qty, before))| {
+                let mut fill =
+                    reconciliation_fill_report(rig.instrument_id, 0, venue_order_id, trade_id);
+                fill.ts_event = UnixNanos::from_millis(index as u64);
+                fill.order_side = side;
+                fill.last_qty = Quantity::from(qty);
+                (fill, before)
+            })
+            .collect();
+
+        let mut history: Vec<_> = reports
+            .iter()
+            .map(|(fill, before)| (fill, Some(*before)))
+            .collect();
+
+        let matched = position_change_fills(&mut history, Decimal::ONE, Decimal::new(6, 1));
+
+        assert_eq!(
+            matched,
+            Some(AHashSet::from_iter([TradeId::new("4"), TradeId::new("5")]))
+        );
+    }
+
+    #[rstest]
+    #[case::recent_offsetting_trades(true, Some(Decimal::new(-50, 4)))]
+    #[case::older_trades_with_uncovered_position(false, None)]
+    fn startup_rest_trade_order_evidence_is_independent_of_the_position_delta(
+        #[case] covered: bool,
+        #[case] expected_delta: Option<Decimal>,
+    ) {
+        let (client, cache, _) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let rig = dispatcher_rig("STARTUP-ORDER-EVIDENCE");
+        let (_, terminal, trade) = startup_sell_fill(&rig);
+        let venue_order_id = VenueOrderId::new(&terminal.order_id);
+        let ts_fill = UnixNanos::from_millis(trade.timestamp as u64);
+
+        let snapshot = PositionStatusReport::new(
+            account_id(),
+            instrument_id,
+            PositionSide::Short,
+            Quantity::from("1.0000"),
+            ts_fill,
+            ts_fill,
+            None,
+            None,
+            Some(trade.price),
+        );
+
+        let initial = (vec![snapshot.clone()], covered.then(AHashSet::new));
+        let mut current = snapshot;
+        if covered {
+            current.quantity = Quantity::from("1.0050");
+            current.signed_decimal_qty = Decimal::new(-10050, 4);
+        }
+
+        let order = parse_http_order_to_report(
+            &terminal,
+            &client.registry,
+            account_id(),
+            ts_fill,
+            &client.dispatch,
+        )
+        .unwrap();
+
+        let mut fills = FillSweep {
+            reports: Vec::new(),
+            trade_metadata: AHashMap::new(),
+            covers_window: true,
+            oldest_served: None,
+            withheld_instruments: AHashSet::new(),
+        };
+
+        let trades = [
+            (
+                "1",
+                VenueOrderId::new("401"),
+                OrderSide::Buy,
+                Decimal::NEGATIVE_ONE,
+            ),
+            (
+                "2",
+                VenueOrderId::new("402"),
+                OrderSide::Sell,
+                Decimal::new(-9950, 4),
+            ),
+            ("3", venue_order_id, OrderSide::Sell, Decimal::NEGATIVE_ONE),
+        ];
+
+        for (index, (id, order_id, side, before)) in trades.into_iter().enumerate() {
+            let mut fill = reconciliation_fill_report(instrument_id, 0, order_id, id);
+            fill.ts_event = UnixNanos::from_millis(ts_fill.as_millis() + index as u64);
+            fill.order_side = side;
+            fill.last_qty = Quantity::from("0.0050");
+
+            let metadata = RestTradeMetadata {
+                order_version: None,
+                position_before: Some(before),
+            };
+
+            fills.trade_metadata.insert(fill.trade_id, metadata);
+            fills.reports.push(fill);
+        }
+
+        let ts_start = if covered {
+            ts_fill
+        } else {
+            UnixNanos::from_millis(ts_fill.as_millis() + 3)
+        };
+
+        let (delta, unmatched) = client.startup_rest_executions(
+            ts_start,
+            &initial,
+            &[current],
+            &[order],
+            &fills,
+            &AHashMap::new(),
+            &AHashMap::new(),
+        );
+
+        assert_eq!(unmatched, covered.then_some(instrument_id));
+        assert_eq!(delta.get(&instrument_id).copied(), expected_delta);
+    }
+
+    #[rstest]
+    fn startup_order_status_revision_breaks_partial_ties_by_cumulative_fill() {
+        let rig = dispatcher_rig("STARTUP-PARTIAL-TIE");
+        let (_, terminal, trade) = startup_sell_fill(&rig);
+        let ts_fill = UnixNanos::from_millis(trade.timestamp as u64);
+        let instrument = LIGHTER_INSTRUMENT_CACHE.get(&rig.instrument_id).unwrap();
+        let mut earlier =
+            parse_ws_order_status_report(&terminal, instrument.value(), account_id(), ts_fill)
+                .unwrap();
+        earlier.order_status = OrderStatus::PartiallyFilled;
+        earlier.filled_qty = Quantity::from("0.0020");
+        let mut later = earlier.clone();
+        later.filled_qty = Quantity::from("0.0040");
+
+        assert!(startup_status_revision(&later) > startup_status_revision(&earlier));
+    }
+
+    #[rstest]
+    #[case::rest_first(false, false)]
+    #[case::websocket_first(true, false)]
+    #[case::websocket_during_wait(true, true)]
+    #[tokio::test(start_paused = true)]
+    async fn mass_status_reconciles_tracked_fill_once(
+        #[case] websocket_first: bool,
+        #[case] delayed: bool,
+    ) {
+        let (mut rig, cache, mut engine, open) = reduce_order_replay();
+        cache
+            .borrow_mut()
+            .add_account(AccountAny::Margin(test_margin_account()))
+            .unwrap();
+        dispatch_reduce_frame(&rig, &open, false);
+        consume_reduce_events(&mut rig, &mut engine);
+
+        let mut trade = dispatcher_test_trade(&rig, true);
+        trade.bid_id = open.order_index;
+        trade.bid_id_str = Some(open.order_id.clone());
+        trade.size = open.initial_base_amount;
+        trade.usd_amount = trade.size * trade.price;
+        let trade_id = parse_lighter_trade_id(&trade).unwrap();
+        let mut terminal = open.clone();
+        terminal.status = LighterOrderStatus::Filled;
+        terminal.remaining_base_amount = Decimal::ZERO;
+        terminal.filled_base_amount = trade.size;
+        terminal.filled_quote_amount = trade.usd_amount;
+        terminal.updated_at = trade.timestamp;
+
+        let mut client = create_execution_client_with_cache(cache.clone());
+        client.registry = rig.registry.clone();
+        client.dispatch = rig.dispatch.clone();
+        client.emitter = rig.emitter.clone();
+        client.dispatch.replace_position_snapshot(&[], &[], &[]);
+
+        let ts_fill = UnixNanos::from_millis(trade.timestamp as u64);
+        set_startup_test_clock(&mut client, ts_fill);
+
+        let position = PositionStatusReport::new(
+            account_id(),
+            rig.instrument_id,
+            PositionSide::Long,
+            Quantity::from("0.0027"),
+            ts_fill,
+            ts_fill,
+            None,
+            None,
+            Some(trade.price),
+        );
+
+        let dispatch = rig.dispatch.clone();
+        let registry = rig.registry.clone();
+        let emitter = rig.emitter.clone();
+
+        let server = startup_fill_server(
+            &mut client,
+            vec![terminal],
+            vec![trade.clone()],
+            move || {
+                let dispatch = dispatch.clone();
+                let emitter = emitter.clone();
+                let registry = registry.clone();
+                let position = position.clone();
+                let trade = trade.clone();
+
+                let update = move || {
+                    dispatch.replace_position_snapshot(std::slice::from_ref(&position), &[], &[]);
+
+                    if websocket_first {
+                        dispatch_lighter_trade(
+                            &trade,
+                            &dispatch,
+                            &emitter,
+                            &registry,
+                            account_id(),
+                            trader_id(),
+                            Some(TEST_ACCOUNT_INDEX_I64),
+                            ts_fill,
+                        );
+                    }
+                };
+
+                if delayed {
+                    tokio::spawn(async move {
+                        tokio::time::sleep(TERMINAL_FILL_DELAY / 2).await;
+                        update();
+                    });
+                } else {
+                    update();
+                }
+            },
+        )
+        .await;
+
+        let mass = client.generate_mass_status(None).await.unwrap().unwrap();
+        server.abort();
+        let _ = server.await;
+
+        if websocket_first {
+            assert!(!mass.reports_complete());
+            assert!(mass.position_reports().is_empty());
+            assert!(mass.order_reports().is_empty());
+            assert!(mass.fill_reports().is_empty());
+            let events = consume_reduce_events(&mut rig, &mut engine);
+            assert!(matches!(events.as_slice(), [OrderEventAny::Filled(_)]));
+        } else {
+            let venue_order_id = VenueOrderId::new(&open.order_id);
+            assert_eq!(mass.fill_reports()[&venue_order_id][0].trade_id, trade_id);
+            assert_eq!(
+                mass.position_reports()[&rig.instrument_id][0].signed_decimal_qty,
+                Decimal::new(27, 4),
+            );
+
+            engine.register_client(Box::new(client)).unwrap();
+            let engine = RefCell::new(engine);
+            let clock: Rc<RefCell<dyn Clock>> = Rc::new(RefCell::new(VirtualClock::default()));
+            let mut manager =
+                ExecutionManager::new(clock, cache.clone(), ExecutionManagerConfig::default())
+                    .unwrap();
+            let result = manager.reconcile_execution_mass_status(&mass, &engine);
+            assert!(result.unresolved_positions.is_empty());
+        }
+
+        let cache = cache.borrow();
+        let order = cache.order(&rig.cloid).unwrap();
+        assert_eq!(order.status(), OrderStatus::Filled);
+        assert_eq!(order.trade_ids(), vec![&trade_id]);
+        let positions = cache.positions_open_refs(None, None, None, None, None);
+        assert_eq!(positions.len(), 1);
+        assert_eq!(positions[0].signed_decimal_qty(), Decimal::new(27, 4));
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn mass_status_fill_sweep_ignores_unselected_trade_markets() {
+        let (mut client, cache, _) = create_execution_client();
+        let instrument_id = register_test_instrument(&client, &cache);
+        let rig = dispatcher_rig("SCOPED-FILLS");
+        let included = dispatcher_test_trade(&rig, false);
+        let expected = parse_lighter_trade_id(&included).unwrap();
+        let mut excluded = included.clone();
+        excluded.market_id = TEST_MARKET_INDEX + 1;
+
+        let app = Router::new().route(
+            "/api/v1/trades",
+            get(move || {
+                let trades = [included.clone(), excluded.clone()];
+                async move { axum::Json(serde_json::json!({"code": 200, "trades": trades})) }
+            }),
+        );
+
+        let server = serve_child_reports(&mut client, app).await;
+
+        let cmd = GenerateFillReports::new(
+            UUID4::new(),
+            UnixNanos::default(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        let scope = AHashSet::from_iter([instrument_id]);
+        let sweep = client
+            .paginate_fill_reports(&cmd, Some(&scope))
+            .await
+            .unwrap();
+        server.abort();
+        let _ = server.await;
+
+        let trade_ids: Vec<_> = sweep.reports.iter().map(|report| report.trade_id).collect();
+        assert_eq!(trade_ids, [expected]);
+        assert!(sweep.covers_window);
+    }
+
+    fn startup_sell_fill(rig: &DispatcherRig) -> (LighterOrder, LighterOrder, LighterTrade) {
+        let mut open = dispatcher_test_order(rig, LighterOrderStatus::Open);
+        open.is_ask = true;
+        open.side = Some(LighterOrderSide::Sell);
+        open.client_order_index = 0;
+        open.client_order_id = "0".to_string();
+        open.time_in_force = LighterOrderTimeInForce::PostOnly;
+        let mut trade = dispatcher_test_trade(rig, false);
+        trade.timestamp =
+            i64::try_from(get_atomic_clock_realtime().get_time_ns().as_millis()).unwrap() - 1000;
+        open.created_at = trade.timestamp - 2000;
+        open.updated_at = open.created_at;
+        trade.ask_id = open.order_index;
+        trade.ask_id_str = Some(open.order_id.clone());
+        trade.ask_client_id = 0;
+        trade.ask_client_id_str = Some("0".to_string());
+        trade.size = open.initial_base_amount;
+        trade.usd_amount = trade.size * trade.price;
+        let mut terminal = open.clone();
+        terminal.status = LighterOrderStatus::Filled;
+        terminal.filled_base_amount = trade.size;
+        terminal.filled_quote_amount = trade.usd_amount;
+        terminal.remaining_base_amount = Decimal::ZERO;
+        terminal.updated_at = trade.timestamp;
+
+        (open, terminal, trade)
+    }
+
+    fn cache_startup_resting_order(
+        rig: &mut DispatcherRig,
+        cache: &RefCell<Cache>,
+        engine: &RefCell<ExecutionEngine>,
+        open: &LighterOrder,
+        venue_order_id: VenueOrderId,
+    ) -> ClientOrderId {
+        dispatch_reduce_frame(rig, open, false);
+
+        for event in drain_events(&mut rig.rx) {
+            let ExecutionEvent::Report(report) = event else {
+                panic!("expected startup order report");
+            };
+
+            engine.borrow_mut().reconcile_execution_report(&report);
+        }
+
+        let cache = cache.borrow();
+        let cloid = *cache.client_order_id(&venue_order_id).unwrap();
+        assert_eq!(cache.order(&cloid).unwrap().status(), OrderStatus::Accepted);
+        cloid
+    }
+
+    fn set_startup_test_clock(client: &mut LighterExecutionClient, ts_fill: UnixNanos) {
+        client.clock = Box::leak(Box::new(AtomicTime::new(
+            false,
+            UnixNanos::from_millis(ts_fill.as_millis() - 1),
+        )));
+    }
+
+    async fn startup_fill_server(
+        client: &mut LighterExecutionClient,
+        terminals: Vec<LighterOrder>,
+        trades: Vec<LighterTrade>,
+        during_order_query: impl Fn() + Clone + Send + Sync + 'static,
+    ) -> tokio::task::JoinHandle<()> {
+        for order in &terminals {
+            client.dispatch.note_active_market(order.market_index);
+        }
+
+        let app = Router::new()
+            .route(
+                "/api/v1/trades",
+                get(move || {
+                    let trades = trades.clone();
+                    async move { axum::Json(serde_json::json!({"code": 200, "trades": trades})) }
+                }),
+            )
+            .route(
+                "/api/v1/accountActiveOrders",
+                get(|| async { axum::Json(serde_json::json!({"code": 200, "orders": []})) }),
+            )
+            .route(
+                "/api/v1/accountInactiveOrders",
+                get(move || {
+                    during_order_query();
+                    let terminals = terminals.clone();
+                    async move { axum::Json(serde_json::json!({"code": 200, "orders": terminals})) }
+                }),
+            );
+
+        serve_child_reports(client, app).await
+    }
+
     async fn serve_order_history(
         client: &mut LighterExecutionClient,
         order: LighterOrder,
@@ -32371,8 +38511,9 @@ mod tests {
             BTreeSet::new(),
             Ok(FillSweep {
                 reports: vec![fill],
-                order_versions: AHashMap::new(),
+                trade_metadata: AHashMap::new(),
                 covers_window: true,
+                oldest_served: None,
                 withheld_instruments: AHashSet::new(),
             }),
         )
@@ -32519,8 +38660,9 @@ mod tests {
                 BTreeSet::new(),
                 Ok(FillSweep {
                     reports: vec![report.clone()],
-                    order_versions: AHashMap::new(),
+                    trade_metadata: AHashMap::new(),
                     covers_window: true,
+                    oldest_served: None,
                     withheld_instruments: AHashSet::new(),
                 }),
             )
@@ -34546,8 +40688,9 @@ mod tests {
             &client.dispatch,
             FillSweep {
                 reports: vec![fill],
-                order_versions: AHashMap::new(),
+                trade_metadata: AHashMap::new(),
                 covers_window: true,
+                oldest_served: None,
                 withheld_instruments: AHashSet::new(),
             },
         );
@@ -34658,7 +40801,7 @@ mod tests {
 
         let server = serve_child_reports(&mut client, app).await;
         let report_client = client.report_client();
-        let instruments = client.report_instruments(Some(rig.instrument_id));
+        let mut instruments = client.report_instruments(Some(rig.instrument_id));
 
         let command = GenerateFillReports::new(
             UUID4::new(),
@@ -34673,7 +40816,7 @@ mod tests {
 
         let collection = tokio::spawn(async move {
             report_client
-                .collect_fill_reports(&command, &instruments, &mut BTreeSet::new())
+                .collect_fill_reports(&command, &mut instruments, &mut BTreeSet::new(), None)
                 .await
         });
 

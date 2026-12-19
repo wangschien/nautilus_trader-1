@@ -2349,12 +2349,11 @@ mod tests {
             let rejected = peer.command().await;
             assert_eq!(rejected["params"]["channels"][0], "ticker");
             let rejected_id = rejected["id"].as_u64().unwrap();
-            let mut frame = serde_json::from_str::<Value>(include_str!(
-                "../../test_data/websocket_messages.json"
-            ))
-            .unwrap()["command_rate_limit"]
-                .clone();
-            frame["id"] = serde_json::json!(rejected_id);
+            let frame = serde_json::json!({
+                "type": "error",
+                "id": rejected_id,
+                "msg": {"code": 18, "msg": "Command timeout"}
+            });
             peer.actions.send(("raw".into(), frame)).unwrap();
 
             loop {
@@ -2963,9 +2962,7 @@ mod tests {
     }
 
     #[rstest]
-    #[case::authentication_required(9)]
-    #[case::subscription_buffer_overflow(25)]
-    fn connection_wide_error_stops_every_healthy_book(#[case] code: u32) {
+    fn connection_wide_error_stops_every_healthy_book() {
         let instrument = instrument();
         let id = instrument.id;
         let mut other = instrument.clone();
@@ -2994,7 +2991,7 @@ mod tests {
             .event(
                 &KalshiWsEvent::Error {
                     generation: 0,
-                    message: format!("Kalshi WebSocket protocol error {code}"),
+                    message: "Kalshi WebSocket protocol error 9".into(),
                 },
                 &instruments,
                 &sender,

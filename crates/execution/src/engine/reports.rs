@@ -49,6 +49,12 @@ pub struct ReportReconciler<'a> {
     snapshot: Option<&'a mut SnapshotFills>,
 }
 
+struct ReportOrder {
+    order: Option<OrderAny>,
+    instrument: Option<InstrumentAny>,
+    client_order_id: Option<ClientOrderId>,
+}
+
 impl<'a> ReportReconciler<'a> {
     pub(super) fn without_snapshot(engine: &'a mut ExecutionEngine) -> Self {
         Self {
@@ -63,6 +69,18 @@ impl<'a> ReportReconciler<'a> {
             engine,
             snapshot: Some(snapshot),
         }
+    }
+
+    /// Returns whether the report carries a larger base quantity for the same venue order.
+    ///
+    /// A replacement can report only its own size, excluding earlier fills on the original order.
+    #[must_use]
+    pub fn is_quantity_increase(order: &OrderAny, report: &OrderStatusReport) -> bool {
+        !order.is_quote_quantity()
+            && order.venue_order_id() == Some(report.venue_order_id)
+            && order.account_id() == Some(report.account_id)
+            && order.instrument_id() == report.instrument_id
+            && report.quantity > order.quantity()
     }
 
     /// Returns whether the engine applied and published the event, projecting historical fills onto the order alone.
@@ -169,16 +187,23 @@ impl<'a> ReportReconciler<'a> {
             report,
         );
 
-        let Ok((order, instrument)) = self.resolve_order_for_report(
+        let Ok(ReportOrder {
+            order,
+            instrument,
+            client_order_id,
+        }) = self.resolve_order_for_report(
             report.client_order_id,
             report.venue_order_id,
             report.account_id,
             report.instrument_id,
             is_snapshot,
-        ) else {
+        )
+        else {
             return;
         };
 
+        let report = order_report_with_cloid(report, client_order_id);
+        let report = report.as_ref();
         if let Some(order) = order {
             self.reconcile_cached_order_status(&order, report, instrument.as_ref(), is_snapshot);
         } else if instrument.is_some()
@@ -198,8 +223,19 @@ impl<'a> ReportReconciler<'a> {
         account_id: AccountId,
         instrument_id: InstrumentId,
         is_snapshot: bool,
-    ) -> Result<(Option<OrderAny>, Option<InstrumentAny>), ()> {
+    ) -> Result<ReportOrder, ()> {
         let mut cache = self.engine.cache.borrow_mut();
+
+        let client_order_id = if is_snapshot {
+            client_order_id
+        } else {
+            cache.runtime_report_client_order_id(
+                client_order_id,
+                venue_order_id,
+                account_id,
+                instrument_id,
+            )
+        };
 
         let order = if is_snapshot {
             client_order_id
@@ -223,7 +259,11 @@ impl<'a> ReportReconciler<'a> {
         };
 
         let instrument = cache.instrument(&instrument_id).cloned();
-        Ok((order, instrument))
+        Ok(ReportOrder {
+            order,
+            instrument,
+            client_order_id,
+        })
     }
 
     fn reconcile_cached_order_status(
@@ -242,7 +282,8 @@ impl<'a> ReportReconciler<'a> {
         let ts_now = self.engine.clock.borrow().timestamp_ns();
 
         if requires_authoritative_fills && report.filled_qty > order.filled_qty() {
-            if order.status() == OrderStatus::Submitted {
+            if order.status() == OrderStatus::Submitted || Self::is_quantity_increase(order, report)
+            {
                 self.apply_pre_fill_events(order, report, ts_now);
             }
 
@@ -358,13 +399,18 @@ impl<'a> ReportReconciler<'a> {
             return;
         }
 
-        let Ok((order, instrument)) = self.resolve_order_for_report(
+        let Ok(ReportOrder {
+            order,
+            instrument,
+            client_order_id,
+        }) = self.resolve_order_for_report(
             report.client_order_id,
             report.venue_order_id,
             report.account_id,
             report.instrument_id,
             is_snapshot,
-        ) else {
+        )
+        else {
             return;
         };
 
@@ -377,6 +423,9 @@ impl<'a> ReportReconciler<'a> {
             return;
         };
 
+        let report = fill_report_with_cloid(report, client_order_id);
+        let report = report.as_ref();
+
         let order = match order {
             Some(order) => order,
             None => {
@@ -384,28 +433,12 @@ impl<'a> ReportReconciler<'a> {
                     return;
                 };
 
-                let ts_now = self.engine.clock.borrow().timestamp_ns();
-
-                let accepted = OrderAccepted::new(
-                    order.trader_id(),
-                    order.strategy_id(),
-                    order.instrument_id(),
-                    order.client_order_id(),
+                self.accept_external_order(
+                    order,
                     report.venue_order_id,
                     report.account_id,
-                    UUID4::new(),
                     report.ts_event,
-                    ts_now,
-                    true, // reconciliation
-                );
-
-                self.process(&OrderEventAny::Accepted(accepted));
-                self.engine
-                    .cache
-                    .borrow()
-                    .order(&order.client_order_id())
-                    .map(|o| o.clone())
-                    .unwrap_or(order)
+                )
             }
         };
 
@@ -450,16 +483,23 @@ impl<'a> ReportReconciler<'a> {
             msgbus::publish_any(fill_report_topic, fill);
         }
 
-        let Ok((order, instrument)) = self.resolve_order_for_report(
+        let Ok(ReportOrder {
+            order,
+            instrument,
+            client_order_id,
+        }) = self.resolve_order_for_report(
             report.client_order_id,
             report.venue_order_id,
             report.account_id,
             report.instrument_id,
             is_snapshot,
-        ) else {
+        )
+        else {
             return;
         };
 
+        let report = order_report_with_cloid(report, client_order_id);
+        let report = report.as_ref();
         if order.is_none()
             && needs_external_order_price_placeholder(report)
             && fills.iter().all(|fill| fill.last_qty.is_zero())
@@ -503,8 +543,7 @@ impl<'a> ReportReconciler<'a> {
                 self.engine
                     .cache
                     .borrow()
-                    .order(&order.client_order_id())
-                    .map(|o| o.clone())
+                    .order_owned(&order.client_order_id())
                     .unwrap_or(order)
             }
             None => {
@@ -518,13 +557,13 @@ impl<'a> ReportReconciler<'a> {
         };
 
         let client_order_id = order.client_order_id();
-
         for fill in fills {
+            let fill = bundled_fill_report(fill, &order, is_snapshot);
             let ts_now = self.engine.clock.borrow().timestamp_ns();
 
             if let Some(event) = reconcile_fill(
                 &order,
-                fill,
+                fill.as_ref(),
                 &instrument,
                 ts_now,
                 self.engine.config.allow_overfills,
@@ -620,7 +659,7 @@ impl<'a> ReportReconciler<'a> {
             });
 
         order.is_some_and(|order| {
-            order.events().into_iter().any(|event| match event {
+            order.events_ref().iter().any(|event| match event {
                 OrderEventAny::Filled(fill) => fill.ts_init >= ts_snapshot,
                 OrderEventAny::FillVoided(void) => void.ts_init >= ts_snapshot,
                 _ => false,
@@ -673,8 +712,7 @@ impl<'a> ReportReconciler<'a> {
         self.engine
             .cache
             .borrow()
-            .order(&order.client_order_id())
-            .map(|order| order.clone())
+            .order_owned(&order.client_order_id())
     }
 
     fn accept_external_order_from_status(
@@ -685,6 +723,22 @@ impl<'a> ReportReconciler<'a> {
         let order = self
             .engine
             .materialize_external_order_from_status(report, has_fills)?;
+        let order = self.accept_external_order(
+            order,
+            report.venue_order_id,
+            report.account_id,
+            report.ts_accepted,
+        );
+        Some(order)
+    }
+
+    fn accept_external_order(
+        &mut self,
+        order: OrderAny,
+        venue_order_id: VenueOrderId,
+        account_id: AccountId,
+        ts_event: UnixNanos,
+    ) -> OrderAny {
         let ts_now = self.engine.clock.borrow().timestamp_ns();
 
         let accepted = OrderAccepted::new(
@@ -692,22 +746,20 @@ impl<'a> ReportReconciler<'a> {
             order.strategy_id(),
             order.instrument_id(),
             order.client_order_id(),
-            report.venue_order_id,
-            report.account_id,
+            venue_order_id,
+            account_id,
             UUID4::new(),
-            report.ts_accepted,
+            ts_event,
             ts_now,
             true,
         );
 
         self.process(&OrderEventAny::Accepted(accepted));
-        Some(
-            self.engine
-                .cache
-                .borrow()
-                .order_owned(&order.client_order_id())
-                .unwrap_or(order),
-        )
+        self.engine
+            .cache
+            .borrow()
+            .order_owned(&order.client_order_id())
+            .unwrap_or(order)
     }
 
     fn create_external_order(
@@ -743,5 +795,51 @@ impl<'a> ReportReconciler<'a> {
         for event in &events {
             self.process(event);
         }
+    }
+}
+
+fn order_report_with_cloid(
+    report: &OrderStatusReport,
+    client_order_id: Option<ClientOrderId>,
+) -> Cow<'_, OrderStatusReport> {
+    if report.client_order_id == client_order_id {
+        Cow::Borrowed(report)
+    } else {
+        Cow::Owned(OrderStatusReport {
+            client_order_id,
+            ..report.clone()
+        })
+    }
+}
+
+fn fill_report_with_cloid(
+    report: &FillReport,
+    client_order_id: Option<ClientOrderId>,
+) -> Cow<'_, FillReport> {
+    if report.client_order_id == client_order_id {
+        Cow::Borrowed(report)
+    } else {
+        Cow::Owned(FillReport {
+            client_order_id,
+            ..report.clone()
+        })
+    }
+}
+
+fn bundled_fill_report<'a>(
+    fill: &'a FillReport,
+    order: &OrderAny,
+    is_snapshot: bool,
+) -> Cow<'a, FillReport> {
+    if !is_snapshot
+        && order.is_fill_report_order()
+        && order.venue_order_id() == Some(fill.venue_order_id)
+        && fill
+            .client_order_id
+            .is_some_and(|id| id.as_str() == fill.venue_order_id.as_str())
+    {
+        fill_report_with_cloid(fill, None)
+    } else {
+        Cow::Borrowed(fill)
     }
 }

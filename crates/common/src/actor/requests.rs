@@ -140,6 +140,11 @@ impl RequestLifecycle {
         true
     }
 
+    #[cfg(feature = "python")]
+    pub(super) fn has_ready_groups(&self) -> bool {
+        !self.ready.is_empty()
+    }
+
     pub(super) fn next_group_response(
         &mut self,
     ) -> Option<(
@@ -219,6 +224,10 @@ pub(crate) struct ResponseScope {
 }
 
 impl ResponseScope {
+    pub(crate) fn is_outermost(&self) -> bool {
+        self.depth.as_ref().is_some_and(|depth| depth.get() == 1)
+    }
+
     pub(crate) fn leave(&mut self) {
         if let Some(depth) = self.depth.take() {
             depth.set(depth.get() - 1);

@@ -2085,6 +2085,7 @@ impl ExecutionClient for KalshiExecutionClient {
             });
             let forward = client_order_id.and_then(|id| cache.venue_order_id(&id).copied());
             let cached = client_order_id.and_then(|id| cache.order_ref(&id));
+
             anyhow::ensure!(
                 cached.as_deref().is_none_or(|order| {
                     cmd.instrument_id
@@ -2097,8 +2098,10 @@ impl ExecutionClient for KalshiExecutionClient {
                     .is_none_or(|id| *id == self.core.client_id),
                 "targeted order cache identity mismatch"
             );
+
             let cached_venue = cached.as_deref().and_then(Order::venue_order_id);
             let venue_order_id = cmd.venue_order_id.or(forward).or(cached_venue);
+
             if let Some(venue) = venue_order_id {
                 anyhow::ensure!(
                     forward.is_none_or(|id| id == venue)
@@ -2109,6 +2112,7 @@ impl ExecutionClient for KalshiExecutionClient {
                     "targeted order cache identity mismatch"
                 );
             }
+
             (client_order_id, venue_order_id)
         };
 
@@ -2135,18 +2139,25 @@ impl ExecutionClient for KalshiExecutionClient {
             let actual_client = self.client_order_id(&value)?;
             (value, actual_client)
         } else {
-            // Keep the fallback account-wide so a contradictory identity remains visible.
+            // Keep the fallback account-wide so a contradictory identity remains visible
             let records = collect_orders(&self.http, &account, None, max_pages).await?;
             let mut matched = None;
+
             for value in records.into_values() {
                 let actual_client = self.client_order_id(&value)?;
-                if venue_order_id.is_some_and(|id| id.as_str() == value.order_id)
-                    || client_order_id.is_some_and(|id| Some(id) == actual_client)
+
+                if cmd
+                    .venue_order_id
+                    .is_some_and(|id| id.as_str() == value.order_id)
+                    || cmd
+                        .client_order_id
+                        .is_some_and(|id| Some(id) == actual_client)
                 {
                     anyhow::ensure!(matched.is_none(), "targeted order identities are ambiguous");
                     matched = Some((value, actual_client));
                 }
             }
+
             let Some(matched) = matched else {
                 return Ok(None);
             };
