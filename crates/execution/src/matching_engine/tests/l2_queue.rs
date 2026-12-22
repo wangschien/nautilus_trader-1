@@ -1936,10 +1936,10 @@ fn independent_exact_print_survives_a_rejected_siblings_reservation(
 ) {
     let mut r = Replay::new(policy);
     r.snapshot(1, "2.00", "2.00");
-    let (limit, other, opposite, hit, bid, ask) = if side == BID {
-        (LIMIT, "0.510", ASK, AggressorSide::Sell, "0.00", "2.00")
+    let (limit, other, opposite, hit) = if side == BID {
+        (LIMIT, "0.510", ASK, AggressorSide::Sell)
     } else {
-        ("0.510", LIMIT, BID, AggressorSide::Buy, "2.00", "0.00")
+        ("0.510", LIMIT, BID, AggressorSide::Buy)
     };
     let loss = r.delta(2, BookAction::Delete, side, limit, "0.00", 0);
     let bad = r.delta(2, BookAction::Update, opposite, other, "8.000", 0);
@@ -1958,7 +1958,19 @@ fn independent_exact_print_survives_a_rejected_siblings_reservation(
             .process_order_book_deltas(&OrderBookDeltas::new(iid, rows))
             .is_err(),
     );
-    r.snapshot(2, bid, ask);
+    let snapshot = RecordFlag::F_SNAPSHOT as u8;
+    let clear = r.delta(2, BookAction::Clear, side, limit, "0.00", snapshot);
+    let surviving = r.delta(
+        2,
+        BookAction::Add,
+        opposite,
+        other,
+        "2.00",
+        snapshot | RecordFlag::F_LAST as u8,
+    );
+    r.engine
+        .process_order_book_deltas(&OrderBookDeltas::new(iid, vec![clear, surviving]))
+        .unwrap();
     r.submit("REST", side, limit, "1.00", TimeInForce::Gtc);
     r.assert_order("REST", Some("0.00"), "0.00");
     let old_sale = |r: &mut Replay| {
