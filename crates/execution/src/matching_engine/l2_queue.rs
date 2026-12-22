@@ -243,6 +243,16 @@ pub struct QueueDiagnostics<'a> {
     pub(super) pending_print_quantity: u128,
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+enum BookDepth {
+    #[default]
+    Unknown,
+    Rebuilding {
+        incomplete: bool,
+    },
+    Complete,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct QueueState {
     groups: BTreeMap<(u64, PriceRaw), LevelEvents>,
@@ -253,10 +263,9 @@ pub(super) struct QueueState {
     latest_trade_ms: Option<u64>,
     closed_before_ms: u64,
     sequence: u64,
-    snapshot_in_progress: bool,
+    depth: BookDepth,
     last_book_invalidation: u64,
     book_snapshot_ms: u64,
-    pub initialized: bool,
     pub book_snapshot: u64,
     pub ordinal: u64,
     pub ts_init: UnixNanos,
@@ -285,10 +294,10 @@ impl QueueState {
         if !self.intervals.is_empty() {
             self.count("unreconciled_book_resets", 1_u64);
         }
-        self.initialized = false;
-        self.snapshot_in_progress = false;
-        self.last_book_invalidation = self.ordinal;
+        self.depth = BookDepth::Unknown;
         self.sequence = 0;
+        self.last_book_invalidation = self.ordinal;
+
         for interval in self.intervals.values_mut() {
             interval.known_depth = false;
         }
@@ -298,6 +307,18 @@ impl QueueState {
         self.advance_ordinal(ts_init);
         self.latest_book_ms = self.latest_book_ms.max(Some(exchange_ms(ts_event)));
         self.invalidate_book();
+    }
+
+    fn mark_incomplete_depth(&mut self) {
+        if !self.intervals.is_empty() {
+            self.count("incomplete_depth_updates", 1_u64);
+        }
+        self.depth = if matches!(self.depth, BookDepth::Rebuilding { .. }) {
+            BookDepth::Rebuilding { incomplete: true }
+        } else {
+            BookDepth::Unknown
+        };
+        self.last_book_invalidation = self.ordinal;
     }
 
     pub(super) fn advance_ordinal(&mut self, ts_init: UnixNanos) {
@@ -340,7 +361,7 @@ impl QueueState {
 
         let snapshot = RecordFlag::F_SNAPSHOT.matches(delta.flags);
         let last = RecordFlag::F_LAST.matches(delta.flags);
-        let rebuilding = self.snapshot_in_progress;
+        let rebuilding = matches!(self.depth, BookDepth::Rebuilding { .. });
         let clear = delta.action == BookAction::Clear;
         let top_only = RecordFlag::F_TOB.matches(delta.flags);
         let exposed = !self.intervals.is_empty();
@@ -351,41 +372,48 @@ impl QueueState {
         if delta.sequence == 0 {
             self.counters.entry("missing_book_sequence").or_insert(1);
         } else {
-            if exposed
-                && !snapshot
-                && !self.snapshot_in_progress
+            if !snapshot
+                && !rebuilding
+                && !clear
                 && self.sequence > 0
                 && (delta.sequence > self.sequence.saturating_add(1)
                     || delta.sequence < self.sequence)
             {
-                self.count("book_sequence_discontinuity", 1_u64);
+                if exposed {
+                    self.count("book_sequence_discontinuity", 1_u64);
+                }
+                self.depth = BookDepth::Unknown;
+                self.last_book_invalidation = self.ordinal;
             }
 
             self.sequence = delta.sequence;
         }
 
-        if top_only {
-            self.initialized = false;
-            self.last_book_invalidation = self.ordinal;
-            if exposed {
-                self.count("incomplete_depth_updates", 1_u64);
-            }
-        }
-
         if clear {
-            self.initialized = false;
-            self.snapshot_in_progress = snapshot;
-            if !snapshot {
+            if snapshot {
+                if !rebuilding {
+                    self.depth = BookDepth::Rebuilding { incomplete: false };
+                }
+            } else {
+                self.depth = BookDepth::Unknown;
                 self.last_book_invalidation = self.ordinal;
-            }
-            if exposed && !snapshot {
-                self.count("unreconciled_book_resets", 1_u64);
+
+                if exposed {
+                    self.count("unreconciled_book_resets", 1_u64);
+                }
             }
         }
 
-        if self.snapshot_in_progress && last {
-            self.snapshot_in_progress = false;
-            self.initialized = !top_only;
+        if top_only {
+            self.mark_incomplete_depth();
+        }
+
+        if last && let BookDepth::Rebuilding { incomplete } = self.depth {
+            self.depth = if incomplete {
+                BookDepth::Unknown
+            } else {
+                BookDepth::Complete
+            };
             self.book_snapshot = self.ordinal;
             self.book_snapshot_ms = ms;
         }
@@ -398,7 +426,8 @@ impl QueueState {
         }
 
         let side = side?;
-        if size == 0 || snapshot || rebuilding || clear || top_only {
+
+        if size == 0 || snapshot || rebuilding || clear || self.depth != BookDepth::Complete {
             return None;
         }
 
@@ -419,11 +448,10 @@ impl QueueState {
             .values()
             .find(|i| i.price == price && i.side == side && i.known_depth)?;
 
-        if !self.initialized
-            || !group
-                .prints
-                .iter()
-                .any(|p| p.ordinal <= interval.start_ordinal)
+        if !group
+            .prints
+            .iter()
+            .any(|p| p.ordinal <= interval.start_ordinal)
         {
             return None;
         }
@@ -538,7 +566,7 @@ impl QueueState {
 
         // Advance the watermark even during CLEAR, then settle against the live
         // interval and valid depth after the replacement's last row.
-        if self.snapshot_in_progress {
+        if matches!(self.depth, BookDepth::Rebuilding { .. }) {
             return Vec::new();
         }
 
@@ -557,36 +585,52 @@ impl QueueState {
             return resolved;
         }
 
-        // Preserve book order even when exchange timestamps arrive out of order.
+        // Only a possible cancellation can block book-order cancellation credit.
         let intervals: Vec<_> = self.intervals.values().copied().collect();
         let mut first_pending = BTreeMap::new();
+
         for ((_, price), events) in &self.groups {
-            for drop in &events.drops {
-                if intervals.iter().any(|i| {
-                    i.price == *price && i.side == drop.side && i.start_ordinal < drop.ordinal
-                }) {
-                    let first = first_pending
-                        .entry((*price, drop.side))
-                        .or_insert(drop.ordinal);
-                    *first = (*first).min(drop.ordinal);
+            for interval in intervals
+                .iter()
+                .filter(|i| i.known_depth && i.price == *price)
+            {
+                for (index, _) in events.equal_matches(interval.side).drops_left {
+                    let ordinal = events.drops[index].ordinal;
+                    if interval.start_ordinal.max(self.last_book_invalidation) < ordinal {
+                        let first = first_pending
+                            .entry((*price, interval.side))
+                            .or_insert(ordinal);
+                        *first = (*first).min(ordinal);
+                    }
                 }
             }
         }
         resolved.append(&mut self.resolved_waiting);
-        resolved.retain(|drop| {
-            if !intervals.iter().any(|i| {
-                i.price == drop.price && i.side == drop.side && i.start_ordinal < drop.ordinal
-            }) {
-                return false;
-            }
-            if first_pending
-                .get(&(drop.price, drop.side))
-                .is_some_and(|&ordinal| ordinal < drop.ordinal)
+        resolved.retain_mut(|drop| {
+            if self.depth != BookDepth::Complete
+                || drop.ordinal <= self.last_book_invalidation
+                || !intervals.iter().any(|i| {
+                    i.known_depth
+                        && i.price == drop.price
+                        && i.side == drop.side
+                        && i.start_ordinal < drop.ordinal
+                })
             {
-                self.resolved_waiting.push(*drop);
                 return false;
             }
-            true
+
+            if drop.residual > 0
+                && first_pending
+                    .get(&(drop.price, drop.side))
+                    .is_some_and(|&ordinal| ordinal < drop.ordinal)
+            {
+                self.resolved_waiting.push(ResolvedDecrease {
+                    stale_execution: 0,
+                    ..*drop
+                });
+                drop.residual = 0;
+            }
+            drop.residual > 0 || drop.stale_execution > 0
         });
         resolved.sort_unstable_by_key(|drop| drop.ordinal);
         resolved
@@ -630,7 +674,7 @@ impl QueueState {
                 let drop = group.drops[m.drop];
                 let print = group.prints[m.print];
                 if !drop.stale_confirmed
-                    && self.initialized
+                    && self.depth == BookDepth::Complete
                     && let Some(interval) = interval
                     && interval.known_depth
                     && print.ordinal > self.last_book_invalidation
@@ -836,7 +880,15 @@ impl OrderMatchingEngine {
         let depth =
             |engine: &Self| side.map_or(0, |side| engine.displayed_queue_depth(side, price));
         let before = depth(self);
-        self.book.apply_delta(delta)?;
+
+        if let Err(e) = self.book.apply_delta(delta) {
+            if delta.instrument_id == self.book.instrument_id {
+                let state = self.queue_state.as_mut().unwrap();
+                state.advance_ordinal(delta.ts_init);
+                state.mark_incomplete_depth();
+            }
+            return Err(e.into());
+        }
         let after = depth(self);
         let state = self.queue_state.as_mut().unwrap();
         let previous_snapshot = state.book_snapshot;
@@ -846,7 +898,7 @@ impl OrderMatchingEngine {
             self.credit_l2_decrease(decrease);
         }
         let state = self.queue_state.as_ref().unwrap();
-        if state.initialized
+        if state.depth == BookDepth::Complete
             && state.book_snapshot != previous_snapshot
             && self.config.l2_queue_policy == Some(L2QueuePolicy::T)
         {
@@ -886,7 +938,7 @@ impl OrderMatchingEngine {
         displayed: QuantityRaw,
     ) {
         let state = self.queue_state.as_mut().unwrap();
-        if state.initialized
+        if state.depth == BookDepth::Complete
             && state
                 .intervals
                 .values()
@@ -919,7 +971,7 @@ impl OrderMatchingEngine {
 
         let now = state.ts_init.max(self.clock.borrow().timestamp_ns());
         state.advance_ordinal(now);
-        let known_depth = !selected || state.initialized;
+        let known_depth = !selected || state.depth == BookDepth::Complete;
         if !known_depth {
             state.count("unknown_insertion_depth", 1_u64);
         }
@@ -1079,7 +1131,7 @@ impl OrderMatchingEngine {
             return;
         }
 
-        if !interval.known_depth || !state.initialized {
+        if !interval.known_depth || state.depth != BookDepth::Complete {
             state.count("incomplete_depth_veto_prints", 1_u64);
             return;
         }

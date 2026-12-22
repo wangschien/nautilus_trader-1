@@ -4370,7 +4370,7 @@ impl OrderMatchingEngine {
         if self.core.is_limit_matched(order.order_side(), limit_px) {
             // Filling as liquidity taker
             order.set_liquidity_side(LiquiditySide::Taker);
-            self.fill_limit_order_with_snapshot(order.clone());
+            self.fill_limit_order_with_snapshot(order.clone(), LimitFillSource::Matching);
             self.snapshot_l2_resting_leaves(order.client_order_id(), limit_px);
 
             // Restore Maker for subsequent iterations. Selected queues also
@@ -4450,6 +4450,9 @@ impl OrderMatchingEngine {
 
         if let Some(mut updated_order) = self.order_snapshot(client_order_id) {
             self.accept_order(&mut updated_order);
+            if let Some(price) = updated_order.price() {
+                self.snapshot_l2_resting_leaves(client_order_id, price);
+            }
         }
     }
 
@@ -4910,7 +4913,7 @@ impl OrderMatchingEngine {
             {
                 // The cached fill may still report the earlier take on this remainder
                 order.set_liquidity_side(LiquiditySide::Maker);
-                self.fill_limit_order_with_snapshot(order);
+                self.fill_limit_order_with_snapshot(order, LimitFillSource::Matching);
             }
             return;
         }
@@ -5026,6 +5029,20 @@ impl OrderMatchingEngine {
         true
     }
 
+    fn crossed_limit_levels(&self, order: &OrderAny, price: Price) -> Vec<(Price, Quantity)> {
+        // A consumed level may hide available depth at the next crossed price.
+        if self.config.liquidity_consumption {
+            self.book.get_all_crossed_levels(
+                order.order_side(),
+                price,
+                self.instrument.size_precision(),
+            )
+        } else {
+            let book_order = BookOrder::new(order.order_side(), price, order.quantity(), 1);
+            self.book.simulate_fills(&book_order)
+        }
+    }
+
     fn determine_limit_price_and_volume(
         &mut self,
         order: &OrderAny,
@@ -5034,19 +5051,7 @@ impl OrderMatchingEngine {
     ) -> Vec<(Price, Quantity)> {
         match order.price() {
             Some(order_price) => {
-                // When liquidity consumption is enabled, get ALL crossed levels so that
-                // consumed levels can be filtered out while still finding valid ones.
-                // Otherwise simulate_fills only returns enough levels to satisfy leaves_qty,
-                // which may all be consumed, missing other valid crossed levels.
-                let mut fills = if self.config.liquidity_consumption {
-                    let size_prec = self.instrument.size_precision();
-                    self.book
-                        .get_all_crossed_levels(order.order_side(), order_price, size_prec)
-                } else {
-                    let book_order =
-                        BookOrder::new(order.order_side(), order_price, order.quantity(), 1);
-                    self.book.simulate_fills(&book_order)
-                };
+                let mut fills = self.crossed_limit_levels(order, order_price);
 
                 // L1 trade updates replace book levels, so use the per-trade budget
                 if let Some(trade_size) = self.last_trade_size
@@ -5463,10 +5468,10 @@ impl OrderMatchingEngine {
             }
         };
 
-        self.fill_limit_order_with_snapshot(order);
+        self.fill_limit_order_with_snapshot(order, LimitFillSource::Matching);
     }
 
-    fn fill_limit_order_with_snapshot(&mut self, mut order: OrderAny) {
+    fn fill_limit_order_with_snapshot(&mut self, mut order: OrderAny, source: LimitFillSource) {
         let l2_maker = self.config.l2_queue_policy.is_some()
             && order.liquidity_side() == Some(LiquiditySide::Maker);
         if l2_maker && !self.queue_excess.contains_key(&order.client_order_id()) {
@@ -5542,7 +5547,9 @@ impl OrderMatchingEngine {
                     }
                 }
 
-                let queue_allowed_raw = if self.config.queue_position {
+                let queue_allowed_raw = if source == LimitFillSource::Matching
+                    && self.config.queue_position
+                {
                     match self.determine_trade_fill_qty(&order) {
                         None | Some(0) => {
                             if self.config.l2_queue_policy.is_none()
@@ -5582,18 +5589,30 @@ impl OrderMatchingEngine {
                 let mut journal = self.fok_consumption_journal(&order);
                 let tc_before = self.trade_consumption;
 
-                let mut fills = match self.determine_limit_fill_model_price_and_volume(
-                    &order,
-                    leaves_qty,
-                    journal.as_mut(),
-                ) {
-                    Ok(fills) => fills,
-                    Err(e) => {
-                        log::error!(
-                            "Cannot fill limit order {}: fill model failed: {e}",
-                            order.client_order_id()
-                        );
-                        return;
+                let mut fills = match source {
+                    LimitFillSource::ActivationBook => self.apply_liquidity_consumption(
+                        self.crossed_limit_levels(&order, order_price),
+                        &order,
+                        leaves_qty,
+                        None,
+                        None,
+                        journal.as_mut(),
+                    ),
+                    LimitFillSource::Matching => {
+                        match self.determine_limit_fill_model_price_and_volume(
+                            &order,
+                            leaves_qty,
+                            journal.as_mut(),
+                        ) {
+                            Ok(fills) => fills,
+                            Err(e) => {
+                                log::error!(
+                                    "Cannot fill limit order {}: fill model failed: {e}",
+                                    order.client_order_id()
+                                );
+                                return;
+                            }
+                        }
                     }
                 };
 
@@ -7816,7 +7835,7 @@ impl OrderMatchingEngine {
             }
         };
 
-        let order = self.order_snapshot(client_order_id).unwrap_or(order);
+        let mut order = self.order_snapshot(client_order_id).unwrap_or(order);
         self.dispatch_order_event(event);
 
         let trigger_price = order
@@ -7826,22 +7845,43 @@ impl OrderMatchingEngine {
             .price()
             .expect("Limit-style stop order must have a price");
 
-        let liquidity_side = self.determine_triggered_limit_liquidity(
-            order.order_side(),
-            price,
-            trigger_price,
-            order.trigger_type(),
-        );
+        let selected = self.config.l2_queue_policy.is_some();
+        // The trigger can see transient trade prices. Only the book supplies
+        // liquidity to a newly activated limit under the selected L2 policy.
+        let (bid, ask, marketable, liquidity_side) = if selected {
+            let bid = self.book.best_bid_price();
+            let ask = self.book.best_ask_price();
+            let marketable = match order.order_side() {
+                OrderSide::Buy => ask.is_some_and(|ask| price >= ask),
+                OrderSide::Sell => bid.is_some_and(|bid| price <= bid),
+            };
+            let liquidity_side = if marketable {
+                LiquiditySide::Taker
+            } else {
+                LiquiditySide::Maker
+            };
+            (bid, ask, marketable, liquidity_side)
+        } else {
+            (
+                self.core.bid,
+                self.core.ask,
+                self.core.is_limit_matched(order.order_side(), price),
+                self.determine_triggered_limit_liquidity(
+                    order.order_side(),
+                    price,
+                    trigger_price,
+                    order.trigger_type(),
+                ),
+            )
+        };
 
         let maker_inside = match order.order_side() {
-            OrderSide::Buy => self
-                .core
-                .ask
-                .is_some_and(|ask| liquidity_side == LiquiditySide::Maker && price > ask),
-            OrderSide::Sell => self
-                .core
-                .bid
-                .is_some_and(|bid| liquidity_side == LiquiditySide::Maker && price < bid),
+            OrderSide::Buy => {
+                ask.is_some_and(|ask| liquidity_side == LiquiditySide::Maker && price > ask)
+            }
+            OrderSide::Sell => {
+                bid.is_some_and(|bid| liquidity_side == LiquiditySide::Maker && price < bid)
+            }
         };
 
         if maker_inside {
@@ -7855,7 +7895,7 @@ impl OrderMatchingEngine {
             return;
         }
 
-        if self.core.is_limit_matched(order.order_side(), price) {
+        if marketable {
             if order.is_post_only() {
                 self.delete_core_order(client_order_id);
                 self.orders
@@ -7869,12 +7909,8 @@ impl OrderMatchingEngine {
                         order.order_type(),
                         order.order_side(),
                         price,
-                        self.core
-                            .bid
-                            .map_or_else(|| "None".to_string(), |p| p.to_string()),
-                        self.core
-                            .ask
-                            .map_or_else(|| "None".to_string(), |p| p.to_string())
+                        bid.map_or_else(|| "None".to_string(), |p| p.to_string()),
+                        ask.map_or_else(|| "None".to_string(), |p| p.to_string())
                     )
                     .into(),
                 );
@@ -7895,7 +7931,13 @@ impl OrderMatchingEngine {
             }
 
             self.resync_core_entry(client_order_id);
-            self.fill_limit_order(client_order_id);
+
+            if selected {
+                order.set_liquidity_side(LiquiditySide::Taker);
+                self.fill_limit_order_with_snapshot(order, LimitFillSource::ActivationBook);
+            } else {
+                self.fill_limit_order(client_order_id);
+            }
             self.snapshot_l2_resting_leaves(client_order_id, price);
             return;
         }
@@ -8853,6 +8895,12 @@ enum ModifyOutcome {
 enum OrderMatchMode {
     All,
     StopTriggers(TriggerType),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LimitFillSource {
+    Matching,
+    ActivationBook,
 }
 
 #[derive(Debug)]

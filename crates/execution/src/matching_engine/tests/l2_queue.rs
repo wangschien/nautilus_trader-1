@@ -1281,6 +1281,132 @@ fn audit_split_closes_with_continuous_snapshot(
 }
 
 #[rstest]
+fn audit_confirmed_split_clears_before_the_next_sale(
+    #[values(T, P, F)] policy: L2QueuePolicy,
+    #[values(false, true)] earlier_snapshot_receipt: bool,
+    #[values(false, true)] split: bool,
+    #[values(false, true)] unrelated_update: bool,
+) {
+    let mut r = Replay::new(policy);
+    if earlier_snapshot_receipt {
+        r.snapshot(14, "8.00", "1.00");
+    }
+    r.print(15, LIMIT, "2.00", AggressorSide::Sell, "PRE");
+    if !earlier_snapshot_receipt {
+        r.snapshot(14, "8.00", "1.00");
+    }
+    r.submit("B", BID, LIMIT, "1.00", TimeInForce::Gtc);
+    r.set(16, BID, LIMIT, "7.00");
+    if split {
+        r.set(15, BID, LIMIT, "6.20");
+    }
+    r.set(15, BID, LIMIT, "5.00");
+    r.set(16, BID, LIMIT, "5.40");
+    r.assert_order("B", Some(if split { "8.00" } else { "6.00" }), "0.00");
+
+    r.print(16, LIMIT, "1.00", AggressorSide::Sell, "EXACT");
+    r.assert_order("B", Some("5.00"), "0.00");
+    if unrelated_update {
+        r.set(17, ASK, "0.900", "1.00");
+    }
+    r.print(17, LIMIT, "5.40", AggressorSide::Sell, "FRESH");
+    r.delete(17, BID, LIMIT);
+    r.close_ms(18);
+    r.assert_order("B", Some("0.00"), "0.40");
+    assert_eq!(r.count("stale_execution"), if split { 2 } else { 1 });
+    assert_eq!(r.count("cancellation_credit"), 0);
+    assert!(matches!(
+        r.events.borrow().as_slice(),
+        [OrderEventAny::Accepted(_), OrderEventAny::Filled(fill)]
+            if fill.liquidity_side == LiquiditySide::Maker
+                && fill.last_qty == Quantity::from("0.40")
+                && fill.last_px == Price::from(LIMIT)
+    ));
+}
+
+#[rstest]
+#[case(T, "6.00")]
+#[case(P, "4.50")]
+#[case(F, "4.00")]
+fn audit_confirmed_execution_leaves_residuals_in_receipt_order(
+    #[case] policy: L2QueuePolicy,
+    #[case] ahead: &str,
+    #[values(false, true)] unrelated_update: bool,
+    #[values("ordinary", "book_first", "trade_first", "interrupted")] closure: &str,
+) {
+    let mut r = Replay::new(policy);
+    r.snapshot(14, "8.00", "1.00");
+    r.print(15, LIMIT, "2.00", AggressorSide::Sell, "PRE");
+    r.submit("B", BID, LIMIT, "1.00", TimeInForce::Gtc);
+    r.set(16, BID, LIMIT, "7.00");
+    r.set(15, BID, LIMIT, "4.00");
+
+    match closure {
+        "ordinary" => {
+            r.set(16, BID, LIMIT, "5.40");
+            r.print(16, "0.510", "0.10", AggressorSide::Buy, "ADVANCE");
+        }
+        "book_first" => {
+            r.snapshot(16, "5.40", "1.00");
+            r.print(16, "0.510", "0.10", AggressorSide::Buy, "ADVANCE");
+        }
+        "trade_first" => {
+            r.print(16, "0.510", "0.10", AggressorSide::Buy, "ADVANCE");
+            r.snapshot(16, "5.40", "1.00");
+        }
+        "interrupted" => {
+            let clear = r.delta(
+                16,
+                BookAction::Clear,
+                BID,
+                LIMIT,
+                "0.00",
+                RecordFlag::F_SNAPSHOT as u8,
+            );
+            r.engine.process_order_book_delta(&clear).unwrap();
+            r.print(17, LIMIT, "6.40", AggressorSide::Sell, "DURING");
+            r.assert_order("B", Some("8.00"), "0.00");
+            let bid = r.delta(
+                16,
+                BookAction::Add,
+                BID,
+                LIMIT,
+                "5.40",
+                RecordFlag::F_SNAPSHOT as u8,
+            );
+            let ask = r.delta(
+                16,
+                BookAction::Add,
+                ASK,
+                "0.510",
+                "1.00",
+                RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8,
+            );
+            let id = r.engine.instrument.id();
+            r.engine
+                .process_order_book_deltas(&OrderBookDeltas::new(id, vec![bid, ask]))
+                .unwrap();
+            assert_eq!(r.count("incomplete_depth_veto_prints"), 1);
+        }
+        _ => unreachable!(),
+    }
+    r.assert_order("B", Some("6.00"), "0.00");
+    assert_eq!(r.count("stale_execution"), 1);
+    assert_eq!(r.count("cancellation_credit"), 0);
+
+    if unrelated_update {
+        r.set(17, ASK, "0.900", "1.00");
+    }
+    r.close_ms(17);
+    r.assert_order("B", Some(ahead), "0.00");
+    let residuals = r.observations("cancellation_credit");
+    assert_eq!(residuals.len(), 2);
+    assert_eq!(residuals[0].displayed, Some(Quantity::from("8.00").raw()));
+    assert_eq!(residuals[1].displayed, Some(Quantity::from("7.00").raw()));
+    assert_eq!(r.count("stale_execution"), 1);
+}
+
+#[rstest]
 #[case(false, false, false)]
 #[case(true, false, false)]
 #[case(false, true, false)]
@@ -1360,6 +1486,41 @@ fn audit_split_during_incomplete_replacement(
         r.print(19, LIMIT, "5.40", AggressorSide::Sell, "FRESH");
         r.assert_order("B", Some("0.00"), "0.40");
     }
+}
+
+#[rstest]
+fn audit_rejected_rebuild_row_cannot_create_known_empty_depth(
+    #[values(T, P, F)] policy: L2QueuePolicy,
+) {
+    let mut r = Replay::new(policy);
+    r.snapshot(1, "7.00", "1.00");
+    let snapshot = RecordFlag::F_SNAPSHOT as u8;
+    let clear = r.delta(2, BookAction::Clear, BID, LIMIT, "0.00", snapshot);
+    let bid = r.delta(2, BookAction::Add, BID, "0.505", "0.20", snapshot);
+    let mut invalid = r.delta(2, BookAction::Add, BID, LIMIT, "7.00", snapshot);
+    invalid.order.side = None;
+    invalid.order.order_id = 0;
+    let iid = r.engine.instrument.id();
+    assert!(
+        r.engine
+            .process_order_book_deltas(&OrderBookDeltas::new(iid, vec![clear, bid, invalid]))
+            .is_err()
+    );
+    let ask = r.delta(
+        2,
+        BookAction::Add,
+        ASK,
+        "0.510",
+        "1.00",
+        snapshot | RecordFlag::F_LAST as u8,
+    );
+    r.engine.process_order_book_delta(&ask).unwrap();
+    r.submit("B", BID, LIMIT, "1.00", TimeInForce::Gtc);
+    assert_eq!(r.observations("snapshot")[0].ahead, None);
+    r.snapshot(3, "7.00", "1.00");
+    r.print(4, LIMIT, "0.40", AggressorSide::Sell, "FRESH");
+    r.assert_order("B", Some("0.00"), "0.00");
+    assert_eq!(r.count("incomplete_depth_veto_prints"), 1);
 }
 
 #[rstest]
@@ -1475,6 +1636,63 @@ fn audit_conditional_ranks_only_activated_leaves(
         assert_eq!(fills, [(LiquiditySide::Maker, Quantity::from(leaves))]);
     }
     assert_eq!(r.count("maker_fill"), 1);
+}
+
+#[rstest]
+fn audit_conditional_take_does_not_spend_passive_print_budget(
+    #[values(T, P, F)] policy: L2QueuePolicy,
+    #[values(false, true)] consume_book: bool,
+) {
+    let mut r = Replay::new(policy);
+    r.engine.config.liquidity_consumption = consume_book;
+    r.snapshot(1, "2.00", "1.00");
+    r.set(2, ASK, "0.520", "1.00");
+    r.submit("S", ASK, "0.510", "1.00", TimeInForce::Gtc);
+    let mut order = OrderTestBuilder::new(OrderType::LimitIfTouched)
+        .instrument_id(r.engine.instrument.id())
+        .client_order_id(ClientOrderId::from("B"))
+        .side(BID)
+        .price(Price::from("0.520"))
+        .trigger_price(Price::from("0.510"))
+        .trigger_type(TriggerType::LastPrice)
+        .quantity(Quantity::from("1.00"))
+        .time_in_force(TimeInForce::Gtc)
+        .submit(true)
+        .build();
+    process_cached_order(&mut r.engine, &mut order, AccountId::from("SIM-001"));
+    r.assert_order("B", None, "0.00");
+
+    r.print(3, "0.510", "1.40", AggressorSide::Buy, "TRIGGER");
+    r.assert_order("B", None, "1.00");
+    r.assert_order("S", Some("0.00"), "0.40");
+    let fills: Vec<_> = r
+        .events
+        .borrow()
+        .iter()
+        .filter_map(|event| {
+            if let OrderEventAny::Filled(fill) = event {
+                Some((fill.liquidity_side, fill.last_px, fill.last_qty))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(
+        fills,
+        [
+            (
+                LiquiditySide::Taker,
+                Price::from(if consume_book { "0.520" } else { "0.510" }),
+                Quantity::from("1.00")
+            ),
+            (
+                LiquiditySide::Maker,
+                Price::from("0.510"),
+                Quantity::from("0.40")
+            ),
+        ]
+    );
+    assert_eq!(r.count("snapshot"), 1);
 }
 
 #[rstest]
