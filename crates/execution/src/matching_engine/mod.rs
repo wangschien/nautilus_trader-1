@@ -7527,6 +7527,8 @@ impl OrderMatchingEngine {
             return;
         }
 
+        // An immediate submit can defer cache events until after the IOC's
+        // fill and cancellation have both been emitted by the venue.
         if order.is_active_local()
             && !matches!(
                 (order.status(), order.order_type()),
@@ -7535,8 +7537,6 @@ impl OrderMatchingEngine {
                     OrderType::Market
                 )
             )
-            // An immediate submit can defer cache events until after the IOC's
-            // fill and cancellation have both been emitted by the venue.
             && !(self.config.l2_queue_policy.is_some()
                 && order.order_type() == OrderType::MarketToLimit
                 && order.time_in_force() == TimeInForce::Ioc
