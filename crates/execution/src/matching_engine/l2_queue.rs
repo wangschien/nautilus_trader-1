@@ -116,12 +116,6 @@ impl LevelEvents {
             .any(|print| maker_side(print.tick.aggressor_side).is_none())
     }
 
-    fn has_untrusted_drop(&self, side: OrderSide) -> bool {
-        self.drops
-            .iter()
-            .any(|drop| drop.side == side && matches!(drop.kind, DecreaseKind::ReservationOnly))
-    }
-
     fn equal_matches(&self, side: OrderSide) -> Allocation {
         let mut drops_left: Vec<_> = self
             .drops
@@ -340,16 +334,16 @@ impl QueueState {
         self.last_book_invalidation = self.ordinal;
     }
 
-    fn record_rejected_delta(&mut self, delta: &OrderBookDelta, before: QuantityRaw) {
+    fn record_rejected_delta(
+        &mut self,
+        delta: &OrderBookDelta,
+        before: QuantityRaw,
+        after: QuantityRaw,
+    ) {
         self.advance_ordinal(delta.ts_init);
         self.mark_incomplete_depth();
         // Rejected rows cannot advance the book watermark. A stated loss can
         // still explain a delayed print after depth has been restored.
-        let after = match delta.action {
-            BookAction::Add | BookAction::Update => delta.order.size.raw(),
-            BookAction::Delete => 0,
-            BookAction::Clear => return,
-        };
         self.record_reservation(delta, before, before.saturating_sub(after));
     }
 
@@ -508,10 +502,6 @@ impl QueueState {
             kind: DecreaseKind::Observed,
         });
 
-        if group.has_untrusted_drop(side) {
-            return None;
-        }
-
         let interval = self
             .intervals
             .values()
@@ -608,9 +598,15 @@ impl QueueState {
             .matched
             .iter()
             .find(|m| group.prints[m.print].ordinal == print.ordinal);
-        if exact.is_some_and(|matched| group.drops[matched.drop].ordinal <= interval.start_ordinal)
-        {
-            return 0;
+        if let Some(matched) = exact {
+            let drop = group.drops[matched.drop];
+            return if drop.ordinal <= interval.start_ordinal
+                || matches!(drop.kind, DecreaseKind::ReservationOnly)
+            {
+                0
+            } else {
+                matched.size
+            };
         }
 
         // The final split can depend on later messages. Reserve any currently
@@ -619,7 +615,7 @@ impl QueueState {
         for (index, size) in allocation.drops_left {
             let drop = group.drops[index];
             if drop.ordinal <= interval.start_ordinal
-                && (exact.is_none() || matches!(drop.kind, DecreaseKind::ReservationOnly))
+                || matches!(drop.kind, DecreaseKind::ReservationOnly)
             {
                 available = available.saturating_sub(size);
             }
@@ -663,16 +659,19 @@ impl QueueState {
                 continue;
             }
 
-            for interval in intervals.iter().filter(|i| {
-                i.known_depth && i.price == *price && !events.has_untrusted_drop(i.side)
-            }) {
+            for interval in intervals
+                .iter()
+                .filter(|i| i.known_depth && i.price == *price)
+            {
                 for (index, _) in events.equal_matches(interval.side).drops_left {
-                    let ordinal = events.drops[index].ordinal;
-                    if interval.start_ordinal.max(self.last_book_invalidation) < ordinal {
+                    let drop = events.drops[index];
+                    if matches!(drop.kind, DecreaseKind::Observed)
+                        && interval.start_ordinal.max(self.last_book_invalidation) < drop.ordinal
+                    {
                         let first = first_pending
                             .entry((*price, interval.side))
-                            .or_insert(ordinal);
-                        *first = (*first).min(ordinal);
+                            .or_insert(drop.ordinal);
+                        *first = (*first).min(drop.ordinal);
                     }
                 }
             }
@@ -718,7 +717,6 @@ impl QueueState {
         let unknown = group.has_unknown_aggressor();
 
         for side in [OrderSide::Buy, OrderSide::Sell] {
-            let untrusted = group.has_untrusted_drop(side);
             let allocation = group.allocate(side);
             let ambiguous = !allocation.drops_left.is_empty() && !allocation.prints_left.is_empty();
             if ambiguous {
@@ -743,8 +741,7 @@ impl QueueState {
                 }
                 let drop = group.drops[m.drop];
                 let print = group.prints[m.print];
-                if !untrusted
-                    && matches!(drop.kind, DecreaseKind::Observed)
+                if matches!(drop.kind, DecreaseKind::Observed)
                     && self.depth == BookDepth::Complete
                     && let Some(interval) = interval
                     && interval.known_depth
@@ -813,12 +810,13 @@ impl QueueState {
                     }
                 }
 
-                let residual = if ambiguous || unknown || untrusted {
-                    self.count("quarantined_drop_quantity", residual);
-                    0
-                } else {
-                    residual
-                };
+                let residual =
+                    if ambiguous || unknown || matches!(drop.kind, DecreaseKind::ReservationOnly) {
+                        self.count("quarantined_drop_quantity", residual);
+                        0
+                    } else {
+                        residual
+                    };
 
                 if (residual > 0 || stale_execution[index] > 0)
                     && interval.is_some_and(|i| i.known_depth && i.start_ordinal < drop.ordinal)
@@ -924,6 +922,14 @@ pub(super) fn cancellation_credit(
 }
 
 impl OrderMatchingEngine {
+    pub(super) fn has_executable_l2_depth(&self) -> bool {
+        self.config.l2_queue_policy.is_none()
+            || self
+                .queue_state
+                .as_ref()
+                .is_some_and(|state| state.depth == BookDepth::Complete)
+    }
+
     /// Enables queue event collection for this matching engine.
     pub fn enable_queue_diagnostics(&mut self) {
         self.queue_state.get_or_insert_with(Box::default).collect = true;
@@ -954,10 +960,7 @@ impl OrderMatchingEngine {
 
         if let Err(e) = self.book.apply_delta(delta) {
             if delta.instrument_id == self.book.instrument_id {
-                self.queue_state
-                    .as_mut()
-                    .unwrap()
-                    .record_rejected_delta(delta, before);
+                self.reject_l2_queue_deltas(std::slice::from_ref(delta));
             }
             return Err(e.into());
         }
@@ -1003,16 +1006,40 @@ impl OrderMatchingEngine {
         Ok(())
     }
 
-    pub(super) fn reject_l2_queue_delta(&mut self, delta: &OrderBookDelta) {
-        if delta.instrument_id == self.book.instrument_id {
+    pub(super) fn reject_l2_queue_deltas(&mut self, deltas: &[OrderBookDelta]) {
+        // Track only stated levels so repeated rows use their own predecessor
+        // without publishing any rejected depth or advancing the watermark.
+        let mut levels = BTreeMap::new();
+        let mut cleared = false;
+        for delta in deltas
+            .iter()
+            .filter(|delta| delta.instrument_id == self.book.instrument_id)
+        {
+            if delta.action == BookAction::Clear {
+                levels.clear();
+                cleared = true;
+            }
+            let after = match delta.action {
+                BookAction::Add | BookAction::Update => delta.order.size.raw(),
+                BookAction::Delete | BookAction::Clear => 0,
+            };
             let before = delta.order.side.map_or(0, |side| {
-                self.displayed_queue_depth(side, delta.order.price)
+                levels
+                    .insert((side, delta.order.price.raw()), after)
+                    .unwrap_or_else(|| {
+                        if cleared {
+                            0
+                        } else {
+                            self.displayed_queue_depth(side, delta.order.price)
+                        }
+                    })
             });
             self.queue_state
                 .as_mut()
                 .unwrap()
-                .record_rejected_delta(delta, before);
+                .record_rejected_delta(delta, before, after);
         }
+        self.sync_l2_matching_quotes();
     }
 
     fn count_ahead_above_display(

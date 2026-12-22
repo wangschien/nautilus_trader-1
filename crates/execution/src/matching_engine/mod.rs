@@ -71,7 +71,7 @@ use nautilus_model::{
     },
     instruments::{Instrument, InstrumentAny},
     orderbook::{BookIntegrityError, BookLevel, OrderBook},
-    orders::{MarketOrder, Order, OrderAny, OrderCore, OrderError},
+    orders::{MarketOrder, Order, OrderAny, OrderCore},
     position::{Position, PositionReplayEvent},
     types::{
         Currency, Money, Price, Quantity,
@@ -1697,22 +1697,32 @@ impl OrderMatchingEngine {
         Some(Quantity::from_raw(quantity.raw(), precision))
     }
 
-    fn validate_book_delta_precision(&mut self, delta: &OrderBookDelta) -> anyhow::Result<()> {
+    fn validate_book_delta_precision(&self, delta: &OrderBookDelta) -> anyhow::Result<()> {
         // Delete and CLEAR can carry NULL_ORDER.
         if !matches!(delta.action, BookAction::Add | BookAction::Update) {
             return Ok(());
         }
 
-        let result = self
-            .check_price_precision(delta.order.price.precision, "delta order price")
-            .and_then(|()| {
-                self.check_size_precision(delta.order.size.precision, "delta order size")
-            });
+        self.check_price_precision(delta.order.price.precision, "delta order price")?;
+        self.check_size_precision(delta.order.size.precision, "delta order size")
+    }
 
-        if result.is_err() && self.config.l2_queue_policy.is_some() {
-            self.reject_l2_queue_delta(delta);
+    fn validate_l2_queue_batch(&self, deltas: &OrderBookDeltas) -> anyhow::Result<bool> {
+        let mut needs_side_resolution = false;
+        for delta in &deltas.deltas {
+            self.validate_book_delta_precision(delta)?;
+            if delta.instrument_id != self.book.instrument_id {
+                return Err(BookIntegrityError::InstrumentMismatch(
+                    self.book.instrument_id,
+                    delta.instrument_id,
+                )
+                .into());
+            }
+            needs_side_resolution |=
+                delta.action != BookAction::Clear && delta.order.side.is_none();
         }
-        result
+
+        Ok(needs_side_resolution)
     }
 
     /// Process the venues market for the given order book delta.
@@ -1726,7 +1736,12 @@ impl OrderMatchingEngine {
     pub fn process_order_book_delta(&mut self, delta: &OrderBookDelta) -> anyhow::Result<()> {
         log::debug!("Processing {delta}");
 
-        self.validate_book_delta_precision(delta)?;
+        if let Err(e) = self.validate_book_delta_precision(delta) {
+            if self.config.l2_queue_policy.is_some() {
+                self.reject_l2_queue_deltas(std::slice::from_ref(delta));
+            }
+            return Err(e);
+        }
 
         // L1 books are driven by top-of-book data only, ignore deltas
         if self.book_type == BookType::L1_MBP {
@@ -1792,21 +1807,18 @@ impl OrderMatchingEngine {
             .into());
         }
 
-        for delta in &deltas.deltas {
-            self.validate_book_delta_precision(delta)?;
+        if self.config.l2_queue_policy.is_some() {
+            self.apply_l2_queue_batch(deltas)?;
+            self.iterate(deltas.ts_init, AggressorSide::NoAggressor);
+            return Ok(());
+        } else {
+            for delta in &deltas.deltas {
+                self.validate_book_delta_precision(delta)?;
+            }
         }
 
         // L1 books are driven by top-of-book data only, ignore deltas
         if self.book_type == BookType::L1_MBP {
-            self.iterate(deltas.ts_init, AggressorSide::NoAggressor);
-            return Ok(());
-        }
-
-        if self.config.l2_queue_policy.is_some() {
-            for delta in &deltas.deltas {
-                self.apply_l2_queue_delta(delta)?;
-            }
-
             self.iterate(deltas.ts_init, AggressorSide::NoAggressor);
             return Ok(());
         }
@@ -1834,6 +1846,32 @@ impl OrderMatchingEngine {
         }
 
         self.iterate(deltas.ts_init, AggressorSide::NoAggressor);
+        Ok(())
+    }
+
+    fn apply_l2_queue_batch(&mut self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
+        let needs_side_resolution = match self.validate_l2_queue_batch(deltas) {
+            Ok(needs_side_resolution) => needs_side_resolution,
+            Err(e) => {
+                self.reject_l2_queue_deltas(&deltas.deltas);
+                return Err(e);
+            }
+        };
+
+        if needs_side_resolution {
+            // A side lookup may depend on earlier rows in this batch. Preserve
+            // the book's prefix on failure without resolving any queue credit.
+            let mut preview = self.book.clone();
+            if let Err(e) = preview.apply_deltas(deltas) {
+                self.reject_l2_queue_deltas(&deltas.deltas);
+                self.book = preview;
+                return Err(e.into());
+            }
+        }
+
+        for delta in &deltas.deltas {
+            self.apply_l2_queue_delta(delta)?;
+        }
         Ok(())
     }
 
@@ -2683,7 +2721,7 @@ impl OrderMatchingEngine {
                 }
                 AggressorSide::NoAggressor => {}
             }
-        } else {
+        } else if self.has_executable_l2_depth() {
             match aggressor_side {
                 AggressorSide::Sell => {
                     if let Some(ask) = original_ask
@@ -4498,11 +4536,13 @@ impl OrderMatchingEngine {
             .trigger_price()
             .expect("Stop order must have a trigger price");
 
-        if self.core.is_stop_matched_with_trigger_type(
-            order.order_side(),
-            stop_px,
-            order.trigger_type().unwrap_or(TriggerType::Default),
-        ) {
+        if self.has_executable_l2_depth()
+            && self.core.is_stop_matched_with_trigger_type(
+                order.order_side(),
+                stop_px,
+                order.trigger_type().unwrap_or(TriggerType::Default),
+            )
+        {
             if self.config.reject_stop_orders {
                 self.generate_order_rejected(order, self.in_market_rejection(order, "stop"));
                 return;
@@ -4535,11 +4575,13 @@ impl OrderMatchingEngine {
     }
 
     fn process_limit_if_touched_order(&mut self, order: &mut OrderAny) {
-        if self.core.is_touch_triggered_with_trigger_type(
-            order.order_side(),
-            order.trigger_price().unwrap(),
-            order.trigger_type().unwrap_or(TriggerType::Default),
-        ) {
+        if self.has_executable_l2_depth()
+            && self.core.is_touch_triggered_with_trigger_type(
+                order.order_side(),
+                order.trigger_price().unwrap(),
+                order.trigger_type().unwrap_or(TriggerType::Default),
+            )
+        {
             if self.config.reject_stop_orders {
                 self.generate_order_rejected(order, self.in_market_rejection(order, "trigger"));
                 return;
@@ -4674,6 +4716,16 @@ impl OrderMatchingEngine {
         self.iterate_with_mode(timestamp_ns, aggressor_side, OrderMatchMode::All);
     }
 
+    fn sync_l2_matching_quotes(&mut self) {
+        if self.has_executable_l2_depth() {
+            self.core.bid = self.book.best_bid_price();
+            self.core.ask = self.book.best_ask_price();
+        } else {
+            self.core.bid = None;
+            self.core.ask = None;
+        }
+    }
+
     fn iterate_with_mode(
         &mut self,
         timestamp_ns: UnixNanos,
@@ -4698,7 +4750,10 @@ impl OrderMatchingEngine {
         // `last_trade_size` gate covers the no-aggressor trade-tick path
         // where `process_trade_tick` overrides both sides to the trade
         // price; without it the override is undone here.
-        if aggressor_side == AggressorSide::NoAggressor && self.last_trade_size.is_none() {
+        let depth_is_executable = self.has_executable_l2_depth();
+        if !depth_is_executable {
+            self.sync_l2_matching_quotes();
+        } else if aggressor_side == AggressorSide::NoAggressor && self.last_trade_size.is_none() {
             if self.book_type == BookType::L1_MBP {
                 if let Some(bid) = self.book.best_bid_price() {
                     self.core.set_bid_raw(bid);
@@ -4711,14 +4766,13 @@ impl OrderMatchingEngine {
                 // L2/L3 books are authoritative. Assigning the complete options
                 // propagates an empty side before matching and prevents fills
                 // or triggers from a stale touch.
-                self.core.bid = self.book.best_bid_price();
-                self.core.ask = self.book.best_ask_price();
+                self.sync_l2_matching_quotes();
             }
         }
 
         let mut matched_order = false;
 
-        if self.market_status == MarketStatus::Open {
+        if self.market_status == MarketStatus::Open && depth_is_executable {
             // Process bid actions before snapshotting asks so cross-side
             // contingencies (OCO/OUO) mutate state between sides
             for action in self.core.iterate_bids() {
@@ -4850,8 +4904,7 @@ impl OrderMatchingEngine {
 
         // Restore core bid/ask to book values after iteration
         // (during trade execution, transient override was used for matching)
-        self.core.bid = self.book.best_bid_price();
-        self.core.ask = self.book.best_ask_price();
+        self.sync_l2_matching_quotes();
 
         // Process instrument expiration last so orders at the expiration tick
         // get a chance to fill before positions are closed.
@@ -7816,6 +7869,10 @@ impl OrderMatchingEngine {
     }
 
     fn trigger_limit_style_stop_order(&mut self, client_order_id: ClientOrderId, order: OrderAny) {
+        if !self.has_executable_l2_depth() {
+            return;
+        }
+
         if order.is_triggered().is_some_and(|triggered| triggered) {
             if self.config.l2_queue_policy.is_some() {
                 self.fill_resting_limit_order(client_order_id);
@@ -7847,12 +7904,7 @@ impl OrderMatchingEngine {
 
         let selected = self.config.l2_queue_policy.is_some();
         let event = self.create_order_triggered(&order);
-        let applied = if !selected && order.is_pending_cancel() {
-            // Preserve the stock attempt and its rejection during pending cancellation.
-            Err(OrderError::InvalidStateTransition.into())
-        } else {
-            self.cache.borrow_mut().update_order(&event)
-        };
+        let applied = self.cache.borrow_mut().update_order(&event);
         let order = match applied {
             Ok(activated) => activated,
             Err(e) => {
@@ -8731,7 +8783,7 @@ impl OrderMatchingEngine {
 
     fn create_order_triggered(&self, order: &OrderAny) -> OrderEventAny {
         let ts_now = self.clock.borrow().timestamp_ns();
-        OrderEventAny::Triggered(OrderTriggered::new(
+        let mut event = OrderTriggered::new(
             order.trader_id(),
             order.strategy_id(),
             order.instrument_id(),
@@ -8742,7 +8794,10 @@ impl OrderMatchingEngine {
             false,
             order.venue_order_id(),
             order.account_id(),
-        ))
+        );
+        event.preserve_pending_cancel =
+            self.config.l2_queue_policy.is_some() && order.is_pending_cancel();
+        OrderEventAny::Triggered(event)
     }
 
     fn generate_order_expired(&self, order: &OrderAny) {

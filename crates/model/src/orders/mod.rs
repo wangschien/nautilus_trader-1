@@ -268,7 +268,7 @@ impl OrderStatus {
             (Self::PendingCancel, OrderEventAny::Canceled(_)) => Self::Canceled,
             (Self::PendingCancel, OrderEventAny::Expired(_)) => Self::Expired,
             (Self::PendingCancel, OrderEventAny::Accepted(_)) => Self::Accepted,  // Allow failed cancel requests
-            (Self::PendingCancel, OrderEventAny::Triggered(_)) => Self::PendingCancel,
+            (Self::PendingCancel, OrderEventAny::Triggered(event)) if event.preserve_pending_cancel => Self::PendingCancel,
             (Self::PendingCancel, OrderEventAny::Updated(_)) => Self::PendingCancel,  // Handled by updated to restore previous_status
             (Self::PendingCancel, OrderEventAny::Filled(_)) => Self::Filled,
             (Self::PendingCancel, OrderEventAny::FillVoided(_)) => Self::PendingCancel,
@@ -896,14 +896,18 @@ impl OrderCore {
             return Err(OrderError::InvalidOrderEvent);
         }
 
-        if matches!(event, OrderEventAny::Triggered(_))
-            && self.status == OrderStatus::PendingCancel
-            && self
-                .events
-                .iter()
-                .any(|e| matches!(e, OrderEventAny::Triggered(_)))
+        if let OrderEventAny::Triggered(trigger) = &event
+            && trigger.preserve_pending_cancel
         {
-            return Err(OrderError::InvalidStateTransition);
+            if self.status != OrderStatus::PendingCancel
+                || self.instrument_id != trigger.instrument_id
+                || self
+                    .events
+                    .iter()
+                    .any(|e| matches!(e, OrderEventAny::Triggered(_)))
+            {
+                return Err(OrderError::InvalidStateTransition);
+            }
         }
 
         match &event {
@@ -1130,7 +1134,7 @@ impl OrderCore {
             OrderEventAny::PendingCancel(event) => {
                 Some((OrderStatus::PendingCancel, event.causation_id))
             }
-            OrderEventAny::Triggered(_) if source_status == OrderStatus::PendingCancel => {
+            OrderEventAny::Triggered(event) if event.preserve_pending_cancel => {
                 self.pending_previous_status = Some(OrderStatus::Triggered);
                 return;
             }
@@ -6465,8 +6469,12 @@ mod tests {
     }
 
     #[rstest]
-    fn test_trigger_preserves_pending_cancel_and_cancel_denial_restores_activation() {
-        let mut order = OrderTestBuilder::new(OrderType::StopLimit)
+    fn test_trigger_preserves_pending_cancel_and_cancel_denial_restores_activation(
+        #[values(OrderType::StopLimit, OrderType::LimitIfTouched)] order_type: OrderType,
+        #[values(false, true)] pending: bool,
+        #[values(false, true)] marked: bool,
+    ) {
+        let mut order = OrderTestBuilder::new(order_type)
             .instrument_id(InstrumentId::test_default())
             .quantity(Quantity::from(10))
             .price(Price::from("98.00"))
@@ -6479,30 +6487,52 @@ mod tests {
             ))
             .unwrap();
         let cancel = UUID4::new();
-        order
-            .apply(OrderEventAny::PendingCancel(OrderPendingCancel {
-                causation_id: Some(cancel),
-                ..OrderPendingCancelSpec::builder().build()
-            }))
-            .unwrap();
+        if pending {
+            order
+                .apply(OrderEventAny::PendingCancel(OrderPendingCancel {
+                    causation_id: Some(cancel),
+                    ..OrderPendingCancelSpec::builder().build()
+                }))
+                .unwrap();
+        }
 
-        let triggered = OrderEventAny::Triggered(OrderTriggeredSpec::builder().build());
-        order.apply(triggered.clone()).unwrap();
-        assert!(order.apply(triggered).is_err());
-        assert_eq!(order.is_triggered(), Some(true));
-        assert_eq!(order.status(), OrderStatus::PendingCancel);
-        assert!(order.has_pending_cancel_command());
+        let mut trigger = OrderTriggeredSpec::builder()
+            .instrument_id(order.instrument_id())
+            .build();
+        trigger.preserve_pending_cancel = marked;
+        let event = OrderEventAny::Triggered(trigger);
+        let triggered = pending == marked;
+        let events_before = order.events().len();
+        assert_eq!(order.apply(event.clone()).is_ok(), triggered);
+        assert!(matches!(
+            order.apply(event),
+            Err(OrderError::InvalidStateTransition)
+        ));
+        assert_eq!(order.events().len(), events_before + usize::from(triggered));
+        assert_eq!(order.is_triggered(), Some(triggered));
+        assert_eq!(order.has_pending_cancel_command(), pending);
+        if pending {
+            assert_eq!(order.status(), OrderStatus::PendingCancel);
+            order
+                .apply(OrderEventAny::CancelDenied(
+                    OrderCancelDeniedSpec::builder()
+                        .causation_id(cancel)
+                        .build(),
+                ))
+                .unwrap();
+        }
 
-        order
-            .apply(OrderEventAny::CancelDenied(
-                OrderCancelDeniedSpec::builder()
-                    .causation_id(cancel)
-                    .build(),
-            ))
-            .unwrap();
-        assert_eq!(order.status(), OrderStatus::Triggered);
-        assert_eq!(order.is_triggered(), Some(true));
-        assert!(!order.has_pending_cancel_command());
+        let expected = if triggered {
+            OrderStatus::Triggered
+        } else {
+            OrderStatus::Accepted
+        };
+        assert_eq!(order.status(), expected);
+        let events = serde_json::to_vec(&order.events()).unwrap();
+        let replay = OrderAny::from_events(serde_json::from_slice(&events).unwrap()).unwrap();
+        assert_eq!(replay.status(), expected);
+        assert_eq!(replay.is_triggered(), Some(triggered));
+        assert!(!replay.has_pending_cancel_command());
     }
 
     #[rstest]

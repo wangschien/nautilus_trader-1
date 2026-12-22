@@ -14,7 +14,14 @@
 // -------------------------------------------------------------------------------------------------
 
 use nautilus_common::{clock::Clock, messages::execution::CancelOrder};
-use nautilus_model::instruments::stubs::binary_option;
+use nautilus_model::{
+    events::{
+        OrderPendingCancel,
+        order::spec::{OrderCancelDeniedSpec, OrderPendingCancelSpec, OrderTriggeredSpec},
+    },
+    instruments::stubs::binary_option,
+    orders::OrderError,
+};
 
 use super::*;
 use crate::matching_engine::{
@@ -1831,4 +1838,314 @@ fn audit_snapshot_matches_only_the_completed_book() {
     r.set(3, ASK, "0.490", "1.00");
     assert_eq!(r.order("B").is_triggered(), Some(true));
     r.assert_order("B", None, "1.00");
+}
+
+#[rstest]
+fn rejected_batch_keeps_each_stated_loss_protected(
+    #[values(T, P, F)] policy: L2QueuePolicy,
+    #[values(BID, ASK)] side: OrderSide,
+    #[values(
+        "own",
+        "bad_first",
+        "bad_last",
+        "missing_side_first",
+        "missing_side_last",
+        "valid",
+        "separate"
+    )]
+    shape: &str,
+    #[values(false, true)] split: bool,
+    #[values(false, true)] observed: bool,
+) {
+    let mut r = Replay::with_policy(Some(policy), observed);
+    let (limit, other, hit, bid, ask) = if side == BID {
+        (LIMIT, "0.510", AggressorSide::Sell, "5.00", "7.00")
+    } else {
+        ("0.510", LIMIT, AggressorSide::Buy, "7.00", "5.00")
+    };
+    r.snapshot(1, "7.00", "7.00");
+    let opposite = if side == BID { ASK } else { BID };
+    let mut loss = r.delta(2, BookAction::Update, side, limit, "5.00", 0);
+    let mut bad = r.delta(2, BookAction::Update, opposite, other, "8.00", 128);
+    if shape == "own" {
+        loss.order.size = Quantity::from("5.000");
+    }
+    if matches!(shape, "bad_first" | "bad_last" | "separate") {
+        bad.order.size = Quantity::from("8.000");
+    }
+    if matches!(shape, "missing_side_first" | "missing_side_last") {
+        bad.action = BookAction::Add;
+        bad.order.side = None;
+        bad.order.order_id = 0;
+    }
+    let bad_first = matches!(shape, "bad_first" | "missing_side_first");
+    if bad_first {
+        std::mem::swap(&mut loss.sequence, &mut bad.sequence);
+        std::mem::swap(&mut loss.ts_init, &mut bad.ts_init);
+        std::mem::swap(&mut loss.flags, &mut bad.flags);
+    }
+    let id = r.engine.instrument.id();
+    if shape == "separate" {
+        r.engine.process_order_book_delta(&loss).unwrap();
+        assert!(r.engine.process_order_book_delta(&bad).is_err());
+    } else {
+        let rows = if bad_first {
+            vec![bad, loss]
+        } else {
+            vec![loss, bad]
+        };
+        let result = r
+            .engine
+            .process_order_book_deltas(&OrderBookDeltas::new(id, rows));
+        assert_eq!(result.is_ok(), shape == "valid");
+    }
+    r.snapshot(3, bid, ask);
+    r.submit("REST", side, limit, "1.00", TimeInForce::Gtc);
+    r.assert_order("REST", Some("5.00"), "0.00");
+    if split {
+        r.print(2, limit, "0.80", hit, "OLD1");
+        r.print(2, limit, "1.20", hit, "OLD2");
+    } else {
+        r.print(2, limit, "2.00", hit, "OLD");
+    }
+    r.assert_order("REST", Some("5.00"), "0.00");
+    assert_eq!(
+        r.count("pre_insertion_volume_withheld"),
+        Quantity::from("2.00").raw() as u128,
+    );
+    r.set(4, side, limit, "5.40");
+    r.print(4, limit, "3.40", hit, "FRESH");
+    r.assert_order("REST", Some("1.60"), "0.00");
+    r.close_ms(5);
+    r.assert_order("REST", Some("1.60"), "0.00");
+    assert!(r.observations("stale_execution").is_empty());
+    assert!(r.observations("cancellation_credit").is_empty());
+}
+
+#[rstest]
+fn pending_cancel_activation_is_scoped_to_the_selected_venue(
+    #[values(None, Some(T), Some(P), Some(F))] policy: Option<L2QueuePolicy>,
+    #[values(OrderType::StopLimit, OrderType::LimitIfTouched)] order_type: OrderType,
+    #[values(BID, ASK)] side: OrderSide,
+    #[values(false, true)] pending: bool,
+) {
+    let mut r = Replay::with_policy(policy, true);
+    r.snapshot(1, "2.00", "2.00");
+    let (opposite, start, trigger, limit) = match (order_type, side) {
+        (OrderType::StopLimit, BID) => (ASK, "0.510", "0.520", "0.500"),
+        (OrderType::StopLimit, ASK) => (BID, LIMIT, "0.490", "0.510"),
+        (OrderType::LimitIfTouched, BID) => (ASK, "0.510", "0.505", "0.505"),
+        (OrderType::LimitIfTouched, ASK) => (BID, LIMIT, "0.505", "0.505"),
+        _ => unreachable!(),
+    };
+    let mut order = OrderTestBuilder::new(order_type)
+        .instrument_id(r.engine.instrument.id())
+        .client_order_id(ClientOrderId::from("REST"))
+        .side(side)
+        .price(Price::from(limit))
+        .trigger_price(Price::from(trigger))
+        .trigger_type(if order_type == OrderType::StopLimit {
+            TriggerType::BidAsk
+        } else {
+            TriggerType::LastPrice
+        })
+        .quantity(Quantity::from("1.00"))
+        .time_in_force(TimeInForce::Gtc)
+        .submit(true)
+        .build();
+    let id = order.client_order_id();
+    process_cached_order(&mut r.engine, &mut order, AccountId::from("SIM-001"));
+    let cancel_id = UUID4::new();
+    if pending {
+        let event = OrderEventAny::PendingCancel(OrderPendingCancel {
+            causation_id: Some(cancel_id),
+            ..OrderPendingCancelSpec::builder()
+                .instrument_id(order.instrument_id())
+                .client_order_id(id)
+                .build()
+        });
+        r.engine.cache.borrow_mut().update_order(&event).unwrap();
+        let unmarked = OrderEventAny::Triggered(
+            OrderTriggeredSpec::builder()
+                .instrument_id(order.instrument_id())
+                .client_order_id(id)
+                .build(),
+        );
+        let count = r.order("REST").events().len();
+        assert!(matches!(
+            r.engine
+                .cache
+                .borrow_mut()
+                .update_order(&unmarked)
+                .unwrap_err()
+                .downcast_ref(),
+            Some(OrderError::InvalidStateTransition)
+        ));
+        assert_eq!(r.order("REST").events().len(), count);
+    }
+
+    // The fixture's handler checks selected pre-application. The unset
+    // pending-cancel case instead dispatches a stock rejected event.
+    if pending && policy.is_none() {
+        let cache = r.engine.cache.clone();
+        let events = r.events.clone();
+        r.engine.set_event_handler(Rc::new(move |event| {
+            assert!(matches!(event, OrderEventAny::Triggered(_)));
+            assert!(cache.borrow_mut().update_order(&event).is_err());
+            events.borrow_mut().push(event);
+        }));
+    }
+    if order_type == OrderType::StopLimit {
+        r.delete(2, opposite, start);
+        r.set(2, opposite, trigger, "2.00");
+    } else {
+        let aggressor = if side == BID {
+            AggressorSide::Buy
+        } else {
+            AggressorSide::Sell
+        };
+        r.print(2, trigger, "1.00", aggressor, "TRIGGER");
+    }
+    let triggered = !pending || policy.is_some();
+    assert_eq!(r.order("REST").is_triggered(), Some(triggered));
+    assert_eq!(r.order("REST").has_pending_cancel_command(), pending);
+    let event = r
+        .events
+        .borrow()
+        .iter()
+        .find(|event| matches!(event, OrderEventAny::Triggered(_)))
+        .unwrap()
+        .clone();
+    let count = r.order("REST").events().len();
+    assert!(r.engine.cache.borrow_mut().update_order(&event).is_err());
+    assert_eq!(r.order("REST").events().len(), count);
+
+    if triggered {
+        r.set(3, BID, "0.450", "2.00");
+        assert_eq!(
+            r.order("REST")
+                .events()
+                .iter()
+                .filter(|event| matches!(event, OrderEventAny::Triggered(_)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            r.events
+                .borrow()
+                .iter()
+                .filter(|event| matches!(event, OrderEventAny::Triggered(_)))
+                .count(),
+            1
+        );
+    }
+    if pending {
+        let deny = OrderEventAny::CancelDenied(
+            OrderCancelDeniedSpec::builder()
+                .instrument_id(order.instrument_id())
+                .client_order_id(id)
+                .causation_id(cancel_id)
+                .build(),
+        );
+        r.engine.cache.borrow_mut().update_order(&deny).unwrap();
+    }
+    let order = r.order("REST");
+    let expected = if triggered {
+        OrderStatus::Triggered
+    } else {
+        OrderStatus::Accepted
+    };
+    assert_eq!(order.status(), expected);
+    assert!(!order.has_pending_cancel_command());
+    let replay = OrderAny::from_events(order.events().into_iter().cloned().collect()).unwrap();
+    assert_eq!(replay.status(), expected);
+    assert_eq!(replay.is_triggered(), Some(triggered));
+}
+
+#[rstest]
+fn provisional_snapshot_quotes_cannot_activate_or_fill(
+    #[values(T, P, F)] policy: L2QueuePolicy,
+    #[values(BID, ASK)] side: OrderSide,
+    #[values(false, true)] batch: bool,
+    #[values(false, true)] pending: bool,
+    #[values("withdraw", "supersede", "survive")] completion: &str,
+) {
+    let mut r = Replay::new(policy);
+    r.snapshot(1, "2.00", "2.00");
+    let opposite = if side == BID { ASK } else { BID };
+    let (own, away) = if side == BID {
+        (LIMIT, "0.510")
+    } else {
+        ("0.510", LIMIT)
+    };
+    let cross = "0.505";
+    let mut order = OrderTestBuilder::new(OrderType::LimitIfTouched)
+        .instrument_id(r.engine.instrument.id())
+        .client_order_id(ClientOrderId::from("CONDITIONAL"))
+        .side(side)
+        .price(Price::from(cross))
+        .trigger_price(Price::from(cross))
+        .trigger_type(TriggerType::BidAsk)
+        .quantity(Quantity::from("1.00"))
+        .time_in_force(TimeInForce::Gtc)
+        .submit(true)
+        .build();
+    process_cached_order(&mut r.engine, &mut order, AccountId::from("SIM-001"));
+    if pending {
+        let event = OrderEventAny::PendingCancel(
+            OrderPendingCancelSpec::builder()
+                .instrument_id(order.instrument_id())
+                .client_order_id(order.client_order_id())
+                .build(),
+        );
+        r.engine.cache.borrow_mut().update_order(&event).unwrap();
+    }
+
+    let snapshot = RecordFlag::F_SNAPSHOT as u8;
+    let last = RecordFlag::F_LAST as u8;
+    let iid = r.engine.instrument.id();
+    let clear = r.delta(2, BookAction::Clear, side, own, "0.00", snapshot);
+    let own_row = r.delta(2, BookAction::Add, side, own, "2.00", snapshot);
+    let provisional = r.delta(2, BookAction::Add, opposite, cross, "1.00", snapshot);
+    let apply = |r: &mut Replay, rows: Vec<OrderBookDelta>| {
+        if batch {
+            r.engine
+                .process_order_book_deltas(&OrderBookDeltas::new(iid, rows))
+                .unwrap();
+        } else {
+            for row in rows {
+                r.engine.process_order_book_delta(&row).unwrap();
+            }
+        }
+    };
+    apply(&mut r, vec![clear, own_row, provisional]);
+    assert_eq!(r.order("CONDITIONAL").is_triggered(), Some(false));
+    assert_eq!(r.order("CONDITIONAL").has_pending_cancel_command(), pending);
+    r.submit("IOC", side, cross, "1.00", TimeInForce::Ioc);
+    assert_eq!(r.order("IOC").status(), OrderStatus::Canceled);
+    r.assert_order("IOC", None, "0.00");
+
+    let mut end = Vec::new();
+    if completion == "supersede" {
+        end.push(r.delta(3, BookAction::Clear, side, own, "0.00", snapshot));
+        end.push(r.delta(3, BookAction::Add, side, own, "2.00", snapshot));
+    } else if completion == "withdraw" {
+        end.push(r.delta(2, BookAction::Delete, opposite, cross, "0.00", snapshot));
+    }
+    end.push(r.delta(3, BookAction::Add, opposite, away, "1.00", snapshot | last));
+    apply(&mut r, end);
+    let survived = completion == "survive";
+    assert_eq!(r.order("CONDITIONAL").is_triggered(), Some(survived));
+    assert_eq!(
+        r.order("CONDITIONAL").has_pending_cancel_command(),
+        pending && !survived,
+    );
+    r.assert_order("CONDITIONAL", None, if survived { "1.00" } else { "0.00" });
+    r.assert_order("IOC", None, "0.00");
+    assert_eq!(r.order("IOC").status(), OrderStatus::Canceled);
+
+    let fill_count = r.events.borrow().iter().filter(|event| {
+        matches!(event, OrderEventAny::Filled(fill) if fill.liquidity_side == LiquiditySide::Taker && fill.last_px == Price::from(cross))
+    }).count();
+    assert_eq!(fill_count, usize::from(survived));
 }

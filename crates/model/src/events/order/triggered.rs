@@ -71,6 +71,9 @@ pub struct OrderTriggered {
     /// The causation ID associated with the event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub causation_id: Option<UUID4>,
+    /// Whether the venue activated the order while its cancel was still pending.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preserve_pending_cancel: bool,
 }
 
 impl OrderTriggered {
@@ -101,6 +104,7 @@ impl OrderTriggered {
             venue_order_id,
             account_id,
             causation_id: None,
+            preserve_pending_cancel: false,
         }
     }
 }

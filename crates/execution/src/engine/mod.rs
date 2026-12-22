@@ -4070,21 +4070,7 @@ impl ExecutionEngine {
         event: &OrderEventAny,
         send_portfolio_update: bool,
     ) -> Option<OrderAny> {
-        let result = {
-            let mut cache = self.cache.borrow_mut();
-
-            // Selected venue activation is applied before dispatch. A trigger
-            // arriving through the event bus keeps the stock pending-cancel rule.
-            if matches!(event, OrderEventAny::Triggered(_))
-                && cache
-                    .order(&client_order_id)
-                    .is_some_and(|order| order.is_pending_cancel())
-            {
-                Err(OrderError::InvalidStateTransition.into())
-            } else {
-                cache.update_order(event)
-            }
-        };
+        let result = { self.cache.borrow_mut().update_order(event) };
 
         let order = match result {
             Ok(order) => order,
