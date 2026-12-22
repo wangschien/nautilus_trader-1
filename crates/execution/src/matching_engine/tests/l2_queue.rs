@@ -497,8 +497,6 @@ fn l2_queue_quarantines_unknown_and_gates_cross_and_strict_throughs() {
     r.assert_order("BID", Some("2.00"), "0.00");
     r.print(3, LIMIT, "5.00", AggressorSide::Buy, "OPPOSITE");
     r.set(3, BID, LIMIT, "1.50");
-    r.set(4, ASK, LIMIT, "3.00");
-    r.set(4, ASK, LIMIT, "0.50");
     r.set(4, BID, LIMIT, "0.50");
     r.print(4, LIMIT, "1.00", AggressorSide::NoAggressor, "UNKNOWN");
     r.close_ms(5);
@@ -539,6 +537,20 @@ fn l2_queue_quarantines_unknown_and_gates_cross_and_strict_throughs() {
         })
         .collect();
     assert_eq!(fills, [Price::from(LIMIT)]);
+}
+
+#[rstest]
+fn audit_opposite_side_depth_loss(#[values(T, P, F)] policy: L2QueuePolicy) {
+    let mut r = Replay::new(policy);
+    r.snapshot(1, "2.00", "1.00");
+    r.submit("B", BID, LIMIT, "1.00", TimeInForce::Gtc);
+    r.set(2, ASK, LIMIT, "3.00");
+    r.set(2, ASK, LIMIT, "1.00");
+    r.close_ms(3);
+    r.assert_order("B", Some("2.00"), "0.00");
+    assert_eq!(r.count("cancellation_credit"), 0);
+    assert_eq!(r.count("resolved_drop_count"), 1);
+    assert_eq!(r.count("unknown_aggressor_prints"), 0);
 }
 
 #[rstest]
@@ -672,9 +684,57 @@ fn audit_native_diagnostics(#[case] on: bool) {
                 && fill.liquidity_side == LiquiditySide::Maker
     ));
     if on {
-        assert!(r.engine.queue_state.as_ref().unwrap().intervals.is_empty());
+        let state = r.engine.queue_state.as_ref().unwrap();
+        assert!(state.intervals.is_empty());
         assert_eq!(r.count("maker_fill"), 0);
+        let diag = r.engine.queue_diagnostics().unwrap();
+        let [observed] = diag.unranked_maker_fills else {
+            panic!("Expected one unranked Maker fill");
+        };
+        assert_eq!(observed.order_id, ClientOrderId::from("B"));
+        assert_eq!(observed.side, BID);
+        assert_eq!(observed.price, Price::from(LIMIT).raw());
+        assert_eq!(observed.quantity, Quantity::from("1.00").raw());
+        assert_eq!(observed.reason, "missing_queue_rank");
     }
+}
+
+#[test]
+fn audit_native_retired_rank_partial_fill_then_cancel() {
+    let mut r = Replay::with_policy(None, true);
+    r.snapshot(1, "1.00", "1.00");
+    r.submit("B", BID, LIMIT, "1.00", TimeInForce::Gtc);
+    let mut instrument = binary_option();
+    instrument.price_increment = Price::from("0.005");
+    r.engine
+        .update_instrument(InstrumentAny::BinaryOption(instrument))
+        .unwrap();
+    r.snapshot(2, "1.00", "1.00");
+    r.print(3, LIMIT, "0.40", AggressorSide::Sell, "PARTIAL");
+    r.assert_order("B", None, "0.40");
+    r.cancel("B");
+    assert_eq!(r.order("B").status(), OrderStatus::Canceled);
+    assert_eq!(r.count("snapshot"), 1);
+    assert_eq!(r.count("remove"), 1);
+    assert_eq!(r.count("maker_fill"), 0);
+    assert!(r.engine.queue_state.as_ref().unwrap().intervals.is_empty());
+    let events = r.events.borrow();
+    let [
+        OrderEventAny::Accepted(_),
+        OrderEventAny::Filled(fill),
+        OrderEventAny::Canceled(_),
+    ] = events.as_slice()
+    else {
+        panic!("Expected acceptance, partial fill, and cancellation");
+    };
+    assert_eq!(fill.liquidity_side, LiquiditySide::Maker);
+    let diag = r.engine.queue_diagnostics().unwrap();
+    let [observed] = diag.unranked_maker_fills else {
+        panic!("Expected one unranked Maker fill");
+    };
+    assert_eq!(observed.order_id, fill.client_order_id);
+    assert_eq!(observed.ts_init, fill.ts_init);
+    assert_eq!(observed.quantity, Quantity::from("0.40").raw());
 }
 
 #[test]
@@ -834,6 +894,63 @@ fn audit_stale_at_confirmation(#[case] advance_book: bool) {
     r.assert_order("B", Some("0.00"), "0.40");
     assert_eq!(r.count("stale_execution"), 1);
     assert_eq!(r.count("matched_pair_count"), 1);
+    assert_eq!(r.count("cancellation_credit"), 0);
+}
+
+#[rstest]
+fn audit_stale_exact_across_continuous_replacement(
+    #[values(T, P, F)] policy: L2QueuePolicy,
+    #[values(false, true)] replacement_after_print: bool,
+    #[values(1, 2)] snapshot_ms: u64,
+) {
+    let mut r = Replay::new(policy);
+    r.snapshot(1, "2.00", "1.00");
+    if !replacement_after_print {
+        r.snapshot(snapshot_ms, "2.00", "1.00");
+    }
+    r.print(2, LIMIT, "2.00", AggressorSide::Sell, "BEFORE");
+    if replacement_after_print {
+        r.snapshot(snapshot_ms, "2.00", "1.00");
+    }
+    r.submit("B", BID, LIMIT, "1.00", TimeInForce::Gtc);
+    r.assert_order("B", Some("2.00"), "0.00");
+    r.delete(2, BID, LIMIT);
+    r.assert_order("B", Some("0.00"), "0.00");
+    let corrections = r.observations("stale_execution");
+    assert_eq!(corrections.len(), 1);
+    assert_eq!(corrections[0].quantity, Quantity::from("2.00").raw());
+    assert_eq!(corrections[0].delay_ns, Some(0));
+    r.print(3, LIMIT, "0.40", AggressorSide::Sell, "AFTER");
+    r.assert_order("B", Some("0.00"), "0.40");
+    assert!(matches!(
+        r.events.borrow().as_slice(),
+        [OrderEventAny::Accepted(_), OrderEventAny::Filled(fill)]
+            if fill.liquidity_side == LiquiditySide::Maker
+                && fill.last_qty == Quantity::from("0.40")
+                && fill.last_px == Price::from(LIMIT)
+    ));
+    r.close_ms(4);
+    assert_eq!(r.count("stale_execution"), 1);
+    assert_eq!(r.count("matched_pair_count"), 1);
+    assert_eq!(r.count("cancellation_credit"), 0);
+}
+
+#[test]
+fn audit_stale_exact_cannot_cross_book_invalidation() {
+    let mut r = Replay::new(F);
+    r.snapshot(1, "2.00", "1.00");
+    r.print(2, LIMIT, "2.00", AggressorSide::Sell, "BEFORE");
+    let clear = r.delta(2, BookAction::Clear, BID, LIMIT, "0.00", 0);
+    r.engine.process_order_book_delta(&clear).unwrap();
+    r.snapshot(2, "2.00", "1.00");
+    r.submit("B", BID, LIMIT, "1.00", TimeInForce::Gtc);
+    r.delete(2, BID, LIMIT);
+    r.assert_order("B", Some("2.00"), "0.00");
+    r.print(3, LIMIT, "0.40", AggressorSide::Sell, "AFTER");
+    r.close_ms(4);
+    r.assert_order("B", Some("1.60"), "0.00");
+    assert_eq!(r.count("matched_pair_count"), 1);
+    assert_eq!(r.count("stale_execution"), 0);
     assert_eq!(r.count("cancellation_credit"), 0);
 }
 

@@ -22,6 +22,7 @@ use nautilus_core::UnixNanos;
 use nautilus_model::{
     data::{OrderBookDelta, TradeTick},
     enums::{AggressorSide, BookAction, LiquiditySide, OrderSide, RecordFlag},
+    events::OrderFilled,
     identifiers::{ClientOrderId, TradeId},
     instruments::Instrument,
     orders::{Order, OrderAny, OrderCore},
@@ -53,7 +54,21 @@ pub(super) struct QueueInterval {
     pub start_ordinal: u64,
     pub start_ts_init: UnixNanos,
     pub start_book_snapshot: u64,
+    #[serde(skip)]
+    start_book_snapshot_ms: u64,
     pub known_depth: bool,
+}
+
+impl QueueInterval {
+    fn snapshot_allows_stale_print(&self, print: QueuePrint, exact: bool) -> bool {
+        if exact {
+            // A continuous snapshot received after the print can still be older
+            // on the venue. Equal venue milliseconds leave the exact pair eligible.
+            exchange_ms(print.tick.ts_event) >= self.start_book_snapshot_ms
+        } else {
+            print.ordinal > self.start_book_snapshot
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -199,6 +214,16 @@ pub(super) struct QueueDiagnosticEvent {
 }
 
 #[derive(Debug, Serialize)]
+pub(super) struct UnrankedMakerFill {
+    pub(super) order_id: ClientOrderId,
+    pub(super) side: OrderSide,
+    pub(super) price: PriceRaw,
+    pub(super) quantity: QuantityRaw,
+    pub(super) ts_init: UnixNanos,
+    pub(super) reason: &'static str,
+}
+
+#[derive(Debug, Serialize)]
 struct LateEvent {
     kind: &'static str,
     ordinal: u64,
@@ -213,6 +238,8 @@ struct LateEvent {
 #[derive(Debug, Serialize)]
 pub struct QueueDiagnostics<'a> {
     pub(super) events: &'a [QueueDiagnosticEvent],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub(super) unranked_maker_fills: &'a [UnrankedMakerFill],
     late_event_samples: &'a [LateEvent],
     pub(super) counters: &'a BTreeMap<&'static str, u128>,
     pub(super) pending_drop_count: usize,
@@ -232,6 +259,8 @@ pub(super) struct QueueState {
     closed_before_ms: u64,
     sequence: u64,
     snapshot_in_progress: bool,
+    last_book_invalidation: u64,
+    book_snapshot_ms: u64,
     pub initialized: bool,
     pub book_snapshot: u64,
     pub ordinal: u64,
@@ -241,6 +270,7 @@ pub(super) struct QueueState {
     pub fractions: IndexMap<ClientOrderId, BigRational>,
     pub collect: bool,
     pub events: Vec<QueueDiagnosticEvent>,
+    unranked_maker_fills: Vec<UnrankedMakerFill>,
     pub counters: BTreeMap<&'static str, u128>,
 }
 
@@ -262,6 +292,7 @@ impl QueueState {
         }
         self.initialized = false;
         self.snapshot_in_progress = false;
+        self.last_book_invalidation = self.ordinal;
         self.sequence = 0;
         for interval in self.intervals.values_mut() {
             interval.known_depth = false;
@@ -340,6 +371,7 @@ impl QueueState {
 
         if top_only {
             self.initialized = false;
+            self.last_book_invalidation = self.ordinal;
             if exposed {
                 self.count("incomplete_depth_updates", 1_u64);
             }
@@ -348,6 +380,9 @@ impl QueueState {
         if clear {
             self.initialized = false;
             self.snapshot_in_progress = snapshot;
+            if !snapshot {
+                self.last_book_invalidation = self.ordinal;
+            }
             if exposed && !snapshot {
                 self.count("unreconciled_book_resets", 1_u64);
             }
@@ -357,6 +392,7 @@ impl QueueState {
             self.snapshot_in_progress = false;
             self.initialized = !top_only;
             self.book_snapshot = self.ordinal;
+            self.book_snapshot_ms = ms;
         }
 
         let size = before.saturating_sub(after);
@@ -388,10 +424,11 @@ impl QueueState {
             .values()
             .find(|i| i.price == price && i.side == side && i.known_depth)?;
 
-        if !group
-            .prints
-            .iter()
-            .any(|p| p.ordinal <= interval.start_ordinal)
+        if !self.initialized
+            || !group
+                .prints
+                .iter()
+                .any(|p| p.ordinal <= interval.start_ordinal)
         {
             return None;
         }
@@ -404,7 +441,10 @@ impl QueueState {
             .into_iter()
             .find(|m| m.drop == drop_index)?;
         let print = group.prints[matched.print];
-        if print.ordinal <= interval.start_book_snapshot || print.ordinal > interval.start_ordinal {
+        if print.ordinal <= self.last_book_invalidation
+            || print.ordinal > interval.start_ordinal
+            || !interval.snapshot_allows_stale_print(print, true)
+        {
             return None;
         }
 
@@ -585,12 +625,18 @@ impl QueueState {
                     self.count("depth_first_pair_count", 1_u64);
                     self.count("depth_first_matched_quantity", m.size);
                 }
-                if !group.drops[m.drop].stale_confirmed
+                let drop = group.drops[m.drop];
+                let print = group.prints[m.print];
+                if !drop.stale_confirmed
+                    && self.initialized
                     && let Some(interval) = interval
-                    && group.prints[m.print].ordinal <= interval.start_ordinal
-                    && group.drops[m.drop].ordinal > interval.start_ordinal
+                    && interval.known_depth
+                    && print.ordinal > self.last_book_invalidation
+                    && print.ordinal <= interval.start_ordinal
+                    && drop.ordinal > interval.start_ordinal
                 {
-                    if group.prints[m.print].ordinal > interval.start_book_snapshot {
+                    let exact = m.size == drop.size && m.size == print.tick.size.raw();
+                    if interval.snapshot_allows_stale_print(print, exact) {
                         stale_execution[m.drop] += m.size;
                     } else {
                         self.count("stale_execution_across_snapshot", m.size);
@@ -712,6 +758,7 @@ impl QueueState {
     pub(super) fn diagnostics(&self) -> QueueDiagnostics<'_> {
         QueueDiagnostics {
             events: &self.events,
+            unranked_maker_fills: &self.unranked_maker_fills,
             late_event_samples: &self.late_event_samples,
             counters: &self.counters,
             pending_drop_count: self.groups.values().map(|g| g.drops.len()).sum(),
@@ -884,6 +931,7 @@ impl OrderMatchingEngine {
             start_ordinal: state.ordinal,
             start_ts_init: now,
             start_book_snapshot: state.book_snapshot,
+            start_book_snapshot_ms: state.book_snapshot_ms,
             known_depth,
         };
         state.intervals.insert(interval.order_id, interval);
@@ -1131,22 +1179,31 @@ impl OrderMatchingEngine {
         }
     }
 
-    pub(super) fn record_queue_fill(
-        &mut self,
-        order: &OrderAny,
-        quantity: QuantityRaw,
-        liquidity_side: LiquiditySide,
-    ) {
-        let id = order.client_order_id();
-        if liquidity_side != LiquiditySide::Maker {
+    pub(super) fn record_queue_fill(&mut self, fill: &OrderFilled) {
+        if fill.liquidity_side != LiquiditySide::Maker {
             return;
         }
-        let state = self.queue_state.as_ref().unwrap();
-        let Some(interval) = state.intervals.get(&id).copied() else {
-            return;
-        };
 
-        let Some(&(_, ahead)) = self.queue_ahead_total.get(&id) else {
+        let id = fill.client_order_id;
+        let quantity = fill.last_qty.raw();
+        let state = self.queue_state.as_mut().unwrap();
+        let interval = state.intervals.get(&id).copied();
+        let rank = self.queue_ahead_total.get(&id);
+        let (Some(interval), Some(&(_, ahead))) = (interval, rank) else {
+            if self.config.l2_queue_policy.is_none() && state.collect {
+                state.unranked_maker_fills.push(UnrankedMakerFill {
+                    order_id: id,
+                    side: fill.order_side,
+                    price: fill.last_px.raw(),
+                    quantity,
+                    ts_init: fill.ts_init,
+                    reason: if rank.is_none() {
+                        "missing_queue_rank"
+                    } else {
+                        "missing_queue_interval"
+                    },
+                });
+            }
             return;
         };
         if self.config.l2_queue_policy.is_some() {

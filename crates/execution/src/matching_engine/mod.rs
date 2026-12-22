@@ -4378,8 +4378,8 @@ impl OrderMatchingEngine {
                 self.snapshot_queue_position(&resting, limit_px);
             }
 
-            // If fill didn't execute (e.g. all liquidity consumed), revert to
-            // maker so the fill model check applies on subsequent iterations
+            // Restore Maker for subsequent iterations. Selected queues also
+            // derive it from the rank when a deferred taker event arrives later.
             if self.core.order_exists(order.client_order_id())
                 && let Some(mut order) = self.cache.borrow_mut().order_mut(&order.client_order_id())
             {
@@ -5458,6 +5458,11 @@ impl OrderMatchingEngine {
         if l2_maker && !self.queue_excess.contains_key(&order.client_order_id()) {
             return;
         }
+        if l2_maker {
+            // A deferred taker fill can overwrite the cache after a remainder
+            // has joined the queue. The eligible print determines this fill's side.
+            order.set_liquidity_side(LiquiditySide::Maker);
+        }
 
         if !self.prepare_order_fill(&mut order) {
             return;
@@ -6410,10 +6415,6 @@ impl OrderMatchingEngine {
             .borrow_mut()
             .insert(order.client_order_id(), new_filled_qty);
 
-        if self.queue_state.is_some() {
-            self.record_queue_fill(order, last_qty.raw(), liquidity_side);
-        }
-
         let venue_order_id = self.ids_generator.get_venue_order_id(order).unwrap();
         self.generate_order_filled(
             order,
@@ -7069,6 +7070,8 @@ impl OrderMatchingEngine {
 
             self.fill_limit_order(client_order_id);
 
+            // A surviving selected order restores Maker here for synchronous
+            // delivery. Its queue rank governs later fills after deferred delivery.
             if self.config.l2_queue_policy.is_some()
                 && self.core.order_exists(client_order_id)
                 && let Some(mut resting) = self.cache.borrow_mut().order_mut(&client_order_id)
@@ -8729,6 +8732,9 @@ impl OrderMatchingEngine {
             None,
         );
 
+        if self.queue_state.is_some() {
+            self.record_queue_fill(&fill);
+        }
         self.record_pending_fill(&fill);
         self.dispatch_order_event(OrderEventAny::Filled(fill));
     }
