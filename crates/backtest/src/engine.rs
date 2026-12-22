@@ -4464,6 +4464,131 @@ mod tests {
     }
 
     #[rstest]
+    fn test_l2_queue_matches_data_before_submit_and_cancel_at_eight_ms() {
+        use nautilus_common::messages::execution::CancelOrder;
+        use nautilus_execution::matching_engine::config::L2QueuePolicy;
+        use nautilus_model::{
+            data::{OrderBookDelta, TradeTick, order::BookOrder},
+            enums::{AggressorSide, BookAction, RecordFlag},
+            identifiers::TradeId,
+        };
+
+        let instrument = InstrumentAny::BinaryOption(replay_binary_option(100_000_000, "0.001"));
+        let id = instrument.id();
+        let mut engine = BacktestEngine::new(BacktestEngineConfig::default()).unwrap();
+        let config = SimulatedVenueConfig::builder()
+            .venue(id.venue)
+            .oms_type(OmsType::Netting)
+            .account_type(AccountType::Margin)
+            .book_type(BookType::L2_MBP)
+            .starting_balances(vec![Money::from("1000 USDT")])
+            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+            .latency_model(LatencyModelHandle::new(StaticLatencyModel::new(
+                DurationNanos::new(8_000_000),
+                DurationNanos::default(),
+                DurationNanos::default(),
+                DurationNanos::default(),
+            )))
+            .queue_position(true)
+            .l2_queue_policy(L2QueuePolicy::T)
+            .build()
+            .unwrap();
+        engine.add_venue(config).unwrap();
+        engine.add_instrument(&instrument).unwrap();
+        let order = OrderTestBuilder::new(OrderType::Limit)
+            .trader_id(engine.trader_id())
+            .instrument_id(id)
+            .side(OrderSide::Buy)
+            .post_only(true)
+            .price(Price::from("0.500"))
+            .quantity(Quantity::from("1.000"))
+            .build();
+        let order_id = order.client_order_id();
+        let cache = engine.kernel.cache();
+        cache
+            .borrow_mut()
+            .add_order(order.clone(), None, None, false)
+            .unwrap();
+        send_execution_command(TradingCommand::SubmitOrder(create_submit_order_command(
+            &order,
+        )));
+        engine.drain_command_queues().unwrap();
+
+        let print = |trade_id: &str, ms: u64, size: &str| {
+            Data::Trade(TradeTick::new(
+                id,
+                Price::from("0.500"),
+                Quantity::from(size),
+                AggressorSide::Sell,
+                TradeId::from(trade_id),
+                (ms * 1_000_000).into(),
+                (ms * 1_000_000).into(),
+            ))
+        };
+        engine
+            .add_data(
+                vec![
+                    Data::BookDelta(OrderBookDelta::clear(id, 1, 0.into(), 0.into())),
+                    Data::BookDelta(OrderBookDelta::new(
+                        id,
+                        BookAction::Add,
+                        BookOrder::new(
+                            OrderSide::Sell,
+                            Price::from("0.510"),
+                            Quantity::from("1.000"),
+                            1,
+                        ),
+                        RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8,
+                        1,
+                        0.into(),
+                        0.into(),
+                    )),
+                    print("BEFORE-ACCEPT", 8, "1.000"),
+                ],
+                None,
+                true,
+                true,
+            )
+            .unwrap();
+        engine.run(None, None, None, true).unwrap();
+        let accepted = cache.borrow().order(&order_id).unwrap().clone();
+        assert_eq!(accepted.status(), OrderStatus::Accepted);
+        assert!(accepted.filled_qty().is_zero());
+
+        send_execution_command(TradingCommand::CancelOrder(CancelOrder::new(
+            accepted.trader_id(),
+            None,
+            accepted.strategy_id(),
+            id,
+            order_id,
+            accepted.venue_order_id(),
+            UUID4::new(),
+            8_000_000.into(),
+            None,
+            None,
+        )));
+        engine.drain_command_queues().unwrap();
+        engine.clear_data();
+        engine
+            .add_data(
+                vec![
+                    print("BEFORE-CANCEL", 16, "0.400"),
+                    print("AFTER-CANCEL-TIE", 16, "0.600"),
+                ],
+                None,
+                true,
+                true,
+            )
+            .unwrap();
+        engine.run(None, None, None, true).unwrap();
+
+        let canceled = cache.borrow().order(&order_id).unwrap().clone();
+        assert_eq!(canceled.status(), OrderStatus::Canceled);
+        assert_eq!(canceled.filled_qty(), Quantity::from("0.400"));
+        engine.end().unwrap();
+    }
+
+    #[rstest]
     fn test_replay_expiration_timer_preserves_latency(
         #[values(2, 5)] revision_ns: u64,
         #[values(false, true)] shared: bool,

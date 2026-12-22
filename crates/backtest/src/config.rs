@@ -1383,6 +1383,35 @@ mod tests {
     }
 
     #[rstest]
+    #[case(BookType::L2_MBP, true, true, true)]
+    #[case(BookType::L1_MBP, true, true, false)]
+    #[case(BookType::L3_MBO, true, true, false)]
+    #[case(BookType::L2_MBP, false, true, false)]
+    #[case(BookType::L2_MBP, true, false, false)]
+    fn test_l2_queue_policy_requires_l2_queue_and_trades(
+        #[case] book_type: BookType,
+        #[case] queue_position: bool,
+        #[case] trade_execution: bool,
+        #[case] valid: bool,
+    ) {
+        let config = SimulatedVenueConfig::builder()
+            .venue(Venue::new("SIM"))
+            .oms_type(OmsType::Netting)
+            .account_type(AccountType::Margin)
+            .book_type(book_type)
+            .starting_balances(vec![Money::from("1000 USD")])
+            .fee_model(FeeModelAny::MakerTaker(MakerTakerFeeModel::zero()).into())
+            .queue_position(queue_position)
+            .trade_execution(trade_execution)
+            .l2_queue_policy(L2QueuePolicy::T)
+            .build();
+        assert_eq!(config.is_ok(), valid);
+        if let Ok(config) = config {
+            assert_eq!(config.l2_queue_policy, Some(L2QueuePolicy::T));
+        }
+    }
+
+    #[rstest]
     fn test_default_leverage_is_optional() {
         let config = minimal_builder!().build().unwrap();
 

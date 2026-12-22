@@ -13,6 +13,8 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
+mod l2_queue;
+
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
