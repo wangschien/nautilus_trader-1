@@ -70,7 +70,7 @@ use nautilus_model::{
         VenueOrderId,
     },
     instruments::{Instrument, InstrumentAny},
-    orderbook::{BookLevel, OrderBook},
+    orderbook::{BookIntegrityError, BookLevel, OrderBook},
     orders::{MarketOrder, Order, OrderAny, OrderCore},
     position::{Position, PositionReplayEvent},
     types::{
@@ -647,7 +647,9 @@ impl OrderMatchingEngine {
     fn snapshot_queue_position(&mut self, order: &OrderAny, price: Price) {
         if !self.config.queue_position
             || (self.config.l2_queue_policy.is_some()
-                && (order.is_triggered() == Some(false) || order.leaves_qty().is_zero()))
+                && (order.is_triggered() == Some(false)
+                    || order.leaves_qty().is_zero()
+                    || matches!(order.time_in_force(), TimeInForce::Ioc | TimeInForce::Fok)))
         {
             return;
         }
@@ -1695,6 +1697,24 @@ impl OrderMatchingEngine {
         Some(Quantity::from_raw(quantity.raw(), precision))
     }
 
+    fn validate_book_delta_precision(&mut self, delta: &OrderBookDelta) -> anyhow::Result<()> {
+        // Delete and CLEAR can carry NULL_ORDER.
+        if !matches!(delta.action, BookAction::Add | BookAction::Update) {
+            return Ok(());
+        }
+
+        let result = self
+            .check_price_precision(delta.order.price.precision, "delta order price")
+            .and_then(|()| {
+                self.check_size_precision(delta.order.size.precision, "delta order size")
+            });
+
+        if result.is_err() && self.config.l2_queue_policy.is_some() {
+            self.reject_l2_queue_delta(delta);
+        }
+        result
+    }
+
     /// Process the venues market for the given order book delta.
     ///
     /// # Errors
@@ -1706,11 +1726,7 @@ impl OrderMatchingEngine {
     pub fn process_order_book_delta(&mut self, delta: &OrderBookDelta) -> anyhow::Result<()> {
         log::debug!("Processing {delta}");
 
-        // Validate precision for Add and Update actions (Delete/Clear may have NULL_ORDER)
-        if matches!(delta.action, BookAction::Add | BookAction::Update) {
-            self.check_price_precision(delta.order.price.precision, "delta order price")?;
-            self.check_size_precision(delta.order.size.precision, "delta order size")?;
-        }
+        self.validate_book_delta_precision(delta)?;
 
         // L1 books are driven by top-of-book data only, ignore deltas
         if self.book_type == BookType::L1_MBP {
@@ -1767,12 +1783,17 @@ impl OrderMatchingEngine {
     pub fn process_order_book_deltas(&mut self, deltas: &OrderBookDeltas) -> anyhow::Result<()> {
         log::debug!("Processing {deltas}");
 
-        // Validate precision for Add and Update actions (Delete/Clear may have NULL_ORDER)
+        if self.config.l2_queue_policy.is_some() && deltas.instrument_id != self.book.instrument_id
+        {
+            return Err(BookIntegrityError::InstrumentMismatch(
+                self.book.instrument_id,
+                deltas.instrument_id,
+            )
+            .into());
+        }
+
         for delta in &deltas.deltas {
-            if matches!(delta.action, BookAction::Add | BookAction::Update) {
-                self.check_price_precision(delta.order.price.precision, "delta order price")?;
-                self.check_size_precision(delta.order.size.precision, "delta order size")?;
-            }
+            self.validate_book_delta_precision(delta)?;
         }
 
         // L1 books are driven by top-of-book data only, ignore deltas
@@ -1782,16 +1803,6 @@ impl OrderMatchingEngine {
         }
 
         if self.config.l2_queue_policy.is_some() {
-            if deltas.instrument_id != self.book.instrument_id {
-                return Err(
-                    nautilus_model::orderbook::BookIntegrityError::InstrumentMismatch(
-                        self.book.instrument_id,
-                        deltas.instrument_id,
-                    )
-                    .into(),
-                );
-            }
-
             for delta in &deltas.deltas {
                 self.apply_l2_queue_delta(delta)?;
             }
@@ -4404,7 +4415,6 @@ impl OrderMatchingEngine {
             && self.core.order_exists(client_order_id)
             && let Some(order) = self.order_snapshot(client_order_id)
             && !order.is_closed()
-            && !matches!(order.time_in_force(), TimeInForce::Ioc | TimeInForce::Fok)
         {
             self.snapshot_queue_position(&order, price);
         }
@@ -4430,6 +4440,10 @@ impl OrderMatchingEngine {
         // Immediately fill marketable order
         let client_order_id = order.client_order_id();
         self.fill_market_order(client_order_id);
+
+        if self.config.l2_queue_policy.is_some() && order.time_in_force() == TimeInForce::Ioc {
+            return;
+        }
 
         // Check for remaining quantity to rest as limit order
         let filled_qty = self
@@ -6079,7 +6093,10 @@ impl OrderMatchingEngine {
         }
 
         let filled_in_loop = total_filled > initial_total_filled;
-        if initial_market_to_limit && filled_in_loop {
+        if initial_market_to_limit
+            && filled_in_loop
+            && !(self.config.l2_queue_policy.is_some() && order.time_in_force() == TimeInForce::Ioc)
+        {
             return Ok(());
         }
 
@@ -7518,6 +7535,12 @@ impl OrderMatchingEngine {
                     OrderType::Market
                 )
             )
+            // An immediate submit can defer cache events until after the IOC's
+            // fill and cancellation have both been emitted by the venue.
+            && !(self.config.l2_queue_policy.is_some()
+                && order.order_type() == OrderType::MarketToLimit
+                && order.time_in_force() == TimeInForce::Ioc
+                && self.engine_filled_qty(order).is_positive())
         {
             log::error!(
                 "Cannot cancel an order with {} from the matching engine",
@@ -7822,21 +7845,28 @@ impl OrderMatchingEngine {
             return;
         }
 
-        let event = self.create_order_triggered(&order);
+        let selected = self.config.l2_queue_policy.is_some();
+        let mut order = order;
+        // Stock matching proceeds after the pending-cancel transition was rejected.
+        if selected || !order.is_pending_cancel() {
+            let event = self.create_order_triggered(&order);
+            let applied = self.cache.borrow_mut().update_order(&event);
+            match applied {
+                Ok(activated) => order = activated,
+                Err(e) => {
+                    log::debug!(
+                        "Failed to apply triggered event for {} before fill: {e}",
+                        order.client_order_id(),
+                    );
 
-        let order = match self.cache.borrow_mut().update_order(&event) {
-            Ok(order) => order,
-            Err(e) => {
-                log::debug!(
-                    "Failed to apply triggered event for {} before fill: {e}",
-                    order.client_order_id(),
-                );
-                order
+                    if selected {
+                        return;
+                    }
+                }
             }
-        };
-
-        let mut order = self.order_snapshot(client_order_id).unwrap_or(order);
-        self.dispatch_order_event(event);
+            order = self.order_snapshot(client_order_id).unwrap_or(order);
+            self.dispatch_order_event(event);
+        }
 
         let trigger_price = order
             .trigger_price()
@@ -7845,7 +7875,6 @@ impl OrderMatchingEngine {
             .price()
             .expect("Limit-style stop order must have a price");
 
-        let selected = self.config.l2_queue_policy.is_some();
         // The trigger can see transient trade prices. Only the book supplies
         // liquidity to a newly activated limit under the selected L2 policy.
         let (bid, ask, marketable, liquidity_side) = if selected {

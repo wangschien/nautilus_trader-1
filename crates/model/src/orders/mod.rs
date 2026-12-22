@@ -268,6 +268,7 @@ impl OrderStatus {
             (Self::PendingCancel, OrderEventAny::Canceled(_)) => Self::Canceled,
             (Self::PendingCancel, OrderEventAny::Expired(_)) => Self::Expired,
             (Self::PendingCancel, OrderEventAny::Accepted(_)) => Self::Accepted,  // Allow failed cancel requests
+            (Self::PendingCancel, OrderEventAny::Triggered(_)) => Self::PendingCancel,
             (Self::PendingCancel, OrderEventAny::Updated(_)) => Self::PendingCancel,  // Handled by updated to restore previous_status
             (Self::PendingCancel, OrderEventAny::Filled(_)) => Self::Filled,
             (Self::PendingCancel, OrderEventAny::FillVoided(_)) => Self::PendingCancel,
@@ -895,6 +896,16 @@ impl OrderCore {
             return Err(OrderError::InvalidOrderEvent);
         }
 
+        if matches!(event, OrderEventAny::Triggered(_))
+            && self.status == OrderStatus::PendingCancel
+            && self
+                .events
+                .iter()
+                .any(|e| matches!(e, OrderEventAny::Triggered(_)))
+        {
+            return Err(OrderError::InvalidStateTransition);
+        }
+
         match &event {
             OrderEventAny::Initialized(_) => return Err(OrderError::AlreadyInitialized),
 
@@ -1118,6 +1129,10 @@ impl OrderCore {
             }
             OrderEventAny::PendingCancel(event) => {
                 Some((OrderStatus::PendingCancel, event.causation_id))
+            }
+            OrderEventAny::Triggered(_) if source_status == OrderStatus::PendingCancel => {
+                self.pending_previous_status = Some(OrderStatus::Triggered);
+                return;
             }
             OrderEventAny::Accepted(_) | OrderEventAny::Triggered(_) => {
                 self.pending_commands.clear();
@@ -6447,6 +6462,47 @@ mod tests {
         order.apply(OrderEventAny::Triggered(triggered)).unwrap();
 
         assert_eq!(order.status(), OrderStatus::Triggered);
+    }
+
+    #[rstest]
+    fn test_trigger_preserves_pending_cancel_and_cancel_denial_restores_activation() {
+        let mut order = OrderTestBuilder::new(OrderType::StopLimit)
+            .instrument_id(InstrumentId::test_default())
+            .quantity(Quantity::from(10))
+            .price(Price::from("98.00"))
+            .trigger_price(Price::from("97.00"))
+            .submit(true)
+            .build();
+        order
+            .apply(OrderEventAny::Accepted(
+                OrderAcceptedSpec::builder().build(),
+            ))
+            .unwrap();
+        let cancel = UUID4::new();
+        order
+            .apply(OrderEventAny::PendingCancel(OrderPendingCancel {
+                causation_id: Some(cancel),
+                ..OrderPendingCancelSpec::builder().build()
+            }))
+            .unwrap();
+
+        let triggered = OrderEventAny::Triggered(OrderTriggeredSpec::builder().build());
+        order.apply(triggered.clone()).unwrap();
+        assert!(order.apply(triggered).is_err());
+        assert_eq!(order.is_triggered(), Some(true));
+        assert_eq!(order.status(), OrderStatus::PendingCancel);
+        assert!(order.has_pending_cancel_command());
+
+        order
+            .apply(OrderEventAny::CancelDenied(
+                OrderCancelDeniedSpec::builder()
+                    .causation_id(cancel)
+                    .build(),
+            ))
+            .unwrap();
+        assert_eq!(order.status(), OrderStatus::Triggered);
+        assert_eq!(order.is_triggered(), Some(true));
+        assert!(!order.has_pending_cancel_command());
     }
 
     #[rstest]

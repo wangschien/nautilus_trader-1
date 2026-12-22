@@ -1524,6 +1524,100 @@ fn audit_rejected_rebuild_row_cannot_create_known_empty_depth(
 }
 
 #[rstest]
+fn rejected_replacement_row_stays_invalid_until_new_clear(
+    #[values(T, P, F)] policy: L2QueuePolicy,
+    #[values("price", "size", "side")] cause: &str,
+    #[values(false, true)] batch: bool,
+    #[values(false, true)] restart: bool,
+) {
+    let mut r = Replay::new(policy);
+    r.snapshot(1, "7.00", "1.00");
+    let snapshot = RecordFlag::F_SNAPSHOT as u8;
+    let last = RecordFlag::F_LAST as u8;
+    let iid = r.engine.instrument.id();
+    let clear = r.delta(2, BookAction::Clear, BID, LIMIT, "0.00", snapshot);
+    r.engine.process_order_book_delta(&clear).unwrap();
+    r.set(2, ASK, "0.900", "1.00");
+    let mut row = r.delta(2, BookAction::Add, BID, LIMIT, "7.00", snapshot);
+    match cause {
+        "price" => row.order.price = Price::from("0.5000"),
+        "size" => row.order.size = Quantity::from("7.000"),
+        "side" => {
+            row.order.side = None;
+            row.order.order_id = 0;
+        }
+        _ => unreachable!(),
+    }
+    // The rejection is proven even though the next accepted sequence is contiguous.
+    r.sequence -= 1;
+    let rejected = if batch {
+        r.engine
+            .process_order_book_deltas(&OrderBookDeltas::new(iid, vec![row]))
+    } else {
+        r.engine.process_order_book_delta(&row)
+    };
+    assert!(rejected.is_err());
+
+    if restart {
+        let clear = r.delta(3, BookAction::Clear, BID, LIMIT, "0.00", snapshot);
+        r.engine.process_order_book_delta(&clear).unwrap();
+    }
+    let ask = r.delta(3, BookAction::Add, ASK, "0.510", "1.00", snapshot | last);
+    r.engine.process_order_book_delta(&ask).unwrap();
+    r.submit("B", BID, LIMIT, "1.00", TimeInForce::Gtc);
+    assert_eq!(r.observations("snapshot")[0].ahead, restart.then_some(0));
+    r.snapshot(4, "7.00", "1.00");
+    r.print(5, LIMIT, "0.40", AggressorSide::Sell, "FRESH");
+    let expected = if restart { "0.40" } else { "0.00" };
+    r.assert_order("B", Some("0.00"), expected);
+}
+
+#[rstest]
+fn rejected_loss_can_reserve_delayed_execution_without_reducing_ahead(
+    #[values(T, P, F)] policy: L2QueuePolicy,
+    #[values(BID, ASK)] side: OrderSide,
+    #[values(false, true)] batch: bool,
+    #[values(false, true)] split: bool,
+) {
+    let mut r = Replay::new(policy);
+    let (limit, rejected_price, aggressor, restored_bid, restored_ask) = if side == BID {
+        (LIMIT, "0.5000", AggressorSide::Sell, "5.00", "7.00")
+    } else {
+        ("0.510", "0.5100", AggressorSide::Buy, "7.00", "5.00")
+    };
+    r.snapshot(1, "7.00", "7.00");
+    let last = RecordFlag::F_LAST as u8;
+    let mut delta = r.delta(2, BookAction::Update, side, limit, "5.00", last);
+    delta.order.price = Price::from(rejected_price);
+    let rejected = if batch {
+        let iid = r.engine.instrument.id();
+        r.engine
+            .process_order_book_deltas(&OrderBookDeltas::new(iid, vec![delta]))
+    } else {
+        r.engine.process_order_book_delta(&delta)
+    };
+    assert!(rejected.is_err());
+    r.snapshot(3, restored_bid, restored_ask);
+    r.submit("B", side, limit, "1.00", TimeInForce::Gtc);
+    if split {
+        r.print(2, limit, "0.80", aggressor, "FIRST");
+        r.print(2, limit, "1.20", aggressor, "SECOND");
+    } else {
+        r.print(2, limit, "2.00", aggressor, "EXACT");
+    }
+    r.assert_order("B", Some("5.00"), "0.00");
+    assert_eq!(r.observations("trade_depletion").len(), 0);
+    assert_eq!(
+        r.count("pre_insertion_volume_withheld"),
+        Quantity::from("2.00").raw() as u128
+    );
+    assert_eq!(r.count("cancellation_credit"), 0);
+    assert_eq!(r.count("stale_execution"), 0);
+    r.print(4, limit, "5.40", aggressor, "FRESH");
+    r.assert_order("B", Some("0.00"), "0.40");
+}
+
+#[rstest]
 #[case(14, AggressorSide::NoAggressor, false, 0)]
 #[case(14, AggressorSide::Sell, true, 0)]
 #[case(16, AggressorSide::Sell, false, 2)]
