@@ -60,14 +60,9 @@ pub(super) struct QueueInterval {
 }
 
 impl QueueInterval {
-    fn snapshot_allows_stale_print(&self, print: QueuePrint, exact: bool) -> bool {
-        if exact {
-            // A continuous snapshot received after the print can still be older
-            // on the venue. Equal venue milliseconds leave the exact pair eligible.
-            exchange_ms(print.tick.ts_event) >= self.start_book_snapshot_ms
-        } else {
-            print.ordinal > self.start_book_snapshot
-        }
+    fn snapshot_allows_stale_print(&self, print: QueuePrint) -> bool {
+        // Compare venue time because a replacement can arrive after a newer print
+        exchange_ms(print.tick.ts_event) >= self.start_book_snapshot_ms
     }
 }
 
@@ -443,7 +438,7 @@ impl QueueState {
         let print = group.prints[matched.print];
         if print.ordinal <= self.last_book_invalidation
             || print.ordinal > interval.start_ordinal
-            || !interval.snapshot_allows_stale_print(print, true)
+            || !interval.snapshot_allows_stale_print(print)
         {
             return None;
         }
@@ -540,6 +535,13 @@ impl QueueState {
             return Vec::new();
         };
         self.closed_before_ms = book_ms.min(trade_ms);
+
+        // Advance the watermark even during CLEAR, then settle against the live
+        // interval and valid depth after the replacement's last row.
+        if self.snapshot_in_progress {
+            return Vec::new();
+        }
+
         let mut resolved = Vec::new();
 
         while self
@@ -635,8 +637,7 @@ impl QueueState {
                     && print.ordinal <= interval.start_ordinal
                     && drop.ordinal > interval.start_ordinal
                 {
-                    let exact = m.size == drop.size && m.size == print.tick.size.raw();
-                    if interval.snapshot_allows_stale_print(print, exact) {
+                    if interval.snapshot_allows_stale_print(print) {
                         stale_execution[m.drop] += m.size;
                     } else {
                         self.count("stale_execution_across_snapshot", m.size);

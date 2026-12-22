@@ -645,7 +645,10 @@ impl OrderMatchingEngine {
     }
 
     fn snapshot_queue_position(&mut self, order: &OrderAny, price: Price) {
-        if !self.config.queue_position {
+        if !self.config.queue_position
+            || (self.config.l2_queue_policy.is_some()
+                && (order.is_triggered() == Some(false) || order.leaves_qty().is_zero()))
+        {
             return;
         }
 
@@ -4368,15 +4371,7 @@ impl OrderMatchingEngine {
             // Filling as liquidity taker
             order.set_liquidity_side(LiquiditySide::Taker);
             self.fill_limit_order_with_snapshot(order.clone());
-
-            if self.config.l2_queue_policy.is_some()
-                && !matches!(order.time_in_force(), TimeInForce::Ioc | TimeInForce::Fok)
-                && self.core.order_exists(order.client_order_id())
-                && let Some(resting) = self.order_snapshot(order.client_order_id())
-                && resting.leaves_qty().non_zero()
-            {
-                self.snapshot_queue_position(&resting, limit_px);
-            }
+            self.snapshot_l2_resting_leaves(order.client_order_id(), limit_px);
 
             // Restore Maker for subsequent iterations. Selected queues also
             // derive it from the rank when a deferred taker event arrives later.
@@ -4401,6 +4396,17 @@ impl OrderMatchingEngine {
             {
                 order.set_liquidity_side(LiquiditySide::Maker);
             }
+        }
+    }
+
+    fn snapshot_l2_resting_leaves(&mut self, client_order_id: ClientOrderId, price: Price) {
+        if self.config.l2_queue_policy.is_some()
+            && self.core.order_exists(client_order_id)
+            && let Some(order) = self.order_snapshot(client_order_id)
+            && !order.is_closed()
+            && !matches!(order.time_in_force(), TimeInForce::Ioc | TimeInForce::Fok)
+        {
+            self.snapshot_queue_position(&order, price);
         }
     }
 
@@ -4896,6 +4902,17 @@ impl OrderMatchingEngine {
             && let Some(mut order) = self.cache.borrow_mut().order_mut(&client_order_id)
         {
             order.set_liquidity_side(LiquiditySide::Maker);
+        }
+
+        if self.config.l2_queue_policy.is_some() {
+            if self.queue_excess.contains_key(&client_order_id)
+                && let Some(mut order) = self.order_snapshot(client_order_id)
+            {
+                // The cached fill may still report the earlier take on this remainder
+                order.set_liquidity_side(LiquiditySide::Maker);
+                self.fill_limit_order_with_snapshot(order);
+            }
+            return;
         }
 
         self.fill_limit_order(client_order_id);
@@ -5451,17 +5468,9 @@ impl OrderMatchingEngine {
 
     fn fill_limit_order_with_snapshot(&mut self, mut order: OrderAny) {
         let l2_maker = self.config.l2_queue_policy.is_some()
-            && (order.liquidity_side() == Some(LiquiditySide::Maker)
-                || self
-                    .queue_ahead_total
-                    .contains_key(&order.client_order_id()));
+            && order.liquidity_side() == Some(LiquiditySide::Maker);
         if l2_maker && !self.queue_excess.contains_key(&order.client_order_id()) {
             return;
-        }
-        if l2_maker {
-            // A deferred taker fill can overwrite the cache after a remainder
-            // has joined the queue. The eligible print determines this fill's side.
-            order.set_liquidity_side(LiquiditySide::Maker);
         }
 
         if !self.prepare_order_fill(&mut order) {
@@ -7059,7 +7068,12 @@ impl OrderMatchingEngine {
 
             // An explicitly marketable reprice takes liquidity at its new limit.
             let client_order_id = order.client_order_id();
-            if self.config.l2_queue_policy.is_some() && order.price() != Some(price) {
+            if self.config.l2_queue_policy.is_some() {
+                if order.price() == Some(price)
+                    && self.queue_ahead_total.contains_key(&client_order_id)
+                {
+                    return ModifyOutcome::Applied;
+                }
                 self.remove_queue_position(client_order_id);
             }
 
@@ -7761,6 +7775,11 @@ impl OrderMatchingEngine {
 
     fn trigger_limit_style_stop_order(&mut self, client_order_id: ClientOrderId, order: OrderAny) {
         if order.is_triggered().is_some_and(|triggered| triggered) {
+            if self.config.l2_queue_policy.is_some() {
+                self.fill_resting_limit_order(client_order_id);
+                return;
+            }
+
             let liquidity_side = match (order.price(), order.trigger_price()) {
                 (Some(price), Some(trigger_price)) => self.determine_triggered_limit_liquidity(
                     order.order_side(),
@@ -7831,6 +7850,7 @@ impl OrderMatchingEngine {
             }
 
             self.resync_core_entry(client_order_id);
+            self.snapshot_l2_resting_leaves(client_order_id, price);
             self.fill_limit_order(client_order_id);
             return;
         }
@@ -7876,6 +7896,7 @@ impl OrderMatchingEngine {
 
             self.resync_core_entry(client_order_id);
             self.fill_limit_order(client_order_id);
+            self.snapshot_l2_resting_leaves(client_order_id, price);
             return;
         }
 
@@ -7889,6 +7910,7 @@ impl OrderMatchingEngine {
         }
 
         self.resync_core_entry(client_order_id);
+        self.snapshot_l2_resting_leaves(client_order_id, price);
     }
 
     fn determine_triggered_limit_liquidity(
