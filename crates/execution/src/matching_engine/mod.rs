@@ -71,7 +71,7 @@ use nautilus_model::{
     },
     instruments::{Instrument, InstrumentAny},
     orderbook::{BookIntegrityError, BookLevel, OrderBook},
-    orders::{MarketOrder, Order, OrderAny, OrderCore},
+    orders::{MarketOrder, Order, OrderAny, OrderCore, OrderError},
     position::{Position, PositionReplayEvent},
     types::{
         Currency, Money, Price, Quantity,
@@ -7846,27 +7846,29 @@ impl OrderMatchingEngine {
         }
 
         let selected = self.config.l2_queue_policy.is_some();
-        let mut order = order;
-        // Stock matching proceeds after the pending-cancel transition was rejected.
-        if selected || !order.is_pending_cancel() {
-            let event = self.create_order_triggered(&order);
-            let applied = self.cache.borrow_mut().update_order(&event);
-            match applied {
-                Ok(activated) => order = activated,
-                Err(e) => {
-                    log::debug!(
-                        "Failed to apply triggered event for {} before fill: {e}",
-                        order.client_order_id(),
-                    );
+        let event = self.create_order_triggered(&order);
+        let applied = if !selected && order.is_pending_cancel() {
+            // Preserve the stock attempt and its rejection during pending cancellation.
+            Err(OrderError::InvalidStateTransition.into())
+        } else {
+            self.cache.borrow_mut().update_order(&event)
+        };
+        let order = match applied {
+            Ok(activated) => activated,
+            Err(e) => {
+                log::debug!(
+                    "Failed to apply triggered event for {} before fill: {e}",
+                    order.client_order_id(),
+                );
 
-                    if selected {
-                        return;
-                    }
+                if selected {
+                    return;
                 }
+                order
             }
-            order = self.order_snapshot(client_order_id).unwrap_or(order);
-            self.dispatch_order_event(event);
-        }
+        };
+        let mut order = self.order_snapshot(client_order_id).unwrap_or(order);
+        self.dispatch_order_event(event);
 
         let trigger_price = order
             .trigger_price()
