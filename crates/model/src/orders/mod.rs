@@ -1133,6 +1133,8 @@ impl OrderCore {
                 Some((OrderStatus::PendingCancel, event.causation_id))
             }
             OrderEventAny::Triggered(event) if event.preserve_pending_cancel => {
+                // An outstanding update can be acknowledged after the cancel is denied
+                self.previous_status = Some(OrderStatus::Triggered);
                 self.pending_previous_status = Some(OrderStatus::Triggered);
                 return;
             }
@@ -6532,6 +6534,82 @@ mod tests {
         assert_eq!(replay.status(), expected);
         assert_eq!(replay.is_triggered(), Some(triggered));
         assert!(!replay.has_pending_cancel_command());
+    }
+
+    #[rstest]
+    fn pending_activation_survives_both_acknowledgment_orders(
+        #[values(OrderType::StopLimit, OrderType::LimitIfTouched)] order_type: OrderType,
+        #[values(false, true)] deny_first: bool,
+    ) {
+        let mut order = OrderTestBuilder::new(order_type)
+            .instrument_id(InstrumentId::test_default())
+            .quantity(Quantity::from(10))
+            .price(Price::from("98.00"))
+            .trigger_price(Price::from("97.00"))
+            .submit(true)
+            .build();
+        order
+            .apply(OrderEventAny::Accepted(
+                OrderAcceptedSpec::builder().build(),
+            ))
+            .unwrap();
+        let modify = UUID4::new();
+        let cancel = UUID4::new();
+        order
+            .apply(OrderEventAny::PendingUpdate(OrderPendingUpdate {
+                causation_id: Some(modify),
+                ..OrderPendingUpdateSpec::builder().build()
+            }))
+            .unwrap();
+        order
+            .apply(OrderEventAny::PendingCancel(OrderPendingCancel {
+                causation_id: Some(cancel),
+                ..OrderPendingCancelSpec::builder().build()
+            }))
+            .unwrap();
+
+        let mut trigger = OrderTriggeredSpec::builder()
+            .instrument_id(order.instrument_id())
+            .build();
+        trigger.preserve_pending_cancel = true;
+        order.apply(OrderEventAny::Triggered(trigger)).unwrap();
+        assert_eq!(order.status(), OrderStatus::PendingCancel);
+        assert!(order.has_pending_cancel_command());
+        assert!(order.has_pending_update_command());
+
+        let updated = OrderEventAny::Updated(OrderUpdated {
+            causation_id: Some(modify),
+            ..OrderUpdatedSpec::builder()
+                .quantity(Quantity::from(8))
+                .build()
+        });
+        let denied = OrderEventAny::CancelDenied(
+            OrderCancelDeniedSpec::builder()
+                .causation_id(cancel)
+                .build(),
+        );
+
+        if deny_first {
+            order.apply(denied).unwrap();
+            assert_eq!(order.status(), OrderStatus::PendingUpdate);
+            assert!(!order.has_pending_cancel_command());
+            order.apply(updated).unwrap();
+        } else {
+            order.apply(updated).unwrap();
+            assert_eq!(order.status(), OrderStatus::PendingCancel);
+            assert!(!order.has_pending_update_command());
+            order.apply(denied).unwrap();
+        }
+
+        assert_eq!(order.status(), OrderStatus::Triggered);
+        assert_eq!(order.is_triggered(), Some(true));
+        assert_eq!(order.leaves_qty(), Quantity::from(8));
+        assert!(!order.has_pending_cancel_command());
+        assert!(!order.has_pending_update_command());
+        let replay = OrderAny::from_events(order.events().into_iter().cloned().collect()).unwrap();
+        assert_eq!(replay.status(), OrderStatus::Triggered);
+        assert_eq!(replay.is_triggered(), Some(true));
+        assert_eq!(replay.leaves_qty(), order.leaves_qty());
     }
 
     #[rstest]
