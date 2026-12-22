@@ -1501,6 +1501,12 @@ impl OrderMatchingEngine {
                 let state = self.queue_state.as_mut().unwrap();
                 state.invalidate_book();
             } else {
+                if let Some(state) = &self.queue_state {
+                    let intervals: Vec<_> = state.intervals.values().copied().collect();
+                    for interval in intervals {
+                        self.record_queue_removal(interval);
+                    }
+                }
                 self.queue_ahead_total.clear();
             }
 
@@ -2482,6 +2488,15 @@ impl OrderMatchingEngine {
     /// types.
     pub fn process_trade_tick(&mut self, trade: &TradeTick) {
         log::debug!("Processing {trade}");
+
+        if self.config.l2_queue_policy.is_some() && trade.instrument_id != self.instrument.id() {
+            log::warn!(
+                "Ignoring trade for {} in L2 queue engine for {}",
+                trade.instrument_id,
+                self.instrument.id(),
+            );
+            return;
+        }
 
         if let Err(e) = self.check_price_precision(trade.price.precision, "trade price") {
             self.log_precision_mismatch("trade tick", trade.instrument_id, &e);
@@ -7053,6 +7068,13 @@ impl OrderMatchingEngine {
             }
 
             self.fill_limit_order(client_order_id);
+
+            if self.config.l2_queue_policy.is_some()
+                && self.core.order_exists(client_order_id)
+                && let Some(mut resting) = self.cache.borrow_mut().order_mut(&client_order_id)
+            {
+                resting.set_liquidity_side(LiquiditySide::Maker);
+            }
             return ModifyOutcome::Applied;
         }
 

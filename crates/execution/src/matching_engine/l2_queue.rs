@@ -69,6 +69,7 @@ struct Decrease {
     side: OrderSide,
     before: QuantityRaw,
     size: QuantityRaw,
+    stale_confirmed: bool,
 }
 
 #[derive(Debug, Default)]
@@ -305,7 +306,7 @@ impl QueueState {
         side: Option<OrderSide>,
         before: QuantityRaw,
         after: QuantityRaw,
-    ) {
+    ) -> Option<ResolvedDecrease> {
         self.advance_ordinal(delta.ts_init);
         let ms = exchange_ms(delta.ts_event);
         let late = ms < self.closed_before_ms;
@@ -362,25 +363,61 @@ impl QueueState {
         if late {
             self.record_late_event("late_book_events", ms, delta.order.price.raw(), None);
             self.count("late_drop_quantity", size);
-        } else if size > 0
-            && !snapshot
-            && !rebuilding
-            && !clear
-            && !top_only
-            && let Some(side) = side
-        {
-            self.groups
-                .entry((ms, delta.order.price.raw()))
-                .or_default()
-                .drops
-                .push(Decrease {
-                    ordinal: self.ordinal,
-                    ts_init: delta.ts_init,
-                    side,
-                    before,
-                    size,
-                });
+            return None;
         }
+
+        let side = side?;
+        if size == 0 || snapshot || rebuilding || clear || top_only {
+            return None;
+        }
+
+        let price = delta.order.price.raw();
+        let group = self.groups.entry((ms, price)).or_default();
+        let drop_index = group.drops.len();
+        group.drops.push(Decrease {
+            ordinal: self.ordinal,
+            ts_init: delta.ts_init,
+            side,
+            before,
+            size,
+            stale_confirmed: false,
+        });
+
+        let interval = self
+            .intervals
+            .values()
+            .find(|i| i.price == price && i.side == side && i.known_depth)?;
+
+        if !group
+            .prints
+            .iter()
+            .any(|p| p.ordinal <= interval.start_ordinal)
+        {
+            return None;
+        }
+
+        // Later arrivals can only append to either stream. An earliest exact
+        // pair is irrevocable, even if a residual split is still unresolved.
+        let matched = group
+            .equal_matches(side)
+            .matched
+            .into_iter()
+            .find(|m| m.drop == drop_index)?;
+        let print = group.prints[matched.print];
+        if print.ordinal <= interval.start_book_snapshot || print.ordinal > interval.start_ordinal {
+            return None;
+        }
+
+        group.drops[drop_index].stale_confirmed = true;
+        Some(ResolvedDecrease {
+            side,
+            price,
+            ordinal: self.ordinal,
+            ts_init: delta.ts_init,
+            before,
+            residual: 0,
+            stale_execution: size,
+        })
     }
 
     /// Records a unique print, returning whether it can enter the matching iteration.
@@ -548,7 +585,8 @@ impl QueueState {
                     self.count("depth_first_pair_count", 1_u64);
                     self.count("depth_first_matched_quantity", m.size);
                 }
-                if let Some(interval) = interval
+                if !group.drops[m.drop].stale_confirmed
+                    && let Some(interval) = interval
                     && group.prints[m.print].ordinal <= interval.start_ordinal
                     && group.drops[m.drop].ordinal > interval.start_ordinal
                 {
@@ -646,7 +684,11 @@ impl QueueState {
             .iter()
             .filter(|((_, price), _)| *price == interval.price)
             .flat_map(|(_, events)| &events.drops)
-            .filter(|drop| drop.side == interval.side && drop.ordinal > interval.start_ordinal)
+            .filter(|drop| {
+                !drop.stale_confirmed
+                    && drop.side == interval.side
+                    && drop.ordinal > interval.start_ordinal
+            })
             .map(|drop| (drop.ts_init, drop.size))
             .collect();
         self.resolved_waiting.retain(|drop| {
@@ -749,9 +791,40 @@ impl OrderMatchingEngine {
         self.book.apply_delta(delta)?;
         let after = depth(self);
         let state = self.queue_state.as_mut().unwrap();
-        state.record_delta(delta, side, before, after);
+        let previous_snapshot = state.book_snapshot;
+        let confirmed = state.record_delta(delta, side, before, after);
 
-        if let Some(side) = side {
+        if let Some(decrease) = confirmed {
+            self.credit_l2_decrease(decrease);
+        }
+        let state = self.queue_state.as_ref().unwrap();
+        if state.initialized
+            && state.book_snapshot != previous_snapshot
+            && self.config.l2_queue_policy == Some(L2QueuePolicy::T)
+        {
+            let observations = state
+                .intervals
+                .values()
+                .filter(|interval| {
+                    interval.known_depth
+                        && self.queue_ahead_total.get(&interval.order_id).is_some_and(
+                            |&(_, ahead)| {
+                                let price = Price::from_raw(
+                                    interval.price,
+                                    self.instrument.price_precision(),
+                                );
+                                ahead > self.displayed_queue_depth(interval.side, price)
+                            },
+                        )
+                })
+                .count();
+            if observations > 0 {
+                self.queue_state
+                    .as_mut()
+                    .unwrap()
+                    .count("ahead_above_display_observations", observations as u64);
+            }
+        } else if let Some(side) = side {
             self.count_ahead_above_display(side, price.raw(), after);
         }
         self.credit_resolved_l2_decreases();
@@ -857,72 +930,76 @@ impl OrderMatchingEngine {
     }
 
     pub(super) fn credit_resolved_l2_decreases(&mut self) {
-        let policy = self.config.l2_queue_policy.unwrap();
         let decreases = self.queue_state.as_mut().unwrap().close_groups();
         for decrease in decreases {
-            let Some(ids) = self.queue_ids_by_price.get(&decrease.price) else {
-                continue;
-            };
-            let state = self.queue_state.as_mut().unwrap();
-            let Some(interval) = ids
-                .iter()
-                .filter_map(|id| state.intervals.get(id))
-                .find(|interval| {
-                    interval.side == decrease.side
-                        && interval.known_depth
-                        && interval.start_ordinal < decrease.ordinal
-                })
-                .copied()
-            else {
-                continue;
-            };
-            let id = interval.order_id;
-            let (_, ahead) = self.queue_ahead_total[&id];
-            let correction = ahead.min(decrease.stale_execution);
-            let after_execution = ahead - correction;
-            let delay = Some(
-                state
-                    .ts_init
-                    .as_u64()
-                    .saturating_sub(decrease.ts_init.as_u64()),
-            );
+            self.credit_l2_decrease(decrease);
+        }
+    }
 
-            if decrease.residual > 0 && decrease.before == 0 {
-                state.count("positive_residual_at_empty_level", 1_u64);
-            }
+    fn credit_l2_decrease(&mut self, decrease: ResolvedDecrease) {
+        let policy = self.config.l2_queue_policy.unwrap();
+        let Some(ids) = self.queue_ids_by_price.get(&decrease.price) else {
+            return;
+        };
+        let state = self.queue_state.as_mut().unwrap();
+        let Some(interval) = ids
+            .iter()
+            .filter_map(|id| state.intervals.get(id))
+            .find(|interval| {
+                interval.side == decrease.side
+                    && interval.known_depth
+                    && interval.start_ordinal < decrease.ordinal
+            })
+            .copied()
+        else {
+            return;
+        };
+        let id = interval.order_id;
+        let (_, ahead) = self.queue_ahead_total[&id];
+        let correction = ahead.min(decrease.stale_execution);
+        let after_execution = ahead - correction;
+        let delay = Some(
+            state
+                .ts_init
+                .as_u64()
+                .saturating_sub(decrease.ts_init.as_u64()),
+        );
 
-            let credit = cancellation_credit(
-                policy,
-                decrease.residual,
-                decrease.before,
-                after_execution,
-                self.instrument.size_increment().raw(),
-                state.fractions.entry(id).or_default(),
+        if decrease.residual > 0 && decrease.before == 0 {
+            state.count("positive_residual_at_empty_level", 1_u64);
+        }
+
+        let credit = cancellation_credit(
+            policy,
+            decrease.residual,
+            decrease.before,
+            after_execution,
+            self.instrument.size_increment().raw(),
+            state.fractions.entry(id).or_default(),
+        );
+        let new_ahead = after_execution - credit;
+        self.reduce_queue_ahead(id, decrease.price, ahead, new_ahead);
+        if correction > 0 {
+            self.emit_queue_event(
+                "stale_execution",
+                interval,
+                Some(ahead),
+                Some(after_execution),
+                Some(decrease.before),
+                correction,
+                delay,
             );
-            let new_ahead = after_execution - credit;
-            self.reduce_queue_ahead(id, decrease.price, ahead, new_ahead);
-            if correction > 0 {
-                self.emit_queue_event(
-                    "stale_execution",
-                    interval,
-                    Some(ahead),
-                    Some(after_execution),
-                    Some(decrease.before),
-                    correction,
-                    delay,
-                );
-            }
-            if decrease.residual > 0 {
-                self.emit_queue_event(
-                    "cancellation_credit",
-                    interval,
-                    Some(after_execution),
-                    Some(new_ahead),
-                    Some(decrease.before),
-                    credit,
-                    delay,
-                );
-            }
+        }
+        if decrease.residual > 0 {
+            self.emit_queue_event(
+                "cancellation_credit",
+                interval,
+                Some(after_execution),
+                Some(new_ahead),
+                Some(decrease.before),
+                credit,
+                delay,
+            );
         }
     }
 
@@ -1069,6 +1146,9 @@ impl OrderMatchingEngine {
             return;
         };
 
+        let Some(&(_, ahead)) = self.queue_ahead_total.get(&id) else {
+            return;
+        };
         if self.config.l2_queue_policy.is_some() {
             let excess = self
                 .queue_excess
@@ -1077,7 +1157,6 @@ impl OrderMatchingEngine {
             *excess -= quantity;
             self.trade_consumption += quantity;
         }
-        let ahead = self.queue_ahead_total[&id].1;
         self.emit_queue_event(
             "maker_fill",
             interval,
