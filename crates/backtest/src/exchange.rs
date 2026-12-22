@@ -40,7 +40,7 @@ use nautilus_execution::{
     matching::RestingOrder,
     matching_engine::{
         OrderMatchingEngine,
-        config::{OrderMatchingEngineConfig, OrderPriorityResetPolicy},
+        config::{L2QueuePolicy, OrderMatchingEngineConfig, OrderPriorityResetPolicy},
         inflight::InflightOrders,
         orders::{MatchingOrders, OtoCommand},
     },
@@ -198,6 +198,7 @@ pub struct SimulatedExchange {
     allow_cash_borrowing: bool,
     frozen_account: bool,
     queue_position: bool,
+    l2_queue_policy: Option<L2QueuePolicy>,
     order_priority_reset_policy: OrderPriorityResetPolicy,
     oto_full_trigger: bool,
     defer_option_settlement: bool,
@@ -224,6 +225,7 @@ impl SimulatedExchange {
     /// Returns an error if:
     /// - `starting_balances` is empty.
     /// - `base_currency` is `Some` but `starting_balances` contains multiple currencies.
+    /// - An L2 queue policy is configured without its required L2 venue settings.
     pub fn new(
         config: SimulatedVenueConfig,
         cache: Rc<RefCell<Cache>>,
@@ -235,6 +237,10 @@ impl SimulatedExchange {
 
         if config.base_currency.is_some() && config.starting_balances.len() > 1 {
             anyhow::bail!("single-currency account has multiple starting currencies")
+        }
+
+        if config.l2_queue_policy.is_some() && !config.supports_l2_queue_policy() {
+            anyhow::bail!("L2 queue policy requires L2_MBP, queue position, and trade execution");
         }
 
         let default_leverage = config.default_leverage.unwrap_or_else(|| {
@@ -291,6 +297,7 @@ impl SimulatedExchange {
             allow_cash_borrowing: config.allow_cash_borrowing,
             frozen_account: config.frozen_account,
             queue_position: config.queue_position,
+            l2_queue_policy: config.l2_queue_policy,
             order_priority_reset_policy: config.order_priority_reset_policy,
             oto_full_trigger: config.oto_full_trigger,
             defer_option_settlement: config.defer_option_settlement,
@@ -513,6 +520,7 @@ impl SimulatedExchange {
             .use_reduce_only(self.use_reduce_only)
             .use_market_order_acks(self.use_market_order_acks)
             .queue_position(self.queue_position)
+            .maybe_l2_queue_policy(self.l2_queue_policy)
             .order_priority_reset_policy(self.order_priority_reset_policy)
             .oto_full_trigger(self.oto_full_trigger)
             .defer_option_settlement(self.defer_option_settlement)
@@ -634,7 +642,15 @@ impl SimulatedExchange {
         self.matching_engines.get(instrument_id)
     }
 
-    /// Returns a reference to all matching engines keyed by instrument ID.
+    #[cfg(feature = "python")]
+    pub(crate) fn matching_engine_mut(
+        &mut self,
+        instrument_id: &InstrumentId,
+    ) -> Option<&mut OrderMatchingEngine> {
+        self.matching_engines.get_mut(instrument_id)
+    }
+
+    /// Returns the matching engines for all instruments on the venue.
     #[must_use]
     pub const fn get_matching_engines(&self) -> &IndexMap<InstrumentId, OrderMatchingEngine> {
         &self.matching_engines

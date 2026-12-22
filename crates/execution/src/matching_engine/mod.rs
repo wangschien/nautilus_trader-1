@@ -20,7 +20,10 @@ pub mod ids_generator;
 pub mod inflight;
 pub mod orders;
 
+mod l2_queue;
 mod settlement;
+
+pub use l2_queue::QueueDiagnostics;
 mod spread;
 
 #[cfg(test)]
@@ -84,6 +87,7 @@ use self::{
     config::{OrderMatchingEngineConfig, OrderPriorityResetPolicy},
     ids_generator::IdsGenerator,
     inflight::InflightOrders,
+    l2_queue::QueueState,
     orders::{MatchingOrders, OtoCommand},
 };
 use crate::{
@@ -142,6 +146,7 @@ pub struct OrderMatchingEngine {
     trade_consumption: QuantityRaw,
     bid_consumption: IndexMap<PriceRaw, (QuantityRaw, QuantityRaw)>,
     ask_consumption: IndexMap<PriceRaw, (QuantityRaw, QuantityRaw)>,
+    queue_state: Option<Box<QueueState>>,
     queue_pending: IndexMap<ClientOrderId, PriceRaw>,
     queue_ahead_orders: IndexMap<ClientOrderId, IndexMap<OrderId, QuantityRaw>>,
     queue_ahead_total: IndexMap<ClientOrderId, (PriceRaw, QuantityRaw)>,
@@ -178,6 +183,11 @@ impl Debug for OrderMatchingEngine {
 
 impl OrderMatchingEngine {
     /// Creates a new [`OrderMatchingEngine`] instance.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an L2 queue policy is selected without an L2 MBP book, queue position,
+    /// or trade execution.
     #[expect(clippy::too_many_arguments)]
     pub fn new(
         instrument: InstrumentAny,
@@ -191,6 +201,14 @@ impl OrderMatchingEngine {
         cache: Rc<RefCell<Cache>>,
         config: OrderMatchingEngineConfig,
     ) -> Self {
+        assert!(
+            config.l2_queue_policy.is_none()
+                || (book_type == BookType::L2_MBP
+                    && config.queue_position
+                    && config.trade_execution),
+            "L2 queue policy requires L2_MBP, queue position, and trade execution",
+        );
+        let queue_state = config.l2_queue_policy.map(|_| Box::<QueueState>::default());
         let book = OrderBook::new(instrument.id(), book_type);
         let mut core = OrderMatchingCore::new(instrument.id(), instrument.price_increment());
         core.set_fill_limit_inside_spread(Self::fill_limit_inside_spread_or_false(&fill_model));
@@ -241,6 +259,7 @@ impl OrderMatchingEngine {
             trade_consumption: 0,
             bid_consumption: IndexMap::new(),
             ask_consumption: IndexMap::new(),
+            queue_state,
             queue_pending: IndexMap::new(),
             queue_ahead_orders: IndexMap::new(),
             queue_ahead_total: IndexMap::new(),
@@ -326,6 +345,9 @@ impl OrderMatchingEngine {
         self.queue_snapshot_in_progress = false;
         self.queue_ids_by_price.clear();
         self.queue_excess.clear();
+        if let Some(state) = &mut self.queue_state {
+            state.reset();
+        }
         self.queue_id_scratch.clear();
         self.queue_pending_scratch.clear();
         self.queue_stale_scratch.clear();
@@ -664,6 +686,10 @@ impl OrderMatchingEngine {
         self.queue_ahead_total
             .insert(client_order_id, (price.raw(), qty_ahead.raw()));
 
+        if self.queue_state.is_some() {
+            self.record_queue_snapshot(order, price, qty_ahead.raw());
+        }
+
         // L3 books identify orders, so track which specific orders are ahead
         if self.book_type == BookType::L3_MBO {
             let orders_ahead: IndexMap<OrderId, QuantityRaw> = self
@@ -678,6 +704,15 @@ impl OrderMatchingEngine {
     }
 
     fn remove_queue_position(&mut self, client_order_id: ClientOrderId) {
+        if let Some(interval) = self
+            .queue_state
+            .as_ref()
+            .and_then(|state| state.intervals.get(&client_order_id))
+            .copied()
+        {
+            self.record_queue_removal(interval);
+        }
+
         let pending_price = self.queue_pending.shift_remove(&client_order_id);
         let ahead_price = self
             .queue_ahead_total
@@ -839,6 +874,12 @@ impl OrderMatchingEngine {
     ) {
         self.queue_ahead_total
             .insert(client_order_id, (price_raw, new_ahead_raw));
+        if new_ahead_raw == 0
+            && let Some(state) = &mut self.queue_state
+        {
+            state.fractions.swap_remove(&client_order_id);
+        }
+
         self.consume_queue_ahead_orders(client_order_id, ahead_raw.saturating_sub(new_ahead_raw));
     }
 
@@ -1456,10 +1497,18 @@ impl OrderMatchingEngine {
             self.trade_consumption = 0;
             self.bid_consumption.clear();
             self.ask_consumption.clear();
+            if self.config.l2_queue_policy.is_some() {
+                let state = self.queue_state.as_mut().unwrap();
+                state.invalidate_book();
+            } else {
+                self.queue_ahead_total.clear();
+            }
+
             self.queue_pending.clear();
             self.queue_ahead_orders.clear();
-            self.queue_ahead_total.clear();
-            self.queue_ids_by_price.clear();
+            if self.config.l2_queue_policy.is_none() {
+                self.queue_ids_by_price.clear();
+            }
             self.queue_excess.clear();
             self.prev_bid_price_raw = 0;
             self.prev_ask_price_raw = 0;
@@ -1660,6 +1709,12 @@ impl OrderMatchingEngine {
             return Ok(());
         }
 
+        if self.config.l2_queue_policy.is_some() {
+            self.apply_l2_queue_delta(delta)?;
+            self.iterate(delta.ts_init, AggressorSide::NoAggressor);
+            return Ok(());
+        }
+
         self.book.apply_delta(delta)?;
 
         let is_snapshot = RecordFlag::F_SNAPSHOT.matches(delta.flags);
@@ -1713,6 +1768,25 @@ impl OrderMatchingEngine {
 
         // L1 books are driven by top-of-book data only, ignore deltas
         if self.book_type == BookType::L1_MBP {
+            self.iterate(deltas.ts_init, AggressorSide::NoAggressor);
+            return Ok(());
+        }
+
+        if self.config.l2_queue_policy.is_some() {
+            if deltas.instrument_id != self.book.instrument_id {
+                return Err(
+                    nautilus_model::orderbook::BookIntegrityError::InstrumentMismatch(
+                        self.book.instrument_id,
+                        deltas.instrument_id,
+                    )
+                    .into(),
+                );
+            }
+
+            for delta in &deltas.deltas {
+                self.apply_l2_queue_delta(delta)?;
+            }
+
             self.iterate(deltas.ts_init, AggressorSide::NoAggressor);
             return Ok(());
         }
@@ -1797,8 +1871,14 @@ impl OrderMatchingEngine {
             self.book.apply_depth(depth)?;
         }
 
+        if self.config.l2_queue_policy.is_some() {
+            let state = self.queue_state.as_mut().unwrap();
+            state.record_incomplete_depth(depth.ts_event, depth.ts_init);
+            self.credit_resolved_l2_decreases();
+        }
+
         // Depth always replaces the full book via apply_depth regardless of flags
-        if self.config.queue_position {
+        if self.config.queue_position && self.config.l2_queue_policy.is_none() {
             self.rebase_queue_positions();
             let bid_price_raw = top_bid.map_or(0, |order| order.price.raw());
             let bid_size_raw = top_bid.map_or(0, |order| order.size.raw());
@@ -2435,6 +2515,22 @@ impl OrderMatchingEngine {
             }
         }
 
+        if let Some(state) = &mut self.queue_state {
+            if self.config.l2_queue_policy.is_some() {
+                if !state.record_print(trade) {
+                    self.iterate(trade.ts_init, AggressorSide::NoAggressor);
+                    return;
+                }
+                self.credit_resolved_l2_decreases();
+            } else {
+                state.advance_ordinal(trade.ts_init);
+                state.current_print = Some(l2_queue::QueuePrint {
+                    tick: *trade,
+                    ordinal: state.ordinal,
+                });
+            }
+        }
+
         self.core.set_last_raw(trade.price);
 
         if !self.config.trade_execution {
@@ -2589,6 +2685,12 @@ impl OrderMatchingEngine {
 
     fn finish_trade_iteration(&mut self) {
         self.last_trade_size = None;
+        if let Some(state) = &mut self.queue_state {
+            state.current_print = None;
+            if self.config.l2_queue_policy.is_some() {
+                self.queue_excess.clear();
+            }
+        }
 
         // L1 limit settlement shares this trade's budget until fresh market data replaces it
         if self.l1_trade_size.is_none() {
@@ -4252,6 +4354,15 @@ impl OrderMatchingEngine {
             order.set_liquidity_side(LiquiditySide::Taker);
             self.fill_limit_order_with_snapshot(order.clone());
 
+            if self.config.l2_queue_policy.is_some()
+                && !matches!(order.time_in_force(), TimeInForce::Ioc | TimeInForce::Fok)
+                && self.core.order_exists(order.client_order_id())
+                && let Some(resting) = self.order_snapshot(order.client_order_id())
+                && resting.leaves_qty().non_zero()
+            {
+                self.snapshot_queue_position(&resting, limit_px);
+            }
+
             // If fill didn't execute (e.g. all liquidity consumed), revert to
             // maker so the fill model check applies on subsequent iterations
             if self.core.order_exists(order.client_order_id())
@@ -4532,6 +4643,9 @@ impl OrderMatchingEngine {
         match_mode: OrderMatchMode,
     ) {
         // TODO implement correct clock fixed time setting self.clock.set_time(ts_now);
+        if let Some(state) = &mut self.queue_state {
+            state.ts_init = timestamp_ns;
+        }
         self.purge_closed_cached_filled_qty();
         self.purge_applied_updates();
         self.purge_applied_fills();
@@ -4750,8 +4864,12 @@ impl OrderMatchingEngine {
             return;
         };
 
-        self.resolve_pending_on_trade(price.raw());
-        self.decrement_queue_on_trade(price.raw(), size.raw(), aggressor_side);
+        if self.config.l2_queue_policy.is_some() {
+            self.allocate_l2_queue_print();
+        } else {
+            self.resolve_pending_on_trade(price.raw());
+            self.decrement_queue_on_trade(price.raw(), size.raw(), aggressor_side);
+        }
     }
 
     fn fill_resting_limit_order(&mut self, client_order_id: ClientOrderId) {
@@ -4904,7 +5022,10 @@ impl OrderMatchingEngine {
                 {
                     let fills_at_trade_price = fills.iter().any(|(px, _)| *px == trade_price);
 
-                    if (self.book_type == BookType::L1_MBP || !fills_at_trade_price)
+                    if (self.book_type == BookType::L1_MBP
+                        || !fills_at_trade_price
+                        || (self.config.l2_queue_policy.is_some()
+                            && self.queue_excess.contains_key(&order.client_order_id())))
                         && self.core.is_limit_matched(order.order_side(), order_price)
                     {
                         // Fill model check for MAKER at limit is already handled in fill_limit_order,
@@ -5314,6 +5435,15 @@ impl OrderMatchingEngine {
     }
 
     fn fill_limit_order_with_snapshot(&mut self, mut order: OrderAny) {
+        let l2_maker = self.config.l2_queue_policy.is_some()
+            && (order.liquidity_side() == Some(LiquiditySide::Maker)
+                || self
+                    .queue_ahead_total
+                    .contains_key(&order.client_order_id()));
+        if l2_maker && !self.queue_excess.contains_key(&order.client_order_id()) {
+            return;
+        }
+
         if !self.prepare_order_fill(&mut order) {
             return;
         }
@@ -5386,6 +5516,12 @@ impl OrderMatchingEngine {
                 let queue_allowed_raw = if self.config.queue_position {
                     match self.determine_trade_fill_qty(&order) {
                         None | Some(0) => {
+                            if self.config.l2_queue_policy.is_none()
+                                && self.queue_state.as_ref().is_some_and(|state| state.collect)
+                            {
+                                self.record_native_blocked_through(&order);
+                            }
+
                             if matches!(order.time_in_force(), TimeInForce::Fok | TimeInForce::Ioc)
                             {
                                 self.cancel_order(&order, None);
@@ -5448,13 +5584,18 @@ impl OrderMatchingEngine {
                         })
                         .collect();
 
-                    // Consume excess and reconcile trade budget after capping
-                    let consumed: QuantityRaw = fills.iter().map(|(_, qty)| qty.raw()).sum();
-                    if let Some(excess) = self.queue_excess.get_mut(&order.client_order_id()) {
-                        *excess = excess.saturating_sub(consumed);
-                    }
+                    if l2_maker {
+                        // The L2 policy charges the actual executed quantity in fill_order
+                        self.trade_consumption = tc_before;
+                    } else {
+                        // Consume excess and reconcile trade budget after capping
+                        let consumed: QuantityRaw = fills.iter().map(|(_, qty)| qty.raw()).sum();
+                        if let Some(excess) = self.queue_excess.get_mut(&order.client_order_id()) {
+                            *excess = excess.saturating_sub(consumed);
+                        }
 
-                    self.trade_consumption = tc_before + consumed;
+                        self.trade_consumption = tc_before + consumed;
+                    }
                 }
 
                 if let Some(journal) = journal
@@ -6254,6 +6395,10 @@ impl OrderMatchingEngine {
             .borrow_mut()
             .insert(order.client_order_id(), new_filled_qty);
 
+        if self.queue_state.is_some() {
+            self.record_queue_fill(order, last_qty.raw(), liquidity_side);
+        }
+
         let venue_order_id = self.ids_generator.get_venue_order_id(order).unwrap();
         self.generate_order_filled(
             order,
@@ -6896,8 +7041,13 @@ impl OrderMatchingEngine {
 
             self.generate_order_updated(order, quantity, Some(price), None, None, causation_id);
 
-            // Re-read from cache to get the order with events applied
+            // An explicitly marketable reprice takes liquidity at its new limit.
             let client_order_id = order.client_order_id();
+            if self.config.l2_queue_policy.is_some() && order.price() != Some(price) {
+                self.remove_queue_position(client_order_id);
+            }
+
+            // Re-read from cache to get the order with events applied
             if let Some(mut order) = self.cache.borrow_mut().order_mut(&client_order_id) {
                 order.set_liquidity_side(LiquiditySide::Taker);
             }

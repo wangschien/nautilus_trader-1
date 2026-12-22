@@ -16,6 +16,7 @@ __all__ = [
     "FeeModel",
     "FillModel",
     "FixedFeeModel",
+    "L2QueuePolicy",
     "LatencyModel",
     "LimitOrderPartialFillModel",
     "MakerTakerFeeModel",
@@ -314,6 +315,12 @@ class VolumeSensitiveFillModel:
     def __init__(
         self, prob_fill_on_limit: float, prob_slippage: float, random_seed: int | None = ...
     ) -> None: ...
+
+@typing.final
+class L2QueuePolicy(enum.Enum):
+    T = ...
+    P = ...
+    F = ...
 
 @typing.final
 class OrderPriorityResetPolicy(enum.Enum):

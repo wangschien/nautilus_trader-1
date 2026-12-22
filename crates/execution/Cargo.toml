@@ -57,6 +57,7 @@ indexmap = { workspace = true }
 jiff = { workspace = true }
 log = { workspace = true }
 rand = { workspace = true }
+num-rational = "0.4.2"
 rust_decimal = { workspace = true }
 rust_decimal_macros = { workspace = true }
 serde = { workspace = true }

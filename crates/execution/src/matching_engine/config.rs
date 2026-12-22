@@ -49,6 +49,9 @@ pub struct OrderMatchingEngineConfig {
     pub use_market_order_acks: bool,
     #[builder(default)]
     pub queue_position: bool,
+    /// The optional L2 passive queue policy for backtests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub l2_queue_policy: Option<L2QueuePolicy>,
     #[builder(default)]
     pub oto_full_trigger: bool,
     #[builder(default)]
@@ -63,6 +66,25 @@ impl Default for OrderMatchingEngineConfig {
     fn default() -> Self {
         Self::builder().build()
     }
+}
+
+/// Allocates resolved L2 depth reductions to resting simulated orders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(
+    feature = "python",
+    pyo3::pyclass(frozen, eq, module = "nautilus_trader.execution", from_py_object)
+)]
+#[cfg_attr(
+    feature = "python",
+    pyo3_stub_gen::derive::gen_stub_pyclass_enum(module = "nautilus_trader.execution")
+)]
+pub enum L2QueuePolicy {
+    /// Only trades deplete queue position.
+    T,
+    /// Cancellation credit is proportional to the fraction of displayed depth ahead.
+    P,
+    /// Resolved cancellations deplete queue position in full.
+    F,
 }
 
 /// Determines when successful modify commands reset queue position and same-price priority.

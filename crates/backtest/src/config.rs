@@ -29,7 +29,7 @@ use nautilus_core::{UUID4, UnixNanos};
 use nautilus_data::engine::config::DataEngineConfig;
 use nautilus_execution::{
     engine::config::ExecutionEngineConfig,
-    matching_engine::config::OrderPriorityResetPolicy,
+    matching_engine::config::{L2QueuePolicy, OrderPriorityResetPolicy},
     models::{
         fee::{FeeModelAny, FeeModelHandle},
         fill::{FillModelAny, FillModelHandle},
@@ -346,6 +346,8 @@ pub struct SimulatedVenueConfig {
     /// If passive fills account for queue position.
     #[builder(default = false)]
     pub queue_position: bool,
+    /// The optional L2 passive queue policy.
+    pub l2_queue_policy: Option<L2QueuePolicy>,
     /// If one-triggers-other orders wait for the parent to fill completely.
     #[builder(default = false)]
     pub oto_full_trigger: bool,
@@ -383,6 +385,10 @@ impl<S: simulated_venue_config_builder::IsComplete> SimulatedVenueConfigBuilder<
 }
 
 impl SimulatedVenueConfig {
+    pub(crate) fn supports_l2_queue_policy(&self) -> bool {
+        self.book_type == BookType::L2_MBP && self.queue_position && self.trade_execution
+    }
+
     /// Validates the venue configuration, collecting every field violation.
     ///
     /// # Errors
@@ -394,6 +400,16 @@ impl SimulatedVenueConfig {
 
         if self.starting_balances.is_empty() {
             errors.push(ConfigError::empty_field("starting_balances"));
+        }
+
+        if self.l2_queue_policy.is_some() {
+            errors.check(
+                self.supports_l2_queue_policy(),
+                ConfigError::range(
+                    "l2_queue_policy",
+                    "requires L2_MBP, queue_position, and trade_execution",
+                ),
+            );
         }
 
         if let Some(default_leverage) = self.default_leverage {

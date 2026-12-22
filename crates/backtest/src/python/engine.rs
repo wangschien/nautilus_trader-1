@@ -32,7 +32,7 @@ use nautilus_core::{
     python::{to_pyruntime_err, to_pytype_err, to_pyvalue_err},
 };
 use nautilus_execution::{
-    matching_engine::config::OrderPriorityResetPolicy,
+    matching_engine::config::{L2QueuePolicy, OrderPriorityResetPolicy},
     python::{
         fee::pyobject_to_fee_model_handle, fill::pyobject_to_fill_model_handle,
         latency::pyobject_to_latency_model_any,
@@ -169,6 +169,7 @@ impl PyBacktestEngine {
             liquidation_trigger_ratio = None,
             liquidation_cancel_open_orders = true,
             order_priority_reset_policy = OrderPriorityResetPolicy::PriceChange,
+            l2_queue_policy = None,
         )
     )]
     #[expect(
@@ -213,6 +214,7 @@ impl PyBacktestEngine {
         liquidation_trigger_ratio: Option<f64>,
         liquidation_cancel_open_orders: bool,
         order_priority_reset_policy: OrderPriorityResetPolicy,
+        l2_queue_policy: Option<L2QueuePolicy>,
     ) -> PyResult<()> {
         let leverages: AHashMap<InstrumentId, Decimal> = leverages
             .map(|m| m.into_iter().collect())
@@ -282,6 +284,7 @@ impl PyBacktestEngine {
             .allow_cash_borrowing(allow_cash_borrowing)
             .frozen_account(frozen_account)
             .queue_position(queue_position)
+            .maybe_l2_queue_policy(l2_queue_policy)
             .order_priority_reset_policy(order_priority_reset_policy)
             .oto_full_trigger(oto_trigger_mode == OtoTriggerMode::Full)
             .maybe_price_protection_points(price_protection_points)
@@ -294,6 +297,49 @@ impl PyBacktestEngine {
         self.0.add_venue(sim_config).map_err(to_pyruntime_err)?;
 
         Ok(())
+    }
+
+    /// Returns the L2 queue policy bound to the instrument's matching engine.
+    #[pyo3(name = "l2_queue_policy")]
+    fn py_l2_queue_policy(&self, instrument_id: InstrumentId) -> PyResult<Option<L2QueuePolicy>> {
+        let exchange = self
+            .0
+            .simulated_exchange(instrument_id.venue)
+            .ok_or_else(|| to_pyvalue_err(format!("Unknown instrument {instrument_id}")))?;
+        let exchange = exchange.borrow();
+        let matching = exchange
+            .get_matching_engine(&instrument_id)
+            .ok_or_else(|| to_pyvalue_err(format!("Unknown instrument {instrument_id}")))?;
+        Ok(matching.config.l2_queue_policy)
+    }
+
+    /// Enables collection of diagnostic events for one matching engine.
+    #[pyo3(name = "enable_queue_diagnostics")]
+    fn py_enable_queue_diagnostics(&self, instrument_id: InstrumentId) -> PyResult<()> {
+        let exchange = self
+            .0
+            .simulated_exchange(instrument_id.venue)
+            .ok_or_else(|| to_pyvalue_err(format!("Unknown instrument {instrument_id}")))?;
+        let mut exchange = exchange.borrow_mut();
+        let matching = exchange
+            .matching_engine_mut(&instrument_id)
+            .ok_or_else(|| to_pyvalue_err(format!("Unknown instrument {instrument_id}")))?;
+        matching.enable_queue_diagnostics();
+        Ok(())
+    }
+
+    /// Returns queue diagnostic events and attribution counters as JSON.
+    #[pyo3(name = "queue_diagnostics")]
+    fn py_queue_diagnostics(&self, instrument_id: InstrumentId) -> PyResult<String> {
+        let exchange = self
+            .0
+            .simulated_exchange(instrument_id.venue)
+            .ok_or_else(|| to_pyvalue_err(format!("Unknown instrument {instrument_id}")))?;
+        let exchange = exchange.borrow();
+        let matching = exchange
+            .get_matching_engine(&instrument_id)
+            .ok_or_else(|| to_pyvalue_err(format!("Unknown instrument {instrument_id}")))?;
+        serde_json::to_string(&matching.queue_diagnostics()).map_err(to_pyruntime_err)
     }
 
     /// Changes the fill model for a venue.
@@ -1854,6 +1900,7 @@ mod model_tests {
                     None,
                     true,
                     OrderPriorityResetPolicy::PriceChange,
+                    None,
                 )
                 .unwrap();
 

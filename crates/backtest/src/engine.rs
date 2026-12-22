@@ -267,6 +267,11 @@ impl BacktestEngine {
         self.backtest_end
     }
 
+    #[cfg(feature = "python")]
+    pub(crate) fn simulated_exchange(&self, venue: Venue) -> Option<&RefCell<SimulatedExchange>> {
+        self.venues.get(&venue).map(Rc::as_ref)
+    }
+
     /// Returns the list of registered venue identifiers.
     #[must_use]
     pub fn list_venues(&self) -> Vec<Venue> {
