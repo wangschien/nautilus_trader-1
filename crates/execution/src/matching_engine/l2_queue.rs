@@ -1011,6 +1011,7 @@ impl OrderMatchingEngine {
         // without publishing any rejected depth or advancing the watermark.
         let mut levels = BTreeMap::new();
         let mut cleared = false;
+
         for delta in deltas
             .iter()
             .filter(|delta| delta.instrument_id == self.book.instrument_id)

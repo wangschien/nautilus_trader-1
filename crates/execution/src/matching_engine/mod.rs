@@ -1709,6 +1709,7 @@ impl OrderMatchingEngine {
 
     fn validate_l2_queue_batch(&self, deltas: &OrderBookDeltas) -> anyhow::Result<bool> {
         let mut needs_side_resolution = false;
+
         for delta in &deltas.deltas {
             self.validate_book_delta_precision(delta)?;
             if delta.instrument_id != self.book.instrument_id {

@@ -1867,12 +1867,15 @@ fn rejected_batch_keeps_each_stated_loss_protected(
     let opposite = if side == BID { ASK } else { BID };
     let mut loss = r.delta(2, BookAction::Update, side, limit, "5.00", 0);
     let mut bad = r.delta(2, BookAction::Update, opposite, other, "8.00", 128);
+
     if shape == "own" {
         loss.order.size = Quantity::from("5.000");
     }
+
     if matches!(shape, "bad_first" | "bad_last" | "separate") {
         bad.order.size = Quantity::from("8.000");
     }
+
     if matches!(shape, "missing_side_first" | "missing_side_last") {
         bad.action = BookAction::Add;
         bad.order.side = None;
@@ -1923,6 +1926,72 @@ fn rejected_batch_keeps_each_stated_loss_protected(
 }
 
 #[rstest]
+fn independent_exact_print_survives_a_rejected_siblings_reservation(
+    #[values(T, P, F)] policy: L2QueuePolicy,
+    #[values(BID, ASK)] side: OrderSide,
+    #[values(false, true)] invalid_first: bool,
+    #[values(false, true)] old_first: bool,
+    #[values(false, true)] split: bool,
+) {
+    let mut r = Replay::new(policy);
+    r.snapshot(1, "2.00", "2.00");
+    let (limit, other, opposite, hit, bid, ask) = if side == BID {
+        (LIMIT, "0.510", ASK, AggressorSide::Sell, "0.00", "2.00")
+    } else {
+        ("0.510", LIMIT, BID, AggressorSide::Buy, "2.00", "0.00")
+    };
+    let loss = r.delta(2, BookAction::Delete, side, limit, "0.00", 0);
+    let bad = r.delta(2, BookAction::Update, opposite, other, "8.000", 0);
+    let rows = if invalid_first {
+        let mut first = bad;
+        let mut second = loss;
+        std::mem::swap(&mut first.sequence, &mut second.sequence);
+        std::mem::swap(&mut first.ts_init, &mut second.ts_init);
+        vec![first, second]
+    } else {
+        vec![loss, bad]
+    };
+    let iid = r.engine.instrument.id();
+    assert!(
+        r.engine
+            .process_order_book_deltas(&OrderBookDeltas::new(iid, rows))
+            .is_err(),
+    );
+    r.snapshot(2, bid, ask);
+    r.submit("REST", side, limit, "1.00", TimeInForce::Gtc);
+    r.assert_order("REST", Some("0.00"), "0.00");
+    let old_sale = |r: &mut Replay| {
+        if split {
+            r.print(2, limit, "0.80", hit, "OLD-FIRST-PART");
+            r.print(2, limit, "1.20", hit, "OLD-SECOND-PART");
+        } else {
+            r.print(2, limit, "2.00", hit, "OLD");
+        }
+    };
+
+    if old_first {
+        old_sale(&mut r);
+        r.assert_order("REST", Some("0.00"), "0.00");
+    }
+    r.set(2, side, limit, "0.40");
+    r.delete(2, side, limit);
+    r.print(2, limit, "0.40", hit, "NEW");
+    r.assert_order("REST", Some("0.00"), "0.40");
+
+    if !old_first {
+        old_sale(&mut r);
+    }
+    r.close_ms(3);
+    r.assert_order("REST", Some("0.00"), "0.40");
+    assert_eq!(
+        r.count("pre_insertion_volume_withheld"),
+        Quantity::from("2.00").raw() as u128,
+    );
+    assert!(r.observations("cancellation_credit").is_empty());
+    assert!(r.observations("stale_execution").is_empty());
+}
+
+#[rstest]
 fn pending_cancel_activation_is_scoped_to_the_selected_venue(
     #[values(None, Some(T), Some(P), Some(F))] policy: Option<L2QueuePolicy>,
     #[values(OrderType::StopLimit, OrderType::LimitIfTouched)] order_type: OrderType,
@@ -1956,6 +2025,7 @@ fn pending_cancel_activation_is_scoped_to_the_selected_venue(
     let id = order.client_order_id();
     process_cached_order(&mut r.engine, &mut order, AccountId::from("SIM-001"));
     let cancel_id = UUID4::new();
+
     if pending {
         let event = OrderEventAny::PendingCancel(OrderPendingCancel {
             causation_id: Some(cancel_id),
@@ -1995,6 +2065,7 @@ fn pending_cancel_activation_is_scoped_to_the_selected_venue(
             events.borrow_mut().push(event);
         }));
     }
+
     if order_type == OrderType::StopLimit {
         r.delete(2, opposite, start);
         r.set(2, opposite, trigger, "2.00");
@@ -2039,6 +2110,7 @@ fn pending_cancel_activation_is_scoped_to_the_selected_venue(
             1
         );
     }
+
     if pending {
         let deny = OrderEventAny::CancelDenied(
             OrderCancelDeniedSpec::builder()
@@ -2091,6 +2163,7 @@ fn provisional_snapshot_quotes_cannot_activate_or_fill(
         .submit(true)
         .build();
     process_cached_order(&mut r.engine, &mut order, AccountId::from("SIM-001"));
+
     if pending {
         let event = OrderEventAny::PendingCancel(
             OrderPendingCancelSpec::builder()

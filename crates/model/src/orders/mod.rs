@@ -6487,6 +6487,7 @@ mod tests {
             ))
             .unwrap();
         let cancel = UUID4::new();
+
         if pending {
             order
                 .apply(OrderEventAny::PendingCancel(OrderPendingCancel {
