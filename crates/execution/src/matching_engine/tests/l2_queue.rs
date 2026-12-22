@@ -17,7 +17,10 @@ use nautilus_common::{clock::Clock, messages::execution::CancelOrder};
 use nautilus_model::instruments::stubs::binary_option;
 
 use super::*;
-use crate::matching_engine::config::L2QueuePolicy::{self, F, P, T};
+use crate::matching_engine::{
+    config::L2QueuePolicy::{self, F, P, T},
+    l2_queue::QueueDiagnosticEvent,
+};
 
 const START_MS: u64 = 1_700_000_000_000;
 const LIMIT: &str = "0.500";
@@ -34,6 +37,10 @@ struct Replay {
 
 impl Replay {
     fn new(policy: L2QueuePolicy) -> Self {
+        Self::with_policy(Some(policy), true)
+    }
+
+    fn with_policy(policy: Option<L2QueuePolicy>, diagnostics: bool) -> Self {
         let instrument = InstrumentAny::BinaryOption(binary_option());
         let clock = Rc::new(RefCell::new(VirtualClock::new()));
         let cache = Rc::new(RefCell::new(Cache::default()));
@@ -50,7 +57,7 @@ impl Replay {
             cache.clone(),
             OrderMatchingEngineConfig::builder()
                 .queue_position(true)
-                .l2_queue_policy(policy)
+                .maybe_l2_queue_policy(policy)
                 .order_priority_reset_policy(OrderPriorityResetPolicy::PriceOrQuantityIncrease)
                 .build(),
         );
@@ -64,7 +71,10 @@ impl Replay {
             }
             saved_events.borrow_mut().push(event);
         }));
-        engine.enable_queue_diagnostics();
+        if diagnostics {
+            engine.enable_queue_diagnostics();
+        }
+
         Self {
             engine,
             clock,
@@ -265,6 +275,22 @@ impl Replay {
         );
     }
 
+    fn assert_leaves(&self, id: &str, total: &str, leaves: &str) {
+        let order = self.order(id);
+        assert_eq!(order.quantity(), Quantity::from(total));
+        assert_eq!(order.leaves_qty(), Quantity::from(leaves));
+    }
+
+    fn observations(&self, kind: &str) -> Vec<&QueueDiagnosticEvent> {
+        self.engine
+            .queue_diagnostics()
+            .unwrap()
+            .events
+            .iter()
+            .filter(|e| e.kind == kind)
+            .collect()
+    }
+
     fn count(&self, label: &str) -> u128 {
         self.engine
             .queue_diagnostics()
@@ -322,19 +348,23 @@ fn l2_queue_credits_only_resolved_cancellations(
     r.set(5, ASK, "0.490", "10.00");
     r.assert_order("BID", Some(expected), "0.00");
     r.print(5, LIMIT, "1.00", AggressorSide::Sell, "ELIGIBLE");
-    if policy == F {
-        r.assert_order("BID", None, "1.00");
+    match policy {
+        T => r.assert_order("BID", Some("39.00"), "0.00"),
+        P => r.assert_order("BID", Some("15.00"), "0.00"),
+        F => r.assert_order("BID", None, "1.00"),
     }
 }
 
 #[rstest]
-#[case(T, "10.00", "5.65")]
-#[case(P, "6.67", "2.32")]
-#[case(F, "4.00", "0.00")]
+#[case(T, "10.00", "5.65", false)]
+#[case(P, "6.67", "2.32", false)]
+#[case(F, "4.00", "0.00", false)]
+#[case(F, "4.00", "0.00", true)]
 fn l2_queue_worked_example(
     #[case] policy: L2QueuePolicy,
     #[case] credited: &str,
     #[case] burned: &str,
+    #[case] repost: bool,
 ) {
     let mut r = Replay::new(policy);
     r.snapshot(1, "10.00", "12.00");
@@ -349,6 +379,17 @@ fn l2_queue_worked_example(
     r.set(5, BID, LIMIT, "7.65");
     r.close_ms(6);
     r.assert_order("BID", Some(burned), partial);
+    if repost {
+        r.assert_leaves("BID", "1.00", "0.65");
+        r.cancel("BID");
+        r.set(7, BID, LIMIT, "9.00");
+        r.submit("REPOST", BID, LIMIT, "0.65", TimeInForce::Gtc);
+        r.assert_order("REPOST", Some("9.00"), "0.00");
+        r.print(8, LIMIT, "0.65", AggressorSide::Sell, "SECOND");
+        r.assert_order("REPOST", Some("8.35"), "0.00");
+        r.assert_order("BID", None, "0.35");
+        return;
+    }
     r.print(7, LIMIT, "0.65", AggressorSide::Sell, "SECOND");
     match policy {
         T => r.assert_order("BID", Some("5.00"), "0.00"),
@@ -365,12 +406,22 @@ fn l2_queue_resets_only_on_successful_reprice_increase_and_repost() {
     r.print(2, LIMIT, "1.40", AggressorSide::Sell, "PARTIAL");
     r.set(2, BID, LIMIT, "3.00");
     r.assert_order("BID", Some("0.00"), "0.40");
+    let interval = r.observations("snapshot")[0].interval.id;
     r.amend("BID", Some("0.80"), None);
     r.assert_order("BID", Some("0.00"), "0.40");
+    r.assert_leaves("BID", "0.80", "0.40");
+    r.amend("BID", Some("0.80"), Some(LIMIT));
+    r.assert_leaves("BID", "0.80", "0.40");
     assert_eq!(r.count("snapshot"), 1);
     r.amend("BID", None, Some("0.510"));
     r.assert_order("BID", Some("0.00"), "0.40");
+    r.assert_leaves("BID", "0.80", "0.40");
+    assert_eq!(r.order("BID").price(), Some(Price::from(LIMIT)));
     assert_eq!(r.count("snapshot"), 1);
+    assert_eq!(
+        r.engine.queue_state.as_ref().unwrap().intervals[&ClientOrderId::from("BID")].id,
+        interval
+    );
     assert!(
         r.events
             .borrow()
@@ -379,9 +430,19 @@ fn l2_queue_resets_only_on_successful_reprice_increase_and_repost() {
     );
     r.amend("BID", Some("0.90"), None);
     r.assert_order("BID", Some("3.00"), "0.40");
+    r.assert_leaves("BID", "0.90", "0.50");
+    assert_eq!(
+        r.observations("snapshot")[1].quantity,
+        Quantity::from("0.50").raw()
+    );
     r.set(3, BID, "0.490", "0.70");
     r.amend("BID", None, Some("0.490"));
     r.assert_order("BID", Some("0.70"), "0.40");
+    r.assert_leaves("BID", "0.90", "0.50");
+    assert_eq!(
+        r.observations("snapshot")[2].quantity,
+        Quantity::from("0.50").raw()
+    );
     r.cancel("BID");
     r.assert_order("BID", None, "0.40");
     r.submit("REPOST", BID, "0.490", "0.50", TimeInForce::Gtc);
@@ -436,13 +497,18 @@ fn l2_queue_quarantines_unknown_and_gates_cross_and_strict_throughs() {
     r.assert_order("BID", Some("2.00"), "0.00");
     r.print(3, LIMIT, "5.00", AggressorSide::Buy, "OPPOSITE");
     r.set(3, BID, LIMIT, "1.50");
+    r.set(4, ASK, LIMIT, "3.00");
+    r.set(4, ASK, LIMIT, "0.50");
     r.set(4, BID, LIMIT, "0.50");
     r.print(4, LIMIT, "1.00", AggressorSide::NoAggressor, "UNKNOWN");
     r.close_ms(5);
     r.assert_order("BID", Some("2.00"), "0.00");
     r.print(6, "0.495", "10.00", AggressorSide::Sell, "BLOCKED-THROUGH");
     r.assert_order("BID", Some("2.00"), "0.00");
-    assert_eq!(r.count("blocked_through"), 1);
+    let vetoes = r.observations("blocked_through");
+    assert_eq!(vetoes.len(), 1);
+    assert_eq!(vetoes[0].interval.side, BID);
+    assert_eq!(vetoes[0].quantity, Quantity::from("1.00").raw());
     r.delete(7, BID, LIMIT);
     r.close_ms(8);
     r.assert_order("BID", Some("1.50"), "0.00");
@@ -496,7 +562,18 @@ fn l2_queue_exit_reprices_and_ioc_consumes_only_available_depth() {
     r.assert_order("EMPTY", None, "0.00");
     let residual = r.order("ENTRY").filled_qty() - r.order("FLATTEN").filled_qty();
     assert_eq!(residual, Quantity::from("0.65"));
-    assert_eq!(r.count("snapshot"), 3);
+    let snapshots = r.observations("snapshot");
+    assert_eq!(snapshots.len(), 3);
+    for (event, (price, rank)) in snapshots[1..]
+        .iter()
+        .zip([("0.510", "10.00"), ("0.505", "2.00")])
+    {
+        assert_eq!(event.interval.order_id, ClientOrderId::from("EXIT"));
+        assert_eq!(event.interval.side, ASK);
+        assert_eq!(event.interval.price, Price::from(price).raw());
+        assert_eq!(event.ahead, Some(Quantity::from(rank).raw()));
+        assert_eq!(event.quantity, Quantity::from("1.00").raw());
+    }
 }
 
 #[rstest]
@@ -522,6 +599,8 @@ fn l2_queue_pairs_split_volume_and_withholds_ambiguous_residuals() {
     r.print(2, LIMIT, "8.00", AggressorSide::Sell, "COMBINED");
     r.close_ms(3);
     r.assert_order("BID", Some("12.00"), "0.00");
+    assert_eq!(r.count("matched_pair_count"), 2);
+    assert_eq!(r.count("matched_drop_count"), 2);
     assert_eq!(
         r.count("matched_drop_quantity"),
         u128::from(Quantity::from("8.00").raw())
@@ -545,12 +624,12 @@ fn l2_queue_proportional_carry_applies_exact_whole_increments() {
     let mut r = Replay::new(P);
     r.snapshot(1, "0.01", "1.00");
     r.submit("BID", BID, LIMIT, "1.00", TimeInForce::Gtc);
-    for ms in [2, 3, 4] {
+    for (ms, expected) in [(2, "0.01"), (4, "0.01"), (6, "0.00")] {
         r.set(ms, BID, LIMIT, "0.03");
         r.set(ms, BID, LIMIT, "0.02");
+        r.close_ms(ms + 1);
+        r.assert_order("BID", Some(expected), "0.00");
     }
-    r.close_ms(5);
-    r.assert_order("BID", Some("0.00"), "0.00");
 }
 
 #[rstest]
@@ -562,4 +641,465 @@ fn l2_queue_uses_receive_order_for_delayed_open_group_prints() {
     r.submit("BID", BID, LIMIT, "1.00", TimeInForce::Gtc);
     r.print(3, LIMIT, "1.40", AggressorSide::Sell, "DELAYED-OPEN-GROUP");
     r.assert_order("BID", Some("0.00"), "0.40");
+}
+#[rstest]
+#[case(false)]
+#[case(true)]
+fn audit_native_diagnostics(#[case] on: bool) {
+    let mut r = Replay::with_policy(None, on);
+    r.snapshot(1, "1.00", "1.00");
+    r.submit("B", BID, LIMIT, "1.00", TimeInForce::Gtc);
+    if on {
+        assert_eq!(r.count("snapshot"), 1);
+    }
+    let mut i = binary_option();
+    i.price_increment = Price::from("0.005");
+    r.engine
+        .update_instrument(InstrumentAny::BinaryOption(i))
+        .unwrap();
+    if on {
+        assert_eq!(r.count("remove"), 1);
+        assert!(r.engine.queue_state.as_ref().unwrap().intervals.is_empty());
+    }
+    r.snapshot(2, "1.00", "1.00");
+    r.print(3, LIMIT, "1.00", AggressorSide::Sell, "N");
+    r.assert_order("B", None, "1.00");
+    assert_eq!(r.order("B").status(), OrderStatus::Filled);
+    assert!(matches!(
+        r.events.borrow().as_slice(),
+        [OrderEventAny::Accepted(_), OrderEventAny::Filled(fill)]
+            if fill.last_qty == Quantity::from("1.00") && fill.last_px == Price::from(LIMIT)
+                && fill.liquidity_side == LiquiditySide::Maker
+    ));
+    if on {
+        assert!(r.engine.queue_state.as_ref().unwrap().intervals.is_empty());
+        assert_eq!(r.count("maker_fill"), 0);
+    }
+}
+
+#[test]
+fn audit_native_diagnostics_reset_and_cancel() {
+    let mut r = Replay::with_policy(None, true);
+    r.snapshot(1, "1.00", "1.00");
+    r.submit("CANCEL", BID, LIMIT, "1.00", TimeInForce::Gtc);
+    r.cancel("CANCEL");
+    assert_eq!(r.order("CANCEL").status(), OrderStatus::Canceled);
+    assert_eq!(r.count("remove"), 1);
+    assert!(r.engine.queue_state.as_ref().unwrap().intervals.is_empty());
+
+    r.submit("RESET", BID, LIMIT, "1.00", TimeInForce::Gtc);
+    assert_eq!(r.count("snapshot"), 2);
+    r.engine.reset();
+    assert!(r.engine.queue_state.as_ref().unwrap().intervals.is_empty());
+    assert!(r.engine.queue_ahead_total.is_empty());
+    assert_eq!(r.count("snapshot"), 0);
+    r.snapshot(2, "2.00", "1.00");
+    r.submit("NEW", BID, LIMIT, "1.00", TimeInForce::Gtc);
+    assert_eq!(r.count("snapshot"), 1);
+    r.assert_order("NEW", Some("2.00"), "0.00");
+}
+
+#[rstest]
+#[case(false, false)]
+#[case(false, true)]
+#[case(true, false)]
+#[case(true, true)]
+fn audit_snapshot_counter(
+    #[case] ask_first: bool,
+    #[case] missing: bool,
+    #[values(BID, ASK)] affected: OrderSide,
+) {
+    let mut r = Replay::new(T);
+    r.snapshot(1, "2.00", "2.00");
+    r.submit("B", BID, LIMIT, "1.00", TimeInForce::Gtc);
+    r.submit("S", ASK, "0.510", "1.00", TimeInForce::Gtc);
+    let iid = r.engine.instrument.id();
+    r.sequence += 1;
+    let ts_init = r.receive();
+    r.engine
+        .process_order_book_delta(&OrderBookDelta::clear(
+            iid,
+            r.sequence,
+            Replay::ts(2),
+            ts_init,
+        ))
+        .unwrap();
+    assert_eq!(r.count("ahead_above_display_observations"), 0);
+    let mut rows = [(BID, LIMIT, "2.00"), (ASK, "0.510", "2.00")];
+    let row = rows.iter_mut().find(|row| row.0 == affected).unwrap();
+    row.2 = "1.00";
+    if missing {
+        row.1 = if affected == BID { "0.490" } else { "0.520" };
+    }
+    if ask_first {
+        rows.reverse();
+    }
+    for (i, (side, price, size)) in rows.into_iter().enumerate() {
+        let flags =
+            RecordFlag::F_SNAPSHOT as u8 | if i == 1 { RecordFlag::F_LAST as u8 } else { 0 };
+        let delta = r.delta(2, BookAction::Add, side, price, size, flags);
+        r.engine.process_order_book_delta(&delta).unwrap();
+        assert_eq!(r.count("ahead_above_display_observations"), i as u128);
+    }
+    r.close_ms(3);
+    r.assert_order("B", Some("2.00"), "0.00");
+    r.assert_order("S", Some("2.00"), "0.00");
+    assert_eq!(r.count("cancellation_credit"), 0);
+    assert_eq!(r.count("ahead_above_display_observations"), 1);
+}
+
+#[test]
+fn audit_amend_marketable() {
+    let mut r = Replay::new(T);
+    r.engine.fee_model =
+        FeeModelAny::MakerTaker(MakerTakerFeeModel::new(Decimal::ZERO, Decimal::new(1, 1))).into();
+    r.snapshot(1, "2.00", "0.35");
+    let mut order = OrderTestBuilder::new(OrderType::Limit)
+        .instrument_id(r.engine.instrument.id())
+        .client_order_id(ClientOrderId::from("B"))
+        .side(BID)
+        .price(Price::from(LIMIT))
+        .quantity(Quantity::from("1.00"))
+        .time_in_force(TimeInForce::Gtc)
+        .post_only(false)
+        .submit(true)
+        .build();
+    process_cached_order(&mut r.engine, &mut order, AccountId::from("SIM-001"));
+    r.amend("B", None, Some("0.510"));
+    r.assert_order("B", Some("0.00"), "0.35");
+    r.assert_leaves("B", "1.00", "0.65");
+    let snapshots = r.observations("snapshot");
+    assert_eq!(snapshots.len(), 2);
+    assert_eq!(snapshots[1].interval.price, Price::from("0.510").raw());
+    assert_eq!(snapshots[1].quantity, Quantity::from("0.65").raw());
+    assert_eq!(snapshots[1].ahead, Some(0));
+    assert_eq!(r.count("remove"), 1);
+    r.print(2, "0.510", "0.65", AggressorSide::Sell, "AFTER");
+    r.assert_order("B", None, "1.00");
+    let actual: Vec<_> = r
+        .events
+        .borrow()
+        .iter()
+        .filter_map(|e| {
+            if let OrderEventAny::Filled(f) = e {
+                Some((
+                    f.liquidity_side,
+                    f.last_qty,
+                    f.commission.unwrap().as_decimal(),
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+    assert_eq!(
+        actual,
+        [
+            (
+                LiquiditySide::Taker,
+                Quantity::from("0.35"),
+                Decimal::new(1785, 5)
+            ),
+            (LiquiditySide::Maker, Quantity::from("0.65"), Decimal::ZERO)
+        ]
+    );
+    let maker = r.observations("maker_fill");
+    assert_eq!(maker.len(), 1);
+    assert_eq!(maker[0].quantity, Quantity::from("0.65").raw());
+    assert_eq!(
+        maker[0].interval.id,
+        r.observations("snapshot")[1].interval.id
+    );
+}
+
+#[rstest]
+#[case(false)]
+#[case(true)]
+fn audit_stale_at_confirmation(#[case] advance_book: bool) {
+    let mut r = Replay::new(T);
+    r.snapshot(1, "2.00", "1.00");
+    r.print(2, LIMIT, "2.00", AggressorSide::Sell, "BEFORE");
+    r.submit("B", BID, LIMIT, "1.00", TimeInForce::Gtc);
+    r.delete(2, BID, LIMIT);
+    r.assert_order("B", Some("0.00"), "0.00");
+    let corrections = r.observations("stale_execution");
+    assert_eq!(corrections.len(), 1);
+    assert_eq!(corrections[0].quantity, Quantity::from("2.00").raw());
+    assert_eq!(corrections[0].delay_ns, Some(0));
+    if advance_book {
+        r.set(3, ASK, "0.510", "2.00");
+    }
+    r.print(3, LIMIT, "0.40", AggressorSide::Sell, "AFTER");
+    r.close_ms(4);
+    r.assert_order("B", Some("0.00"), "0.40");
+    assert_eq!(r.count("stale_execution"), 1);
+    assert_eq!(r.count("matched_pair_count"), 1);
+    assert_eq!(r.count("cancellation_credit"), 0);
+}
+
+#[test]
+fn audit_stale_confirmation_reset_and_unknown_side() {
+    let mut r = Replay::new(P);
+    r.snapshot(1, "2.00", "1.00");
+    r.print(2, LIMIT, "2.00", AggressorSide::Sell, "BEFORE");
+    r.submit("B", BID, LIMIT, "0.75", TimeInForce::Gtc);
+    r.delete(2, BID, LIMIT);
+    r.assert_order("B", Some("0.00"), "0.00");
+    r.set(2, BID, LIMIT, "3.00");
+    r.amend("B", Some("1.00"), None);
+    r.close_ms(3);
+    r.assert_order("B", Some("3.00"), "0.00");
+    assert_eq!(r.count("stale_execution"), 1);
+    assert_eq!(r.count("matched_pair_count"), 1);
+    assert_eq!(r.count("censored_drop_count"), 0);
+
+    let mut r = Replay::new(F);
+    r.snapshot(1, "2.00", "1.00");
+    r.print(2, LIMIT, "2.00", AggressorSide::NoAggressor, "UNKNOWN");
+    r.submit("B", BID, LIMIT, "1.00", TimeInForce::Gtc);
+    r.delete(2, BID, LIMIT);
+    r.assert_order("B", Some("2.00"), "0.00");
+    r.close_ms(3);
+    r.assert_order("B", Some("2.00"), "0.00");
+    assert_eq!(r.count("stale_execution"), 0);
+    assert_eq!(r.count("cancellation_credit"), 0);
+}
+
+#[test]
+fn audit_late_exact() {
+    let mut r = Replay::new(T);
+    r.snapshot(1, "5.00", "1.00");
+    r.set(2, BID, LIMIT, "2.00");
+    r.submit("B", BID, LIMIT, "1.00", TimeInForce::Gtc);
+    r.set(2, BID, LIMIT, "5.00");
+    r.print(2, LIMIT, "4.00", AggressorSide::Sell, "LATER-EXACT");
+    r.set(2, BID, LIMIT, "1.00");
+    r.close_ms(3);
+    eprintln!(
+        "late exact: {:?}",
+        r.engine.queue_diagnostics().unwrap().counters
+    );
+    r.assert_order("B", Some("1.00"), "0.00");
+}
+
+#[test]
+fn audit_mixed_residual() {
+    let mut r = Replay::new(P);
+    r.snapshot(1, "20.00", "10.00");
+    r.submit("B", BID, LIMIT, "1.00", TimeInForce::Gtc);
+    r.set(2, BID, LIMIT, "8.00");
+    r.print(2, LIMIT, "8.00", AggressorSide::Sell, "PART");
+    r.assert_order("B", Some("12.00"), "0.00");
+    r.close_ms(3);
+    r.assert_order("B", Some("9.60"), "0.00");
+}
+
+#[test]
+fn audit_effective_leaves_and_reset() {
+    let mut r = Replay::new(P);
+    r.snapshot(1, "1.00", "10.00");
+    r.submit("B", BID, LIMIT, "1.00", TimeInForce::Gtc);
+    r.print(2, LIMIT, "1.40", AggressorSide::Sell, "P");
+    r.set(2, BID, LIMIT, "3.00");
+    r.amend("B", Some("0.80"), None);
+    assert_eq!(r.order("B").leaves_qty(), Quantity::from("0.40"));
+    r.set(3, BID, LIMIT, "1.00");
+    r.amend("B", Some("0.90"), None);
+    r.close_ms(4);
+    r.assert_order("B", Some("1.00"), "0.40");
+    r.assert_leaves("B", "0.90", "0.50");
+    assert_eq!(r.count("censored_drop_count"), 1);
+    assert_eq!(r.count("cancellation_credit"), 0);
+    assert_eq!(
+        r.engine
+            .queue_diagnostics()
+            .unwrap()
+            .events
+            .iter()
+            .filter(|e| e.kind == "snapshot")
+            .last()
+            .unwrap()
+            .quantity,
+        Quantity::from("0.50").raw()
+    );
+    r.set(5, BID, LIMIT, "9.00");
+    r.cancel("B");
+    r.submit("B2", BID, LIMIT, "0.50", TimeInForce::Gtc);
+    r.assert_order("B2", Some("9.00"), "0.00");
+}
+
+#[test]
+fn audit_strict_budget() {
+    let mut r = Replay::new(T);
+    r.snapshot(1, "2.00", "1.00");
+    r.submit("B", BID, LIMIT, "1.00", TimeInForce::Gtc);
+    r.print(2, "0.490", "0.30", AggressorSide::Sell, "BLOCK");
+    assert_eq!(
+        r.engine
+            .queue_diagnostics()
+            .unwrap()
+            .events
+            .last()
+            .unwrap()
+            .quantity,
+        Quantity::from("0.30").raw()
+    );
+    r.print(3, LIMIT, "2.00", AggressorSide::Sell, "EVEN");
+    r.print(4, "0.490", "0.20", AggressorSide::Sell, "THROUGH");
+    r.assert_order("B", Some("0.00"), "0.20");
+    r.print(5, "0.490", "1.60", AggressorSide::Sell, "THROUGH2");
+    r.assert_order("B", None, "1.00");
+    let veto = r.observations("blocked_through")[0];
+    assert_eq!(veto.interval.side, BID);
+    assert_eq!(veto.trade_price, Some(Price::from("0.490").raw()));
+    let maker = r.observations("maker_fill");
+    assert_eq!(maker.len(), 2);
+    for (event, quantity) in maker.iter().zip(["0.20", "0.80"]) {
+        assert_eq!(event.interval.side, BID);
+        assert_eq!(event.interval.price, Price::from(LIMIT).raw());
+        assert_eq!(event.trade_price, Some(Price::from("0.490").raw()));
+        assert_eq!(event.quantity, Quantity::from(quantity).raw());
+    }
+}
+
+#[test]
+fn audit_unknown_init() {
+    let mut r = Replay::new(F);
+    r.set(1, ASK, "0.510", "1.00");
+    r.submit("B", BID, LIMIT, "1.00", TimeInForce::Gtc);
+    assert_eq!(r.count("unknown_insertion_depth"), 1);
+    r.snapshot(2, "1.00", "1.00");
+    r.print(3, LIMIT, "4.00", AggressorSide::Sell, "SKIP");
+    assert_eq!(r.order("B").filled_qty(), Quantity::from("0.00"));
+    r.cancel("B");
+    r.submit("B2", BID, LIMIT, "1.00", TimeInForce::Gtc);
+    r.print(4, LIMIT, "2.00", AggressorSide::Sell, "OK");
+    r.assert_order("B2", None, "1.00");
+}
+
+#[test]
+fn audit_pre_drop_tie() {
+    let mut r = Replay::new(F);
+    r.snapshot(1, "6.00", "1.00");
+    r.set(2, BID, LIMIT, "3.00");
+    r.submit("B", BID, LIMIT, "1.00", TimeInForce::Gtc);
+    r.delete(2, BID, LIMIT);
+    r.print(2, LIMIT, "3.00", AggressorSide::Sell, "FIRST");
+    r.assert_order("B", Some("3.00"), "0.00");
+    r.print(2, LIMIT, "3.00", AggressorSide::Sell, "SECOND");
+    r.assert_order("B", Some("0.00"), "0.00");
+    r.close_ms(3);
+    assert_eq!(r.count("matched_pair_count"), 2);
+    assert_eq!(r.count("cancellation_credit"), 0);
+}
+
+#[test]
+fn audit_equal_prints_across_insertion() {
+    let mut r = Replay::new(T);
+    r.snapshot(1, "4.00", "1.00");
+    r.print(2, LIMIT, "2.00", AggressorSide::Sell, "FIRST");
+    r.submit("B", BID, LIMIT, "1.00", TimeInForce::Gtc);
+    r.print(2, LIMIT, "2.00", AggressorSide::Sell, "SECOND");
+    r.assert_order("B", Some("2.00"), "0.00");
+    r.set(2, BID, LIMIT, "2.00");
+    r.assert_order("B", Some("0.00"), "0.00");
+    r.delete(2, BID, LIMIT);
+    r.assert_order("B", Some("0.00"), "0.00");
+    r.print(3, LIMIT, "0.40", AggressorSide::Sell, "THIRD");
+    r.close_ms(4);
+    r.assert_order("B", Some("0.00"), "0.40");
+    assert_eq!(r.count("matched_pair_count"), 2);
+    assert_eq!(r.count("stale_execution"), 1);
+    assert_eq!(r.count("cancellation_credit"), 0);
+}
+
+#[test]
+fn audit_mixed_pre_drop() {
+    let mut r = Replay::new(F);
+    r.snapshot(1, "6.00", "1.00");
+    r.set(2, BID, LIMIT, "3.00");
+    r.submit("B", BID, LIMIT, "1.00", TimeInForce::Gtc);
+    r.set(2, BID, LIMIT, "1.00");
+    r.print(2, LIMIT, "5.00", AggressorSide::Sell, "COMBO");
+    r.assert_order("B", Some("1.00"), "0.00");
+    r.close_ms(3);
+    r.assert_order("B", Some("1.00"), "0.00");
+    assert_eq!(r.count("matched_pair_count"), 2);
+    assert_eq!(r.count("cancellation_credit"), 0);
+}
+
+#[test]
+fn audit_other_instrument_direct() {
+    let mut r = Replay::new(T);
+    r.snapshot(1, "1.00", "1.00");
+    r.submit("B", BID, LIMIT, "1.00", TimeInForce::Gtc);
+    let before = r.engine.queue_state.as_ref().unwrap().ordinal;
+    let ts = r.receive();
+    r.engine.process_trade_tick(&TradeTick::new(
+        nautilus_model::identifiers::InstrumentId::from("DIFFERENT.POLYMARKET"),
+        Price::from(LIMIT),
+        Quantity::from("2.00"),
+        AggressorSide::Sell,
+        TradeId::from("FOREIGN"),
+        Replay::ts(90),
+        ts,
+    ));
+    r.assert_order("B", Some("1.00"), "0.00");
+    assert_eq!(r.engine.queue_state.as_ref().unwrap().ordinal, before);
+    assert_eq!(r.engine.get_core().last, None);
+    assert_eq!(r.engine.queue_diagnostics().unwrap().pending_print_count, 0);
+    r.print(2, LIMIT, "2.00", AggressorSide::Sell, "FOREIGN");
+    r.assert_order("B", None, "1.00");
+    assert_eq!(r.count("maker_fill"), 1);
+    assert_eq!(r.count("duplicate_prints"), 0);
+}
+
+#[rstest]
+#[case(T, "2.00", "0.00")]
+#[case(P, "0.00", "2.00")]
+fn audit_delete_versus_clear(
+    #[case] policy: L2QueuePolicy,
+    #[case] after_delete: &str,
+    #[case] credit: &str,
+) {
+    let mut r = Replay::new(policy);
+    r.snapshot(1, "2.00", "1.00");
+    r.submit("B", BID, LIMIT, "1.00", TimeInForce::Gtc);
+    r.snapshot(2, "2.00", "1.00");
+    r.close_ms(3);
+    r.assert_order("B", Some("2.00"), "0.00");
+    assert_eq!(r.count("cancellation_credit"), 0);
+
+    r.delete(4, BID, LIMIT);
+    r.assert_order("B", Some("2.00"), "0.00");
+    r.close_ms(5);
+    r.assert_order("B", Some(after_delete), "0.00");
+    assert_eq!(r.count("cancellation_credit"), 1);
+    assert_eq!(
+        r.observations("cancellation_credit")[0].quantity,
+        Quantity::from(credit).raw()
+    );
+}
+
+#[test]
+fn audit_unknown_cross_snapshot() {
+    let mut r = Replay::new(F);
+    r.snapshot(1, "2.00", "1.00");
+    r.submit("B", BID, LIMIT, "1.00", TimeInForce::Gtc);
+    r.set(2, BID, LIMIT, "1.00");
+    r.print(2, LIMIT, "1.00", AggressorSide::NoAggressor, "U");
+    r.close_ms(3);
+    r.assert_order("B", Some("2.00"), "0.00");
+    let d = r.delta(
+        1,
+        BookAction::Update,
+        BID,
+        LIMIT,
+        "0.50",
+        RecordFlag::F_LAST as u8,
+    );
+    r.engine.process_order_book_delta(&d).unwrap();
+    r.close_ms(4);
+    r.assert_order("B", Some("2.00"), "0.00");
+    assert_eq!(r.count("late_book_events"), 1);
 }

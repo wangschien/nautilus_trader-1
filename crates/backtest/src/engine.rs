@@ -4495,6 +4495,14 @@ mod tests {
             .unwrap();
         engine.add_venue(config).unwrap();
         engine.add_instrument(&instrument).unwrap();
+        let mut other = replay_binary_option(100_000_000, "0.001");
+        other.id = InstrumentId::from("OTHER.POLYMARKET");
+        let other_id = other.id;
+        assert_eq!(other_id.venue, id.venue);
+        engine
+            .add_instrument(&InstrumentAny::BinaryOption(other))
+            .unwrap();
+
         let order = OrderTestBuilder::new(OrderType::Limit)
             .trader_id(engine.trader_id())
             .instrument_id(id)
@@ -4514,9 +4522,9 @@ mod tests {
         )));
         engine.drain_command_queues().unwrap();
 
-        let print = |trade_id: &str, ms: u64, size: &str| {
+        let print = |instrument_id, trade_id: &str, ms: u64, size: &str| {
             Data::Trade(TradeTick::new(
-                id,
+                instrument_id,
                 Price::from("0.500"),
                 Quantity::from(size),
                 AggressorSide::Sell,
@@ -4525,25 +4533,29 @@ mod tests {
                 (ms * 1_000_000).into(),
             ))
         };
+        let ask = |instrument_id, ms: u64| {
+            let ts = (ms * 1_000_000).into();
+            Data::BookDelta(OrderBookDelta::new(
+                instrument_id,
+                BookAction::Add,
+                BookOrder::new(
+                    OrderSide::Sell,
+                    Price::from("0.510"),
+                    Quantity::from("1.000"),
+                    1,
+                ),
+                RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8,
+                2,
+                ts,
+                ts,
+            ))
+        };
         engine
             .add_data(
                 vec![
                     Data::BookDelta(OrderBookDelta::clear(id, 1, 0.into(), 0.into())),
-                    Data::BookDelta(OrderBookDelta::new(
-                        id,
-                        BookAction::Add,
-                        BookOrder::new(
-                            OrderSide::Sell,
-                            Price::from("0.510"),
-                            Quantity::from("1.000"),
-                            1,
-                        ),
-                        RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8,
-                        1,
-                        0.into(),
-                        0.into(),
-                    )),
-                    print("BEFORE-ACCEPT", 8, "1.000"),
+                    ask(id, 0),
+                    print(id, "BEFORE-ACCEPT", 8, "1.000"),
                 ],
                 None,
                 true,
@@ -4572,8 +4584,16 @@ mod tests {
         engine
             .add_data(
                 vec![
-                    print("BEFORE-CANCEL", 16, "0.400"),
-                    print("AFTER-CANCEL-TIE", 16, "0.600"),
+                    Data::BookDelta(OrderBookDelta::clear(
+                        other_id,
+                        1,
+                        11_000_000.into(),
+                        11_000_000.into(),
+                    )),
+                    ask(other_id, 11),
+                    print(other_id, "BEFORE-CANCEL", 12, "2.000"),
+                    print(id, "BEFORE-CANCEL", 16, "0.400"),
+                    print(id, "AFTER-CANCEL-TIE", 16, "0.600"),
                 ],
                 None,
                 true,
@@ -4585,6 +4605,11 @@ mod tests {
         let canceled = cache.borrow().order(&order_id).unwrap().clone();
         assert_eq!(canceled.status(), OrderStatus::Canceled);
         assert_eq!(canceled.filled_qty(), Quantity::from("0.400"));
+        let exchange = engine.venues[&id.venue].borrow();
+        let other = exchange.get_matching_engine(&other_id).unwrap();
+        assert_eq!(other.get_core().last, Some(Price::from("0.500")));
+        assert_eq!(other.config.l2_queue_policy, Some(L2QueuePolicy::T));
+        drop(exchange);
         engine.end().unwrap();
     }
 
