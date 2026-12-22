@@ -898,16 +898,14 @@ impl OrderCore {
 
         if let OrderEventAny::Triggered(trigger) = &event
             && trigger.preserve_pending_cancel
-        {
-            if self.status != OrderStatus::PendingCancel
+            && (self.status != OrderStatus::PendingCancel
                 || self.instrument_id != trigger.instrument_id
                 || self
                     .events
                     .iter()
-                    .any(|e| matches!(e, OrderEventAny::Triggered(_)))
-            {
-                return Err(OrderError::InvalidStateTransition);
-            }
+                    .any(|e| matches!(e, OrderEventAny::Triggered(_))))
+        {
+            return Err(OrderError::InvalidStateTransition);
         }
 
         match &event {

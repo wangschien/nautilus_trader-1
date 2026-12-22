@@ -21,6 +21,7 @@ use nautilus_model::{
     },
     instruments::stubs::binary_option,
     orders::OrderError,
+    types::fixed::FIXED_PRECISION,
 };
 
 use super::*;
@@ -1914,7 +1915,7 @@ fn rejected_batch_keeps_each_stated_loss_protected(
     r.assert_order("REST", Some("5.00"), "0.00");
     assert_eq!(
         r.count("pre_insertion_volume_withheld"),
-        Quantity::from("2.00").raw() as u128,
+        2 * 10_u128.pow(u32::from(FIXED_PRECISION)),
     );
     r.set(4, side, limit, "5.40");
     r.print(4, limit, "3.40", hit, "FRESH");
@@ -1985,7 +1986,7 @@ fn independent_exact_print_survives_a_rejected_siblings_reservation(
     r.assert_order("REST", Some("0.00"), "0.40");
     assert_eq!(
         r.count("pre_insertion_volume_withheld"),
-        Quantity::from("2.00").raw() as u128,
+        2 * 10_u128.pow(u32::from(FIXED_PRECISION)),
     );
     assert!(r.observations("cancellation_credit").is_empty());
     assert!(r.observations("stale_execution").is_empty());
