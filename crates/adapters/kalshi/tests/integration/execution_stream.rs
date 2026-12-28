@@ -4959,13 +4959,74 @@ fn dispatch_post_only_cross(
     AsyncRunner::handle_exec_event(event);
 }
 
-async fn post_only_cross_account(
+async fn post_only_cross_release(
+    harness: &ExecutionHarness,
+    output: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    id: ClientOrderId,
+    orders: &mut Vec<OrderEventAny>,
+) -> (Option<AccountState>, AccountState) {
+    let mut pre_rejection = None;
+
+    loop {
+        let event = output
+            .recv()
+            .await
+            .expect("execution output closed before the HTTP release");
+        let account = match &event {
+            ExecutionEvent::Account(account) => Some(account.clone()),
+            _ => None,
+        };
+        dispatch_post_only_cross(event, id, orders);
+
+        match orders.as_slice() {
+            [OrderEventAny::Submitted(_)] => {
+                if let Some(account) = account {
+                    let cache = harness.cache().borrow();
+                    let cached = cache.account(&harness.account_id()).unwrap();
+                    assert_eq!(
+                        cached.last_event().unwrap().event_id,
+                        account.event_id,
+                        "pre-rejection account was not dispatched",
+                    );
+                    assert!(
+                        pre_rejection.replace(account).is_none(),
+                        "more than one account before the HTTP rejection",
+                    );
+                }
+            }
+            [
+                OrderEventAny::Submitted(_),
+                OrderEventAny::Rejected(rejection),
+            ] if rejection.client_order_id == id
+                && rejection.due_post_only
+                && !rejection.reconciliation =>
+            {
+                if let Some(account) = account {
+                    return (pre_rejection, account);
+                }
+            }
+            _ => panic!("unexpected order transcript while waiting for HTTP release: {orders:?}"),
+        }
+    }
+}
+
+async fn post_only_cross_pass(
+    peer: &Peer,
+    harness: &ExecutionHarness,
     output: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
     id: ClientOrderId,
     orders: &mut Vec<OrderEventAny>,
 ) -> AccountState {
-    loop {
-        let event = output.recv().await.unwrap();
+    assert_eq!(peer.cutoff_gate.available_permits(), 0);
+    // The next cutoff parks recovery before another pass can publish an account
+    let next_cutoff = peer.cutoff_read.notified();
+    native_refresh(harness);
+    peer.cutoff_gate.add_permits(1);
+    next_cutoff.await;
+
+    let mut observed = None;
+
+    while let Ok(event) = output.try_recv() {
         let account = match &event {
             ExecutionEvent::Account(account) => Some(account.clone()),
             _ => None,
@@ -4973,9 +5034,14 @@ async fn post_only_cross_account(
         dispatch_post_only_cross(event, id, orders);
 
         if let Some(account) = account {
-            return account;
+            assert!(
+                observed.replace(account).is_none(),
+                "recovery pass published more than one account",
+            );
         }
     }
+
+    observed.expect("recovery pass published no account")
 }
 
 fn post_only_cross_session(account: &AccountState) -> Option<&str> {
@@ -5124,26 +5190,83 @@ async fn post_only_cross_lifecycle(schedule: CrossSchedule) {
             peer.notification_ready.notify_one();
         };
 
+        let assert_account = |observed: &AccountState, previous_id, balance| {
+            assert_eq!(observed.account_id, harness.account_id());
+            assert!(observed.is_reported);
+            assert_eq!(observed.balances, [balance], "unexpected account balance");
+            assert_ne!(observed.event_id, previous_id);
+            assert_eq!(account().event_id, observed.event_id);
+        };
+        let venue_order_id = || {
+            harness
+                .cache()
+                .borrow()
+                .order(&id)
+                .unwrap()
+                .venue_order_id()
+        };
+        let wait_for_readiness_loss = || async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while connected() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("readiness did not drop");
+        };
+
         let before = post_only_cross_session(&account()).unwrap().to_owned();
         let cutoff = peer.cutoff_read.notified();
         peer.cutoff_gate
             .forget_permits(peer.cutoff_gate.available_permits());
 
+        if matches!(schedule, CrossSchedule::WsThenHttp) {
+            send_notice();
+        } else {
+            native_refresh(&harness);
+        }
+        cutoff.await;
+
         if matches!(
             schedule,
             CrossSchedule::HttpOnly | CrossSchedule::HttpThenWs
         ) {
+            while let Ok(event) = output.try_recv() {
+                dispatch_post_only_cross(event, id, &mut events);
+            }
+            assert_eq!(native_status(&harness, id), OrderStatus::Submitted);
+            assert_eq!(native_balance(&harness), held);
+            assert_eq!(post_only_cross_session(&account()), Some(before.as_str()));
+            let prior_id = account().event_id;
+
+            // Leave a genuine held account ahead of the HTTP rejection in the output queue
+            let next_cutoff = peer.cutoff_read.notified();
+            native_refresh(&harness);
+            peer.cutoff_gate.add_permits(1);
+            next_cutoff.await;
+            assert!(
+                !output.is_empty(),
+                "expected a queued account before the HTTP response"
+            );
+
             peer.submissions.ack_gate.add_permits(1);
-            let release = post_only_cross_account(&mut output, id, &mut events).await;
-            assert_eq!(release.balances[0], baseline);
-            assert_eq!(native_status(&harness, id), OrderStatus::Rejected);
+            let (stale, release) =
+                post_only_cross_release(&harness, &mut output, id, &mut events).await;
+            assert_eq!(
+                native_status(&harness, id),
+                OrderStatus::Rejected,
+                "release must follow the HTTP rejection",
+            );
+            let stale = stale.expect("expected a held account before the HTTP rejection");
+            assert_eq!(stale.account_id, harness.account_id());
+            assert!(stale.is_reported);
+            assert_eq!(stale.balances, [held]);
+            assert_eq!(post_only_cross_session(&stale), Some(before.as_str()));
+            assert_ne!(stale.event_id, prior_id);
+            assert_account(&release, stale.event_id, baseline);
+            assert_eq!(post_only_cross_session(&release), Some(before.as_str()));
+            assert!(connected());
         }
-
-        if matches!(schedule, CrossSchedule::WsThenHttp) {
-            send_notice();
-        }
-
-        cutoff.await;
 
         if matches!(
             schedule,
@@ -5154,7 +5277,7 @@ async fn post_only_cross_lifecycle(schedule: CrossSchedule) {
         }
 
         if !matches!(schedule, CrossSchedule::HttpOnly) {
-            wait_until_async(|| async { !connected() }, Duration::from_secs(5)).await;
+            wait_for_readiness_loss().await;
 
             while let Ok(event) = output.try_recv() {
                 dispatch_post_only_cross(event, id, &mut events);
@@ -5174,61 +5297,53 @@ async fn post_only_cross_lifecycle(schedule: CrossSchedule) {
 
             if matches!(schedule, CrossSchedule::WsThenHttp) {
                 let held_id = account().event_id;
-                let next_cutoff = peer.cutoff_read.notified();
-                peer.cutoff_gate.add_permits(1);
-                let incomplete = post_only_cross_account(&mut output, id, &mut events).await;
-                assert_ne!(incomplete.event_id, held_id);
-                assert_eq!(post_only_cross_session(&incomplete), None);
-                assert_eq!(incomplete.balances[0], held);
-                next_cutoff.await;
-
-                while let Ok(event) = output.try_recv() {
-                    dispatch_post_only_cross(event, id, &mut events);
-                }
-                assert_eq!(account().event_id, incomplete.event_id);
+                let incomplete =
+                    post_only_cross_pass(&peer, &harness, &mut output, id, &mut events).await;
+                assert_account(&incomplete, held_id, held);
+                assert_eq!(
+                    post_only_cross_session(&incomplete),
+                    None,
+                    "incomplete held recovery pass published a session",
+                );
                 assert_eq!(native_status(&harness, id), OrderStatus::Submitted);
+                assert_eq!(venue_order_id(), None);
                 assert_eq!(native_balance(&harness), held);
                 assert!(matches!(events.as_slice(), [OrderEventAny::Submitted(_)]));
                 assert!(!connected());
             }
 
+            let prior_id = account().event_id;
             peer.submissions.ack_gate.add_permits(1);
-            let release = post_only_cross_account(&mut output, id, &mut events).await;
+            let (stale, release) =
+                post_only_cross_release(&harness, &mut output, id, &mut events).await;
+            assert!(
+                stale.is_none(),
+                "unexpected account before the HTTP rejection"
+            );
+            assert_account(&release, prior_id, baseline);
             assert_eq!(post_only_cross_session(&release), None);
-            assert_eq!(release.balances[0], baseline);
             assert_eq!(native_status(&harness, id), OrderStatus::Rejected);
-
-            if matches!(schedule, CrossSchedule::WsThenHttp) {
-                assert_eq!(
-                    harness
-                        .cache()
-                        .borrow()
-                        .order(&id)
-                        .unwrap()
-                        .venue_order_id(),
-                    None
-                );
-                assert_eq!(native_balance(&harness), baseline);
-                assert!(!connected());
-                assert!(
-                    matches!(
-                        events.as_slice(),
-                        [OrderEventAny::Submitted(_), OrderEventAny::Rejected(rejection)]
-                            if rejection.client_order_id == id && rejection.due_post_only
-                                && rejection.reason == "Post-only order would cross"
-                    ),
-                    "unexpected order transcript: {events:?}"
-                );
-            }
+            assert_eq!(venue_order_id(), None);
+            assert_eq!(native_balance(&harness), baseline);
+            assert!(!connected());
+            assert!(
+                matches!(
+                    events.as_slice(),
+                    [OrderEventAny::Submitted(_), OrderEventAny::Rejected(rejection)]
+                        if rejection.client_order_id == id && rejection.due_post_only
+                            && rejection.reason == "Post-only order would cross"
+                ),
+                "unexpected order transcript: {events:?}"
+            );
         }
 
         let release_id = account().event_id;
-        peer.cutoff_gate.add_permits(1);
-        let recovered = post_only_cross_account(&mut output, id, &mut events).await;
-        assert_ne!(recovered.event_id, release_id);
+        let recovered = post_only_cross_pass(&peer, &harness, &mut output, id, &mut events).await;
+        assert_account(&recovered, release_id, baseline);
         let session = post_only_cross_session(&recovered)
             .filter(|session| !session.is_empty())
             .expect("HTTP confirmed the cross but the first recovery pass published no session");
+        assert_eq!(native_status(&harness, id), OrderStatus::Rejected);
         assert!(connected());
         assert_eq!(native_balance(&harness), baseline);
 
@@ -5239,8 +5354,9 @@ async fn post_only_cross_lifecycle(schedule: CrossSchedule) {
         for reconnect in [false, true] {
             if reconnect {
                 let previous = post_only_cross_session(&account()).unwrap().to_owned();
-                peer.cutoff_gate
-                    .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+                peer.cutoff_gate.add_permits(
+                    tokio::sync::Semaphore::MAX_PERMITS - peer.cutoff_gate.available_permits(),
+                );
 
                 for event in native_reconnect(&harness, &mut output).await {
                     dispatch_post_only_cross(event, id, &mut events);
@@ -5251,18 +5367,40 @@ async fn post_only_cross_lifecycle(schedule: CrossSchedule) {
             }
 
             if matches!(schedule, CrossSchedule::HttpThenWs) {
-                let previous = post_only_cross_session(&account()).unwrap().to_owned();
-                let cutoff = peer.cutoff_read.notified();
-                peer.cutoff_gate
-                    .forget_permits(peer.cutoff_gate.available_permits());
+                if reconnect {
+                    let cutoff = peer.cutoff_read.notified();
+                    peer.cutoff_gate
+                        .forget_permits(peer.cutoff_gate.available_permits());
+                    native_refresh(&harness);
+                    cutoff.await;
+                }
+
+                while let Ok(event) = output.try_recv() {
+                    dispatch_post_only_cross(event, id, &mut events);
+                }
+                assert!(connected());
+                assert_eq!(native_balance(&harness), baseline);
+                let previous = post_only_cross_session(&account())
+                    .filter(|session| !session.is_empty())
+                    .expect("expected a session before replay")
+                    .to_owned();
+
                 send_notice();
-                cutoff.await;
-                wait_until_async(|| async { !connected() }, Duration::from_secs(5)).await;
-                peer.cutoff_gate.add_permits(1);
-                let recovered = post_only_cross_account(&mut output, id, &mut events).await;
-                let replay_session = post_only_cross_session(&recovered).unwrap();
-                assert!(!replay_session.is_empty());
-                assert_ne!(replay_session, previous);
+                wait_for_readiness_loss().await;
+
+                while let Ok(event) = output.try_recv() {
+                    dispatch_post_only_cross(event, id, &mut events);
+                }
+
+                let prior_id = account().event_id;
+                let recovered =
+                    post_only_cross_pass(&peer, &harness, &mut output, id, &mut events).await;
+                assert_account(&recovered, prior_id, baseline);
+                let replay_session = post_only_cross_session(&recovered)
+                    .filter(|session| !session.is_empty())
+                    .expect("replay recovery pass published no session");
+                assert_ne!(replay_session, previous, "replay must change the session");
+                assert_eq!(native_status(&harness, id), OrderStatus::Rejected);
                 assert!(connected());
                 assert_eq!(native_balance(&harness), baseline);
             }
