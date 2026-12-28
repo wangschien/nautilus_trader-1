@@ -1569,22 +1569,6 @@ impl PrivateState {
                 continue;
             }
 
-            anyhow::ensure!(
-                fill.instrument_id == instrument.id
-                    && fill.account_id == emitter.account_id()
-                    && fill.venue_order_id == venue_id
-                    && fill.order_side == context.identity.order_side
-                    && fill.commission.currency == Currency::USD()
-                    && fill.commission.as_decimal() >= Decimal::ZERO
-                    && fill.ts_event >= ts_accepted
-                    && fill.ts_event <= ts_last,
-                "private fill identity or fee mismatch"
-            );
-
-            if self.mismatched_fill_notice(fill) {
-                continue;
-            }
-
             let effective_trades = effective_trades.get_or_insert_with(|| {
                 order
                     .trade_ids()
@@ -1592,8 +1576,32 @@ impl PrivateState {
                     .copied()
                     .collect::<HashSet<_>>()
             });
+            let is_effective_trade = effective_trades.contains(&fill.trade_id);
+            let ts_event = if is_effective_trade {
+                fills
+                    .matching(fill)
+                    .map_or(fill.ts_event, |recorded| recorded.ts_event)
+            } else {
+                fill.ts_event
+            };
 
-            if !effective_trades.contains(&fill.trade_id) {
+            anyhow::ensure!(
+                fill.instrument_id == instrument.id
+                    && fill.account_id == emitter.account_id()
+                    && fill.venue_order_id == venue_id
+                    && fill.order_side == context.identity.order_side
+                    && fill.commission.currency == Currency::USD()
+                    && fill.commission.as_decimal() >= Decimal::ZERO
+                    && ts_event >= ts_accepted
+                    && ts_event <= ts_last,
+                "private fill identity or fee mismatch"
+            );
+
+            if self.mismatched_fill_notice(fill) {
+                continue;
+            }
+
+            if !is_effective_trade {
                 filled = filled
                     .checked_add(fill.last_qty.as_decimal())
                     .context("private order fill count overflow")?;

@@ -3341,6 +3341,187 @@ mod tests {
     }
 
     #[cfg(not(all(feature = "simulation", madsim)))]
+    #[derive(Clone, Copy)]
+    enum OutOfRangeFill {
+        New,
+        Recorded,
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::after_last(2_000_000_000, 5_000_000_001, None)]
+    #[case::before_acceptance(2_000_000_000, -1, None)]
+    #[case::new_trade(2_000_000_000, 5_000_000_001, Some(OutOfRangeFill::New))]
+    #[case::recorded_outside_lifetime(2_000_000_000, 2_000_000_000, Some(OutOfRangeFill::Recorded))]
+    #[case::on_acceptance(0, 0, None)]
+    #[case::on_last_update(5_000_000_000, 5_000_000_000, None)]
+    #[case::identical(2_000_000_000, 2_000_000_000, None)]
+    fn recovered_fill_lifetime(
+        #[case] recorded_offset_ns: i64,
+        #[case] received_offset_ns: i64,
+        #[case] rejected: Option<OutOfRangeFill>,
+    ) {
+        use nautilus_model::{
+            enums::LiquiditySide,
+            events::OrderEventAny,
+            identifiers::TradeId,
+            types::{Money, Price, Quantity},
+        };
+        use serde_json::{Value, json};
+
+        if !capture_fill_mismatch_logs() {
+            return;
+        }
+
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let instrument = repeated_fill_instrument();
+        let id = instrument.id;
+        let trade = TradeId::from("repeat-lifetime-a");
+        let new_trade = TradeId::from("repeat-lifetime-b");
+        let (source, mut fill) = repeated_fill_rows(&fixtures, id, trade.as_str());
+        let accepted: jiff::Timestamp = source["created_time"].as_str().unwrap().parse().unwrap();
+        let at_offset = |nanos| {
+            accepted
+                .checked_add(jiff::SignedDuration::from_nanos(nanos))
+                .unwrap()
+        };
+        fill["created_time"] = json!(at_offset(recorded_offset_ns));
+        let mut position = fixtures["positions"]["market_positions"][0].clone();
+        position["ticker"] = id.symbol.as_str().into();
+        position["position_fp"] = "0.75".into();
+        position["market_exposure_dollars"] = "0.450000".into();
+        position["realized_pnl_dollars"] = "0.000000".into();
+        position["fees_paid_dollars"] = "0.000001".into();
+        position["last_updated_ts"] = source["last_update_time"].clone();
+        let mut snapshot = KalshiExecutionSnapshot {
+            orders: vec![serde_json::from_value(source.clone()).unwrap()],
+            fills: vec![serde_json::from_value(fill.clone()).unwrap()],
+            positions: vec![serde_json::from_value(position.clone()).unwrap()],
+            positions_settled: Vec::new(),
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+            lookback_start: None,
+            ts_init: get_atomic_clock_realtime().get_time_ns(),
+        };
+        let original_fill = snapshot.fills[0].clone();
+        let recorded_time = timestamp(&original_fill.created_time).unwrap();
+        let net = Decimal::new(75, 2);
+        let commission = Money::from_decimal_exact(Decimal::new(1, 6), Currency::USD()).unwrap();
+        let mut private = stream(&KalshiDataClientConfig::default());
+        let submitted = repeated_fill_order(&mut private, instrument.clone(), &snapshot.orders[0]);
+        let client_id = submitted.client_order_id();
+        let (cache, position_id) = cache_repeated_fill(&instrument, submitted, &snapshot);
+        let cached = cache.order_owned(&client_id).unwrap();
+        let history = cached.events_ref().to_vec();
+        let OrderEventAny::Filled(recorded) = history.last().unwrap() else {
+            panic!("expected A in cached order history");
+        };
+        assert_eq!(recorded.trade_id, trade);
+        assert_eq!(recorded.ts_event, recorded_time);
+        assert_eq!(recorded.last_qty, Quantity::from("0.75"));
+        assert_eq!(recorded.last_px, Price::from("0.600000"));
+        assert_eq!(recorded.commission, Some(commission));
+        assert_eq!(recorded.liquidity_side, LiquiditySide::Maker);
+        {
+            let mut state = private.state.lock().unwrap();
+            state
+                .ledger
+                .refresh(Decimal::new(9955, 2), HashMap::new())
+                .unwrap();
+            state.restore(cached);
+            assert_eq!(state.orders[&client_id].order.events_ref(), history);
+            assert_eq!(state.positions[&id], Decimal::ZERO);
+            assert!(!state.report_covered(client_id, Some(trade), net));
+        }
+
+        let received_time = at_offset(received_offset_ns);
+        fill["created_time"] = json!(received_time);
+
+        match rejected {
+            Some(OutOfRangeFill::New) => {
+                fill["fill_id"] = new_trade.as_str().into();
+                fill["count_fp"] = "0.25".into();
+                snapshot.fills.push(serde_json::from_value(fill).unwrap());
+
+                let mut source = source;
+                source["fill_count_fp"] = "1.00".into();
+                source["remaining_count_fp"] = "1.00".into();
+                snapshot.orders[0] = serde_json::from_value(source).unwrap();
+                position["position_fp"] = "1.00".into();
+                position["market_exposure_dollars"] = "0.600000".into();
+                position["fees_paid_dollars"] = "0.000002".into();
+                snapshot.positions[0] = serde_json::from_value(position).unwrap();
+            }
+            Some(OutOfRangeFill::Recorded) => {
+                let mut source = source;
+                source["last_update_time"] = json!(at_offset(recorded_offset_ns - 1));
+                snapshot.orders[0] = serde_json::from_value(source).unwrap();
+            }
+            None => snapshot.fills[0] = serde_json::from_value(fill).unwrap(),
+        }
+
+        let (sender, output) = tokio::sync::mpsc::unbounded_channel();
+        private.emitter.set_sender(sender);
+        let prepared = private.prepare_orders(&snapshot, snapshot.ts_init);
+
+        if rejected.is_some() {
+            assert_eq!(
+                prepared.unwrap_err().to_string(),
+                "private fill identity or fee mismatch"
+            );
+            let state = private.state.lock().unwrap();
+            assert_eq!(state.orders[&client_id].order.events_ref(), history);
+            assert_eq!(state.positions[&id], Decimal::ZERO);
+            assert!(!state.report_covered(client_id, Some(trade), net));
+            assert!(!state.report_covered(client_id, Some(new_trade), net));
+            assert!(output.is_empty());
+            assert!(fill_mismatch_logs(trade.as_str()).is_empty());
+            return;
+        }
+
+        let mismatch_count = usize::from(recorded_offset_ns != received_offset_ns);
+        let logs = assert_fill_mismatch_errors(trade.as_str(), mismatch_count);
+        for (_, message) in &logs {
+            assert!(message.contains(&format!("ts_event_ns={}]", recorded_time.as_u64())));
+            assert!(message.contains(&format!("ts_event_ns={}]", received_time.as_nanosecond())));
+            assert!(message.ends_with("continuing recovery"));
+        }
+
+        let apply = |prepared: PreparedOrders, snapshot: &KalshiExecutionSnapshot| {
+            assert!(!prepared.incomplete_fills);
+            let plans = prepared.plans;
+            let mut state = private.state.lock().unwrap();
+            let openings = state.openings(&plans, &snapshot.positions, &[]).unwrap();
+            let projected = state.preview(&plans, &openings, &[]).unwrap();
+            assert_eq!(
+                private
+                    .prepare_positions(snapshot, &projected)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            state.positions = openings;
+            state.apply_plans(plans, &private.emitter).unwrap();
+            assert_eq!(state.positions[&id], net);
+            assert!(state.report_covered(client_id, Some(trade), net));
+            assert_eq!(state.orders[&client_id].order.events_ref(), history);
+            assert!(output.is_empty());
+        };
+        apply(prepared.unwrap(), &snapshot);
+        assert_eq!(cache.order_owned(&client_id).unwrap().events_ref(), history);
+        let position = cache.position_owned(&position_id).unwrap();
+        assert_eq!(position.signed_decimal_qty(), net);
+        assert_eq!(position.commissions(), [commission]);
+
+        snapshot.fills[0] = original_fill;
+        apply(
+            private.prepare_orders(&snapshot, snapshot.ts_init).unwrap(),
+            &snapshot,
+        );
+        assert_eq!(fill_mismatch_logs(trade.as_str()), logs);
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
     #[tokio::test]
     async fn repeated_fill_recovery_uses_recorded_quantity_without_redelivery() {
         use futures_util::StreamExt;
