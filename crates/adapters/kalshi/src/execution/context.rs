@@ -2851,11 +2851,19 @@ impl OrderNotice {
             && context.accounted.is_empty()
             && order.filled_qty().is_zero()
             && order.status() == OrderStatus::Rejected
-            && matches!(order.last_event(), OrderEventAny::Rejected(event)
-                if event.due_post_only && !event.reconciliation
-                    && event.client_order_id == order.client_order_id()
-                    && event.instrument_id == order.instrument_id()
-                    && Some(event.account_id) == order.account_id())
+            && matches!(
+                context.order.events_ref().iter().rev().find(|event| {
+                    !matches!(
+                        event,
+                        OrderEventAny::ModifyDenied(_) | OrderEventAny::CancelDenied(_)
+                    )
+                }),
+                Some(OrderEventAny::Rejected(event))
+                    if event.due_post_only && !event.reconciliation
+                        && event.client_order_id == order.client_order_id()
+                        && event.instrument_id == order.instrument_id()
+                        && Some(event.account_id) == order.account_id()
+            )
             && self.terms.iter().all(|terms| {
                 let observed = &terms.observed;
                 observed.client_order_id == order.client_order_id().as_str()
@@ -8442,6 +8450,264 @@ mod tests {
             state.check_position_flow(&next).unwrap_err().to_string(),
             "Kalshi reduce-only requires exclusive strategy-instrument order flow"
         );
+    }
+
+    #[derive(Clone, Copy)]
+    enum Rejection {
+        PostOnly,
+        InsufficientBalance,
+        ReconciledPostOnly,
+        None,
+    }
+
+    #[derive(Clone, Copy)]
+    enum DeniedChange {
+        Modify,
+        Cancel,
+    }
+
+    #[rstest]
+    #[case::d01_modify(Rejection::PostOnly, &[DeniedChange::Modify], false, true)]
+    #[case::d02_cancel(Rejection::PostOnly, &[DeniedChange::Cancel], false, true)]
+    #[case::d03_duplicate_notice(
+        Rejection::PostOnly,
+        &[DeniedChange::Cancel, DeniedChange::Modify, DeniedChange::Cancel],
+        false,
+        true,
+    )]
+    #[case::d04_insufficient_balance(
+        Rejection::InsufficientBalance, &[DeniedChange::Modify], false, false,
+    )]
+    #[case::d05_reconciled(Rejection::ReconciledPostOnly, &[DeniedChange::Cancel], false, false)]
+    #[case::d06_wrong_venue(Rejection::None, &[DeniedChange::Modify], false, false)]
+    #[case::d07_conflicting_terms(Rejection::PostOnly, &[DeniedChange::Modify], true, false)]
+    fn post_only_rejection_after_command_denial(
+        #[case] rejection: Rejection,
+        #[case] denials: &[DeniedChange],
+        #[case] conflicting_terms: bool,
+        #[case] covered: bool,
+    ) {
+        use nautilus_common::messages::execution::ModifyOrder;
+
+        let instrument = instrument();
+        let id = ClientOrderId::from("cross-client");
+        let venue = VenueOrderId::from("cross-order");
+        let mut cached = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id)
+            .client_order_id(id)
+            .side(OrderSide::Buy)
+            .quantity(Quantity::from("1.25"))
+            .price(Price::from("0.600000"))
+            .time_in_force(TimeInForce::Gtc)
+            .post_only(true)
+            .build();
+        let mut state = PrivateState::new();
+        let (emitter, mut output) = emitter();
+        state.ledger.refresh(Decimal::ONE, HashMap::new()).unwrap();
+        let baseline = state.ledger.balance().unwrap();
+        let hold = Decimal::new(75, 2);
+        state.submit(&mut cached, hold, None, &emitter).unwrap();
+        let held = state.ledger.balance().unwrap();
+        assert_eq!(held.locked.as_decimal(), hold);
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Account(account) if account.balances[0] == held
+        ));
+        assert!(matches!(
+            output.try_recv().unwrap(),
+            ExecutionEvent::Order(OrderEventAny::Submitted(event)) if event.client_order_id == id
+        ));
+
+        let cross_reason = "Post-only order would cross";
+        let balance_reason = "Insufficient cash";
+
+        match rejection {
+            Rejection::PostOnly | Rejection::InsufficientBalance => {
+                let post_only = matches!(rejection, Rejection::PostOnly);
+                let reason = if post_only {
+                    cross_reason
+                } else {
+                    balance_reason
+                };
+                state
+                    .reject_submission(id, reason, post_only, &emitter)
+                    .unwrap();
+                let ExecutionEvent::Order(event @ OrderEventAny::Rejected(rejected)) =
+                    output.try_recv().unwrap()
+                else {
+                    panic!("expected a submission rejection");
+                };
+                assert_eq!(rejected.due_post_only, post_only);
+                assert!(!rejected.reconciliation);
+                assert_eq!(rejected.reason, reason);
+                cached.apply(event).unwrap();
+                assert!(matches!(
+                    output.try_recv().unwrap(),
+                    ExecutionEvent::Account(account) if account.balances[0] == baseline
+                ));
+            }
+            Rejection::ReconciledPostOnly => {
+                let now = get_atomic_clock_realtime().get_time_ns();
+                cached
+                    .apply(OrderEventAny::Rejected(OrderRejected::new(
+                        cached.trader_id(),
+                        cached.strategy_id(),
+                        instrument.id,
+                        id,
+                        emitter.account_id(),
+                        cross_reason.into(),
+                        UUID4::new(),
+                        now,
+                        now,
+                        true,
+                        true,
+                    )))
+                    .unwrap();
+            }
+            Rejection::None => {}
+        }
+
+        let live = matches!(rejection, Rejection::None);
+        let reason = if live {
+            "VALIDATION_FAILED: Kalshi change venue identity mismatch"
+        } else {
+            "VALIDATION_FAILED: Kalshi order is already closed"
+        };
+        let status = if live {
+            OrderStatus::Submitted
+        } else {
+            OrderStatus::Rejected
+        };
+        let venue_time = cached.ts_last();
+
+        for denial in denials {
+            let command_id = UUID4::new();
+            let command = match denial {
+                DeniedChange::Modify => Command::Modify(ModifyOrder::new(
+                    cached.trader_id(),
+                    None,
+                    cached.strategy_id(),
+                    instrument.id,
+                    id,
+                    live.then_some(venue),
+                    None,
+                    Some(Price::from("0.500000")),
+                    None,
+                    command_id,
+                    venue_time,
+                    None,
+                    None,
+                )),
+                DeniedChange::Cancel => Command::Cancel(CancelOrder::new(
+                    cached.trader_id(),
+                    None,
+                    cached.strategy_id(),
+                    instrument.id,
+                    id,
+                    None,
+                    command_id,
+                    venue_time,
+                    None,
+                    None,
+                )),
+            };
+            let event = command.outcome(&cached, reason, true, &emitter);
+            match (denial, &event) {
+                (DeniedChange::Modify, OrderEventAny::ModifyDenied(event)) => {
+                    assert_eq!(event.causation_id, Some(command_id));
+                }
+                (DeniedChange::Cancel, OrderEventAny::CancelDenied(event)) => {
+                    assert_eq!(event.causation_id, Some(command_id));
+                }
+                _ => panic!("unexpected command outcome: {event:?}"),
+            }
+            assert_eq!(event.ts_event(), venue_time);
+            assert_eq!(event.venue_order_id(), None);
+            cached.apply(event).unwrap();
+            assert_eq!(cached.status(), status);
+        }
+
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut row = fixtures["order"]["order"].clone();
+        row["order_id"] = venue.as_str().into();
+        row["client_order_id"] = id.as_str().into();
+        row["ticker"] = instrument.id.symbol.as_str().into();
+        row["book_side"] = "bid".into();
+        row["outcome_side"] = "yes".into();
+        row["status"] = "canceled".into();
+        row["yes_price_dollars"] = "0.6000".into();
+        row["no_price_dollars"] = "0.4000".into();
+        row["initial_count_fp"] = "1.25".into();
+        for key in [
+            "fill_count_fp",
+            "remaining_count_fp",
+            "maker_fees_dollars",
+            "taker_fees_dollars",
+            "maker_fill_cost_dollars",
+            "taker_fill_cost_dollars",
+        ] {
+            row[key] = "0.00".into();
+        }
+
+        let source: VenueOrder = serde_json::from_value(row.clone()).unwrap();
+        row["last_updated_ts_ms"] =
+            (timestamp(&source.last_update_time).unwrap().as_u64() / 1_000_000).into();
+        row["last_update_reason"] = "PostOnlyCrossCancel".into();
+        let notice = KalshiDataMessage {
+            id: None,
+            sid: 1,
+            seq: None,
+            sending_ts_ms: None,
+            msg: row,
+        };
+        let cross = KalshiWsMessage::UserOrder(notice.clone());
+        state.notice(&cross, true).unwrap();
+
+        if conflicting_terms {
+            let mut conflict = notice;
+            conflict.msg["yes_price_dollars"] = "0.6100".into();
+            conflict.msg["no_price_dollars"] = "0.3900".into();
+            state
+                .notice(&KalshiWsMessage::UserOrder(conflict), true)
+                .unwrap();
+        }
+
+        let pending = &state.notices_orders[&venue];
+        assert_eq!(pending.post_only_cross_client, Some(id));
+        assert_eq!(pending.terms.len(), 1 + usize::from(conflicting_terms));
+        let history = cached.events_ref().to_vec();
+        state.restore(cached);
+        let restored = &state.orders[&id].order;
+        assert_eq!(restored.events_ref(), history);
+        assert_eq!(restored.status(), status);
+        assert_eq!(restored.venue_order_id(), None);
+        assert!(restored.filled_qty().is_zero());
+        assert!(restored.trade_ids().is_empty());
+        let balance = state.ledger.balance().unwrap();
+        if live {
+            assert_eq!(balance, held);
+        }
+
+        let result = state.check_order_notices([], u64::MAX);
+        if covered {
+            result.expect("HTTP rejection must cover the missing row after command denials");
+
+            if denials.len() > 1 {
+                state.notice(&cross, true).unwrap();
+                assert_eq!(state.notices_orders[&venue].terms.len(), 1);
+                state
+                    .check_order_notices([], u64::MAX)
+                    .expect("duplicate notice must remain covered after command denials");
+            }
+        } else {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "REST recovery lacks a notified order",
+            );
+        }
+        assert_eq!(state.ledger.balance().unwrap(), balance);
+        assert!(output.try_recv().is_err());
     }
 
     #[rstest]
