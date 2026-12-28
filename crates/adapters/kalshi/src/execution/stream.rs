@@ -196,7 +196,7 @@ impl PrivateStream {
             snapshot,
             started_at,
             notices_cutoff,
-        } = self.collect(receiver, &query, &mut notices).await?;
+        } = self.collect(receiver, &query, &mut notices, epoch).await?;
 
         let prepared = self
             .prepare(receiver, &mut notices, &snapshot, started_at)
@@ -245,6 +245,12 @@ impl PrivateStream {
             .state
             .lock()
             .expect("private state lock is not poisoned");
+        anyhow::ensure!(
+            self.ws_client.connection_epoch() == Some(epoch),
+            "private connection changed during recovery"
+        );
+        state.retire_untracked_crosses(snapshot.orders.iter());
+
         // REST reads can predate admitted reports; settling or advancing past them is unsafe
         anyhow::ensure!(
             !state.reports_admitted,
@@ -408,6 +414,11 @@ impl PrivateStream {
             .state
             .lock()
             .expect("private state lock is not poisoned");
+
+        if self.ws_client.connection_epoch() != Some(epoch) {
+            return;
+        }
+        state.retire_untracked_crosses(snapshot.orders.iter());
 
         let orders: Vec<_> = snapshot
             .orders
@@ -573,8 +584,10 @@ impl PrivateStream {
         receiver: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
         query: &AccountQuery,
         notices: &mut RecoveryNotices,
+        epoch: (u64, u64),
     ) -> anyhow::Result<CollectedRecovery> {
         let http = self.http.clone();
+        let mut completed = None;
         let collection = async {
             let before = http.get_account_balance(query).await?;
             let started_at = get_atomic_clock_realtime().get_time_ns();
@@ -607,14 +620,15 @@ impl PrivateStream {
                 )
             };
 
-            let mut snapshot =
+            let snapshot = completed.insert(
                 collect_recovery_snapshot(&http, query, start, &tracked, &owned, |fill| {
                     self.state
                         .lock()
                         .expect("private state lock is not poisoned")
                         .observe_recovery_fill(fill)
                 })
-                .await?;
+                .await?,
+            );
 
             for id in external {
                 if snapshot
@@ -657,16 +671,32 @@ impl PrivateStream {
                 cash_changed: before.balance_dollars != balance.balance_dollars,
                 balance: total,
                 ts_event: UnixNanos::from(nanos),
-                snapshot,
+                snapshot: completed
+                    .take()
+                    .expect("completed recovery snapshot was inserted"),
                 started_at,
                 notices_cutoff,
             })
         };
 
-        self.service_recovery(receiver, collection, |message| {
-            self.notice(message, Some(notices)).map(|_| ())
-        })
-        .await
+        let result = self
+            .service_recovery(receiver, collection, |message| {
+                self.notice(message, Some(notices)).map(|_| ())
+            })
+            .await;
+
+        if let Some(snapshot) = completed {
+            let mut state = self
+                .state
+                .lock()
+                .expect("private state lock is not poisoned");
+
+            if self.ws_client.connection_epoch() == Some(epoch) {
+                state.retire_untracked_crosses(snapshot.orders.iter());
+            }
+        }
+
+        result
     }
 
     async fn service_recovery<T>(
@@ -4902,7 +4932,7 @@ mod tests {
                     {
                         private.scope_position_notices(&mut receiver, &mut notices).await?;
                         let collected = private
-                            .collect(&mut receiver, &private.config.account_query(), &mut notices)
+                            .collect(&mut receiver, &private.config.account_query(), &mut notices, (0, 0))
                             .await?;
                         let (_, orders) = private
                             .prepare(
@@ -5192,6 +5222,763 @@ mod tests {
             http.abort();
             sockets.abort();
         }).await.unwrap();
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::a09_missing_definition(9)]
+    #[case::a36_report_admission(36)]
+    #[tokio::test]
+    async fn untracked_post_only_cross_survives_aborted_recovery(#[case] case: u8) {
+        untracked_cross_failed_pass(case).await;
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::a37_http_error(37)]
+    #[case::a38_cash_precision(38)]
+    #[case::a39_negative_timestamp(39)]
+    #[case::a40_timestamp_overflow(40)]
+    #[case::a41_startup_cash(41)]
+    #[case::a42_lookup_error(42)]
+    #[case::a43_lookup_scope(43)]
+    #[case::a44_lookup_identity(44)]
+    #[case::a45_accepted_append(45)]
+    #[case::a46_late_cross(46)]
+    #[case::a47_notice_error(47)]
+    #[case::a48_transport_error(48)]
+    #[case::a49_replaced_epoch(49)]
+    #[case::a50_partial_snapshot(50)]
+    #[case::a51_no_positive_confirmation(51)]
+    #[case::a52_owned_http_rejection(52)]
+    #[case::a53_ambiguous_create(53)]
+    #[tokio::test]
+    async fn untracked_post_only_cross_survives_failed_second_balance(#[case] case: u8) {
+        untracked_cross_failed_pass(case).await;
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    async fn untracked_cross_failed_pass(case: u8) {
+        use std::sync::atomic::AtomicUsize;
+
+        use futures_util::StreamExt;
+        use nautilus_common::messages::ExecutionEvent;
+        use nautilus_model::{
+            enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
+            events::{OrderAccepted, OrderCanceled, OrderEventAny},
+            identifiers::StrategyId,
+            orders::builder::OrderTestBuilder,
+            types::{Price, Quantity},
+        };
+        use serde_json::{Value, json};
+
+        use super::super::{context::StartupCash, submit};
+        use crate::http::{
+            error::{KalshiHttpError, ResponseEvidence},
+            models::Order as VenueOrder,
+        };
+
+        tokio::time::timeout(Duration::from_secs(15), Box::pin(async {
+            let listener = RecoveryListener::bind("127.0.0.1:0").await.unwrap();
+            let websocket = RecoveryListener::bind("127.0.0.1:0").await.unwrap();
+            let transport = KalshiDataClientConfig {
+                api_key_id: Some("untracked-cross-test".into()),
+                private_key: Some(keys::rsa_pkcs8().into()),
+                base_url_http: Some(format!("http://{}", listener.local_addr().unwrap()).into()),
+                base_url_ws: Some(format!("ws://{}/ws", websocket.local_addr().unwrap()).into()),
+                ..Default::default()
+            };
+            let fixtures: Value =
+                serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+            let definitions: Value =
+                serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+            let instrument = repeated_fill_instrument();
+            let id = instrument.id;
+            let mut market = definitions["definitions"]["live"]["market"].clone();
+            let mut event = definitions["definitions"]["live"]["event"].clone();
+            market["ticker"] = "OTHER-MARKET".into();
+            market["exchange_index"] = 3.into();
+            event["exchange_index"] = 3.into();
+            let other = crate::http::parse::parse_instrument(
+                &serde_json::from_value(market).unwrap(),
+                &serde_json::from_value(event).unwrap(),
+                UnixNanos::from(1),
+            )
+            .unwrap();
+
+            let now = jiff::Timestamp::now().as_second();
+            let at = |offset| jiff::Timestamp::from_second(now + offset).unwrap();
+            let nanos = |time: jiff::Timestamp| UnixNanos::from(u64::try_from(time.as_nanosecond()).unwrap());
+            let mut cross = fixtures["order"]["order"].clone();
+            cross["order_id"] = "foreign-cross".into();
+            cross["client_order_id"] = "outside".into();
+            cross["ticker"] = id.symbol.as_str().into();
+            cross["book_side"] = "bid".into();
+            cross["outcome_side"] = "yes".into();
+            cross["status"] = "canceled".into();
+            cross["yes_price_dollars"] = "0.60".into();
+            cross["no_price_dollars"] = "0.40".into();
+            cross["initial_count_fp"] = "1.25".into();
+            cross["created_time"] = json!(at(-4));
+            cross["last_update_time"] = json!(at(if case == 41 { -4 } else { -3 }));
+            for key in [
+                "fill_count_fp",
+                "remaining_count_fp",
+                "maker_fees_dollars",
+                "taker_fees_dollars",
+                "maker_fill_cost_dollars",
+                "taker_fill_cost_dollars",
+            ] {
+                cross[key] = "0.00".into();
+            }
+
+            let mut witness = cross.clone();
+            witness["order_id"] = "different-order".into();
+            witness["ticker"] = other.id.symbol.as_str().into();
+            witness["status"] = "resting".into();
+            witness["remaining_count_fp"] = "1.25".into();
+            if case == 51 {
+                witness["order_id"] = cross["order_id"].clone();
+                witness["ticker"] = cross["ticker"].clone();
+                witness["no_price_dollars"] = "0.41".into();
+            } else if case == 53 {
+                witness["client_order_id"] = "other-client".into();
+            }
+
+            let (mut fill_order, mut fill) = repeated_fill_rows(&fixtures, id, "independent-fill");
+            fill_order["created_time"] = json!(at(-3));
+            fill_order["last_update_time"] = json!(at(-1));
+            fill_order["maker_fill_cost_dollars"] = "0.45".into();
+            fill_order["taker_fill_cost_dollars"] = "0.00".into();
+            fill_order["maker_fees_dollars"] = "0.00".into();
+            fill_order["taker_fees_dollars"] = "0.00".into();
+            fill["book_side"] = "bid".into();
+            fill["created_time"] = json!(at(-2));
+            fill["fee_cost"] = "0.00".into();
+            let mut private = stream(&transport);
+            private.config.exchange_index = 3;
+            private.config.subaccount = 0;
+            private.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
+            if case == 41 {
+                private.instruments.insert(id);
+            }
+
+            let admission = (case == 36).then(|| {
+                reports::fill(
+                    &serde_json::from_value(fill.clone()).unwrap(),
+                    &instrument,
+                    private.emitter.account_id(),
+                    &serde_json::from_value(fill_order.clone()).unwrap(),
+                    nanos(at(0)),
+                )
+                .unwrap()
+            });
+
+            let sockets = tokio::spawn(async move { // tokio-import-ok
+                loop {
+                    let (socket, _) = websocket.accept().await.unwrap();
+                    let mut connection = tokio_tungstenite::accept_async(socket).await.unwrap();
+                    while connection.next().await.is_some() {}
+                }
+            });
+            let (ws_client, mut transport_events) = KalshiWebSocketClient::new(transport).unwrap();
+            ws_client.connect().await.unwrap();
+            let epoch = ws_client.connection_epoch().unwrap();
+            let Some(KalshiWsEvent::Ready { generation }) = transport_events.recv().await else {
+                panic!("expected initial transport readiness");
+            };
+            private.ws_client = ws_client.clone();
+            {
+                let mut definitions = private.definitions.write().unwrap();
+                definitions.insert(id, instrument.clone());
+                if case != 9 {
+                    definitions.insert(other.id, other.clone());
+                }
+            }
+            let baseline = {
+                let mut state = private.state.lock().unwrap();
+                if case == 41 {
+                    state.startup_cash = Some(StartupCash::new(nanos(at(-5))));
+                    None
+                } else {
+                    state.ledger.refresh(Decimal::new(10001, 4), HashMap::new()).unwrap();
+                    Some(state.ledger.balance().unwrap())
+                }
+            };
+            let (output, mut events) = tokio::sync::mpsc::unbounded_channel();
+            private.emitter.set_sender(output);
+            let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+
+            let (submission, mut refresh) = if matches!(case, 52 | 53) {
+                let (mut submission, output, refresh) = submit::tests::pending_with_id("mine");
+                submission.definition = instrument.clone();
+                submission.order = OrderTestBuilder::new(OrderType::Limit)
+                    .instrument_id(id)
+                    .trader_id(private.emitter.trader_id())
+                    .client_order_id("mine".into())
+                    .side(OrderSide::Buy)
+                    .quantity(Quantity::from("1.25"))
+                    .price(Price::from("0.6000"))
+                    .time_in_force(TimeInForce::Gtc)
+                    .post_only(true)
+                    .build();
+                submission.request = submit::request(&submission.order, None, 3, 0).unwrap();
+                submission.http = private.http.clone();
+                submission.ws_client = ws_client.clone();
+                submission.epoch = epoch;
+                submission.ready = Arc::clone(&private.ready);
+                submission.emitter = private.emitter.clone();
+                submission.state = Arc::clone(&private.state);
+                {
+                    let mut state = private.state.lock().unwrap();
+                    state.epoch = Some(epoch);
+                    submission.session.clone_from(&state.session);
+                    assert!(state.submissions.insert("mine".into()));
+                    submission.admit(&mut state, Decimal::new(75, 2)).unwrap();
+                }
+                drop(output);
+                let ExecutionEvent::Account(account) = events.try_recv().unwrap() else {
+                    panic!("expected held account");
+                };
+                assert_eq!(account.balances[0].locked.as_decimal(), Decimal::new(75, 2));
+                assert_eq!(account.balances[0].free.as_decimal(), Decimal::new(2501, 4));
+                assert!(matches!(events.try_recv().unwrap(), ExecutionEvent::Order(OrderEventAny::Submitted(_))));
+                assert!(events.try_recv().is_err());
+                cross["client_order_id"] = "mine".into();
+                let admitted = jiff::Timestamp::now();
+                let admitted = jiff::Timestamp::from_millisecond(admitted.as_millisecond()).unwrap();
+                cross["created_time"] = json!(admitted);
+                cross["last_update_time"] = json!(admitted);
+
+                if case == 53 {
+                    assert!(!submission.resolve(Err(KalshiHttpError::Http {
+                        status: 503,
+                        evidence: Box::new(ResponseEvidence {
+                            body: "{}".into(),
+                            venue: None,
+                            retry_after: None,
+                            request_id: None,
+                        }),
+                    })));
+                    assert!(events.try_recv().is_err());
+                }
+                (Some(submission), Some(refresh))
+            } else {
+                (None, None)
+            };
+            let owned_baseline = private.state.lock().unwrap().ledger.balance().ok();
+
+            let to_notice = |row: &Value, is_cross: bool| {
+                let mut body = row.clone();
+                body.as_object_mut().unwrap().remove("no_price_dollars");
+                body["created_ts_ms"] = row["created_time"].as_str().unwrap()
+                    .parse::<jiff::Timestamp>().unwrap().as_millisecond().into();
+                if case != 51 {
+                    body["last_updated_ts_ms"] = row["last_update_time"].as_str().unwrap()
+                        .parse::<jiff::Timestamp>().unwrap().as_millisecond().into();
+                }
+
+                if is_cross {
+                    body["last_update_reason"] = "PostOnlyCrossCancel".into();
+                }
+                serde_json::from_value::<KalshiWsMessage>(json!({"type": "user_order", "sid": 1, "msg": body})).unwrap()
+            };
+
+            let mut cross_rows = vec![cross.clone()];
+            let mut external_rows = Vec::new();
+
+            if matches!(case, 42..=45) {
+                let count = if case == 45 { 2 } else { 1 };
+
+                for (index, (venue, client)) in [("external-1", "other-1"), ("external-2", "other-2")]
+                    .into_iter().take(count).enumerate()
+                {
+                    let venue_id = VenueOrderId::from(venue);
+                    let mut owned = OrderTestBuilder::new(OrderType::Limit)
+                        .strategy_id(StrategyId::external())
+                        .instrument_id(other.id)
+                        .trader_id(private.emitter.trader_id())
+                        .client_order_id(client.into())
+                        .side(OrderSide::Buy)
+                        .quantity(Quantity::from("1.25"))
+                        .price(Price::from("0.6000"))
+                        .time_in_force(TimeInForce::Gtc)
+                        .build();
+                    let accepted = nanos(at(-20));
+                    let canceled = nanos(at(-19));
+                    owned.apply(OrderEventAny::Accepted(OrderAccepted::new(
+                        owned.trader_id(), owned.strategy_id(), other.id, owned.client_order_id(),
+                        venue_id, private.emitter.account_id(), UUID4::new(), accepted, accepted, false,
+                    ))).unwrap();
+                    owned.apply(OrderEventAny::Canceled(OrderCanceled::new(
+                        owned.trader_id(), owned.strategy_id(), other.id, owned.client_order_id(),
+                        UUID4::new(), canceled, canceled, false, Some(venue_id),
+                        Some(private.emitter.account_id()), None,
+                    ))).unwrap();
+
+                    let mut row = cross.clone();
+                    row["order_id"] = venue.into();
+                    row["client_order_id"] = client.into();
+                    row["ticker"] = other.id.symbol.as_str().into();
+                    row["created_time"] = json!(at(-20));
+                    row["last_update_time"] = json!(at(-19));
+                    let mut state = private.state.lock().unwrap();
+                    state.restore(owned);
+                    let source = serde_json::from_value(row.clone()).unwrap();
+                    let restored = state.source_order(&source).unwrap().unwrap();
+                    reports::order(&source, &other, private.emitter.account_id(), Some(&restored), canceled).unwrap();
+                    external_rows.push(row);
+
+                    if case == 45 {
+                        if index == 0 {
+                            cross_rows.clear();
+                        }
+                        let mut dependent = cross.clone();
+                        dependent["order_id"] = format!("foreign-cross-{index}").into();
+                        dependent["client_order_id"] = venue.into();
+                        cross_rows.push(dependent);
+                    } else if matches!(case, 43 | 44) {
+                        let mut control = cross.clone();
+                        control["order_id"] = "control-venue".into();
+                        control["client_order_id"] = venue.into();
+                        cross_rows.push(control);
+                    }
+                }
+            }
+
+            let late = matches!(case, 46..=48);
+            let notice = to_notice(if case == 51 { &witness } else { &cross_rows[0] }, case != 51);
+            if !late && case != 53 {
+                assert!(private.notice(&notice, None).unwrap());
+                for row in &cross_rows[1..] {
+                    assert!(private.notice(&to_notice(row, true), None).unwrap());
+                }
+                assert!(!private.ready.load(Ordering::Acquire));
+                let mut state = private.state.lock().unwrap();
+                assert!(state.has_market_notice(id));
+                if matches!(case, 51 | 52) {
+                    assert!(state.check_order_notices([], u64::MAX).is_err());
+                } else {
+                    state.check_order_notices([], u64::MAX)
+                        .expect("initial untracked cross should cover without a REST row");
+                }
+            }
+
+            for row in &external_rows {
+                assert!(private.notice(&to_notice(row, false), None).unwrap());
+            }
+            let external_ids = private.state.lock().unwrap().external_order_notices();
+            assert_eq!(external_ids.len(), external_rows.len());
+            assert!(external_rows.iter().all(|row| external_ids.contains(&VenueOrderId::from(row["order_id"].as_str().unwrap()))));
+
+            let witness_row = serde_json::from_value(witness.clone()).unwrap();
+            let companion_rows: Vec<VenueOrder> = external_rows.iter().cloned()
+                .map(|row| serde_json::from_value(row).unwrap()).collect();
+            let pass = Arc::new(AtomicUsize::new(0));
+            let balance_reads = Arc::new(AtomicUsize::new(0));
+            let reads = Arc::new(Mutex::new(Vec::new()));
+            let point_reads = Arc::new(Mutex::new(Vec::<String>::new()));
+            let blocked = Arc::new(tokio::sync::Notify::new());
+            let resume = Arc::new(tokio::sync::Notify::new());
+            let http = tokio::spawn({ // tokio-import-ok
+                let pass = Arc::clone(&pass);
+                let balance_reads = Arc::clone(&balance_reads);
+                let reads = Arc::clone(&reads);
+                let point_reads = Arc::clone(&point_reads);
+                let blocked = Arc::clone(&blocked);
+                let resume = Arc::clone(&resume);
+                let state = Arc::clone(&private.state);
+                let final_cross = cross.clone();
+                let witness = witness.clone();
+                let fixtures = fixtures.clone();
+                serve_recovery_responses(listener, move |target| {
+                    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+                    let scoped = |parameter| query.split('&').any(|part| part == parameter);
+                    if path.starts_with("/portfolio/") && !path.starts_with("/portfolio/orders/") {
+                        assert!(scoped("exchange_index=3"), "{target}");
+                        assert!(scoped("subaccount=0"), "{target}");
+                    } else if matches!(path, "/historical/orders" | "/historical/fills" | "/historical/positions") {
+                        assert!(scoped("subaccount=0"), "{target}");
+                    }
+                    let pass = pass.load(Ordering::SeqCst);
+                    let mut gate = false;
+                    let mut status = 200;
+                    let body = match path {
+                        "/account/limits" => fixtures["limits"].clone(),
+                        "/account/endpoint_costs" => fixtures["costs"].clone(),
+                        "/portfolio/balance" => {
+                            let ordinal = balance_reads.fetch_add(1, Ordering::SeqCst);
+                            let mut balance = fixtures["balance"].clone();
+                            balance["balance_dollars"] = "1.0001".into();
+                            balance["updated_ts"] = now.into();
+
+                            if pass == 0 && ordinal == 1 {
+                                match case {
+                                    9 | 36 => {}
+                                    38 => balance["balance_dollars"] = fixtures["balance"]["balance_dollars"].clone(),
+                                    39 => balance["updated_ts"] = (-1).into(),
+                                    40 => balance["updated_ts"] = 18_446_744_074_i64.into(),
+                                    41 => balance["updated_ts"] = (now - 3).into(),
+                                    _ => {
+                                        status = 400;
+                                        gate = matches!(case, 46..=49);
+                                        balance = json!({});
+                                    }
+                                }
+                            }
+                            balance
+                        }
+                        "/historical/cutoff" => fixtures["cutoff"].clone(),
+                        "/portfolio/orders" if scoped("status=resting") && pass == 0 && !matches!(case, 45 | 52) => {
+                            json!({"orders": [witness], "cursor": ""})
+                        }
+                        "/portfolio/orders" if !scoped("status=resting") && pass == 0 && case == 41 => {
+                            json!({"orders": [fill_order], "cursor": ""})
+                        }
+                        "/portfolio/orders" if !scoped("status=resting") && ((pass == 0 && case == 52) || pass == 3) => {
+                            json!({"orders": [final_cross], "cursor": ""})
+                        }
+                        "/portfolio/orders" | "/historical/orders" => fixtures["empty_orders"].clone(),
+                        "/portfolio/fills" => {
+                            if pass == 0 && let Some(report) = &admission {
+                                let mut state = state.lock().unwrap();
+                                assert!(!state.reports_admitted);
+                                state.admit_reports(&Cache::default(), &[], std::slice::from_ref(report), None).unwrap();
+                                assert!(state.reports_admitted);
+                            }
+
+                            if pass == 0 && case == 41 {
+                                json!({"fills": [fill], "cursor": ""})
+                            } else {
+                                fixtures["empty_fills"].clone()
+                            }
+                        }
+                        "/historical/fills" => fixtures["empty_fills"].clone(),
+                        "/portfolio/positions" if pass == 0 && case == 50 => {
+                            status = 400;
+                            json!({})
+                        }
+                        "/portfolio/positions" | "/historical/positions" => fixtures["empty_positions"].clone(),
+                        "/markets/OTHER-MARKET" if pass == 0 && case == 9 => {
+                            status = 400;
+                            json!({})
+                        }
+                        _ if pass == 0 && matches!(case, 42..=45) && path.starts_with("/portfolio/orders/") => {
+                            let key = path.strip_prefix("/portfolio/orders/").unwrap();
+                            let mut row = external_rows.iter().find(|row| row["order_id"] == key).unwrap().clone();
+                            let mut points = point_reads.lock().unwrap();
+                            let first = points.is_empty();
+                            points.push(key.to_owned());
+
+                            match case {
+                                43 => {
+                                    row["exchange_index"] = 2.into();
+                                    row["client_order_id"] = "".into();
+                                    json!({"order": row})
+                                }
+                                44 => {
+                                    row["order_id"] = "control-venue".into();
+                                    json!({"order": row})
+                                }
+                                45 if first => {
+                                    row["client_order_id"] = "".into();
+                                    json!({"order": row})
+                                }
+                                _ => {
+                                    status = 400;
+                                    json!({})
+                                }
+                            }
+                        }
+                        _ => panic!("unexpected request {target}"),
+                    };
+                    reads.lock().unwrap().push((target, status));
+                    let blocked = Arc::clone(&blocked);
+                    let resume = Arc::clone(&resume);
+                    async move {
+                        if gate {
+                            blocked.notify_one();
+                            resume.notified().await;
+                        }
+                        (status, body)
+                    }
+                })
+            });
+
+            if case == 53 {
+                let state = private.state.lock().unwrap();
+                assert!(!state.has_market_notice(id));
+                assert_eq!(state.orders[&ClientOrderId::from("mine")].order.status(), OrderStatus::Submitted);
+                assert_eq!(state.ledger.balance().ok(), owned_baseline);
+            }
+
+            let e = if matches!(case, 46..=49) {
+                let mut recovery = Box::pin(private.recover(&mut receiver));
+                tokio::select! {
+                    result = &mut recovery => panic!("recovery finished before held balance: {result:?}"),
+                    () = blocked.notified() => {},
+                }
+
+                if late {
+                    sender.send(KalshiWsEvent::Message { generation, message: notice.clone() }).unwrap();
+                    tokio::select! {
+                        result = &mut recovery => panic!("recovery finished before retaining the late notice: {result:?}"),
+                        () = async {
+                            while private.ready.load(Ordering::Acquire)
+                                || !private.state.lock().unwrap().has_market_notice(id)
+                            {
+                                tokio::task::yield_now().await;
+                            }
+                        } => {},
+                    }
+                    assert_eq!(ws_client.connection_epoch(), Some(epoch));
+                } else {
+                    ws_client.stop().await.unwrap();
+                    ws_client.connect().await.unwrap();
+                    assert!(ws_client.connection_epoch().unwrap() > epoch);
+                }
+
+                match case {
+                    47 => {
+                        let KalshiWsMessage::UserOrder(mut malformed) = notice.clone() else { unreachable!() };
+                        malformed.msg.as_object_mut().unwrap().remove("order_id");
+                        sender.send(KalshiWsEvent::Message {
+                            generation,
+                            message: KalshiWsMessage::UserOrder(malformed),
+                        }).unwrap();
+                    }
+                    48 => sender.send(KalshiWsEvent::Error { generation, message: "malformed private frame".into() }).unwrap(),
+                    _ => resume.notify_one(),
+                }
+                let error = recovery.await.unwrap_err();
+
+                if matches!(case, 47 | 48) {
+                    http.abort();
+                }
+                error
+            } else {
+                private.recover(&mut receiver).await.unwrap_err()
+            };
+            let expected = match case {
+                36 => Some("execution reports were admitted during recovery"),
+                38 => Some("invalid Direct cash precision"),
+                39 => Some("negative account timestamp"),
+                40 => Some("account timestamp overflow"),
+                41 => Some("Kalshi startup balance predates a recovered fill"),
+                44 => Some("external order lookup identity mismatch"),
+                47 => Some("private order notification lacks identity"),
+                48 => Some("private transport changed during recovery"),
+                _ => None,
+            };
+
+            if case == 43 {
+                assert!(e.chain().any(|cause| matches!(
+                    cause.downcast_ref::<KalshiHttpError>(),
+                    Some(KalshiHttpError::Parse(message)) if message.as_str() == "live order shard mismatch"
+                )), "{e:#}");
+            } else if let Some(expected) = expected {
+                assert!(e.chain().any(|cause| cause.to_string() == expected), "{e:#}");
+            } else {
+                assert!(e.chain().any(|cause| matches!(
+                    cause.downcast_ref::<KalshiHttpError>(),
+                    Some(KalshiHttpError::Http { status: 400, .. })
+                )), "{e:#}");
+            }
+
+            {
+                let reads = reads.lock().unwrap();
+                let business: Vec<_> = reads.iter()
+                    .filter(|(target, _)| !target.starts_with("/account/"))
+                    .map(|(target, _)| target.split('?').next().unwrap())
+                    .collect();
+                assert_eq!(&business[..8], &[
+                    "/portfolio/balance", "/historical/cutoff", "/portfolio/orders",
+                    "/historical/orders", "/portfolio/orders", "/portfolio/fills",
+                    "/historical/fills", "/portfolio/positions",
+                ]);
+                let orders: Vec<_> = reads.iter().filter(|(target, _)| target.starts_with("/portfolio/orders?")).collect();
+                assert_eq!(orders.len(), 2);
+                assert!(orders[0].0.contains("min_ts=") && !orders[0].0.contains("status=resting"));
+                assert!(orders[1].0.contains("status=resting"));
+                let tail = &business[8..];
+                match case {
+                    9 => assert_eq!(tail, ["/portfolio/balance", "/markets/OTHER-MARKET"]),
+                    41 => assert_eq!(tail, ["/portfolio/positions", "/historical/positions", "/portfolio/balance"]),
+                    42..=44 => assert_eq!(tail, ["/portfolio/orders/external-1"]),
+                    45 => {
+                        assert_eq!(tail.len(), 2);
+                        assert!(tail.contains(&"/portfolio/orders/external-1"));
+                        assert!(tail.contains(&"/portfolio/orders/external-2"));
+                    }
+                    50 => assert!(tail.is_empty()),
+                    _ => assert_eq!(tail, ["/portfolio/balance"]),
+                }
+                let failed = usize::from(!matches!(case, 36 | 38..=41 | 43 | 44));
+                assert_eq!(reads.iter().filter(|(_, status)| *status == 400).count(), failed);
+            }
+
+            assert!(events.try_recv().is_err());
+            private.invalidate();
+
+            if case != 49 {
+                assert_eq!(ws_client.connection_epoch(), Some(epoch));
+            }
+            assert!(!private.ready.load(Ordering::Acquire));
+            {
+                let state = private.state.lock().unwrap();
+                assert_eq!(state.has_market_notice(id), case != 53);
+                assert!(!state.orders.contains_key(&"outside".into()));
+                assert!(state.source_order(&witness_row).unwrap().is_none());
+                assert_eq!(state.ledger.balance().ok(), owned_baseline);
+                assert_eq!(state.epoch, None);
+            }
+
+            if case == 9 {
+                assert!(private.instrument_definition(&other.id).is_none());
+            }
+
+            let missing = |result: anyhow::Result<()>| {
+                assert_eq!(
+                    result.expect_err("contradicted untracked cross must remain uncovered").to_string(),
+                    "REST recovery lacks a notified order",
+                );
+            };
+
+            if matches!(case, 9 | 36..=40 | 46) {
+                let baseline = baseline.unwrap();
+
+                for retry in 1..=2 {
+                    if retry == 2 {
+                        assert!(private.notice(&notice, None).unwrap());
+                    }
+                    pass.store(retry, Ordering::SeqCst);
+                    balance_reads.store(0, Ordering::SeqCst);
+                    let outcome = private.recover(&mut receiver).await.unwrap();
+                    let RecoveryOutcome::Incomplete(e) = outcome else {
+                        panic!("contradicted untracked cross should keep the empty retry incomplete");
+                    };
+                    assert_eq!(e.to_string(), "REST recovery lacks a notified order");
+                    assert_eq!(ws_client.connection_epoch(), Some(epoch));
+                    assert!(!private.ready.load(Ordering::Acquire));
+                    {
+                        let state = private.state.lock().unwrap();
+                        assert!(state.has_market_notice(id));
+                        assert!(state.orders.is_empty());
+                        assert_eq!(state.epoch, None);
+                        assert_eq!(state.ledger.balance().unwrap(), baseline);
+                    }
+                    let ExecutionEvent::Account(account) = events.try_recv().unwrap() else {
+                        panic!("expected an unchanged sessionless account");
+                    };
+                    assert!(account.info.is_none());
+                    assert_eq!(account.balances, [baseline]);
+                    assert!(events.try_recv().is_err());
+                }
+                pass.store(3, Ordering::SeqCst);
+                balance_reads.store(0, Ordering::SeqCst);
+                assert!(matches!(private.recover(&mut receiver).await.unwrap(), RecoveryOutcome::Complete));
+                assert_eq!(ws_client.connection_epoch(), Some(epoch));
+                assert!(private.ready.load(Ordering::Acquire));
+                {
+                    let state = private.state.lock().unwrap();
+                    assert!(!state.has_market_notice(id));
+                    assert!(state.orders.is_empty());
+                    assert_eq!(state.epoch, Some(epoch));
+                }
+                let ExecutionEvent::Account(account) = events.try_recv().unwrap() else {
+                    panic!("expected a recovered account");
+                };
+                assert!(account.info.as_ref().is_some_and(|info| {
+                    info.get("kalshi_session").and_then(Value::as_str).is_some_and(|session| !session.is_empty())
+                }));
+                assert_eq!(account.balances, [baseline]);
+                assert!(events.try_recv().is_err());
+            } else if matches!(case, 41..=45 | 47 | 48) {
+                let row = if case == 45 {
+                    let points = point_reads.lock().unwrap();
+                    cross_rows.iter().find(|row| row["client_order_id"] == points[0].as_str()).unwrap()
+                } else {
+                    &cross_rows[0]
+                };
+
+                for replay in [false, true] {
+                    if replay {
+                        assert!(private.notice(&to_notice(row, true), None).unwrap());
+                    }
+                    let mut state = private.state.lock().unwrap();
+                    missing(state.check_order_notices(&companion_rows, u64::MAX));
+                    assert!(state.has_market_notice(id));
+                    assert_eq!(state.ledger.balance().ok(), baseline);
+                    assert!(events.try_recv().is_err());
+                }
+                let covered: VenueOrder = serde_json::from_value(row.clone()).unwrap();
+                private.state.lock().unwrap()
+                    .check_order_notices(companion_rows.iter().chain([&covered]), u64::MAX)
+                    .expect("ordinary rows should cover the contradicted notice without the clean control");
+                assert!(events.try_recv().is_err());
+            } else if matches!(case, 49 | 50) {
+                let mut state = private.state.lock().unwrap();
+                state.check_order_notices([], u64::MAX)
+                    .expect("out-of-scope snapshot must not retire eligibility");
+                assert!(state.has_market_notice(id));
+            } else if case == 51 {
+                let mut repriced = witness.clone();
+                repriced["yes_price_dollars"] = "0.61".into();
+                repriced["no_price_dollars"] = "0.39".into();
+                repriced["last_update_time"] = json!(at(-2));
+                let repriced = serde_json::from_value(repriced).unwrap();
+                let mut original = witness;
+                original["no_price_dollars"] = "0.40".into();
+                let original = serde_json::from_value(original).unwrap();
+                let mut state = private.state.lock().unwrap();
+                assert_eq!(state.check_order_notices([&repriced], u64::MAX)
+                    .expect_err("failed collection must not date the ordinary notice").to_string(),
+                    "REST order does not yet cover notified order terms");
+                state.check_order_notices([&original], u64::MAX).unwrap();
+            } else if let Some(submission) = submission {
+                let assert_pending = || {
+                    let state = private.state.lock().unwrap();
+                    let order = &state.orders[&ClientOrderId::from("mine")].order;
+                    assert_eq!(order.status(), OrderStatus::Submitted);
+                    assert!(order.venue_order_id().is_none());
+                    assert!(order.filled_qty().is_zero());
+                    assert_eq!(state.ledger.balance().ok(), owned_baseline);
+                };
+                assert_pending();
+
+                if case == 52 {
+                    missing(private.state.lock().unwrap().check_order_notices([], u64::MAX));
+                    let reject = &fixtures["reject_post_only"];
+                    assert!(submission.resolve(Err(KalshiHttpError::Venue {
+                        status: 400,
+                        evidence: Box::new(ResponseEvidence {
+                            body: reject.to_string().into(),
+                            venue: Some(serde_json::from_value(reject.clone()).unwrap()),
+                            retry_after: None,
+                            request_id: None,
+                        }),
+                    })));
+                    assert!(matches!(events.try_recv().unwrap(), ExecutionEvent::Order(OrderEventAny::Rejected(e)) if e.due_post_only));
+                    assert!(matches!(events.try_recv().unwrap(), ExecutionEvent::Account(a) if Some(a.balances[0]) == baseline));
+                    assert!(matches!(refresh.as_mut().unwrap().try_recv().unwrap(), PrivateStreamCommand::Refresh));
+                    assert!(refresh.as_mut().unwrap().try_recv().is_err());
+                    private.state.lock().unwrap().check_order_notices([], u64::MAX).unwrap();
+                } else {
+                    pass.store(1, Ordering::SeqCst);
+                    balance_reads.store(0, Ordering::SeqCst);
+                    assert!(matches!(private.recover(&mut receiver).await.unwrap(), RecoveryOutcome::Complete));
+                    assert_pending();
+                    assert!(matches!(events.try_recv().unwrap(), ExecutionEvent::Account(a) if Some(a.balances[0]) == owned_baseline));
+                }
+                assert!(events.try_recv().is_err());
+            }
+
+            ws_client.stop().await.unwrap();
+            http.abort();
+            sockets.abort();
+        }))
+        .await
+        .unwrap();
     }
 
     #[cfg(not(all(feature = "simulation", madsim)))]
