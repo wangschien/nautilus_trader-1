@@ -2624,6 +2624,583 @@ mod tests {
             .collect()
     }
 
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    async fn next_book_event(
+        input: &mut tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+        books: &BookSyncTracker,
+        instruments: &HashMap<InstrumentId, BinaryOption>,
+        sender: &EventSender<DataEvent>,
+    ) -> KalshiWsEvent {
+        let event = input.recv().await.unwrap();
+        books
+            .event(&event, instruments, sender, UnixNanos::from(9))
+            .unwrap();
+        event
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    async fn expect_subscribe(peer: &mut peer::Peer, channel: &str, markets: &[&str]) -> u64 {
+        let command = peer.commands.recv().await.unwrap();
+        let id = command["id"]
+            .as_u64()
+            .unwrap_or_else(|| panic!("expected subscribe: {command}"));
+        let mut expected = serde_json::json!({
+            "id": id, "cmd": "subscribe",
+            "params": {"channels": [channel], "market_tickers": markets},
+        });
+
+        if channel == "orderbook_delta" {
+            expected["params"]["use_yes_price"] = true.into();
+        }
+        assert_eq!(command, expected);
+        id
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    fn send_book_peer_frame(peer: &peer::Peer, frame: Value, generation: u64) -> KalshiWsEvent {
+        let message = crate::websocket::parse::decode_frame(frame.to_string().as_bytes()).unwrap();
+        peer.actions.send(("raw".into(), frame)).unwrap();
+        KalshiWsEvent::Message {
+            generation,
+            message,
+        }
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    fn confirm_book_peer_subscription(
+        peer: &peer::Peer,
+        generation: u64,
+        channel: &str,
+        id: u64,
+        sid: u64,
+    ) -> KalshiWsEvent {
+        send_book_peer_frame(
+            peer,
+            serde_json::json!({
+                "type": "subscribed", "id": id, "msg": {"channel": channel, "sid": sid},
+            }),
+            generation,
+        )
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    fn reject_book_peer_market_limit(peer: &peer::Peer, generation: u64, id: u64) -> KalshiWsEvent {
+        send_book_peer_frame(
+            peer,
+            serde_json::json!({
+                "type": "error", "id": id, "msg": {"code": 26, "msg": "Subscription market limit exceeded"},
+            }),
+            generation,
+        )
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    fn send_book_peer_trade(
+        peer: &peer::Peer,
+        generation: u64,
+        sid: u64,
+        seq: u64,
+    ) -> KalshiWsEvent {
+        let values: Value =
+            serde_json::from_str(include_str!("../../test_data/market_data.json")).unwrap();
+        let mut payload = values["trade"].clone();
+        payload["market_ticker"] = "MARKET-A".into();
+        payload["trade_id"] = format!("e8cb18d4-8b99-40d3-9fce-{seq:012}").into();
+        send_book_peer_frame(
+            peer,
+            serde_json::json!({
+                "type": "trade", "sid": sid, "seq": seq, "msg": payload,
+            }),
+            generation,
+        )
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    fn send_book_peer_snapshot(
+        peer: &peer::Peer,
+        generation: u64,
+        sid: u64,
+        seq: u64,
+        market: &str,
+        id: Option<u64>,
+    ) -> KalshiWsEvent {
+        let mut payload = fixtures()["snapshot"].clone();
+        payload["market_ticker"] = market.into();
+        let mut frame = serde_json::json!({
+            "type": "orderbook_snapshot", "sid": sid, "seq": seq, "msg": payload,
+        });
+
+        if let Some(id) = id {
+            frame["id"] = id.into();
+        }
+        send_book_peer_frame(peer, frame, generation)
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::no_snapshot_timeout(Duration::ZERO)]
+    #[case::snapshot_timeout(Duration::from_secs(10))]
+    #[tokio::test]
+    async fn market_limit_waits_for_changed_filters_without_claiming_recovery(
+        #[case] snapshot_timeout: Duration,
+    ) {
+        time::timeout(Duration::from_secs(8), async {
+            let mut peer = peer::Peer::new().await;
+            let first = instrument();
+            let a = first.id;
+            let mut second = first.clone();
+            second.id = InstrumentId::from("MARKET-B.KALSHI");
+            let b = second.id;
+            let c = InstrumentId::from("MARKET-C.KALSHI");
+            let instruments = HashMap::from([(a, first), (b, second)]);
+            let books = BookSyncTracker::new(&[a, b, c], snapshot_timeout);
+            let (ws_client, mut input) = KalshiWebSocketClient::new(peer.config.clone()).unwrap();
+            let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
+            let sender = sender.into();
+            let next_event =
+                async |input: &mut _| next_book_event(input, &books, &instruments, &sender).await;
+            books.replay(&ws_client).unwrap();
+            ws_client.connect().await.unwrap();
+            let KalshiWsEvent::Ready { generation } = next_event(&mut input).await else {
+                panic!("expected initial connection readiness");
+            };
+            assert_eq!(generation, 0);
+            let ready = KalshiWsEvent::Ready { generation };
+
+            let trade = KalshiSubscription {
+                channel: KalshiChannel::Trade,
+                market_tickers: vec!["MARKET-A".into()],
+            };
+            ws_client.subscribe(trade).unwrap();
+            let trade_request = expect_subscribe(&mut peer, "trade", &["MARKET-A"]).await;
+            let KalshiWsEvent::Message {
+                generation: trade_generation,
+                message: KalshiWsMessage::Subscribed { id, msg },
+            } = next_event(&mut input).await
+            else {
+                panic!("expected trade subscription acknowledgment")
+            };
+            assert_eq!(
+                (trade_generation, id, msg.channel),
+                (generation, trade_request, KalshiChannel::Trade)
+            );
+            let trade_sid = msg.sid;
+            assert_eq!(next_event(&mut input).await, ready);
+            peer.confirm
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            books.subscribe(a, Some(&ws_client)).unwrap();
+            books.subscribe(b, Some(&ws_client)).unwrap();
+
+            let tasks = TaskGroup::new();
+            let spawner = tasks.spawner().unwrap();
+
+            for (markets, trade_seq) in [
+                (&["MARKET-A", "MARKET-B", "MARKET-C"][..], 1),
+                (&["MARKET-A", "MARKET-B"][..], 2),
+            ] {
+                let id = expect_subscribe(&mut peer, "orderbook_delta", markets).await;
+                let rejected = reject_book_peer_market_limit(&peer, generation, id);
+                let first_event = next_event(&mut input).await;
+                if first_event
+                    == (KalshiWsEvent::Error {
+                        generation,
+                        message: "Kalshi WebSocket protocol error 26".into(),
+                    })
+                {
+                    assert_eq!(next_event(&mut input).await, rejected);
+                } else {
+                    assert_eq!(first_event, rejected);
+                }
+
+                books.monitor(&ws_client, &spawner);
+                books.monitor(&ws_client, &spawner);
+                assert!(tasks.is_empty(), "book rejection admitted a recovery task");
+                assert_eq!(
+                    book_phases(&books),
+                    BTreeMap::from([(a, BookPhase::Waiting), (b, BookPhase::Waiting)])
+                );
+                {
+                    let state = books.state.lock().unwrap();
+                    assert!(state.sid.is_none());
+                    for book in state.books.values() {
+                        assert!(book.initial && !book.gapped && book.attempt.is_none());
+                    }
+                }
+                assert!(output.try_recv().is_err());
+                assert_eq!(first_event, rejected);
+                let trade = send_book_peer_trade(&peer, generation, trade_sid, trade_seq);
+                assert_eq!(next_event(&mut input).await, trade);
+
+                let removed = if trade_seq == 1 {
+                    c
+                } else {
+                    books.unsubscribe(b, Some(&ws_client)).unwrap();
+                    b
+                };
+                ws_client
+                    .update_subscription(
+                        &books.subscription,
+                        crate::websocket::messages::KalshiUpdateAction::DeleteMarkets,
+                        vec![removed.symbol.to_string()],
+                    )
+                    .unwrap();
+            }
+
+            let request = expect_subscribe(&mut peer, "orderbook_delta", &["MARKET-A"]).await;
+            let sid = 7;
+            let confirmed =
+                confirm_book_peer_subscription(&peer, generation, "orderbook_delta", request, sid);
+            assert_eq!(next_event(&mut input).await, confirmed);
+            assert_eq!(next_event(&mut input).await, ready);
+            let snapshot = send_book_peer_snapshot(&peer, generation, sid, 1, "MARKET-A", None);
+            assert_eq!(next_event(&mut input).await, snapshot);
+            let initial = batch(&mut output);
+            assert_eq!(initial.instrument_id, a);
+            assert_eq!(initial.sequence, 1);
+            assert_eq!(
+                initial.flags,
+                RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8
+            );
+            assert!(output.try_recv().is_err());
+
+            let delta = send_book_peer_frame(
+                &peer,
+                serde_json::json!({
+                    "type": "orderbook_delta", "sid": sid, "seq": 2, "msg": fixtures()["steps"][0],
+                }),
+                generation,
+            );
+            assert_eq!(next_event(&mut input).await, delta);
+            let update = batch(&mut output);
+            assert_eq!(update.instrument_id, a);
+            assert_eq!(update.sequence, 2);
+            assert_eq!(update.deltas.len(), 1);
+            let delta = &update.deltas[0];
+            assert_eq!(delta.action, BookAction::Update);
+            assert_eq!(delta.order.side, Some(OrderSide::Buy));
+            assert_eq!(delta.order.price, Price::from("0.123456"));
+            assert_eq!(delta.order.size, Quantity::from("9.75"));
+            assert_eq!(delta.flags, RecordFlag::F_LAST as u8);
+            assert!(output.try_recv().is_err());
+
+            books.stop(false);
+            tasks.begin_shutdown();
+            tasks
+                .finish_shutdown(Duration::from_secs(1), Duration::from_secs(1))
+                .await
+                .unwrap();
+            ws_client.dispose().await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test]
+    async fn market_limit_replay_preserves_owner_without_forcing_reconnect() {
+        time::timeout(Duration::from_secs(8), async {
+            let mut peer = peer::Peer::new().await;
+            let first = instrument();
+            let a = first.id;
+            let mut second = first.clone();
+            second.id = InstrumentId::from("MARKET-B.KALSHI");
+            let b = second.id;
+            let instruments = HashMap::from([(a, first), (b, second)]);
+            let books = BookSyncTracker::new(&[a, b], Duration::from_secs(10));
+            let (ws_client, mut input) = KalshiWebSocketClient::new(peer.config.clone()).unwrap();
+            let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
+            let sender = sender.into();
+            let next_event = async |input: &mut _| next_book_event(input, &books, &instruments, &sender).await;
+            for id in [a, b] {
+                books.subscribe(id, None).unwrap();
+            }
+            books.replay(&ws_client).unwrap();
+            ws_client.connect().await.unwrap();
+            let markets = ["MARKET-A", "MARKET-B"];
+            let initial_id = expect_subscribe(&mut peer, "orderbook_delta", &markets).await;
+            let KalshiWsEvent::Message { generation, message: KalshiWsMessage::Subscribed { id, msg } } =
+                next_event(&mut input).await else { panic!("expected initial book acknowledgment") };
+            assert_eq!((generation, id, msg.channel), (0, initial_id, KalshiChannel::OrderbookDelta));
+            let old_sid = msg.sid;
+            assert_eq!(next_event(&mut input).await, KalshiWsEvent::Ready { generation });
+            for (id, seq) in [(a, 1), (b, 2)] {
+                let event = next_event(&mut input).await;
+                assert!(matches!(event, KalshiWsEvent::Message {
+                    generation: current, message: KalshiWsMessage::OrderbookSnapshot(data),
+                } if current == generation && data.sid == old_sid && data.seq == Some(seq)));
+                let published = batch(&mut output);
+                assert_eq!(published.instrument_id, id);
+                assert_eq!(published.sequence, seq);
+            }
+            assert_eq!(book_phases(&books), BTreeMap::from([(a, BookPhase::Synced(1)), (b, BookPhase::Synced(2))]));
+
+            let owner = books.state.lock().unwrap().books.get_mut(&a).unwrap().sync.claim().unwrap();
+            assert!(owner.begin_replacement());
+            let cancel = owner.cancellation.child_token();
+            let token = books.attempt(a, cancel.clone(), owner.gate.clone(), &owner).unwrap();
+            peer.confirm.store(false, std::sync::atomic::Ordering::SeqCst);
+            ws_client.request_book_snapshot(&books.subscription, a.symbol.to_string(), token, cancel.clone()).await.unwrap();
+            let request = peer.commands.recv().await.unwrap();
+            let old_id = request["id"].as_u64().unwrap();
+            assert_eq!(request["params"]["action"], "get_snapshot");
+            assert_eq!(request["params"]["sid"], old_sid);
+            assert_eq!(request["params"]["market_tickers"], serde_json::json!(["MARKET-A"]));
+            assert_eq!(next_event(&mut input).await, KalshiWsEvent::BookSnapshotRequested {
+                generation, sid: old_sid, id: old_id, attempt: token,
+            });
+            assert!(!owner.gate.lock().is_closed());
+            assert_eq!(book_phases(&books)[&b], BookPhase::Synced(2));
+
+            peer.actions.send(("close".into(), Value::Null)).unwrap();
+            assert_eq!(peer.commands.recv().await.unwrap()["cmd"], "closed");
+            let replay = expect_subscribe(&mut peer, "orderbook_delta", &markets).await;
+            let rejecting_generation = generation + 1;
+            let rejected = reject_book_peer_market_limit(&peer, rejecting_generation, replay);
+            assert_eq!(next_event(&mut input).await, rejected);
+            {
+                let mut state = books.state.lock().unwrap();
+                assert_eq!(state.generation, Some(rejecting_generation));
+                assert!(state.sid.is_none());
+                let book = state.books.get_mut(&a).unwrap();
+                assert!(book.attempt.is_none());
+                assert!(book.sync.is_current(&owner));
+                assert!(book.sync.claim().is_none());
+                let other = state.books.get_mut(&b).unwrap();
+                assert!(other.attempt.is_none());
+                assert_eq!(other.sync.gap(), nautilus_live::book::BookSequenceOutcome::Recover);
+            }
+            assert!(output.try_recv().is_err());
+
+            cancel.cancel();
+            assert!(owner.begin_replacement());
+            assert!(owner.gate.lock().is_closed());
+            let cancel = owner.cancellation.child_token();
+            let token = books.attempt(a, cancel.clone(), owner.gate.clone(), &owner).unwrap();
+            let result = ws_client.request_book_snapshot(&books.subscription, a.symbol.to_string(), token, cancel.clone()).await;
+            assert!(matches!(result,
+                Err(KalshiWsError::Client(message)) if message == "subscription is not confirmed"
+            ));
+            cancel.cancel();
+            assert!(owner.gate.lock().is_closed());
+
+            ws_client.subscribe(KalshiSubscription {
+                channel: KalshiChannel::Trade,
+                market_tickers: vec!["MARKET-A".into()],
+            }).unwrap();
+            let trade_id = expect_subscribe(&mut peer, "trade", &["MARKET-A"]).await;
+            let confirmed = confirm_book_peer_subscription(&peer, rejecting_generation, "trade", trade_id, 7);
+            tokio::select! {
+                biased;
+                command = peer.commands.recv() => panic!("unexpected wire activity after blocked snapshot: {command:?}"),
+                event = next_event(&mut input) => assert_eq!(event, confirmed),
+            }
+            assert!(owner.gate.lock().is_closed());
+
+            peer.actions.send(("close".into(), Value::Null)).unwrap();
+            assert_eq!(peer.commands.recv().await.unwrap()["cmd"], "closed");
+            let replacement_generation = rejecting_generation + 1;
+            let id = expect_subscribe(&mut peer, "orderbook_delta", &markets).await;
+            let sid = 11;
+            let confirmed = confirm_book_peer_subscription(&peer, replacement_generation, "orderbook_delta", id, sid);
+            assert_eq!(next_event(&mut input).await, confirmed);
+            let id = expect_subscribe(&mut peer, "trade", &["MARKET-A"]).await;
+            let confirmed = confirm_book_peer_subscription(&peer, replacement_generation, "trade", id, 12);
+            assert_eq!(next_event(&mut input).await, confirmed);
+            assert_eq!(next_event(&mut input).await, KalshiWsEvent::Ready { generation: replacement_generation });
+            assert_eq!(books.state.lock().unwrap().sid, Some(sid));
+            assert!(owner.gate.lock().is_closed());
+
+            let mut stale = snapshot_sid(generation, 3, old_sid, a.symbol.as_str());
+            let KalshiWsEvent::Message { message: KalshiWsMessage::OrderbookSnapshot(data), .. } = &mut stale else {
+                unreachable!("snapshot event");
+            };
+            data.id = Some(old_id);
+            books.event(&stale, &instruments, &sender, UnixNanos::from(9)).unwrap();
+            assert!(output.try_recv().is_err());
+
+            let initial = send_book_peer_snapshot(&peer, replacement_generation, sid, 1, "MARKET-A", None);
+            assert_eq!(next_event(&mut input).await, initial);
+            assert!(output.try_recv().is_err(), "initial snapshot bypassed the closed recovery gate");
+            assert!(owner.is_running());
+            assert!(owner.gate.lock().is_closed());
+            let initial = send_book_peer_snapshot(&peer, replacement_generation, sid, 2, "MARKET-B", None);
+            assert_eq!(next_event(&mut input).await, initial);
+            assert_eq!(batch(&mut output).instrument_id, b);
+            assert_eq!(book_phases(&books)[&b], BookPhase::Synced(2));
+
+            assert!(owner.begin_replacement());
+            let cancel = owner.cancellation.child_token();
+            let token = books.attempt(a, cancel.clone(), owner.gate.clone(), &owner).unwrap();
+            ws_client.request_book_snapshot(&books.subscription, a.symbol.to_string(), token, cancel).await.unwrap();
+            let request = peer.commands.recv().await.unwrap();
+            let request_id = request["id"].as_u64().unwrap();
+            assert_eq!(request["params"]["action"], "get_snapshot");
+            assert_eq!(request["params"]["sid"], sid);
+            assert_eq!(request["params"]["market_tickers"], serde_json::json!(["MARKET-A"]));
+            assert_eq!(next_event(&mut input).await, KalshiWsEvent::BookSnapshotRequested {
+                generation: replacement_generation, sid, id: request_id, attempt: token,
+            });
+            assert!(!owner.gate.lock().is_closed());
+
+            let mut wrong = snapshot_sid(replacement_generation, 3, sid, "MARKET-A");
+            let KalshiWsEvent::Message { message: KalshiWsMessage::OrderbookSnapshot(data), .. } = &mut wrong else {
+                unreachable!("snapshot event");
+            };
+            data.id = Some(request_id + 1);
+            books.event(&wrong, &instruments, &sender, UnixNanos::from(9)).unwrap();
+            assert!(output.try_recv().is_err());
+            assert!(owner.is_running());
+
+            let snapshot = send_book_peer_snapshot(&peer, replacement_generation, sid, 3, "MARKET-A", Some(request_id));
+            assert_eq!(next_event(&mut input).await, snapshot);
+            let published = batch(&mut output);
+            assert_eq!(published.instrument_id, a);
+            assert_eq!(published.sequence, 3);
+            assert_eq!(published.flags, RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8);
+            assert!(owner.is_accepted());
+            assert!(!owner.cancellation.is_cancelled());
+            assert_eq!(book_phases(&books), BTreeMap::from([(a, BookPhase::Synced(3)), (b, BookPhase::Synced(2))]));
+            assert!(output.try_recv().is_err());
+
+            books.stop(false);
+            ws_client.dispose().await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test]
+    async fn market_limit_last_reference_removal_retires_the_block() {
+        time::timeout(Duration::from_secs(8), async {
+            let mut peer = peer::Peer::new().await;
+            peer.confirm
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let first = instrument();
+            let a = first.id;
+            let mut second = first.clone();
+            second.id = InstrumentId::from("MARKET-B.KALSHI");
+            let b = second.id;
+            let instruments = HashMap::from([(a, first), (b, second)]);
+            let books = BookSyncTracker::new(&[a, b], Duration::from_secs(10));
+            let (ws_client, mut input) = KalshiWebSocketClient::new(peer.config.clone()).unwrap();
+            let (sender, mut output) = tokio::sync::mpsc::unbounded_channel();
+            let sender = sender.into();
+            let next_event =
+                async |input: &mut _| next_book_event(input, &books, &instruments, &sender).await;
+            books.replay(&ws_client).unwrap();
+            ws_client.connect().await.unwrap();
+            let KalshiWsEvent::Ready { generation } = next_event(&mut input).await else {
+                panic!("expected initial connection readiness");
+            };
+            assert_eq!(generation, 0);
+            let ready_epoch = ws_client.connection_epoch().unwrap();
+            let ready = KalshiWsEvent::Ready { generation };
+
+            for id in [a, b] {
+                books.subscribe(id, Some(&ws_client)).unwrap();
+            }
+            let rejected_id =
+                expect_subscribe(&mut peer, "orderbook_delta", &["MARKET-A", "MARKET-B"]).await;
+            let rejected = reject_book_peer_market_limit(&peer, generation, rejected_id);
+            let first_event = next_event(&mut input).await;
+            if first_event
+                == (KalshiWsEvent::Error {
+                    generation,
+                    message: "Kalshi WebSocket protocol error 26".into(),
+                })
+            {
+                assert_eq!(next_event(&mut input).await, rejected);
+            } else {
+                assert_eq!(first_event, rejected);
+            }
+
+            books.unsubscribe(a, Some(&ws_client)).unwrap();
+            {
+                let state = books.state.lock().unwrap();
+                assert_eq!(state.books.keys().copied().collect::<Vec<_>>(), [b]);
+                assert_eq!(state.books[&b].demand, 1);
+                assert!(state.sid.is_none());
+            }
+            assert!(output.try_recv().is_err());
+            assert!(!ws_client.is_active());
+            let error = ws_client
+                .update_subscription(
+                    &books.subscription,
+                    crate::websocket::messages::KalshiUpdateAction::GetSnapshot,
+                    vec![b.symbol.to_string()],
+                )
+                .unwrap_err();
+            assert_eq!(error.to_string(), "snapshot requires a ready connection");
+
+            books.unsubscribe(b, Some(&ws_client)).unwrap();
+            assert!(books.state.lock().unwrap().books.is_empty());
+            assert_eq!(next_event(&mut input).await, ready);
+            assert!(ws_client.is_active());
+
+            // Only a reconciliation that observed the absent book can send this new trade topic
+            ws_client
+                .subscribe(KalshiSubscription {
+                    channel: KalshiChannel::Trade,
+                    market_tickers: vec!["MARKET-A".into()],
+                })
+                .unwrap();
+            let trade_id = expect_subscribe(&mut peer, "trade", &["MARKET-A"]).await;
+            let trade_sid = 5;
+            let confirmed =
+                confirm_book_peer_subscription(&peer, generation, "trade", trade_id, trade_sid);
+            assert_eq!(next_event(&mut input).await, confirmed);
+            assert_eq!(next_event(&mut input).await, ready);
+            assert_eq!(ws_client.connection_epoch(), Some(ready_epoch));
+
+            for id in [a, b] {
+                books.subscribe(id, Some(&ws_client)).unwrap();
+            }
+            let new_id =
+                expect_subscribe(&mut peer, "orderbook_delta", &["MARKET-A", "MARKET-B"]).await;
+            assert_ne!(new_id, rejected_id);
+            let stale_sid = 7;
+            confirm_book_peer_subscription(
+                &peer,
+                generation,
+                "orderbook_delta",
+                rejected_id,
+                stale_sid,
+            );
+            send_book_peer_snapshot(&peer, generation, stale_sid, 1, "MARKET-A", None);
+            let trade = send_book_peer_trade(&peer, generation, trade_sid, 1);
+            assert_eq!(next_event(&mut input).await, trade);
+            assert!(books.state.lock().unwrap().sid.is_none());
+            assert!(output.try_recv().is_err());
+
+            let sid = 9;
+            let confirmed =
+                confirm_book_peer_subscription(&peer, generation, "orderbook_delta", new_id, sid);
+            assert_eq!(next_event(&mut input).await, confirmed);
+            assert_eq!(next_event(&mut input).await, ready);
+            assert_eq!(ws_client.connection_epoch(), Some(ready_epoch));
+            assert_eq!(books.state.lock().unwrap().sid, Some(sid));
+
+            for (id, seq) in [(a, 1), (b, 2)] {
+                let expected =
+                    send_book_peer_snapshot(&peer, generation, sid, seq, id.symbol.as_str(), None);
+                assert_eq!(next_event(&mut input).await, expected);
+                let snapshot = batch(&mut output);
+                assert_eq!(snapshot.instrument_id, id);
+                assert_eq!(snapshot.sequence, seq);
+                assert_eq!(
+                    snapshot.flags,
+                    RecordFlag::F_SNAPSHOT as u8 | RecordFlag::F_LAST as u8
+                );
+            }
+            assert!(output.try_recv().is_err());
+            books.stop(false);
+            ws_client.dispose().await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
     #[rstest]
     #[case::empty_arrays(0)]
     #[case::both_omitted(1)]

@@ -46,7 +46,7 @@ pub(super) struct KalshiWsHandler {
     next_id: u64,
     active: BTreeMap<String, ActiveSubscription>,
     pending: BTreeMap<u64, PendingCommand>,
-    blocked: BTreeMap<String, Option<KalshiSubscription>>,
+    blocked: BTreeMap<String, BlockedCommand>,
     sequences: BTreeMap<u64, u64>,
 }
 
@@ -213,7 +213,7 @@ impl KalshiWsHandler {
             .desired
             .clone();
         self.blocked
-            .retain(|topic, failed| desired.get(topic) == failed.as_ref());
+            .retain(|topic, failed| desired.get(topic) == failed.desired.as_ref());
         let mut topics: BTreeSet<String> = desired.keys().cloned().collect();
         topics.extend(self.active.keys().cloned());
         for topic in topics {
@@ -487,7 +487,9 @@ impl KalshiWsHandler {
         }
 
         let Some(active) = self.active.get(&topic) else {
-            if self.blocked.contains_key(&topic) {
+            if self.blocked.get(&topic).is_some_and(|blocked| {
+                blocked.code != Some(KalshiWsErrorCode::SubscriptionMarketLimitExceeded)
+            }) {
                 self.recover();
             }
 
@@ -840,7 +842,7 @@ impl KalshiWsHandler {
             return false;
         }
 
-        // A ticker or trade rejection must not gap healthy books when the connection stays up.
+        // A scoped subscribe rejection must not gap healthy books when the connection stays up
         let scoped_subscribe_rejection = !terminal
             && !retry_replay
             && pending.is_some_and(|pending| {
@@ -851,7 +853,14 @@ impl KalshiWsHandler {
                             | super::messages::KalshiChannel::Trade,],
                         ..
                     }
-                )
+                ) || (code == Some(KalshiWsErrorCode::SubscriptionMarketLimitExceeded)
+                    && matches!(
+                        pending.operation,
+                        KalshiOperation::Subscribe {
+                            channels: [super::messages::KalshiChannel::OrderbookDelta],
+                            ..
+                        }
+                    ))
             });
         let message = format!("Kalshi WebSocket protocol error {}", msg.code);
 
@@ -876,7 +885,13 @@ impl KalshiWsHandler {
         if retry_replay {
             self.recover();
         } else {
-            self.blocked.insert(pending.topic, pending.desired);
+            self.blocked.insert(
+                pending.topic,
+                BlockedCommand {
+                    desired: pending.desired,
+                    code,
+                },
+            );
         }
         true
     }
@@ -969,6 +984,11 @@ struct PendingCommand {
     deadline: time::Instant,
     book_cancel: Option<CancellationToken>,
     replayed_subscribe: bool,
+}
+
+struct BlockedCommand {
+    desired: Option<KalshiSubscription>,
+    code: Option<KalshiWsErrorCode>,
 }
 
 /// Returns how `seq` advances from `previous`.
@@ -1844,12 +1864,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case::managed_rejection(true, true)]
-    #[case::managed_deadline(false, true)]
-    #[case::public_rejection(true, false)]
+    #[case::managed_rejection(Some(27), true)]
+    #[case::managed_deadline(None, true)]
+    #[case::public_rejection(Some(27), false)]
+    #[case::managed_market_limit(Some(26), true)]
+    #[case::public_market_limit(Some(26), false)]
     #[tokio::test]
     async fn snapshot_failures_preserve_their_ownership(
-        #[case] rejection: bool,
+        #[case] rejection: Option<u32>,
         #[case] managed: bool,
     ) {
         time::timeout(Duration::from_secs(5), async {
@@ -1909,34 +1931,66 @@ mod tests {
                     .await;
             }
 
-            if rejection {
-                let error = serde_json::from_str::<serde_json::Value>(include_str!(
+            if let Some(code) = rejection {
+                let mut error = serde_json::from_str::<serde_json::Value>(include_str!(
                     "../../test_data/websocket_messages.json"
                 ))
                 .unwrap()["snapshot_rate_limit"]
                     .clone();
+                error["msg"]["code"] = code.into();
+                let wire = error.to_string();
                 handler
-                    .frame(
-                        0,
-                        TransportMessage::Text(error.to_string().into_bytes().into()),
-                    )
+                    .frame(0, TransportMessage::Text(wire.clone().into_bytes().into()))
                     .await;
 
                 if !managed {
-                    assert!(matches!(
+                    assert_eq!(
                         events.try_recv().unwrap(),
-                        KalshiWsEvent::Error { .. }
-                    ));
+                        KalshiWsEvent::Error {
+                            generation: 0,
+                            message: format!("Kalshi WebSocket protocol error {code}"),
+                        }
+                    );
                 }
 
-                assert!(matches!(
+                assert_eq!(
                     events.try_recv().unwrap(),
                     KalshiWsEvent::Message {
-                        message: KalshiWsMessage::Error { .. },
-                        ..
+                        generation: 0,
+                        message: super::decode_frame(wire.as_bytes()).unwrap(),
                     }
-                ));
+                );
                 assert_eq!(handler.blocked.contains_key(&topic), !managed);
+                assert!(handler.pending.is_empty());
+                assert_eq!(handler.active[&topic].sid, 7);
+                assert_eq!(
+                    events.try_recv().unwrap(),
+                    KalshiWsEvent::Ready { generation: 0 }
+                );
+                assert!(events.try_recv().is_err());
+
+                if code == 26 {
+                    error.as_object_mut().unwrap().remove("id");
+                    let wire = error.to_string();
+                    handler
+                        .frame(0, TransportMessage::Text(wire.clone().into_bytes().into()))
+                        .await;
+                    assert_eq!(
+                        events.try_recv().unwrap(),
+                        KalshiWsEvent::Error {
+                            generation: 0,
+                            message: "Kalshi WebSocket protocol error 26".into(),
+                        }
+                    );
+                    assert_eq!(
+                        events.try_recv().unwrap(),
+                        KalshiWsEvent::Message {
+                            generation: 0,
+                            message: super::decode_frame(wire.as_bytes()).unwrap(),
+                        }
+                    );
+                    assert!(events.try_recv().is_err());
+                }
             } else {
                 handler.pending.get_mut(&1).unwrap().deadline =
                     time::Instant::now() - Duration::from_secs(1);
@@ -2112,6 +2166,8 @@ mod tests {
             9 => "Authentication required",
             10 => "Channel error",
             18 => "Command timeout",
+            26 => "Subscription market limit exceeded",
+            27 => "Too many requests",
             _ => panic!("unsupported test error code {code}"),
         };
         let mut frame = serde_json::json!({
@@ -2152,6 +2208,153 @@ mod tests {
         );
         handler.sequences.insert(7, 4);
         (book, topic)
+    }
+
+    #[rstest]
+    #[case::market_limit(26)]
+    #[case::command_timeout(18)]
+    #[case::too_many_requests(27)]
+    #[tokio::test]
+    async fn blocked_book_snapshot_obeys_rejection_code(#[case] code: u32) {
+        time::timeout(Duration::from_secs(5), async {
+            let (listener, config) = peer_config().await;
+            let ((ws_client, receiver), socket) =
+                tokio::join!(reconnected_transport(&config, 1), async {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let mut initial = accept_async(stream).await.unwrap();
+                    initial.close(None).await.unwrap();
+                    let (stream, _) = listener.accept().await.unwrap();
+                    accept_async(stream).await.unwrap()
+                });
+            let (commands_tx, mut commands) = tokio::sync::mpsc::unbounded_channel();
+
+            let peer = task::spawn(async move {
+                let mut socket = socket;
+                while let Some(Ok(Message::Text(text))) = socket.next().await {
+                    commands_tx.send(text.to_string()).unwrap();
+                }
+            });
+            let (shared, mut events) = shared(config);
+            shared.auth.succeed();
+            ws_client.set_auth_tracker(shared.auth.clone(), false);
+            let mut handler = KalshiWsHandler::new(
+                shared,
+                Arc::clone(&ws_client),
+                receiver,
+                CancellationToken::new(),
+            );
+            let epoch = ws_client.connection_epoch();
+            while handler.epoch != epoch {
+                let command = handler.receiver.recv().await.unwrap();
+                handler.command(command).await;
+            }
+            let generation = handler.generation;
+            assert_eq!(
+                events.try_recv().unwrap(),
+                KalshiWsEvent::Ready { generation }
+            );
+            let book = KalshiSubscription {
+                channel: KalshiChannel::OrderbookDelta,
+                market_tickers: vec!["MARKET-A".into(), "MARKET-B".into()],
+            };
+            let topic = book.topic();
+            assert!(handler.shared.subscriptions.add_reference(&topic));
+            handler.shared.subscriptions.mark_subscribe(&topic);
+            handler
+                .shared
+                .state
+                .lock()
+                .unwrap()
+                .desired
+                .insert(topic.clone(), book.clone());
+            handler.shared.ready.store(false, Ordering::Release);
+            handler.reconcile().await;
+
+            let command: serde_json::Value =
+                serde_json::from_str(&commands.recv().await.unwrap()).unwrap();
+            let id = command["id"].as_u64().unwrap();
+            assert_eq!(
+                command,
+                serde_json::json!({
+                    "id": id, "cmd": "subscribe",
+                    "params": {
+                        "channels": ["orderbook_delta"],
+                        "market_tickers": book.market_tickers,
+                        "use_yes_price": true
+                    }
+                })
+            );
+
+            for (frame_epoch, frame_id, sid) in
+                [(epoch - 1, id, None), (epoch, id, Some(99)), (epoch, id + 1, None)]
+            {
+                handler.frame(frame_epoch, protocol_error(frame_id, sid, code)).await;
+                assert!(handler.pending.contains_key(&id));
+                assert!(handler.blocked.is_empty());
+                assert!(events.try_recv().is_err());
+            }
+
+            let rejection = protocol_error(id, None, code);
+            handler.frame(epoch, rejection.clone()).await;
+            handler.frame(epoch, rejection.clone()).await;
+            let blocked = handler.blocked.get(&topic).unwrap();
+            assert_eq!(blocked.desired.as_ref(), Some(&book));
+            assert_eq!(blocked.code, super::KalshiWsErrorCode::from_repr(code));
+            assert!(handler.active.is_empty());
+            assert!(handler.pending.is_empty());
+            assert_eq!(
+                handler.shared.subscriptions.pending_subscribe_topics(),
+                std::slice::from_ref(&topic)
+            );
+            assert!(!handler.shared.ready.load(Ordering::Acquire));
+
+            if code != 26 {
+                assert_eq!(
+                    events.try_recv().unwrap(),
+                    KalshiWsEvent::Error {
+                        generation,
+                        message: format!("Kalshi WebSocket protocol error {code}"),
+                    }
+                );
+            }
+            assert_eq!(
+                events.try_recv().unwrap(),
+                KalshiWsEvent::Message {
+                    generation,
+                    message: super::decode_frame(rejection.as_text().unwrap().as_bytes()).unwrap(),
+                }
+            );
+            assert!(events.try_recv().is_err());
+
+            let next_id = handler.next_id;
+            let attempts = if code == 26 { 2 } else { 1 };
+            for (index, market) in book.market_tickers.iter().take(attempts).enumerate() {
+                let result = handler
+                    .book_snapshot(
+                        topic.clone(), vec![market.clone()], 41 + index as u64,
+                        CancellationToken::new(),
+                    )
+                    .await;
+                assert!(matches!(
+                    result,
+                    Err(super::KalshiWsError::Client(message)) if message == "subscription is not confirmed"
+                ));
+                assert_eq!(handler.shared.auth.is_authenticated(), code == 26);
+                assert_eq!(ws_client.is_active(), code == 26);
+                assert_eq!(ws_client.is_reconnecting(), code != 26);
+                assert_eq!(ws_client.connection_epoch(), epoch);
+                assert_eq!(handler.next_id, next_id);
+                assert!(handler.pending.is_empty());
+                assert!(events.try_recv().is_err());
+            }
+
+            ws_client.disconnect().await;
+            peer.await.unwrap();
+            assert_eq!(commands.recv().await, None, "unexpected extra command");
+            drop(listener);
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
@@ -2229,8 +2432,8 @@ mod tests {
             handler.frame(0, protocol_error(1, None, 18)).await;
             assert!(handler.pending.is_empty());
             assert_eq!(
-                handler.blocked.get(&ticker_topic),
-                Some(&Some(ticker.clone()))
+                handler.blocked[&ticker_topic].desired.as_ref(),
+                Some(&ticker)
             );
             assert!(handler.shared.auth.is_authenticated());
             assert_eq!(handler.sequences.get(&7), Some(&4));
@@ -2262,7 +2465,10 @@ mod tests {
 
             handler.frame(0, protocol_error(1, None, 18)).await;
             assert!(events.try_recv().is_err());
-            assert_eq!(handler.blocked.get(&ticker_topic), Some(&Some(ticker)));
+            assert_eq!(
+                handler.blocked[&ticker_topic].desired.as_ref(),
+                Some(&ticker)
+            );
             assert!(handler.pending.is_empty());
             assert_eq!(handler.sequences.get(&7), Some(&4));
             assert!(handler.active.contains_key(&book_topic));
@@ -2346,7 +2552,7 @@ mod tests {
             assert!(events.try_recv().is_err());
             assert!(handler.pending.is_empty());
             assert_eq!(handler.blocked.len(), 1);
-            assert_eq!(handler.blocked.get(&trade_topic), Some(&Some(trade)));
+            assert_eq!(handler.blocked[&trade_topic].desired.as_ref(), Some(&trade));
             assert_eq!(
                 handler.shared.subscriptions.pending_subscribe_topics(),
                 vec![trade_topic.clone()]

@@ -57,15 +57,8 @@ The adapter is implemented in Rust and exposed to Python through PyO3. It provid
   can also trigger replacement. The WebSocket session becomes active after the venue acknowledges
   all retained subscriptions. Execution readiness also requires the existing account and order
   recovery to complete.
-- **Command rejections** with code 18 (command timeout) or 27 (too many requests) trigger another
-  connection attempt when a managed session automatically replays a `subscribe` for a topic you
-  still want. The client reports the error and replays the latest subscriptions on the replacement
-  connection. The first retry can be immediate. Repeated short-lived connections use exponential
-  backoff capped at 5 seconds. On initial connection, explicit restart, or a new subscription,
-  these errors leave the topic pending until its filters change or the connection is replaced.
-  Code 26 (subscription market limit) leaves the topic pending even during automatic replay. This
-  retry rule excludes updates and unsubscriptions. Data client [order books](#order-books) are an
-  exception: their recovery replaces the connection after any of these rejections.
+- **Command rejections** with code 18 (command timeout) or 27 (too many requests) trigger another connection attempt when a managed session automatically replays a `subscribe` for a topic you still want. The client reports the error and replays the latest subscriptions on the replacement connection. The first retry can be immediate. Repeated short-lived connections use exponential backoff capped at 5 seconds. On initial connection, explicit restart, or a new subscription, these errors leave the topic pending until its filters change or the connection is replaced. Data client [order books](#order-books) have an additional recovery path for these two errors.
+- **Subscription market limit** (code 26) leaves the rejected subscription pending, including during automatic replay. A rejected `orderbook_delta` subscribe does not force a reconnect for this error. The automatic subscribe retry rule for codes 18 and 27 excludes updates and unsubscriptions.
 
 Python live nodes use the configuration and factory classes from `nautilus_trader.adapters.kalshi`.
 The lower-level clients and provider are Rust components.
@@ -420,6 +413,7 @@ unsupported funding, book-depth, book-delta, and custom-data requests return exp
 - **Connection**: `connect()` fetches and publishes fresh definitions before streaming. It
   authenticates the WebSocket and waits for subscription confirmation and lifecycle metadata
   recovery. Lifecycle recovery must finish within `ws_timeout_secs` after confirmation.
+  If a retained subscription remains unconfirmed through the WebSocket restoration deadline, `connect()` fails and closes the startup session.
 - **Demand**: Subscriptions can be recorded before connection and are reference-counted per
   instrument and data type.
 - **Venue subscriptions**: Each quote, trade, and book channel shares one subscription covering the
@@ -428,9 +422,7 @@ unsupported funding, book-depth, book-delta, and custom-data requests return exp
   selected-market metadata.
 - **Independent requests**: Instrument, book, and history requests run independently of WebSocket
   recovery.
-- **Disconnected recovery**: The transport reconnects automatically, and the adapter replays the
-  latest retained filters. The client stays disconnected until the venue acknowledges replayed
-  subscriptions.
+- **Disconnected recovery**. The transport reconnects automatically and replays the latest retained filters. `is_connected()` remains false until all desired subscriptions are confirmed. In an established session, confirmed feeds can continue delivering messages while another subscription is pending.
 - **Shutdown**: `stop()` and `disconnect()` cancel pending requests and reject new requests until
   the next `connect()`. Shutdown also cancels transport replacement. `stop()` preserves demand,
   reset clears it, and disposal permanently rejects new work.
@@ -480,20 +472,17 @@ parameters. Ticker quotes remain independent of book subscriptions.
   - A rejected `subscribe` for `ticker` or `trade` normally affects only that topic. Healthy books
     keep processing deltas. If error 18 or 27 triggers another connection attempt during automatic
     replay, the client reports a connection-wide error and books wait for fresh snapshots.
+  - A correlated `orderbook_delta` subscribe rejection with code 26 affects the shared book subscription. `KalshiWebSocketClient` reports the decoded rejection through `KalshiWsEvent::Message` and omits the additional connection-wide `KalshiWsEvent::Error`. Confirmed ticker, trade and lifecycle feeds can continue on an established connection.
 
 #### Recovery
 
-- **Rejected book subscriptions**: If the venue rejects the `orderbook_delta` subscription with a
-  nonterminal error such as 18, 26, or 27, book recovery replaces the shared connection and replays
-  all retained subscriptions. This repeats while the venue keeps rejecting the subscription, and
-  each replacement interrupts the other feeds.
+- **Rejected book subscriptions**. Code 26 leaves an unchanged, still-desired `orderbook_delta` subscription pending. Its books remain unavailable until synchronization succeeds. Book recovery does not replace the connection for this rejection. The low-level WebSocket client can retry after observing changed filters, removal followed by a new subscription, or a connection replacement for another reason. The data client uses all selected markets for its shared book filter. Removing individual book demand does not shrink that filter while other demand remains. A venue limit increase alone does not trigger a subscription attempt. An existing recovery can continue retrying snapshots locally.
+- Other nonterminal book subscription rejections, including codes 18 and 27 outside automatic replay, can still cause book recovery to replace the shared connection and interrupt other feeds. During automatic replay, codes 18 and 27 directly trigger another connection attempt while the topic is still desired.
 - **Sequence scope**: Track one counter per server subscription ID (`sid`) across its markets and
   sequenced control replies. Duplicate and older frames produce no updates.
 - **Gap handling**: A gap suppresses every demanded book on that SID until a matching snapshot
   arrives.
-- **Retry policy**: Recovery retains one owner and retry budget per book across explicit reconnects.
-  It makes up to eight attempts within 180 seconds, then retries at jittered intervals growing from 1
-  to 15 minutes until a snapshot is accepted or recovery is canceled.
+- **Retry policy**. A running recovery retains its owner and retry budget across automatic transport replacements. It makes up to eight attempts within 180 seconds, then retries at jittered intervals growing from 1 to 15 minutes until a snapshot is accepted or recovery is canceled. Stopping the data client cancels recovery and preserves subscription demand.
 - **Snapshot deadlines**: `book_snapshot_timeout_secs` controls initial and recovery deadlines.
   Set `0` to disable these deadlines while retaining retry limits. Managed snapshot requests use
   this deadline separately from the WebSocket command-acknowledgment timeout.
