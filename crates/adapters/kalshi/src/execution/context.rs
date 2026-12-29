@@ -131,6 +131,7 @@ impl<'a> RecordedFills<'a> {
 
 pub(super) struct RecoveryFills<'a> {
     reports: &'a [FillReport],
+    private: bool,
     recorded: RecordedFills<'a>,
 }
 
@@ -145,7 +146,16 @@ impl<'a> RecoveryFills<'a> {
         } else {
             RecordedFills::new(client_order_id, events)
         };
-        Self { reports, recorded }
+        Self {
+            reports,
+            recorded,
+            private: false,
+        }
+    }
+
+    pub(super) fn private(mut self) -> Self {
+        self.private = true;
+        self
     }
 
     pub(super) fn matching(&self, report: &FillReport) -> Option<&'a OrderFilled> {
@@ -993,7 +1003,7 @@ impl PrivateState {
     }
 
     // Advancing the window keeps the history of notices received after the pass's cutoff
-    fn rewind_recovery(&mut self, start: UnixNanos) {
+    pub(super) fn rewind_recovery(&mut self, start: UnixNanos) {
         self.start = self.start.min(start);
         self.notices_start = Some(
             self.notices_start
@@ -1034,6 +1044,7 @@ impl PrivateState {
         self.notices_sequence
     }
 
+    #[cfg(test)]
     pub(super) fn check_notices(
         &mut self,
         snapshot: &KalshiExecutionSnapshot,
@@ -1043,17 +1054,38 @@ impl PrivateState {
     ) -> anyhow::Result<()> {
         // A confirmed order version can be superseded while fill coverage catches up
         let order_coverage = self.check_order_notices(&snapshot.orders, cutoff);
+        self.check_notice_evidence(snapshot, plans, concurrent, cutoff, None, order_coverage)
+    }
+
+    fn check_notice_evidence(
+        &mut self,
+        snapshot: &KalshiExecutionSnapshot,
+        plans: &[OrderPlan],
+        concurrent: &RecoveryNotices,
+        cutoff: u64,
+        excluded: Option<&HashSet<InstrumentId>>,
+        order_coverage: anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        self.check_fill_notices(snapshot, cutoff, excluded)?;
+        order_coverage?;
+        self.check_position_notices(snapshot, plans, &concurrent.positions, cutoff, excluded)
+    }
+
+    fn check_fill_notices(
+        &mut self,
+        snapshot: &KalshiExecutionSnapshot,
+        cutoff: u64,
+        excluded: Option<&HashSet<InstrumentId>>,
+    ) -> anyhow::Result<()> {
         let fills: HashMap<_, _> = snapshot
             .fills
             .iter()
             .map(|fill| (fill.fill_id.as_str(), fill))
             .collect();
 
-        for (id, notice) in self
-            .notices_fills
-            .iter_mut()
-            .filter(|(_, notice)| notice.sequence <= cutoff)
-        {
+        for (id, notice) in self.notices_fills.iter_mut().filter(|(_, notice)| {
+            notice.sequence <= cutoff && notice_in_scope(notice.instrument, excluded)
+        }) {
             if notice
                 .order
                 .and_then(|order| self.bindings.get(&order))
@@ -1086,21 +1118,47 @@ impl PrivateState {
             notice.ts_event = timestamp(&fill.created_time)?;
         }
 
-        order_coverage?;
-        self.check_position_notices(snapshot, plans, &concurrent.positions, cutoff)
+        Ok(())
     }
 
-    pub(super) fn check_recovery_notices(
+    pub(super) fn check_recovery_notice_scope(
         &mut self,
         snapshot: &KalshiExecutionSnapshot,
         plans: &[OrderPlan],
         concurrent: &RecoveryNotices,
         cutoff: u64,
+        gaps: &HashSet<InstrumentId>,
     ) -> anyhow::Result<()> {
-        self.check_notices(snapshot, plans, concurrent, cutoff)?;
+        let excluded = (!gaps.is_empty()).then_some(gaps);
+        let (included, outside) = self.check_order_notice_scope(&snapshot.orders, cutoff, excluded);
+        if excluded.is_none() {
+            self.check_notice_evidence(snapshot, plans, concurrent, cutoff, None, included)?;
+            return self.check_noticed_fills(plans, cutoff, None);
+        }
+        if self.check_fill_notices(snapshot, cutoff, None).is_ok()
+            && included.is_ok()
+            && outside.is_ok()
+            && self
+                .check_position_notices(snapshot, plans, &concurrent.positions, cutoff, None)
+                .is_ok()
+            && self.check_noticed_fills(plans, cutoff, None).is_ok()
+        {
+            return Ok(());
+        }
+        self.check_notice_evidence(snapshot, plans, concurrent, cutoff, excluded, included)?;
+        self.check_noticed_fills(plans, cutoff, excluded)
+    }
 
+    fn check_noticed_fills(
+        &self,
+        plans: &[OrderPlan],
+        cutoff: u64,
+        excluded: Option<&HashSet<InstrumentId>>,
+    ) -> anyhow::Result<()> {
         for (trade_id, notice) in &self.notices_fills {
-            let Some(venue_id) = notice.order.filter(|_| notice.sequence <= cutoff) else {
+            let Some(venue_id) = notice.order.filter(|_| {
+                notice.sequence <= cutoff && notice_in_scope(notice.instrument, excluded)
+            }) else {
                 continue;
             };
 
@@ -1129,12 +1187,22 @@ impl PrivateState {
         orders: impl IntoIterator<Item = &'a VenueOrder>,
         cutoff: u64,
     ) -> anyhow::Result<()> {
+        self.check_order_notice_scope(orders, cutoff, None).0
+    }
+
+    fn check_order_notice_scope<'a>(
+        &mut self,
+        orders: impl IntoIterator<Item = &'a VenueOrder>,
+        cutoff: u64,
+        excluded: Option<&HashSet<InstrumentId>>,
+    ) -> (anyhow::Result<()>, anyhow::Result<()>) {
         let orders: HashMap<_, _> = orders
             .into_iter()
             .map(|order| (order.order_id.as_str(), order))
             .collect();
 
         let mut coverage = Ok(());
+        let mut outside = Ok(());
 
         for (id, notice) in self
             .notices_orders
@@ -1155,10 +1223,14 @@ impl PrivateState {
                         .context("REST recovery lacks a notified order")
                 }
             };
-            coverage = coverage.and(result);
+            if notice_in_scope(notice.instrument, excluded) {
+                coverage = coverage.and(result);
+            } else {
+                outside = outside.and(result);
+            }
         }
 
-        coverage
+        (coverage, outside)
     }
 
     fn check_position_notices(
@@ -1167,6 +1239,7 @@ impl PrivateState {
         plans: &[OrderPlan],
         concurrent: &HashSet<InstrumentId>,
         cutoff: u64,
+        excluded: Option<&HashSet<InstrumentId>>,
     ) -> anyhow::Result<()> {
         if self.notices_positions.is_empty() {
             return Ok(());
@@ -1183,11 +1256,9 @@ impl PrivateState {
             )
             .collect();
 
-        for (id, notice) in self
-            .notices_positions
-            .iter()
-            .filter(|(_, notice)| notice.sequence <= cutoff)
-        {
+        for (id, notice) in self.notices_positions.iter().filter(|(id, notice)| {
+            notice.sequence <= cutoff && notice_in_scope(Some(**id), excluded)
+        }) {
             let economics = notice
                 .economics
                 .as_ref()
@@ -1341,11 +1412,18 @@ impl PrivateState {
             })
     }
 
-    pub(super) fn clear_notices(&mut self, cutoff: u64) {
+    #[cfg(test)]
+    fn clear_notices(&mut self, cutoff: u64) {
+        self.clear_notices_except(cutoff, &HashSet::new());
+    }
+
+    pub(super) fn clear_notices_except(&mut self, cutoff: u64, gaps: &HashSet<InstrumentId>) {
+        let excluded = (!gaps.is_empty()).then_some(gaps);
+        let retire = |sequence, instrument| notice_covered(sequence, instrument, cutoff, excluded);
         for notice in self
             .notices_fills
             .values()
-            .filter(|notice| notice.sequence <= cutoff)
+            .filter(|notice| retire(notice.sequence, notice.instrument))
         {
             if let Some(instrument) = notice.instrument {
                 self.covered_fills
@@ -1359,30 +1437,47 @@ impl PrivateState {
         for (instrument, _) in self
             .notices_positions
             .iter()
-            .filter(|(_, notice)| notice.sequence <= cutoff)
+            .filter(|(id, notice)| retire(notice.sequence, Some(**id)))
         {
             self.covered_fills.remove(instrument);
         }
 
         self.notices_fills
-            .retain(|_, notice| notice.sequence > cutoff);
+            .retain(|_, notice| !retire(notice.sequence, notice.instrument));
         self.notices_orders
-            .retain(|_, notice| notice.sequence > cutoff);
+            .retain(|_, notice| !retire(notice.sequence, notice.instrument));
         self.notices_positions
-            .retain(|_, notice| notice.sequence > cutoff);
+            .retain(|id, notice| !retire(notice.sequence, Some(*id)));
     }
 
     // A notice without market identity can describe execution on any market
     pub(super) fn has_market_notice(&self, instrument_id: InstrumentId) -> bool {
-        self.notices_positions.contains_key(&instrument_id)
+        self.has_market_notice_after(instrument_id, None, &HashSet::new())
+    }
+
+    pub(super) fn has_market_notice_after(
+        &self,
+        instrument_id: InstrumentId,
+        cutoff: Option<u64>,
+        gaps: &HashSet<InstrumentId>,
+    ) -> bool {
+        let excluded = (!gaps.is_empty()).then_some(gaps);
+        let pending = |sequence, instrument: Option<InstrumentId>| {
+            instrument.is_none_or(|id| id == instrument_id)
+                && !cutoff
+                    .is_some_and(|cutoff| notice_covered(sequence, instrument, cutoff, excluded))
+        };
+        self.notices_positions
+            .get(&instrument_id)
+            .is_some_and(|notice| pending(notice.sequence, Some(instrument_id)))
             || self
                 .notices_fills
                 .values()
-                .any(|notice| notice.instrument.is_none_or(|id| id == instrument_id))
+                .any(|notice| pending(notice.sequence, notice.instrument))
             || self
                 .notices_orders
                 .values()
-                .any(|notice| notice.instrument.is_none_or(|id| id == instrument_id))
+                .any(|notice| pending(notice.sequence, notice.instrument))
     }
 
     pub(super) fn advance_recovery(&mut self, start: UnixNanos) {
@@ -1486,7 +1581,7 @@ impl PrivateState {
             .recovery_order(source, instrument, emitter, ts_init)?
             .context("external Kalshi order lacks recoverable quantity")?;
         let fills = RecoveryFills::new(order.client_order_id(), order.events_ref().iter(), fills);
-        let plan =
+        let (plan, _) =
             self.plan_recovered_order(source, &fills, instrument, emitter, ts_init, order.clone())?;
         anyhow::ensure!(
             plan.as_ref().is_none_or(|plan| !plan.incomplete_fills),
@@ -1495,6 +1590,11 @@ impl PrivateState {
         Ok(plan)
     }
 
+    pub(super) fn recovery_initialized(&self) -> bool {
+        self.positions_initialized && self.startup_cash.is_none() && !self.ledger.total_is_unknown()
+    }
+
+    /// Returns the plan and whether the venue classification is mapped, even for a stale row.
     pub(super) fn plan_recovered_order(
         &self,
         source: &VenueOrder,
@@ -1503,7 +1603,7 @@ impl PrivateState {
         emitter: &ExecutionEventEmitter,
         ts_init: UnixNanos,
         mut order: OrderAny,
-    ) -> anyhow::Result<Option<OrderPlan>> {
+    ) -> anyhow::Result<(Option<OrderPlan>, bool)> {
         let context = OrderContext::from(&order);
         let mapped =
             source.order_type == VenueOrderType::Limit && source.status != VenueStatus::Unknown;
@@ -1547,14 +1647,32 @@ impl PrivateState {
             source.fill_count_fp.0 >= Decimal::ZERO && source.remaining_count_fp.0 >= Decimal::ZERO,
             "negative private order count"
         );
-        anyhow::ensure!(
-            source.status != VenueStatus::Executed
-                || source.remaining_count_fp.0.is_zero() && source.fill_count_fp.0 > Decimal::ZERO,
-            "invalid executed order counts"
-        );
+        reports::validate_status_counts(
+            source.status,
+            source.fill_count_fp.0,
+            source.remaining_count_fp.0,
+        )?;
+
+        let count = source.fill_count_fp.0;
+        let partial = fills.private
+            && mapped
+            && self.recovery_initialized()
+            && !self.has_disputed_fill(instrument.id, venue_id);
+        if fills.private {
+            for fill in fills.reports {
+                anyhow::ensure!(fill.ts_event >= ts_accepted, "private fill predates order");
+                anyhow::ensure!(
+                    fill.last_qty.as_decimal() <= count
+                        || partial
+                            && !self.fill_accounted(id, fill.trade_id)
+                            && !self.mismatched_fill_notice(fill),
+                    "fill exceeds reported cumulative count"
+                );
+            }
+        }
 
         if self.order_is_stale(source, fills.reports, &order, ts_last) {
-            return Ok(None);
+            return Ok((None, mapped));
         }
 
         let held = source.status == VenueStatus::Canceled
@@ -1562,7 +1680,9 @@ impl PrivateState {
         self.check_settled_order(source, fills.reports, &order, instrument.id)?;
         let mut fresh_fills = Vec::new();
         let mut effective_trades = None;
-        let mut filled = order.filled_qty().as_decimal();
+        let applied = order.filled_qty().as_decimal();
+        let mut filled = applied;
+        let mut unseen = Vec::new();
 
         for fill in fills.reports {
             if self.fill_accounted(id, fill.trade_id) {
@@ -1577,7 +1697,7 @@ impl PrivateState {
                     && fill.commission.currency == Currency::USD()
                     && fill.commission.as_decimal() >= Decimal::ZERO
                     && fill.ts_event >= ts_accepted
-                    && fill.ts_event <= ts_last,
+                    && (partial || fill.ts_event <= ts_last),
                 "private fill identity or fee mismatch"
             );
 
@@ -1593,18 +1713,98 @@ impl PrivateState {
                     .collect::<HashSet<_>>()
             });
 
-            if !effective_trades.contains(&fill.trade_id) {
+            if effective_trades.contains(&fill.trade_id) {
+                anyhow::ensure!(
+                    fill.ts_event <= ts_last
+                        && (!fills.private || fill.last_qty.as_decimal() <= count),
+                    "private fill identity or fee mismatch"
+                );
+                fresh_fills.push(fill);
+            } else {
+                unseen.push(fill);
                 filled = filled
                     .checked_add(fill.last_qty.as_decimal())
                     .context("private order fill count overflow")?;
             }
-
-            fresh_fills.push(fill);
         }
 
-        let incomplete_fills = filled < source.fill_count_fp.0;
+        let mut ahead = Vec::new();
+        let mut admitted = filled;
+        if partial
+            && (filled > count
+                || filled == count && unseen.iter().any(|fill| fill.ts_event > ts_last))
+        {
+            let blocked = |reason| UnprovedRecovery(reason);
+            let capacity = order.quantity().as_decimal();
+            let terms = self.recovery_terms(&order, source, instrument, ts_last, mapped)?;
+            anyhow::ensure!(
+                applied <= count
+                    && filled <= capacity
+                    && !order.is_closed()
+                    && terms.is_none()
+                    && order
+                        .price()
+                        .is_some_and(|price| price.as_decimal() == source.yes_price_dollars.0),
+                blocked("unconfirmed order capacity or regressing count")
+            );
+            let mut remaining = count
+                .checked_sub(applied)
+                .context("private count overflow")?;
+            unseen.sort_by_key(|fill| fill.ts_event);
+            admitted = applied;
+            for group in unseen.chunk_by(|a, b| a.ts_event == b.ts_event) {
+                let lots: Vec<_> = group
+                    .iter()
+                    .map(|fill| fill.last_qty.as_decimal())
+                    .collect();
+                let total = sum_lots(&lots)?;
+                let split = remaining > Decimal::ZERO && remaining < total;
+                let mask = if split {
+                    whole_lots(&lots, remaining)?.ok_or(blocked("count has no whole-fill match"))?
+                } else {
+                    0
+                };
+                for (index, fill) in group.iter().enumerate() {
+                    let qty = lots[index];
+                    if fill.ts_event <= ts_last
+                        && (remaining >= total || mask != 0 && mask & (1 << index) != 0)
+                    {
+                        admitted = admitted
+                            .checked_add(qty)
+                            .context("admitted fill count overflow")?;
+                        fresh_fills.push(fill);
+                    } else {
+                        ahead.push((fill.ts_event, signed_quantity(fill)));
+                    }
+                }
+                remaining = remaining
+                    .checked_sub(remaining.min(total))
+                    .context("private count overflow")?;
+            }
+            fresh_fills.sort_by_key(|fill| fill.ts_event);
+            if let Some((earliest, _)) = ahead.first() {
+                log::debug!(
+                    "Kalshi private recovery withheld fills, category=order_gap, order_id={venue_id}, instrument={}, count={count}, bound={ts_last}, withheld={}, earliest={earliest}",
+                    instrument.id,
+                    ahead.len()
+                );
+            }
+        } else {
+            fresh_fills.extend(unseen);
+        }
+
+        if partial {
+            anyhow::ensure!(
+                fresh_fills
+                    .iter()
+                    .all(|fill| fill.ts_event <= ts_last && fill.last_qty.as_decimal() <= count),
+                "private fill exceeds order count or time"
+            );
+        }
+        let incomplete_fills = !ahead.is_empty() || filled < count;
         anyhow::ensure!(
             !incomplete_fills
+                || !ahead.is_empty()
                 || !order.strategy_id().is_external()
                     && !fresh_fills.is_empty()
                     && filled < order.quantity().as_decimal(),
@@ -1717,7 +1917,7 @@ impl PrivateState {
             IncompleteFillCoverage
         );
         anyhow::ensure!(
-            filled <= source.fill_count_fp.0,
+            filled <= count && (ahead.is_empty() || filled == admitted),
             "private order fill coverage is incomplete"
         );
 
@@ -1746,39 +1946,88 @@ impl PrivateState {
             after.push(event);
         }
 
-        let external = if order.strategy_id().is_external() {
+        let (external, external_before) = if order.strategy_id().is_external() {
+            let source_floor = self
+                .orders
+                .get(&id)
+                .map_or(ts_accepted, |context| context.source_ts.max(ts_accepted));
+            // A late fill can leave ts_last behind an earlier proven event.
+            let before_ts = original
+                .events_ref()
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event,
+                        OrderEventAny::Accepted(_)
+                            | OrderEventAny::Updated(_)
+                            | OrderEventAny::Filled(_)
+                            | OrderEventAny::Canceled(_)
+                    )
+                })
+                .chain(&before)
+                .map(OrderEventAny::ts_event)
+                .fold(source_floor, |prior, time| prior.max(time));
+
             // A held cancellation reports the order as still resting
-            let open = (held && !order.is_closed()).then(|| VenueOrder {
+            let open = ((held || !ahead.is_empty()) && !order.is_closed()).then(|| VenueOrder {
                 status: VenueStatus::Resting,
+                fill_count_fp: FixedPoint(order.filled_qty().as_decimal()),
+                yes_price_dollars: FixedPoint(
+                    order.price().expect("limit order price").as_decimal(),
+                ),
+                no_price_dollars: FixedPoint(
+                    Decimal::ONE - order.price().expect("limit order price").as_decimal(),
+                ),
                 remaining_count_fp: FixedPoint(order.leaves_qty().as_decimal()),
                 ..source.clone()
             });
 
-            Some(
-                reports::order(
-                    open.as_ref().unwrap_or(source),
-                    instrument,
-                    emitter.account_id(),
-                    Some(&order),
-                    ts_init,
-                )?
-                .context("external Kalshi order metadata is incomplete")?,
-            )
-        } else {
-            None
-        };
+            let mut report = reports::order(
+                open.as_ref().unwrap_or(source),
+                instrument,
+                emitter.account_id(),
+                Some(&order),
+                ts_init,
+            )?
+            .context("external Kalshi order metadata is incomplete")?;
+            let report_floor = report.ts_last.max(before_ts);
+            if open.is_some() {
+                report.order_status = order.status();
+            }
+            report.ts_last = fresh
+                .iter()
+                .filter_map(|(event, _)| event.as_ref())
+                .chain(&after)
+                .map(OrderEventAny::ts_event)
+                .fold(
+                    if open.is_some() {
+                        before_ts
+                    } else {
+                        report_floor
+                    },
+                    |prior, time| prior.max(time),
+                );
 
-        let external_before = external
-            .as_ref()
-            .filter(|_| !before.is_empty())
-            .map(|report| {
+            let external_before = (!before.is_empty()).then(|| {
                 let mut report = report.clone();
                 report.order_status = before_status;
                 report.filled_qty = before_filled;
+                report.ts_last = if held || !ahead.is_empty() {
+                    before_ts
+                } else {
+                    report_floor
+                };
                 report
             });
+            (Some(report), external_before)
+        } else {
+            (None, None)
+        };
 
-        let source_ts = if incomplete_fills {
+        let held_cancel = held && !order.is_closed();
+        let source_ts = if held_cancel {
+            order.ts_last().max(ts_accepted)
+        } else if incomplete_fills {
             fresh
                 .iter()
                 .map(|(_, fill)| fill.ts_event)
@@ -1788,7 +2037,7 @@ impl PrivateState {
             ts_last
         };
 
-        Ok(Some(OrderPlan {
+        let plan = OrderPlan {
             original,
             result: order,
             venue_id,
@@ -1800,7 +2049,10 @@ impl PrivateState {
             source_ts,
             mapped,
             incomplete_fills,
-        }))
+            ahead,
+            held_cancel,
+        };
+        Ok((Some(plan), mapped))
     }
 
     fn recovery_terms(
@@ -2272,48 +2524,120 @@ impl PrivateState {
                 .is_some_and(|context| context.accounted.contains(&trade_id))
     }
 
+    pub(super) fn unapplied_fill(&self, fill: &Fill) -> anyhow::Result<bool> {
+        let trade_id = TradeId::new_checked(&fill.fill_id)?;
+        let venue_id = VenueOrderId::new_checked(&fill.order_id)?;
+        Ok(!self.fills.contains(&trade_id)
+            && self
+                .bindings
+                .get(&venue_id)
+                .is_none_or(|&id| !self.fill_accounted(id, trade_id)))
+    }
+
     pub(super) fn openings(
         &self,
         plans: &[OrderPlan],
         positions: &[MarketPosition],
         settlements: &[Settlement],
+        blocked: &mut HashSet<InstrumentId>,
     ) -> anyhow::Result<HashMap<InstrumentId, Decimal>> {
         let mut openings = self.positions.clone();
         let mut deltas = HashMap::new();
+        let mut latest = self.positions_ts.clone();
+        let mut gaps = HashMap::<InstrumentId, Vec<_>>::new();
 
-        for (_, fill) in plans.iter().flat_map(|plan| &plan.fresh) {
-            let signed = if fill.order_side == OrderSide::Buy {
-                fill.last_qty.as_decimal()
-            } else {
-                -fill.last_qty.as_decimal()
-            };
-
-            let delta: &mut Decimal = deltas.entry(fill.instrument_id).or_insert(Decimal::ZERO);
-            *delta = delta
-                .checked_add(signed)
-                .context("initial position delta overflow")?;
-        }
-
-        for position in positions {
-            let id = crate::common::parse::parse_instrument_id(&position.ticker)?;
-            let delta = deltas.remove(&id).unwrap_or(Decimal::ZERO);
-            openings.insert(id, self.opening(id, position.position_fp.0, delta)?);
-        }
-
-        for settlement in settlements {
-            let id = &settlement.instrument_id;
-            let delta = deltas.remove(id).unwrap_or(Decimal::ZERO);
-            if let Some(net) = settlement.net {
-                openings.insert(*id, self.opening(*id, net, delta)?);
-            } else {
-                anyhow::ensure!(
-                    openings.contains_key(id),
-                    "settlement lacks cached opening authority"
-                );
+        for plan in plans {
+            if !plan.ahead.is_empty() {
+                gaps.entry(plan.instrument_id())
+                    .or_default()
+                    .extend_from_slice(&plan.ahead);
+            }
+            for (_, fill) in &plan.fresh {
+                let delta = deltas.entry(fill.instrument_id).or_insert(Decimal::ZERO);
+                *delta = delta
+                    .checked_add(signed_quantity(fill))
+                    .context("initial position delta overflow")?;
+                latest
+                    .entry(fill.instrument_id)
+                    .and_modify(|time| *time = (*time).max(fill.ts_event))
+                    .or_insert(fill.ts_event);
             }
         }
 
-        anyhow::ensure!(deltas.is_empty(), "fills lack explicit position coverage");
+        let mut prove = |id, net: Option<Decimal>, bound| -> anyhow::Result<()> {
+            let delta = deltas.remove(&id).unwrap_or(Decimal::ZERO);
+            if blocked.contains(&id) {
+                return Ok(());
+            }
+            match (net, gaps.remove(&id)) {
+                (Some(net), Some(mut withheld)) => {
+                    let opening = self.positions.get(&id).copied().unwrap_or(Decimal::ZERO);
+                    let remaining = net
+                        .checked_sub(opening)
+                        .and_then(|net| net.checked_sub(delta))
+                        .context("projected position overflow")?;
+                    let withheld_count = withheld.len();
+                    let earliest = withheld.iter().map(|&(time, _)| time).min();
+                    withheld.retain(|&(time, _)| time <= bound);
+                    withheld.sort_by_key(|&(time, _)| time);
+                    let result = position_covers_gap(&withheld, remaining);
+                    let covered = match result {
+                        Ok(covered) => covered,
+                        Err(e) if e.is::<UnprovedRecovery>() => {
+                            log::warn!(
+                                "Kalshi private recovery position unproved, category=position_boundary, instrument={id}, withheld={withheld_count}, earliest={earliest:?}: {e}"
+                            );
+                            false
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    if covered && latest.get(&id).is_none_or(|&time| time <= bound) {
+                        openings.insert(id, opening);
+                    } else {
+                        log::warn!(
+                            "Kalshi private recovery position conflicts with collected fills, category=position_gap, instrument={id}, bound={bound}, residual={remaining}, withheld={withheld_count}, earliest={earliest:?}"
+                        );
+                        blocked.insert(id);
+                    }
+                }
+                (Some(net), None) => {
+                    openings.insert(id, self.opening(id, net, delta)?);
+                }
+                (None, _) => anyhow::ensure!(
+                    openings.contains_key(&id),
+                    "settlement lacks cached opening authority"
+                ),
+            }
+            Ok(())
+        };
+
+        for position in positions {
+            let id = parse_instrument_id(&position.ticker)?;
+            prove(
+                id,
+                Some(position.position_fp.0),
+                timestamp(&Field::Value(position.last_updated_ts))?,
+            )?;
+        }
+        for settlement in settlements {
+            prove(
+                settlement.instrument_id,
+                settlement.net,
+                settlement.ts_event,
+            )?;
+        }
+        for (id, withheld) in gaps {
+            let earliest = withheld.iter().map(|&(time, _)| time).min();
+            log::warn!(
+                "Kalshi private recovery position unproved, category=missing_position, instrument={id}, withheld={}, earliest={earliest:?}",
+                withheld.len()
+            );
+            blocked.insert(id);
+        }
+        anyhow::ensure!(
+            deltas.keys().all(|id| blocked.contains(id)),
+            "fills lack explicit position coverage"
+        );
         Ok(openings)
     }
 
@@ -2362,36 +2686,78 @@ impl PrivateState {
         Ok(())
     }
 
-    pub(super) fn check_settlements(
+    #[cfg(test)]
+    fn check_settlements(
         &self,
         plans: &[OrderPlan],
         settlements: &[Settlement],
     ) -> anyhow::Result<()> {
+        self.preflight_settlements(plans, settlements, &[], &HashSet::new(), &HashSet::new())
+    }
+
+    pub(super) fn preflight_settlements(
+        &self,
+        plans: &[OrderPlan],
+        settlements: &[Settlement],
+        fills: &[Fill],
+        unproved_orders: &HashSet<(ClientOrderId, InstrumentId)>,
+        stale_unmapped: &HashSet<InstrumentId>,
+    ) -> anyhow::Result<()> {
+        let mut barrier = self.barrier.lock().expect("settlement barrier lock");
         for settlement in settlements {
             let id = settlement.instrument_id;
+            let market_plans = plans.iter().filter(|plan| plan.instrument_id() == id);
+
+            // Staleness prevents application but does not resolve venue classification.
             anyhow::ensure!(
-                plans
-                    .iter()
-                    .filter(|plan| plan.result.instrument_id() == id)
-                    .all(|plan| plan.mapped),
+                !stale_unmapped.contains(&id) && market_plans.clone().all(|plan| plan.mapped),
                 "settlement has unmapped order evidence"
             );
+            let current_market_plans = market_plans.filter(|plan| self.plan_is_current(plan));
+            for plan in current_market_plans.clone() {
+                anyhow::ensure!(
+                    plan.held_cancel || !plan.ahead.is_empty() || plan.result.is_closed(),
+                    "settlement has unresolved orders"
+                );
+            }
             anyhow::ensure!(
                 self.orders.values().all(|context| {
                     context.order.is_closed()
                         || context.order.instrument_id() != id
+                        || unproved_orders.contains(&(context.order.client_order_id(), id))
                         || plans.iter().any(|plan| {
-                            plan.original.client_order_id() == context.order.client_order_id()
-                                && !plan.incomplete_fills
-                                && plan.result.is_closed()
+                            plan.client_order_id() == context.order.client_order_id()
+                                && self.plan_is_current(plan)
+                                && (plan.held_cancel
+                                    || !plan.ahead.is_empty()
+                                    || !plan.incomplete_fills && plan.result.is_closed())
                         })
                 }),
                 "settlement has unresolved orders"
             );
-            self.barrier
-                .lock()
-                .expect("settlement barrier lock")
-                .check_signature(id, settlement.value, settlement.ts_event)?;
+            anyhow::ensure!(
+                (Decimal::ZERO..=Decimal::ONE).contains(&settlement.value),
+                "invalid settlement value"
+            );
+            barrier.check_signature(id, settlement.value, settlement.ts_event)?;
+            anyhow::ensure!(
+                self.positions_ts
+                    .get(&id)
+                    .is_none_or(|&time| time <= settlement.ts_event)
+                    && current_market_plans
+                        .flat_map(|plan| &plan.fresh)
+                        .all(|(_, fill)| fill.ts_event <= settlement.ts_event),
+                "settlement precedes collected execution evidence"
+            );
+            for fill in fills
+                .iter()
+                .filter(|fill| fill.ticker == id.symbol.as_str())
+            {
+                anyhow::ensure!(
+                    timestamp(&fill.created_time)? <= settlement.ts_event,
+                    "settlement precedes collected execution evidence"
+                );
+            }
         }
 
         Ok(())
@@ -2557,7 +2923,7 @@ impl PrivateState {
         emitter: &ExecutionEventEmitter,
     ) -> anyhow::Result<()> {
         let id = plan.original.client_order_id();
-        let authoritative = plan.mapped && !plan.incomplete_fills;
+        let authoritative = plan.mapped && !plan.incomplete_fills && !plan.held_cancel;
 
         if authoritative
             && self.mutations.get(&id).is_some_and(|pending| {
@@ -2672,6 +3038,22 @@ impl PrivateState {
         self.positions_ts.insert(instrument.id, ts_event);
         Ok(())
     }
+}
+
+fn notice_covered(
+    sequence: u64,
+    instrument: Option<InstrumentId>,
+    cutoff: u64,
+    excluded: Option<&HashSet<InstrumentId>>,
+) -> bool {
+    sequence <= cutoff && notice_in_scope(instrument, excluded)
+}
+
+fn notice_in_scope(
+    instrument: Option<InstrumentId>,
+    excluded: Option<&HashSet<InstrumentId>>,
+) -> bool {
+    excluded.is_none_or(|ids| instrument.is_some_and(|id| !ids.contains(&id)))
 }
 
 fn terminal_progress(order: &OrderAny, source: &VenueOrder) -> bool {
@@ -3030,9 +3412,23 @@ pub struct OrderPlan {
     source_ts: UnixNanos,
     pub(super) mapped: bool,
     pub(super) incomplete_fills: bool,
+    ahead: Vec<(UnixNanos, Decimal)>,
+    pub(super) held_cancel: bool,
 }
 
 impl OrderPlan {
+    pub(super) fn instrument_id(&self) -> InstrumentId {
+        self.result.instrument_id()
+    }
+
+    pub(super) fn client_order_id(&self) -> ClientOrderId {
+        self.result.client_order_id()
+    }
+
+    pub(super) fn ahead_start(&self) -> Option<UnixNanos> {
+        self.ahead.first().map(|&(ts, _)| ts)
+    }
+
     pub(super) fn hold_terms(&self) -> (Decimal, Decimal) {
         (
             self.result.leaves_qty().as_decimal(),
@@ -3049,6 +3445,83 @@ impl OrderPlan {
 
     pub(super) fn has_events(&self) -> bool {
         !self.before.is_empty() || !self.fresh.is_empty() || !self.after.is_empty()
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(super) struct UnprovedRecovery(&'static str);
+
+fn sum_lots(lots: &[Decimal]) -> anyhow::Result<Decimal> {
+    lots.iter().try_fold(Decimal::ZERO, |sum, &lot| {
+        sum.checked_add(lot).context("whole-fill quantity overflow")
+    })
+}
+
+// Each sum stores the intersection of IDs across all subsets that reach it.
+fn whole_lots(lots: &[Decimal], target: Decimal) -> anyhow::Result<Option<u64>> {
+    if target.is_zero() {
+        return Ok(Some(0));
+    }
+    if let Some(&lot) = lots.first()
+        && lots.iter().all(|&qty| qty == lot)
+    {
+        let total = sum_lots(lots)?;
+        return Ok((target >= total.min(Decimal::ZERO)
+            && target <= total.max(Decimal::ZERO)
+            && target.checked_rem(lot) == Some(Decimal::ZERO))
+        .then_some(0));
+    }
+    anyhow::ensure!(
+        lots.len() <= u64::BITS as usize,
+        UnprovedRecovery("whole-fill boundary exceeds 64 rows")
+    );
+    let mut sums = HashMap::from([(Decimal::ZERO, 0)]);
+    let mut visits = 0;
+    for (index, &lot) in lots.iter().enumerate() {
+        visits += sums.len();
+        anyhow::ensure!(
+            visits <= 4096,
+            UnprovedRecovery("whole-fill boundary exceeds 4096 visits")
+        );
+        for (sum, mask) in sums.clone() {
+            let next = sum
+                .checked_add(lot)
+                .context("whole-fill quantity overflow")?;
+            let included = mask | (1 << index);
+            sums.entry(next)
+                .and_modify(|prior| *prior &= included)
+                .or_insert(included);
+        }
+    }
+    Ok(sums.get(&target).copied())
+}
+
+fn position_covers_gap(
+    withheld: &[(UnixNanos, Decimal)],
+    mut remaining: Decimal,
+) -> anyhow::Result<bool> {
+    if remaining.is_zero() {
+        return Ok(true);
+    }
+    for group in withheld.chunk_by(|a, b| a.0 == b.0) {
+        let lots: Vec<_> = group.iter().map(|&(_, qty)| qty).collect();
+        let total = sum_lots(&lots)?;
+        if remaining == total || whole_lots(&lots, remaining)?.is_some() {
+            return Ok(true);
+        }
+        remaining = remaining
+            .checked_sub(total)
+            .context("projected position overflow")?;
+    }
+    Ok(false)
+}
+
+fn signed_quantity(fill: &FillReport) -> Decimal {
+    if fill.order_side == OrderSide::Buy {
+        fill.last_qty.as_decimal()
+    } else {
+        -fill.last_qty.as_decimal()
     }
 }
 
@@ -3102,14 +3575,8 @@ fn apply_fill(
         .copied()
         .context("fill lacks opening position authority")?;
 
-    let signed = if fill.order_side == OrderSide::Buy {
-        fill.last_qty.as_decimal()
-    } else {
-        -fill.last_qty.as_decimal()
-    };
-
     let next = net
-        .checked_add(signed)
+        .checked_add(signed_quantity(fill))
         .context("private position overflow")?;
     positions.insert(instrument_id, next);
     Ok(())
@@ -3245,6 +3712,22 @@ mod tests {
 
         emitter.set_sender(sender);
         (emitter, receiver)
+    }
+
+    #[rstest]
+    fn exact_position_boundary_bypasses_the_mixed_lot_budget() {
+        let wide: Vec<_> = (0..14).map(|bit| Decimal::from(1_u64 << bit)).collect();
+        assert!(
+            whole_lots(&wide, Decimal::ONE)
+                .unwrap_err()
+                .is::<UnprovedRecovery>()
+        );
+        let net = sum_lots(&wide).unwrap();
+        let tied: Vec<_> = wide
+            .into_iter()
+            .map(|qty| (UnixNanos::from(2), qty))
+            .collect();
+        assert!(position_covers_gap(&tied, net).unwrap());
     }
 
     #[rstest]
@@ -3874,7 +4357,9 @@ mod tests {
         position.ticker = instrument.id.symbol.to_string();
         position.position_fp = FixedPoint(net);
         let plans = [plan];
-        let openings = state.openings(&plans, &[position], &[]).unwrap();
+        let openings = state
+            .openings(&plans, &[position], &[], &mut HashSet::new())
+            .unwrap();
         assert_eq!(openings[&instrument.id], Decimal::ZERO);
         assert_eq!(
             state.preview(&plans, &openings, &[]).unwrap()[&instrument.id],
@@ -4688,7 +5173,7 @@ mod tests {
             .unwrap();
 
         let fills = RecoveryFills::new(order.client_order_id(), order.events_ref().iter(), &[]);
-        let plan = state
+        let (plan, _) = state
             .plan_recovered_order(
                 &source,
                 &fills,
@@ -4697,8 +5182,8 @@ mod tests {
                 collected_at,
                 order.clone(),
             )
-            .unwrap()
             .unwrap();
+        let plan = plan.unwrap();
 
         assert_eq!(plan.result.ts_init(), started_at);
         assert_eq!(plan.external.unwrap().ts_init, collected_at);
@@ -5054,7 +5539,9 @@ mod tests {
 
         let settlements = [settlement(124)];
 
-        let openings = state.openings(&[], &[], &settlements).unwrap();
+        let openings = state
+            .openings(&[], &[], &settlements, &mut HashSet::new())
+            .unwrap();
         assert_eq!(
             state
                 .preview(&[], &openings, &[settlement(122)])

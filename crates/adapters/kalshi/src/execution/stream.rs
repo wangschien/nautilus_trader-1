@@ -31,7 +31,8 @@ use nautilus_common::{
 use nautilus_core::{UnixNanos, time::get_atomic_clock_realtime};
 use nautilus_live::ExecutionEventEmitter;
 use nautilus_model::{
-    identifiers::{InstrumentId, VenueOrderId},
+    enums::OrderStatus,
+    identifiers::{ClientOrderId, InstrumentId, VenueOrderId},
     instruments::{BinaryOption, InstrumentAny},
     orders::Order,
     reports::PositionStatusReport,
@@ -45,7 +46,7 @@ use super::{
     collect_recovery_snapshot,
     context::{
         IncompleteFillCoverage, OrderPlan, PrivateState, RecoveryContextError, RecoveryNotices,
-        Settlement,
+        Settlement, UnprovedRecovery,
     },
     load_definition, reports, timestamp,
 };
@@ -189,6 +190,40 @@ impl PrivateStream {
 
         let query = self.config.account_query();
 
+        let collected = self.collect(receiver, &query, &mut notices).await?;
+        let prepared = self
+            .prepare(
+                receiver,
+                &mut notices,
+                &collected.snapshot,
+                collected.started_at,
+            )
+            .await;
+
+        let (settlements, orders) = match prepared {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                self.confirm_orders_after_failed_preparation(
+                    &collected.snapshot,
+                    epoch,
+                    receiver,
+                    &mut notices,
+                );
+                return retry_if_active(Err(e), collected.cash_changed || notices.received());
+            }
+        };
+
+        self.apply_recovery(epoch, &notices, collected, settlements, orders)
+    }
+
+    fn apply_recovery(
+        &self,
+        epoch: (u64, u64),
+        notices: &RecoveryNotices,
+        collected: CollectedRecovery,
+        settlements: Vec<Settlement>,
+        orders: PreparedOrders,
+    ) -> anyhow::Result<RecoveryOutcome> {
         let CollectedRecovery {
             balance,
             ts_event,
@@ -196,31 +231,15 @@ impl PrivateStream {
             snapshot,
             started_at,
             notices_cutoff,
-        } = self.collect(receiver, &query, &mut notices).await?;
-
-        let prepared = self
-            .prepare(receiver, &mut notices, &snapshot, started_at)
-            .await;
-
-        let (
-            settlements,
-            PreparedOrders {
-                mut plans,
-                mut holds,
-                incomplete_fills,
-            },
-        ) = match prepared {
-            Ok(prepared) => prepared,
-            Err(e) => {
-                self.confirm_orders_after_failed_preparation(
-                    &snapshot,
-                    epoch,
-                    receiver,
-                    &mut notices,
-                );
-                return retry_if_active(Err(e), cash_changed || notices.received());
-            }
-        };
+        } = collected;
+        let PreparedOrders {
+            mut plans,
+            mut holds,
+            incomplete_fills,
+            mut blocked,
+            mut unproved_orders,
+            stale_unmapped,
+        } = orders;
 
         let mut external_leaves = HashMap::new();
 
@@ -252,18 +271,88 @@ impl PrivateStream {
         );
 
         for source in &snapshot.orders {
-            state.source_order(source)?;
+            if let Some(order) = state.source_order(source)?
+                && order.status() == OrderStatus::Rejected
+                && order.venue_order_id().is_none()
+            {
+                let id = order.client_order_id();
+                let reservation = ReservationId::Client(id);
+                if holds.contains_key(&reservation)
+                    && !plans.iter().any(|plan| {
+                        plan.client_order_id() == id
+                            && plan.is_open()
+                            && state.plan_is_current(plan)
+                    })
+                {
+                    // The rejection already released the live reservation
+                    holds.remove(&reservation);
+                }
+            }
         }
 
-        plans.retain(|plan| state.plan_is_current(plan));
+        let mut gaps: HashSet<_> = plans
+            .iter()
+            .filter(|plan| plan.ahead_start().is_some())
+            .map(OrderPlan::instrument_id)
+            .collect();
+        gaps.extend(settlements.iter().filter_map(|settlement| {
+            plans
+                .iter()
+                .any(|plan| plan.instrument_id() == settlement.instrument_id && plan.held_cancel)
+                .then_some(settlement.instrument_id)
+        }));
+        for plan in plans
+            .iter()
+            .filter(|plan| gaps.contains(&plan.instrument_id()) && !state.plan_is_current(plan))
+        {
+            blocked.insert(plan.instrument_id());
+            if plan.mapped && (plan.ahead_start().is_some() || plan.held_cancel) {
+                unproved_orders.insert((plan.client_order_id(), plan.instrument_id()));
+            }
+        }
+
+        let openings = state
+            .preflight_settlements(
+                &plans,
+                &settlements,
+                &snapshot.fills,
+                &unproved_orders,
+                &stale_unmapped,
+            )
+            .and_then(|()| {
+                plans.retain(|plan| state.plan_is_current(plan));
+                retry_if_active(
+                    state.openings(&plans, &snapshot.positions, &settlements, &mut blocked),
+                    cash_changed || notices.received() || incomplete_fills,
+                )
+            });
+        let openings = openings.inspect_err(|_| self.confirm_order_rows(&mut state, &snapshot))?;
+        gaps.extend(&blocked);
+        let mut gap_start = plans.iter().filter_map(OrderPlan::ahead_start).min();
+        if !blocked.is_empty() {
+            for fill in &snapshot.fills {
+                let id = crate::common::parse::parse_instrument_id(&fill.ticker)?;
+                if blocked.contains(&id) && state.unapplied_fill(fill)? {
+                    let ts = timestamp(&fill.created_time)?;
+                    gap_start = Some(gap_start.map_or(ts, |start| start.min(ts)));
+                }
+            }
+        }
+        plans.retain(|plan| !blocked.contains(&plan.instrument_id()));
 
         // REST can lack notices received after its reads began; those wait for the next pass
         let (coverage, pending) =
-            match state.check_recovery_notices(&snapshot, &plans, &notices, u64::MAX) {
+            match state.check_recovery_notice_scope(&snapshot, &plans, notices, u64::MAX, &gaps) {
                 Ok(()) => (Ok(u64::MAX), None),
                 Err(e) => (
                     state
-                        .check_recovery_notices(&snapshot, &plans, &notices, notices_cutoff)
+                        .check_recovery_notice_scope(
+                            &snapshot,
+                            &plans,
+                            notices,
+                            notices_cutoff,
+                            &gaps,
+                        )
                         .map(|()| notices_cutoff),
                     Some(e.context("REST lacks notices received after its reads began")),
                 ),
@@ -274,31 +363,54 @@ impl PrivateStream {
         });
 
         holds.extend(pending_holds(&state, &snapshot)?);
-
-        let openings = retry_if_active(
-            state.openings(&plans, &snapshot.positions, &settlements),
-            cash_changed || notices.received() || incomplete_fills,
-        )?;
         let amendments = state.check_amendments(&plans);
         let mapped = plans.iter().all(|plan| plan.mapped);
-        state.check_settlements(&plans, &settlements)?;
+        let cutoff = coverage.as_ref().ok().copied().filter(|_| mapped);
+        let mut deferred = gaps.clone();
+        let settlements: Vec<_> = settlements
+            .into_iter()
+            .filter(|settlement| {
+                let id = settlement.instrument_id;
+                if gaps.contains(&id) || state.has_market_notice_after(id, cutoff, &gaps) {
+                    deferred.insert(id);
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect();
         let projected = state.preview(&plans, &openings, &settlements)?;
-        let positions = self.prepare_positions(&snapshot, &projected)?;
+        let positions = self.prepare_positions(&snapshot, &projected, &blocked, &deferred)?;
 
         let exposure_changed =
             projected != state.positions || external_leaves != state.external_leaves;
 
-        if exposure_changed || plans.iter().any(OrderPlan::has_events) || coverage.is_err() {
+        if exposure_changed
+            || plans.iter().any(OrderPlan::has_events)
+            || coverage.is_err()
+            || !gaps.is_empty()
+        {
             self.ready.store(false, Ordering::Release);
             state.invalidate();
         }
 
-        state.ledger.refresh(balance, holds)?;
+        if blocked.is_empty() {
+            state.ledger.refresh(balance, holds)?;
+            state.external_leaves = external_leaves;
+        } else {
+            for plan in plans.iter().filter(|plan| plan.is_open()) {
+                let id = plan.client_order_id();
+                if let Some(&hold) = holds.get(&ReservationId::Client(id)) {
+                    state.ledger.release(id);
+                    state.ledger.reserve(id, hold)?;
+                }
+            }
+        }
         state.record_execution(&plans);
         state.positions = openings;
         state.apply_plans(plans, &self.emitter)?;
-        if mapped && let Ok(covered) = coverage {
-            state.clear_notices(covered);
+        if let Some(covered) = cutoff {
+            state.clear_notices_except(covered, &gaps);
         }
 
         for Settlement {
@@ -329,7 +441,24 @@ impl PrivateStream {
             state.apply_position(position, &self.emitter)?;
         }
 
-        state.external_leaves = external_leaves;
+        if !gaps.is_empty() {
+            if let Some(start) = gap_start {
+                state.rewind_recovery(start);
+            }
+            if blocked.is_empty() {
+                state.publish_balance(&self.emitter, ts_event)?;
+            }
+            let reason = format!(
+                "private recovery awaits proved fills or settlement for {} market(s), {} blocked",
+                gaps.len(),
+                blocked.len()
+            );
+            let evidence = coverage.err().or(pending);
+            return Ok(RecoveryOutcome::Incomplete(match evidence {
+                Some(e) => e.context(reason),
+                None => anyhow::anyhow!(reason),
+            }));
+        }
         if let Err(e) = coverage {
             state.publish_balance(&self.emitter, ts_event)?;
             return Ok(RecoveryOutcome::Incomplete(e));
@@ -360,6 +489,8 @@ impl PrivateStream {
         &self,
         snapshot: &KalshiExecutionSnapshot,
         projected: &HashMap<InstrumentId, Decimal>,
+        blocked: &HashSet<InstrumentId>,
+        deferred: &HashSet<InstrumentId>,
     ) -> anyhow::Result<Vec<PositionStatusReport>> {
         let mut positions = Vec::new();
 
@@ -374,6 +505,11 @@ impl PrivateStream {
                 self.emitter.account_id(),
                 snapshot.ts_init,
             )?;
+            if blocked.contains(&id)
+                || deferred.contains(&id) && projected.get(&id) != Some(&report.signed_decimal_qty)
+            {
+                continue;
+            }
             anyhow::ensure!(
                 projected.get(&id) == Some(&report.signed_decimal_qty),
                 "private position does not yet cover fills"
@@ -383,7 +519,9 @@ impl PrivateStream {
 
         for (id, net) in projected {
             anyhow::ensure!(
-                net.is_zero() || positions.iter().any(|report| report.instrument_id == *id),
+                net.is_zero()
+                    || deferred.contains(id)
+                    || positions.iter().any(|report| report.instrument_id == *id),
                 "open position lacks current venue evidence"
             );
         }
@@ -408,6 +546,14 @@ impl PrivateStream {
             .state
             .lock()
             .expect("private state lock is not poisoned");
+
+        self.confirm_order_rows(&mut state, snapshot);
+    }
+
+    fn confirm_order_rows(&self, state: &mut PrivateState, snapshot: &KalshiExecutionSnapshot) {
+        if state.reports_admitted {
+            return;
+        }
 
         let orders: Vec<_> = snapshot
             .orders
@@ -987,6 +1133,9 @@ impl PrivateStream {
         let mut holds = HashMap::new();
         let mut plans = Vec::new();
         let mut incomplete_fills = false;
+        let mut blocked = HashSet::new();
+        let mut unproved_orders = HashSet::new();
+        let mut stale_unmapped = HashSet::new();
 
         for source in &snapshot.orders {
             let id = crate::common::parse::parse_instrument_id(&source.ticker)?;
@@ -999,13 +1148,18 @@ impl PrivateStream {
                 .lock()
                 .expect("private state lock is not poisoned");
 
+            let new_instrument_order =
+                !self.instruments.contains(&id) && state.source_order(source)?.is_none();
             anyhow::ensure!(
-                state.source_order(source)?.is_some()
-                    || source.fill_count_fp.0 <= Decimal::ZERO
-                    || self.instruments.contains(&id),
+                !new_instrument_order || source.fill_count_fp.0 <= Decimal::ZERO,
                 "external fill instrument must be loaded before execution connects"
             );
             let context = state.recovery_order(source, &definition, &self.emitter, started_at)?;
+            let normalize = if state.recovery_initialized() {
+                reports::recovery_fill
+            } else {
+                reports::fill
+            };
             let mut rows = snapshot
                 .fills
                 .iter()
@@ -1062,7 +1216,7 @@ impl PrivateStream {
             let mut fills = Vec::new();
 
             for fill in rows {
-                let mut report = reports::fill(
+                let mut report = normalize(
                     fill,
                     &definition,
                     self.emitter.account_id(),
@@ -1073,25 +1227,62 @@ impl PrivateStream {
                 fills.push(report);
             }
 
-            let fills = state.compare_recovery_fills(
-                context.client_order_id(),
-                context.events_ref().iter(),
-                &fills,
+            anyhow::ensure!(
+                !new_instrument_order || fills.is_empty(),
+                "external fill instrument must be loaded before execution connects"
             );
+
+            let compared = state
+                .compare_recovery_fills(
+                    context.client_order_id(),
+                    context.events_ref().iter(),
+                    &fills,
+                )
+                .private();
 
             let (plan, missing_fills) = match state.plan_recovered_order(
                 source,
-                &fills,
+                &compared,
                 &definition,
                 &self.emitter,
                 snapshot.ts_init,
                 context.clone(),
             ) {
-                Ok(plan) => {
-                    let missing = plan.as_ref().is_some_and(|plan| plan.incomplete_fills);
+                Ok((plan, mapped)) => {
+                    if plan.is_none() && !mapped {
+                        stale_unmapped.insert(id);
+                    }
+                    let missing = plan
+                        .as_ref()
+                        .is_some_and(|plan| plan.incomplete_fills && plan.ahead_start().is_none());
                     (plan, missing)
                 }
                 Err(e) if e.is::<IncompleteFillCoverage>() => (None, true),
+                Err(e) if e.is::<UnprovedRecovery>() => {
+                    let mut withheld = 0;
+                    let mut earliest = None;
+                    for fill in snapshot
+                        .fills
+                        .iter()
+                        .filter(|fill| fill.order_id == source.order_id)
+                    {
+                        if state.unapplied_fill(fill)? {
+                            let time = timestamp(&fill.created_time)?;
+                            withheld += 1;
+                            earliest =
+                                Some(earliest.map_or(time, |prior: UnixNanos| prior.min(time)));
+                        }
+                    }
+                    log::warn!(
+                        "Kalshi private recovery order unproved, category=order_boundary, order_id={}, instrument={id}, count={}, bound={:?}, withheld={withheld}, earliest={earliest:?}: {e}",
+                        source.order_id,
+                        source.fill_count_fp.0,
+                        source.last_update_time
+                    );
+                    blocked.insert(id);
+                    unproved_orders.insert((context.client_order_id(), id));
+                    continue;
+                }
                 Err(e) => return Err(e),
             };
 
@@ -1135,6 +1326,9 @@ impl PrivateStream {
             plans,
             holds,
             incomplete_fills,
+            blocked,
+            unproved_orders,
+            stale_unmapped,
         })
     }
 
@@ -1167,6 +1361,9 @@ struct PreparedOrders {
     plans: Vec<OrderPlan>,
     holds: HashMap<ReservationId, Decimal>,
     incomplete_fills: bool,
+    blocked: HashSet<InstrumentId>,
+    unproved_orders: HashSet<(ClientOrderId, InstrumentId)>,
+    stale_unmapped: HashSet<InstrumentId>,
 }
 
 // Concurrent execution can explain missing context, so startup retries instead of failing
@@ -2259,6 +2456,2847 @@ mod tests {
             UnixNanos::from(1),
         )
         .unwrap()
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest::rstest]
+    #[case::individual("", &["1"], "0", false, false, "2", &[1], false)]
+    #[case::unique_tie("", &["2", "1"], "1", true, false, "2", &[1, 2], false)]
+    #[case::chronological_prefix("", &["1", "1"], "1", false, false, "3", &[1, 0], false)]
+    #[case::ambiguous_tie("", &["1", "1"], "1", true, false, "2", &[1], false)]
+    #[case::mandatory_fractional_lot("", &["0.25", "0.75", "0.25"], "1", true, false, "2", &[1, 2], false)]
+    #[case::impossible_tie("", &["2", "2"], "1", true, false, "2", &[], true)]
+    #[case::timely_prefix("", &["1", "1"], "2", false, true, "3", &[1, 0], false)]
+    #[case::timely_position("", &["1", "1"], "2", false, true, "2", &[1, 0], false)]
+    #[case::sole_late("", &["1"], "1", false, true, "2", &[1], false)]
+    #[case::wide_64("", &["1"; 64], "1", true, false, "2", &[1], false)]
+    #[case::wide_65("", &["1"; 65], "1", true, false, "2", &[1], false)]
+    #[case::wide_impossible("", &["2"; 65], "1", true, false, "2", &[], true)]
+    #[case::impossible_timely("", &["2", "2", "2"], "3", true, false, "3", &[], true)]
+    #[case::budget("budget", &["0.01","0.02","0.04","0.08","0.16","0.32","0.64","1.28","2.56","5.12","10.24","20.48","40.96"], "0.01", true, false, "1.01", &[], true)]
+    #[case::signed_budget("signed_budget", &["0.01","0.02","0.04","0.08","0.16","0.32","0.64","1.28","2.56","5.12","10.24","20.48","40.96"], "0", true, false, "1.01", &[], true)]
+    #[case::missing_position("missing", &["1"], "0", true, false, "1", &[], true)]
+    #[case::impossible_late("", &["2", "2", "2"], "3", true, true, "3", &[], true)]
+    #[case::stale_position("stale", &["1", "1"], "1", false, false, "3", &[1, 0], true)]
+    #[case::signed_buy("signed", &["1"], "0", true, false, "2", &[1], false)]
+    #[case::signed_sell("signed", &["1"], "0", true, false, "0", &[1], false)]
+    #[case::signed_flat_difference("signed", &["1"], "0", true, false, "1", &[1], false)]
+    #[case::signed_hole("signed", &["2"], "0", true, false, "2", &[], true)]
+    #[case::cancel_during_gap("cancel_early", &["1"], "0", false, false, "2", &[1], false)]
+    #[case::cancel_with_catch_up("cancel_catchup", &["1"], "0", false, false, "2", &[1], false)]
+    #[case::owned_partial("owned", &["1", "1"], "1", false, false, "3", &[1, 0], false)]
+    #[case::retained_position("notice", &["1"], "0", false, false, "1", &[1], false)]
+    #[case::held_settlement("settlement", &["1"], "0", false, false, "0", &[1], false)]
+    #[case::settlement_epoch("settlement_epoch", &["1"], "0", false, false, "0", &[1], false)]
+    #[tokio::test]
+    async fn recovery_retries_a_conflicting_cut_without_replaying_fills(
+        #[case] scenario: &str,
+        #[case] lots: &[&str],
+        #[case] count: &str,
+        #[case] tied: bool,
+        #[case] late: bool,
+        #[case] net: &'static str,
+        #[case] first_ids: &[usize],
+        #[case] blocked: bool,
+        #[values(false, true)] reverse: bool,
+    ) {
+        use futures_util::StreamExt;
+        use nautilus_common::messages::{ExecutionEvent, ExecutionReport};
+        use nautilus_model::{enums::OrderStatus, events::OrderEventAny};
+        use serde_json::{Value, json};
+        use std::sync::atomic::AtomicUsize;
+
+        let stale = scenario == "stale";
+        let signed = scenario.starts_with("signed");
+        let budget = scenario.ends_with("budget");
+        let owned = scenario == "owned";
+        let retained_notice = scenario == "notice";
+        let cancel_pass = match scenario {
+            "cancel_early" => Some(2),
+            "cancel_catchup" => Some(3),
+            _ => None,
+        };
+        let missing = scenario == "missing";
+        let settling = scenario.starts_with("settlement");
+        let epoch_change = scenario == "settlement_epoch";
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let instrument = repeated_fill_instrument();
+        let id = instrument.id;
+        let mut independent = instrument.clone();
+        independent.id.symbol = "INDEPENDENT".into();
+        independent.raw_symbol = independent.id.symbol;
+        let other_id = independent.id;
+        let amounts: Vec<Decimal> = lots.iter().map(|lot| lot.parse().unwrap()).collect();
+        let total: Decimal = amounts.iter().sum();
+        let opening = if stale { Decimal::ONE } else { Decimal::ZERO };
+        let covered: Decimal = first_ids
+            .iter()
+            .filter(|&&index| index != 1)
+            .map(|&index| amounts[if index == 0 { 0 } else { index - 1 }])
+            .sum();
+        let (base, fill) = repeated_fill_rows(&fixtures, id, "withheld");
+        let accepted: jiff::Timestamp =
+            serde_json::from_value(base["created_time"].clone()).unwrap();
+        let at = move |seconds| {
+            accepted
+                .checked_add(jiff::SignedDuration::from_secs(seconds))
+                .unwrap()
+        };
+        let order = move |name: &str, qty: Decimal, remaining: Decimal, updated, status: &str| {
+            let mut row = base.clone();
+            row["order_id"] = name.into();
+            row["client_order_id"] = format!("client-{name}").into();
+            row["initial_count_fp"] = (qty + remaining).to_string().into();
+            row["fill_count_fp"] = qty.to_string().into();
+            row["remaining_count_fp"] = remaining.to_string().into();
+            row["last_update_time"] = json!(updated);
+            row["status"] = status.into();
+            if owned && name == "a" {
+                row["yes_price_dollars"] = "0.700000".into();
+                row["no_price_dollars"] = "0.300000".into();
+            }
+            row
+        };
+        let trade = move |index: usize| {
+            if reverse {
+                format!("fill-{:03}", 999 - index)
+            } else {
+                format!("fill-{index:03}")
+            }
+        };
+        let execution = |name: &str, index, qty: Decimal, ts, sell| {
+            let mut row = fill.clone();
+            row["order_id"] = name.into();
+            row["fill_id"] = trade(index).into();
+            row["count_fp"] = qty.to_string().into();
+            row["created_time"] = json!(ts);
+            row["book_side"] = if sell { "ask" } else { "bid" }.into();
+            row["outcome_side"] = if sell { "no" } else { "yes" }.into();
+            row
+        };
+        let raw: Decimal = count.parse().unwrap();
+        let full_net = opening + Decimal::ONE + if signed { Decimal::ZERO } else { total };
+        let b_total = if cancel_pass.is_some() {
+            Decimal::from(2)
+        } else {
+            Decimal::ONE
+        };
+        let mut b_warm = order("b", Decimal::ZERO, b_total, at(0), "resting");
+        // The owned order starts with the same confirmed price as its REST row.
+        b_warm["yes_price_dollars"] = "0.700000".into();
+        b_warm["no_price_dollars"] = "0.300000".into();
+        let b_closed = {
+            let mut row = b_warm.clone();
+            row["status"] = "executed".into();
+            row["fill_count_fp"] = "1".into();
+            row["remaining_count_fp"] = "0".into();
+            row["last_update_time"] = json!(at(6));
+            row
+        };
+        let mut other_order = order("d", Decimal::ONE, Decimal::ONE, at(8), "resting");
+        other_order["ticker"] = other_id.symbol.as_str().into();
+        let other_trade = trade(lots.len() + 2);
+        let mut fills: Vec<_> = amounts
+            .iter()
+            .enumerate()
+            .map(|(index, &qty)| {
+                execution(
+                    "a",
+                    if index == 0 { 0 } else { index + 1 },
+                    qty,
+                    at(if tied {
+                        3
+                    } else if late && lots.len() == 1 {
+                        4
+                    } else {
+                        2 + 2 * index as i64
+                    }),
+                    false,
+                )
+            })
+            .collect();
+        fills.push(execution("b", 1, Decimal::ONE, at(6), false));
+        if signed {
+            fills.push(execution("c", lots.len() + 1, total, at(3), true));
+        }
+        if budget {
+            let mut other_fill = execution("d", lots.len() + 2, Decimal::ONE, at(6), false);
+            other_fill["ticker"] = other_id.symbol.as_str().into();
+            other_fill["market_ticker"] = other_id.symbol.as_str().into();
+            fills.push(other_fill);
+        }
+        if reverse {
+            fills.reverse();
+        }
+
+        let (listener, address) = bind_recovery_peer().await;
+        let (websocket, ws_address) = bind_recovery_peer().await;
+        let transport = KalshiDataClientConfig {
+            api_key_id: Some("recovery-cut".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            base_url_http: Some(format!("http://{address}").into()),
+            base_url_ws: Some(format!("ws://{ws_address}/ws").into()),
+            ..Default::default()
+        };
+        let mut private = stream(&transport);
+        private.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
+        let (ws, _ws_events) = KalshiWebSocketClient::new(transport).unwrap();
+        let socket = tokio::spawn(async move {
+            let (socket, _) = websocket.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            while ws.next().await.is_some() {}
+        });
+        ws.connect().await.unwrap();
+        private.ws_client = ws;
+        private
+            .state
+            .lock()
+            .unwrap()
+            .seed_positions([(id, opening, UnixNanos::from(1))])
+            .unwrap();
+        repeated_fill_order(
+            &mut private,
+            instrument.clone(),
+            &serde_json::from_value(b_warm.clone()).unwrap(),
+        );
+        if owned {
+            repeated_fill_order(
+                &mut private,
+                instrument,
+                &serde_json::from_value(order(
+                    "a",
+                    Decimal::ZERO,
+                    total + Decimal::ONE,
+                    at(0),
+                    "resting",
+                ))
+                .unwrap(),
+            );
+        }
+        if budget {
+            private
+                .definitions
+                .write()
+                .unwrap()
+                .insert(other_id, independent);
+            private.instruments.insert(other_id);
+        }
+        let (output, mut events) = tokio::sync::mpsc::unbounded_channel();
+        private.emitter.set_sender(output);
+        let (notify, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let transport_events = notify.clone();
+
+        let phase = Arc::new(AtomicUsize::new(0));
+        let current = Arc::clone(&phase);
+        let market_read = Arc::new(tokio::sync::Notify::new());
+        let release_market = Arc::new(tokio::sync::Notify::new());
+        let reached = Arc::clone(&market_read);
+        let release = Arc::clone(&release_market);
+        let server = tokio::spawn(serve_recovery_responses(listener, move |target: String| {
+            let pass = current.load(Ordering::SeqCst);
+            let warm = pass == 0;
+            let corrected = pass >= 3;
+            let closing = settling && !warm;
+            let filled = if warm || settling && !corrected {
+                Decimal::ZERO
+            } else if corrected {
+                total
+            } else {
+                raw
+            };
+            let status = if closing { "canceled" } else { "resting" };
+            let remaining = if closing {
+                Decimal::ZERO
+            } else {
+                total + Decimal::ONE - filled
+            };
+            let mut orders = vec![
+                order(
+                    "a",
+                    filled,
+                    remaining,
+                    at(if warm {
+                        0
+                    } else if late && !corrected {
+                        2
+                    } else {
+                        8
+                    }),
+                    status,
+                ),
+                if warm {
+                    b_warm.clone()
+                } else {
+                    let mut row = b_closed.clone();
+                    if let Some(cancel) = cancel_pass {
+                        let canceled = pass >= cancel;
+                        row["status"] = if canceled { "canceled" } else { "resting" }.into();
+                        row["remaining_count_fp"] = if canceled { "0" } else { "1" }.into();
+                        if canceled {
+                            row["last_update_time"] = json!(at(8));
+                        }
+                    }
+                    row
+                },
+            ];
+            if warm && !settling && !owned {
+                orders.retain(|row| row["order_id"] == "b");
+            }
+            if signed && !warm {
+                let filled = if corrected { total } else { Decimal::ZERO };
+                let mut c = order("c", filled, total + Decimal::ONE - filled, at(8), "resting");
+                c["book_side"] = "ask".into();
+                c["outcome_side"] = "no".into();
+                orders.push(c);
+            }
+            if budget && !warm {
+                orders.push(other_order.clone());
+            }
+            if reverse {
+                orders.reverse();
+            }
+            let mut position = fixtures["positions"]["market_positions"][0].clone();
+            position["ticker"] = id.symbol.as_str().into();
+            position["position_fp"] = if warm {
+                opening.to_string()
+            } else if corrected && !settling {
+                full_net.to_string()
+            } else {
+                net.to_owned()
+            }
+            .into();
+            position["last_updated_ts"] = json!(at(if warm {
+                0
+            } else if stale && pass == 1 {
+                5
+            } else {
+                8
+            }));
+            let path = target.split('?').next().unwrap();
+            let gate = closing && pass == 1 && path.starts_with("/markets/");
+            let body = match path {
+                "/account/limits" => fixtures["limits"].clone(),
+                "/account/endpoint_costs" => fixtures["costs"].clone(),
+                "/portfolio/balance" => {
+                    let mut balance = fixtures["balance"].clone();
+                    balance["balance_dollars"] = "100.00".into();
+                    balance["updated_ts"] = at(8).as_second().into();
+                    balance
+                }
+                "/historical/cutoff" => fixtures["cutoff"].clone(),
+                "/portfolio/orders" => {
+                    orders.retain(|row| {
+                        !target.contains("status=resting") || row["status"] == "resting"
+                    });
+                    json!({"orders": orders, "cursor": ""})
+                }
+                "/historical/orders" => fixtures["empty_orders"].clone(),
+                "/historical/fills" => fixtures["empty_fills"].clone(),
+                "/portfolio/fills" => {
+                    let rows: Vec<_> = fills
+                        .iter()
+                        .filter(|row| {
+                            !warm
+                                && (!settling || corrected || row["order_id"] == "b")
+                                && (!target.contains("order_id=")
+                                    || target.contains(&format!(
+                                        "order_id={}",
+                                        row["order_id"].as_str().unwrap()
+                                    )))
+                        })
+                        .collect();
+                    json!({"fills": rows, "cursor": ""})
+                }
+                "/portfolio/positions"
+                    if closing == target.contains("settlement_status=settled")
+                        && !(missing && !warm && !corrected) =>
+                {
+                    let mut positions = Vec::new();
+                    if budget && !warm {
+                        let mut other = position.clone();
+                        other["ticker"] = other_id.symbol.as_str().into();
+                        other["position_fp"] = "1".into();
+                        positions.push(other);
+                    }
+                    positions.push(position);
+                    json!({"market_positions": positions, "event_positions": [], "cursor": ""})
+                }
+                "/portfolio/positions" | "/historical/positions" => {
+                    fixtures["empty_positions"].clone()
+                }
+                path if path.starts_with("/markets/") && closing => {
+                    if pass == 1 {
+                        notify.send(KalshiWsEvent::Message {
+                            generation: 0,
+                            message: serde_json::from_value(json!({"type":"fill","sid":0,"msg":{
+                                "order_id":"a","market_ticker":id.symbol.as_str(),"fill_id":trade(0),
+                                "trade_id":trade(0),"subaccount":0,"exchange_index":3,
+                                "ts_ms":at(2).as_millisecond()
+                            }})).unwrap(),
+                        }).unwrap();
+                    }
+                    let mut market: Value =
+                        serde_json::from_str(include_str!("../../test_data/instruments.json"))
+                            .unwrap();
+                    let market = &mut market["definitions"]["live"]["market"];
+                    market["status"] = "finalized".into();
+                    market["exchange_index"] = 3.into();
+                    market["settlement_value_dollars"] = "1".into();
+                    market["settlement_ts"] = json!(at(9));
+                    json!({"market": market})
+                }
+                _ => panic!("unexpected recovery request {target}"),
+            };
+            let reached = Arc::clone(&reached);
+            let release = Arc::clone(&release);
+            async move {
+                if gate {
+                    reached.notify_one();
+                    release.notified().await;
+                }
+                (200, body)
+            }
+        }));
+
+        let all_ids: Vec<_> = (0..=lots.len() + usize::from(signed)).collect();
+        let mut history = None;
+        for pass in 0..=if retained_notice { 5 } else { 4 } {
+            phase.store(pass, Ordering::SeqCst);
+            if cancel_pass.is_some() && pass == 1 {
+                let notice = serde_json::from_value(json!({"type":"fill","sid":0,"msg":{
+                    "order_id":"b","market_ticker":id.symbol.as_str(),"fill_id":trade(1),
+                    "trade_id":trade(1),"subaccount":0,"exchange_index":3,"ts_ms":at(6).as_millisecond()
+                }})).unwrap();
+                private
+                    .state
+                    .lock()
+                    .unwrap()
+                    .notice(&notice, false)
+                    .unwrap();
+            }
+            if retained_notice && (pass == 1 || pass == 5) {
+                let net = if pass == 1 { "1" } else { "2" };
+                let notice =
+                    serde_json::from_value(json!({"type":"market_position","sid":0,"msg":{
+                        "market_ticker":id.symbol.as_str(),"position_fp":net,"volume_fp":net,
+                        "realized_pnl_dollars":"-0.070007","fees_paid_dollars":"0.040004",
+                        "subaccount":0,"exchange_index":3
+                    }}))
+                    .unwrap();
+                private
+                    .state
+                    .lock()
+                    .unwrap()
+                    .notice(&notice, false)
+                    .unwrap();
+            }
+            let result = if settling && pass == 1 {
+                let recover = private.recover(&mut receiver);
+                tokio::pin!(recover);
+                tokio::select! {
+                    () = market_read.notified() => {}
+                    result = &mut recover => panic!("recovery ended before metadata gate: {result:?}"),
+                }
+                assert!(events.is_empty());
+                if epoch_change {
+                    transport_events
+                        .send(KalshiWsEvent::Ready { generation: 1 })
+                        .unwrap();
+                }
+                release_market.notify_one();
+                recover.await
+            } else {
+                private.recover(&mut receiver).await
+            };
+            if epoch_change && pass == 1 {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "private transport changed during recovery"
+                );
+                assert!(events.is_empty());
+                let state = private.state.lock().unwrap();
+                assert!(state.epoch.is_none());
+                assert!(!private.ready.load(Ordering::Acquire));
+                assert!(!state.barrier.lock().unwrap().sealed(id));
+                continue;
+            }
+            assert!(
+                if pass == 1 || pass == 2 || retained_notice && pass < 5 && pass != 0 {
+                    matches!(result, Ok(RecoveryOutcome::Incomplete(_)))
+                } else {
+                    matches!(result, Ok(RecoveryOutcome::Complete))
+                },
+                "pass {pass}: {result:?}"
+            );
+            let recorded: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+            if let Some(cancel) = cancel_pass {
+                let native_cancel = ClientOrderId::from("client-b");
+                let cancel_events = recorded.iter().filter(|e| matches!(e,
+                    ExecutionEvent::Order(OrderEventAny::Canceled(e)) if e.client_order_id == native_cancel
+                )).count();
+                assert_eq!(cancel_events, usize::from(pass == cancel));
+                let state = private.state.lock().unwrap();
+                let order = &state.orders[&native_cancel].order;
+                if pass > 0 {
+                    assert_eq!(order.filled_qty().as_decimal(), Decimal::ONE);
+                    assert_eq!(order.is_closed(), pass >= cancel);
+                    assert_eq!(state.has_market_notice(id), pass < 3);
+                }
+            }
+            let mut trades = Vec::new();
+            let mut positions = Vec::new();
+            let mut independent_trades = 0;
+            let mut independent_positions = 0;
+            let mut a = Vec::new();
+            let mut accounts = Vec::new();
+            for event in &recorded {
+                match event {
+                    ExecutionEvent::Order(OrderEventAny::Filled(fill)) => {
+                        trades.push(fill.trade_id.to_string())
+                    }
+                    ExecutionEvent::Report(ExecutionReport::Fill(fill)) => {
+                        if budget && fill.instrument_id == other_id {
+                            assert_eq!(fill.trade_id.as_str(), other_trade);
+                            independent_trades += 1;
+                        } else {
+                            trades.push(fill.trade_id.to_string());
+                        }
+                    }
+                    ExecutionEvent::Report(ExecutionReport::OrderWithFills(row, fills))
+                        if row.venue_order_id.as_str() == "a" =>
+                    {
+                        assert!(fills.is_empty());
+                        assert!(row.ts_last >= row.ts_accepted);
+                        a.push((row.order_status, row.filled_qty.as_decimal(), row.ts_last));
+                    }
+                    ExecutionEvent::Report(ExecutionReport::Position(row)) => {
+                        if budget && row.instrument_id == other_id {
+                            assert_eq!(row.signed_decimal_qty, Decimal::ONE);
+                            independent_positions += 1;
+                        } else {
+                            positions.push(row.signed_decimal_qty);
+                        }
+                    }
+                    ExecutionEvent::Account(row) => {
+                        accounts.push((row.balances[0].locked.as_decimal(), row.info.is_some()));
+                    }
+                    _ => {}
+                }
+            }
+            let mut expected: Vec<_> = match pass {
+                1 if !stale => first_ids.to_vec(),
+                2 if stale || epoch_change => first_ids.to_vec(),
+                3 => all_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| !first_ids.contains(id))
+                    .collect(),
+                _ => Vec::new(),
+            }
+            .into_iter()
+            .map(trade)
+            .collect();
+            trades.sort();
+            expected.sort();
+            assert_eq!(trades, expected, "pass {pass}");
+            if budget {
+                assert_eq!(independent_trades, usize::from(pass == 1));
+                assert_eq!(independent_positions, usize::from(pass != 0));
+            }
+            if retained_notice {
+                let state = private.state.lock().unwrap();
+                assert_eq!(
+                    state.notices_positions.contains_key(&id),
+                    (1..5).contains(&pass)
+                );
+                assert_eq!(state.epoch.is_some(), pass == 0 || pass == 5);
+                assert_eq!(
+                    private.ready.load(Ordering::Acquire),
+                    pass == 0 || pass == 5
+                );
+            }
+            if settling && pass == 3 {
+                let late = recorded.iter().position(|event| matches!(event,
+                    ExecutionEvent::Report(ExecutionReport::Fill(row)) if row.trade_id.as_str() == trade(0)
+                )).unwrap();
+                let cancel = recorded.iter().position(|event| matches!(event,
+                    ExecutionEvent::Report(ExecutionReport::OrderWithFills(row, _))
+                    if row.venue_order_id.as_str() == "a" && row.order_status == OrderStatus::Canceled
+                )).unwrap();
+                assert!(late < cancel);
+            }
+            if pass == 0 {
+                history = Some(private.state.lock().unwrap().start);
+            }
+            if pass == 1 || pass == 2 {
+                let state = private.state.lock().unwrap();
+                assert!(state.epoch.is_none());
+                assert!(!private.ready.load(Ordering::Acquire));
+                assert!(state.start <= history.unwrap());
+                if budget {
+                    assert_eq!(
+                        state.start,
+                        history.unwrap().min(
+                            timestamp(&serde_json::from_value(json!(at(3))).unwrap()).unwrap()
+                        )
+                    );
+                    assert_eq!(
+                        state.ledger.balance().unwrap().locked.as_decimal(),
+                        Decimal::new(7, 1) + Decimal::new(6, 1)
+                    );
+                    assert!(state.orders.contains_key(&ClientOrderId::from("client-b")));
+                    assert!(!state.orders.contains_key(&ClientOrderId::from("client-a")));
+                }
+                if blocked && !(stale && pass == 2) {
+                    assert!(a.is_empty());
+                    assert!(accounts.is_empty());
+                    assert!(positions.is_empty());
+                } else {
+                    let status = if covered.is_zero() {
+                        OrderStatus::Accepted
+                    } else {
+                        OrderStatus::PartiallyFilled
+                    };
+                    if owned {
+                        let a = &state.orders[&ClientOrderId::from("client-a")].order;
+                        assert_eq!((a.status(), a.filled_qty().as_decimal()), (status, covered));
+                        assert_eq!(a.price().unwrap().as_decimal(), Decimal::new(7, 1));
+                    } else {
+                        let &(last_status, last_filled, _) = a.last().unwrap();
+                        assert_eq!((last_status, last_filled), (status, covered));
+                        assert!(a.windows(2).all(|rows| rows[0].2 <= rows[1].2));
+                        if a.len() == 2 {
+                            assert_eq!((a[0].0, a[0].1), (OrderStatus::Accepted, Decimal::ZERO));
+                        }
+                    }
+                    let a_hold = (total + Decimal::ONE - covered)
+                        * Decimal::new(if owned { 7 } else { 6 }, 1);
+                    let c_hold = if signed {
+                        (total + Decimal::ONE) * Decimal::new(4, 1)
+                    } else {
+                        Decimal::ZERO
+                    };
+                    let b_hold = if cancel_pass.is_some_and(|cancel| pass < cancel) {
+                        Decimal::new(7, 1)
+                    } else {
+                        Decimal::ZERO
+                    };
+                    assert_eq!(accounts, [(a_hold + b_hold + c_hold, false)]);
+                    let projected = opening + Decimal::ONE + covered;
+                    let venue: Decimal = net.parse().unwrap();
+                    assert_eq!(
+                        positions,
+                        if settling || projected != venue {
+                            vec![]
+                        } else {
+                            vec![venue]
+                        }
+                    );
+                }
+            } else if pass >= 3 {
+                let state = private.state.lock().unwrap();
+                let complete = !retained_notice || pass == 5;
+                assert_eq!(accounts.len(), 1);
+                assert_eq!(accounts[0].1, complete);
+                assert_eq!(state.epoch.is_some(), complete);
+                assert_eq!(private.ready.load(Ordering::Acquire), complete);
+                assert_eq!(
+                    state.positions.get(&id).copied().unwrap_or_default(),
+                    if settling { Decimal::ZERO } else { full_net }
+                );
+                if settling {
+                    assert!(state.barrier.lock().unwrap().sealed(id));
+                    assert_eq!(
+                        positions,
+                        if pass == 3 {
+                            vec![Decimal::ZERO]
+                        } else {
+                            vec![]
+                        }
+                    );
+                }
+            }
+        }
+        private.ws_client.stop().await.unwrap();
+        server.abort();
+        socket.abort();
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    struct RecoveryCut {
+        orders: Vec<serde_json::Value>,
+        fills: Vec<serde_json::Value>,
+        positions: Vec<serde_json::Value>,
+        settled: Vec<serde_json::Value>,
+        markets: Vec<serde_json::Value>,
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    async fn repair_peer(
+        cut: Arc<Mutex<RecoveryCut>>,
+        preloaded: Option<BinaryOption>,
+    ) -> (
+        PrivateStream,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+        tokio::sync::mpsc::UnboundedReceiver<KalshiWsEvent>,
+    ) {
+        use futures_util::StreamExt;
+        use serde_json::{Value, json};
+
+        let (listener, address) = bind_recovery_peer().await;
+        let (websocket, ws_address) = bind_recovery_peer().await;
+        let transport = KalshiDataClientConfig {
+            api_key_id: Some("repair-cut".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            base_url_http: Some(format!("http://{address}").into()),
+            base_url_ws: Some(format!("ws://{ws_address}/ws").into()),
+            ..Default::default()
+        };
+        let mut private = stream(&transport);
+        private.config.exchange_index = 3;
+        if let Some(instrument) = preloaded {
+            private.instruments.insert(instrument.id);
+            private
+                .definitions
+                .write()
+                .unwrap()
+                .insert(instrument.id, instrument);
+        }
+        private.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
+        let (ws, _ws_events) = KalshiWebSocketClient::new(transport).unwrap();
+        let socket = tokio::spawn(async move {
+            let (socket, _) = websocket.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            while ws.next().await.is_some() {}
+        });
+        ws.connect().await.unwrap();
+        private.ws_client = ws;
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let http = tokio::spawn(serve_recovery_responses(listener, move |target: String| {
+            let cut = cut.lock().unwrap();
+            let path = target.split('?').next().unwrap();
+            let body = match path {
+                "/account/limits" => fixtures["limits"].clone(),
+                "/account/endpoint_costs" => fixtures["costs"].clone(),
+                "/portfolio/balance" => {
+                    let mut row = fixtures["balance"].clone();
+                    row["balance_dollars"] = "100.00".into();
+                    row
+                }
+                "/historical/cutoff" => fixtures["cutoff"].clone(),
+                "/historical/orders" => fixtures["empty_orders"].clone(),
+                "/historical/fills" => fixtures["empty_fills"].clone(),
+                "/portfolio/orders" => {
+                    let orders: Vec<_> = cut
+                        .orders
+                        .iter()
+                        .filter(|row| {
+                            !target.contains("status=resting") || row["status"] == "resting"
+                        })
+                        .collect();
+                    json!({"orders":orders,"cursor":""})
+                }
+                "/portfolio/fills" => {
+                    let fills: Vec<_> = cut
+                        .fills
+                        .iter()
+                        .filter(|row| {
+                            !target.contains("order_id=")
+                                || target.contains(&format!(
+                                    "order_id={}",
+                                    row["order_id"].as_str().unwrap()
+                                ))
+                        })
+                        .collect();
+                    json!({"fills":fills,"cursor":""})
+                }
+                "/portfolio/positions" => {
+                    let rows = if target.contains("settlement_status=settled") {
+                        &cut.settled
+                    } else {
+                        &cut.positions
+                    };
+                    let rows: Vec<_> = rows
+                        .iter()
+                        .filter(|row| {
+                            !target.contains("ticker=")
+                                || target.contains(&format!(
+                                    "ticker={}",
+                                    row["ticker"].as_str().unwrap()
+                                ))
+                        })
+                        .collect();
+                    json!({"market_positions":rows,"event_positions":[],"cursor":""})
+                }
+                "/historical/positions" => fixtures["empty_positions"].clone(),
+                _ => {
+                    let ticker = path
+                        .strip_prefix("/markets/")
+                        .unwrap_or_else(|| panic!("unexpected recovery request {target}"));
+                    let market = cut
+                        .markets
+                        .iter()
+                        .find(|row| row["ticker"] == ticker)
+                        .unwrap();
+                    json!({"market": market})
+                }
+            };
+            std::future::ready((200, body))
+        }));
+        (private, http, socket, _ws_events)
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    fn repair_market(
+        id: InstrumentId,
+        net: &str,
+        at: jiff::Timestamp,
+    ) -> (serde_json::Value, serde_json::Value) {
+        use serde_json::{Value, json};
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut position = fixtures["positions"]["market_positions"][0].clone();
+        position["ticker"] = id.symbol.as_str().into();
+        position["position_fp"] = net.into();
+        position["last_updated_ts"] = json!(at);
+        let definitions: Value =
+            serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+        let mut market = definitions["definitions"]["live"]["market"].clone();
+        market["ticker"] = id.symbol.as_str().into();
+        market["exchange_index"] = 3.into();
+        market["status"] = "finalized".into();
+        market["settlement_value_dollars"] = "1".into();
+        market["settlement_ts"] =
+            json!(at.checked_add(jiff::SignedDuration::from_secs(1)).unwrap());
+        (position, market)
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::blocked_first(false, "blocked")]
+    #[case::blocked_last(true, "blocked")]
+    #[case::held_warm(false, "held")]
+    #[case::held_cold(true, "cold")]
+    #[case::covered_notice(false, "covered")]
+    #[case::missing_notice(false, "missing")]
+    #[case::unscoped_veto(false, "unscoped")]
+    #[case::early_settlement(true, "early")]
+    #[case::distinct_unresolved(true, "distinct")]
+    #[case::seal_signature(true, "signature")]
+    #[case::ack_unrelated_open(false, "ack_open")]
+    #[case::ack_with_order_gap(false, "ack_gap")]
+    #[case::unmapped_pending(false, "unmapped_pending")]
+    #[case::unmapped_rejected(false, "unmapped_rejected")]
+    #[case::unmapped_rejected_before_planning(false, "unmapped_before_planning")]
+    #[case::unmapped_rejected_before_planning_retry(false, "unmapped_retry")]
+    #[case::mapped_rejected_before_planning(false, "mapped_before_planning")]
+    #[tokio::test]
+    async fn repair_independent_settlement(#[case] reverse: bool, #[case] mode: &str) {
+        use nautilus_common::messages::{ExecutionEvent, ExecutionReport};
+        use nautilus_model::{
+            data::InstrumentClose,
+            enums::{InstrumentCloseType, OrderSide, OrderType, TimeInForce},
+            events::{OrderEventAny, OrderSubmitted},
+            orders::builder::OrderTestBuilder,
+            types::{Price, Quantity},
+        };
+
+        use super::super::settlement::{Registration, publish_close};
+        use serde_json::{Value, json};
+
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut a = repeated_fill_instrument();
+        let mut b = a.clone();
+        a.id.symbol = if reverse { "ZZZ".into() } else { "AAA".into() };
+        b.id.symbol = if reverse { "AAA".into() } else { "ZZZ".into() };
+        a.raw_symbol = a.id.symbol;
+        b.raw_symbol = b.id.symbol;
+        let rejected_before_planning = matches!(
+            mode,
+            "unmapped_before_planning" | "unmapped_retry" | "mapped_before_planning"
+        );
+        let unmapped = matches!(
+            mode,
+            "unmapped_pending"
+                | "unmapped_rejected"
+                | "unmapped_before_planning"
+                | "unmapped_retry"
+        );
+        let ack = unmapped || matches!(mode, "ack_open" | "ack_gap" | "mapped_before_planning");
+        let blocked = !ack && !matches!(mode, "held" | "cold");
+        let cold = mode == "cold";
+        let veto_b = matches!(mode, "missing" | "unscoped");
+        let (mut a_row, mut a_fill) = repeated_fill_rows(&fixtures, a.id, "late-a1");
+        let (mut b_row, mut b_fill) = repeated_fill_rows(&fixtures, b.id, "b1");
+        a_row["order_id"] = format!("{}-order", a.id.symbol).into();
+        b_row["order_id"] = format!("{}-order", b.id.symbol).into();
+        a_row["client_order_id"] = "repair-a".into();
+        b_row["client_order_id"] = "repair-b".into();
+        a_fill["order_id"] = a_row["order_id"].clone();
+        b_fill["order_id"] = b_row["order_id"].clone();
+        for row in [&mut a_row, &mut b_row] {
+            row["yes_price_dollars"] = "0.700000".into();
+            row["no_price_dollars"] = "0.300000".into();
+        }
+        for fill in [&mut a_fill, &mut b_fill] {
+            fill["yes_price_dollars"] = "0.700000".into();
+            fill["no_price_dollars"] = "0.300000".into();
+        }
+        a_row["initial_count_fp"] = "5".into();
+        a_row["fill_count_fp"] = "0".into();
+        a_row["remaining_count_fp"] = "5".into();
+        b_row["initial_count_fp"] = "1".into();
+        b_row["fill_count_fp"] = "1".into();
+        b_row["remaining_count_fp"] = "0".into();
+        b_row["status"] = "executed".into();
+        a_fill["count_fp"] = if blocked { "2" } else { "1" }.into();
+        b_fill["count_fp"] = "1".into();
+        let mut second = a_fill.clone();
+        second["fill_id"] = "late-a2".into();
+        let updated: jiff::Timestamp =
+            serde_json::from_value(a_row["last_update_time"].clone()).unwrap();
+        let (pa, ma) = repair_market(a.id, "0", updated);
+        let (pb, mb) = repair_market(b.id, "0", updated);
+        let close_time =
+            timestamp(&serde_json::from_value(mb["settlement_ts"].clone()).unwrap()).unwrap();
+        let venue_close = InstrumentClose::new(
+            b.id,
+            Price::from("1.000000"),
+            InstrumentCloseType::ContractExpired,
+            close_time,
+            close_time,
+        );
+        let cut = Arc::new(Mutex::new(RecoveryCut {
+            orders: vec![a_row.clone(), b_row.clone()],
+            fills: vec![],
+            positions: vec![],
+            settled: vec![],
+            markets: vec![ma, mb],
+        }));
+        let (mut private, http, socket, _ws_events) = repair_peer(Arc::clone(&cut), None).await;
+        let (out, mut events) = tokio::sync::mpsc::unbounded_channel();
+        private.emitter.set_sender(out);
+        let (data, data_events) = tokio::sync::mpsc::unbounded_channel();
+        let data: EventSender<_> = data.into();
+        let _registration = Registration::new(data.clone(), &private.state.lock().unwrap().barrier);
+        let (_pending, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let time = UnixNanos::from(1);
+        private
+            .state
+            .lock()
+            .unwrap()
+            .seed_positions([(a.id, Decimal::ONE, time), (b.id, Decimal::ONE, time)])
+            .unwrap();
+        let a_order = repeated_fill_order(
+            &mut private,
+            a.clone(),
+            &serde_json::from_value(a_row.clone()).unwrap(),
+        );
+        repeated_fill_order(
+            &mut private,
+            b.clone(),
+            &serde_json::from_value(b_row.clone()).unwrap(),
+        );
+        let pending_ack = ack.then(|| {
+            let mut q = a_row.clone();
+            q["order_id"] = "q-order".into();
+            q["client_order_id"] = "q-client".into();
+            let source = serde_json::from_value(q.clone()).unwrap();
+            let id = repeated_fill_order(&mut private, a.clone(), &source).client_order_id();
+            (q, source, id)
+        });
+        let extra_order = (unmapped || rejected_before_planning).then(|| {
+            let mut row = a_row.clone();
+            row["order_id"] = "r-order".into();
+            row["client_order_id"] = "r-client".into();
+            if unmapped {
+                row["type"] = "new_type".into();
+            }
+            row["status"] = "canceled".into();
+            row["remaining_count_fp"] = "0".into();
+            let source: crate::http::models::Order = serde_json::from_value(row.clone()).unwrap();
+            let submitted = timestamp(&source.created_time).unwrap();
+            let mut order = OrderTestBuilder::new(OrderType::Limit)
+                .trader_id(private.emitter.trader_id())
+                .instrument_id(a.id)
+                .client_order_id(source.client_order_id.as_str().into())
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from("5.00"))
+                .price(Price::from("0.700000"))
+                .time_in_force(TimeInForce::Gtc)
+                .post_only(true)
+                .ts_init(submitted)
+                .build();
+            order
+                .apply(OrderEventAny::Submitted(OrderSubmitted::new(
+                    order.trader_id(),
+                    order.strategy_id(),
+                    a.id,
+                    order.client_order_id(),
+                    private.emitter.account_id(),
+                    UUID4::new(),
+                    submitted,
+                    submitted,
+                )))
+                .unwrap();
+            private.state.lock().unwrap().restore(order);
+            (row, source)
+        });
+        {
+            let mut state = private.state.lock().unwrap();
+            if !cold {
+                state
+                    .ledger
+                    .refresh(
+                        Decimal::from(100),
+                        HashMap::from([(
+                            ReservationId::Client(a_order.client_order_id()),
+                            Decimal::new(35, 1),
+                        )]),
+                    )
+                    .unwrap();
+            }
+            if !blocked {
+                // Restore a venue-bound owned order before exposing the missing-fill notice.
+                drop(state);
+                apply_repeated_fill_snapshot(
+                    &private,
+                    &KalshiExecutionSnapshot {
+                        orders: vec![serde_json::from_value(a_row.clone()).unwrap()],
+                        fills: vec![],
+                        positions: vec![],
+                        positions_settled: vec![],
+                        cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+                        lookback_start: None,
+                        ts_init: time,
+                    },
+                );
+                let notice = serde_json::from_value(json!({"type":"fill","sid":0,"msg":{
+                    "order_id":a_row["order_id"],"market_ticker":a.id.symbol.as_str(),"fill_id":"late-a1",
+                    "trade_id":"late-a1","subaccount":0,"exchange_index":3,
+                    "ts_ms":updated.as_millisecond()
+                }})).unwrap();
+                private
+                    .state
+                    .lock()
+                    .unwrap()
+                    .notice(&notice, false)
+                    .unwrap();
+            }
+        }
+        while events.try_recv().is_ok() {}
+        a_row["status"] = "canceled".into();
+        a_row["remaining_count_fp"] = "0".into();
+        let a_id = a_order.client_order_id();
+        let mut other = a_row.clone();
+        other["order_id"] = "other-order".into();
+        other["client_order_id"] = "other-client".into();
+        other["remaining_count_fp"] = "0".into();
+        if mode == "distinct" {
+            repeated_fill_order(
+                &mut private,
+                a.clone(),
+                &serde_json::from_value(other.clone()).unwrap(),
+            );
+        }
+        if matches!(mode, "missing" | "unscoped" | "covered") {
+            let notice = if mode == "covered" {
+                json!({"type":"fill","sid":0,"msg":{
+                    "order_id":b_fill["order_id"],"market_ticker":b.id.symbol.as_str(),"fill_id":"b1",
+                    "trade_id":"b1","subaccount":0,"exchange_index":3,"ts_ms":updated.as_millisecond()
+                }})
+            } else {
+                let mut terms = json!({"order_id":"absent","fill_count_fp":"0"});
+                if mode == "missing" {
+                    terms["ticker"] = b.id.symbol.as_str().into();
+                } else {
+                    terms["order_id"] = b_fill["order_id"].clone();
+                }
+                json!({"type":"user_order","sid":0,"msg":terms})
+            };
+            private
+                .state
+                .lock()
+                .unwrap()
+                .notice(&serde_json::from_value(notice).unwrap(), false)
+                .unwrap();
+        }
+        let initial = if blocked {
+            vec![a_fill.clone(), second.clone(), b_fill.clone()]
+        } else {
+            vec![b_fill.clone()]
+        };
+        {
+            let mut cut = cut.lock().unwrap();
+            a_row["fill_count_fp"] = if blocked { "1" } else { "0" }.into();
+            cut.orders = vec![a_row.clone(), b_row];
+            cut.fills = initial;
+            cut.settled = vec![pa, pb];
+        }
+        if let Some((q, q_source, q_id)) = pending_ack {
+            let own_gap = unmapped || matches!(mode, "ack_gap" | "mapped_before_planning");
+            {
+                let mut cut = cut.lock().unwrap();
+                cut.orders.push(q);
+                if let Some((row, _)) = &extra_order {
+                    cut.orders.push(row.clone());
+                }
+                if own_gap {
+                    let mut ahead = a_fill.clone();
+                    ahead["order_id"] = q_source.order_id.as_str().into();
+                    ahead["fill_id"] = "q-ahead".into();
+                    ahead["created_time"] = cut.markets[0]["settlement_ts"].clone();
+                    cut.fills.push(ahead);
+                }
+            }
+
+            let epoch = private.ws_client.connection_epoch().unwrap();
+            let mut notices = RecoveryNotices::default();
+            let collected = private
+                .collect(&mut receiver, &private.config.account_query(), &mut notices)
+                .await
+                .unwrap();
+            if rejected_before_planning {
+                let source = collected
+                    .snapshot
+                    .orders
+                    .iter()
+                    .find(|row| row.order_id == "r-order")
+                    .expect("expected the retained order in the collected cut");
+                let id = ClientOrderId::from(source.client_order_id.as_str());
+                let mut state = private.state.lock().unwrap();
+                let order = state.source_order(source).unwrap().unwrap();
+                assert!(order.venue_order_id().is_none() && !order.is_closed());
+                state
+                    .reject_submission(id, "Post-only order would cross", true, &private.emitter)
+                    .unwrap();
+                let order = state.source_order(source).unwrap().unwrap();
+                assert!(
+                    order.is_closed()
+                        && order.ts_last() > timestamp(&source.last_update_time).unwrap()
+                );
+                assert!(matches!(events.try_recv().unwrap(),
+                    ExecutionEvent::Order(OrderEventAny::Rejected(event))
+                        if event.client_order_id == id && event.due_post_only));
+                assert!(matches!(
+                    events.try_recv().unwrap(),
+                    ExecutionEvent::Account(_)
+                ));
+            }
+            let (settlements, orders) = private
+                .prepare(
+                    &mut receiver,
+                    &mut notices,
+                    &collected.snapshot,
+                    collected.started_at,
+                )
+                .await
+                .unwrap();
+            let plan = orders
+                .plans
+                .iter()
+                .find(|plan| plan.client_order_id() == q_id)
+                .expect("expected an open plan for Q");
+            assert!(plan.is_open());
+            assert_eq!(plan.ahead_start().is_some(), own_gap);
+            assert!(
+                orders
+                    .plans
+                    .iter()
+                    .any(|plan| plan.client_order_id() == a_id && plan.held_cancel)
+            );
+            {
+                let mut state = private.state.lock().unwrap();
+                assert!(state.plan_is_current(plan));
+                state
+                    .acknowledge(
+                        q_id,
+                        VenueOrderId::from(q_source.order_id.as_str()),
+                        timestamp(&q_source.created_time).unwrap(),
+                        Decimal::ZERO,
+                        &private.emitter,
+                    )
+                    .unwrap();
+                assert!(!state.plan_is_current(plan));
+            }
+            assert!(matches!(events.try_recv().unwrap(),
+                ExecutionEvent::Order(OrderEventAny::Accepted(event)) if event.client_order_id == q_id));
+            if let Some((_, source)) = &extra_order
+                && !rejected_before_planning
+            {
+                let id = ClientOrderId::from(source.client_order_id.as_str());
+                let plan = orders
+                    .plans
+                    .iter()
+                    .find(|plan| plan.client_order_id() == id)
+                    .expect("expected an unmapped plan for R");
+                let mut state = private.state.lock().unwrap();
+                let order = state.source_order(source).unwrap().unwrap();
+                assert!(order.venue_order_id().is_none());
+                assert!(state.plan_is_current(plan) && !plan.mapped && plan.is_open());
+                if mode == "unmapped_rejected" {
+                    state
+                        .reject_submission(
+                            id,
+                            "Post-only order would cross",
+                            true,
+                            &private.emitter,
+                        )
+                        .unwrap();
+                    assert!(!state.plan_is_current(plan));
+                    assert!(state.source_order(source).unwrap().unwrap().is_closed());
+                    assert!(matches!(events.try_recv().unwrap(),
+                        ExecutionEvent::Order(OrderEventAny::Rejected(event))
+                            if event.client_order_id == id && event.due_post_only));
+                    assert!(matches!(
+                        events.try_recv().unwrap(),
+                        ExecutionEvent::Account(_)
+                    ));
+                }
+            }
+            let result = private.apply_recovery(epoch, &notices, collected, settlements, orders);
+            let recorded: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+            let (a_sealed, b_sealed, b_position) = {
+                let state = private.state.lock().unwrap();
+                let barrier = state.barrier.lock().unwrap();
+                (
+                    barrier.sealed(a.id),
+                    barrier.sealed(b.id),
+                    state.positions[&b.id],
+                )
+            };
+            if mode == "unmapped_retry" {
+                private.invalidate();
+                let retry = private.recover(&mut receiver).await;
+                let retried: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+                let (a_sealed, b_resealed, b_position) = {
+                    let state = private.state.lock().unwrap();
+                    let barrier = state.barrier.lock().unwrap();
+                    (
+                        barrier.sealed(a.id),
+                        barrier.sealed(b.id),
+                        state.positions[&b.id],
+                    )
+                };
+                assert!(
+                    retry
+                        .as_ref()
+                        .is_err_and(|e| e.to_string() == "settlement has unmapped order evidence")
+                        && retried.is_empty()
+                        && !a_sealed
+                        && !b_resealed
+                        && b_position == Decimal::ONE,
+                    "first result: {result:?}, first events: {recorded:?}, first B sealed: {b_sealed}; retry: {retry:?}, retry events: {retried:?}, retry B sealed: {b_resealed}",
+                );
+            }
+            if unmapped {
+                assert!(
+                    result
+                        .as_ref()
+                        .is_err_and(|e| e.to_string() == "settlement has unmapped order evidence")
+                        && recorded.is_empty()
+                        && !b_sealed
+                        && b_position == Decimal::ONE,
+                    "result: {result:?}, events: {recorded:?}, B sealed: {b_sealed}",
+                );
+            } else if own_gap {
+                assert!(
+                    matches!(result, Ok(RecoveryOutcome::Incomplete(_))),
+                    "{result:?}"
+                );
+                assert!(
+                    matches!(recorded.as_slice(), [
+                    ExecutionEvent::Order(OrderEventAny::Accepted(accepted)),
+                    ExecutionEvent::Order(OrderEventAny::Filled(fill)),
+                    ExecutionEvent::Report(ExecutionReport::Position(flat)),
+                ] if accepted.instrument_id == b.id && fill.instrument_id == b.id
+                    && flat.instrument_id == b.id && flat.signed_decimal_qty.is_zero()),
+                    "{recorded:?}"
+                );
+                assert!(b_sealed);
+            } else {
+                assert!(
+                    result
+                        .as_ref()
+                        .is_err_and(|e| e.to_string().contains("settlement has unresolved orders"))
+                        && recorded.is_empty()
+                        && !b_sealed
+                        && b_position == Decimal::ONE,
+                    "result: {result:?}, events: {recorded:?}, B sealed: {b_sealed}",
+                );
+            }
+            assert!(!a_sealed);
+            private.ws_client.stop().await.unwrap();
+            http.abort();
+            socket.abort();
+            return;
+        }
+        if matches!(mode, "early" | "distinct") {
+            let backup = {
+                let mut cut = cut.lock().unwrap();
+                let backup = (cut.markets[0].clone(), cut.settled[0].clone());
+                if mode == "early" {
+                    let accepted = cut.orders[0]["created_time"].clone();
+                    cut.markets[0]["settlement_ts"] = accepted.clone();
+                    cut.settled[0]["last_updated_ts"] = accepted;
+                }
+                backup
+            };
+            let error = private.recover(&mut receiver).await.unwrap_err();
+            assert!(
+                error.to_string().contains(if mode == "early" {
+                    "settlement precedes collected execution evidence"
+                } else {
+                    "settlement has unresolved orders"
+                }),
+                "{error:#}"
+            );
+            assert!(events.is_empty());
+            {
+                let state = private.state.lock().unwrap();
+                assert!(!state.barrier.lock().unwrap().sealed(b.id));
+                assert_eq!(state.positions[&b.id], Decimal::ONE);
+            }
+            let mut cut = cut.lock().unwrap();
+            (cut.markets[0], cut.settled[0]) = backup;
+            if mode == "distinct" {
+                cut.orders.push(other);
+            }
+        }
+        assert_eq!(private.state.lock().unwrap().recovery_initialized(), !cold);
+        for pass in 0..4 {
+            if pass == 1 && mode == "signature" {
+                cut.lock().unwrap().markets[1]["settlement_value_dollars"] = "0".into();
+                let error = private.recover(&mut receiver).await.unwrap_err();
+                assert!(
+                    error.to_string().contains("settlement signature changed"),
+                    "{error:#}"
+                );
+                assert!(events.is_empty());
+                let state = private.state.lock().unwrap();
+                let barrier = state.barrier.lock().unwrap();
+                assert!(barrier.sealed(b.id) && barrier.is_blocked());
+                break;
+            }
+            if pass == 2 {
+                let mut cut = cut.lock().unwrap();
+                cut.orders[0]["fill_count_fp"] = if blocked { "4" } else { "1" }.into();
+                if !blocked {
+                    cut.fills.push(a_fill.clone());
+                }
+                if mode == "missing" {
+                    let mut notice_row = cut.orders[1].clone();
+                    notice_row["order_id"] = "absent".into();
+                    notice_row["client_order_id"] = "absent-client".into();
+                    notice_row["status"] = "canceled".into();
+                    notice_row["fill_count_fp"] = "0".into();
+                    cut.orders.push(notice_row);
+                }
+            }
+            let result = private.recover(&mut receiver).await;
+            assert!(
+                if pass < 2 {
+                    matches!(result, Ok(RecoveryOutcome::Incomplete(_)))
+                } else {
+                    matches!(result, Ok(RecoveryOutcome::Complete))
+                },
+                "pass {pass}: {result:?}"
+            );
+            let recorded: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+            let close_b = pass == if veto_b { 2 } else { 0 };
+            let mut a_fills = 0;
+            let mut b_fills = 0;
+            let mut a_cancels = 0;
+            let mut a_flat = 0;
+            let mut b_flat = 0;
+            for event in recorded {
+                match event {
+                    ExecutionEvent::Order(OrderEventAny::Filled(fill))
+                        if fill.instrument_id == a.id =>
+                    {
+                        assert_eq!((a_cancels, a_flat), (0, 0));
+                        a_fills += 1;
+                    }
+                    ExecutionEvent::Order(OrderEventAny::Filled(fill))
+                        if fill.instrument_id == b.id =>
+                    {
+                        assert_eq!(b_flat, 0);
+                        b_fills += 1;
+                    }
+                    ExecutionEvent::Order(OrderEventAny::Canceled(order))
+                        if order.client_order_id == a_id =>
+                    {
+                        assert_eq!((a_fills, a_flat), (if blocked { 2 } else { 1 }, 0));
+                        a_cancels += 1;
+                    }
+                    ExecutionEvent::Report(ExecutionReport::Position(row)) => {
+                        assert_eq!(row.signed_decimal_qty, Decimal::ZERO);
+                        if row.instrument_id == a.id {
+                            assert_eq!(a_cancels, 1);
+                            a_flat += 1;
+                        } else {
+                            assert_eq!(b_fills, usize::from(!veto_b));
+                            b_flat += 1;
+                        }
+                    }
+                    ExecutionEvent::Account(account) => {
+                        assert!(
+                            !blocked || pass >= 2,
+                            "blocked recovery published aggregate cash"
+                        );
+                        assert_eq!(account.info.is_some(), pass >= 2);
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                (a_fills, a_cancels, a_flat),
+                if pass == 2 {
+                    (if blocked { 2 } else { 1 }, 1, 1)
+                } else {
+                    (0, 0, 0)
+                }
+            );
+            assert_eq!(
+                (b_fills, b_flat),
+                (usize::from(pass == 0), usize::from(close_b))
+            );
+            let state = private.state.lock().unwrap();
+            assert_eq!(
+                state.barrier.lock().unwrap().sealed(b.id),
+                !veto_b || pass >= 2
+            );
+            if mode == "covered" {
+                assert!(!state.has_market_notice(b.id));
+            } else if veto_b {
+                assert_eq!(state.has_market_notice(b.id), pass < 2);
+            }
+            assert_eq!(state.barrier.lock().unwrap().sealed(a.id), pass >= 2);
+            if close_b {
+                assert!(!publish_close(&data, venue_close).unwrap());
+                assert!(data_events.is_empty());
+            }
+            assert_eq!(state.epoch.is_some(), pass >= 2);
+            assert_eq!(private.ready.load(Ordering::Acquire), pass >= 2);
+            if pass < 2 {
+                assert!(state.has_market_notice(a.id) || blocked);
+                assert_eq!(state.positions[&a.id], Decimal::ONE);
+                assert_eq!(
+                    state.orders[&a_id].order.venue_order_id().is_none(),
+                    blocked
+                );
+                assert_eq!(
+                    state.ledger.balance().unwrap().locked.as_decimal(),
+                    Decimal::new(35, 1)
+                );
+            }
+        }
+        private.ws_client.stop().await.unwrap();
+        http.abort();
+        socket.abort();
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::rejected(true, false)]
+    #[case::still_submitted(false, false)]
+    #[case::blocked(true, true)]
+    #[tokio::test]
+    async fn recovery_stale_submission_reservation(#[case] reject: bool, #[case] blocked: bool) {
+        use nautilus_common::messages::{ExecutionEvent, ExecutionReport};
+        use nautilus_core::DurationNanos;
+        use nautilus_model::{
+            enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
+            events::{OrderEventAny, OrderSubmitted},
+            identifiers::TradeId,
+            orders::builder::OrderTestBuilder,
+            types::{AccountBalance, Price, Quantity},
+        };
+        use serde_json::{Value, json};
+
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut a = repeated_fill_instrument();
+        let mut b = a.clone();
+        a.id.symbol = "AAA".into();
+        b.id.symbol = "ZZZ".into();
+        a.raw_symbol = a.id.symbol;
+        b.raw_symbol = b.id.symbol;
+
+        let (mut a_row, mut a_fill) = repeated_fill_rows(&fixtures, a.id, "late-a1");
+        let (mut b_row, mut b_fill) = repeated_fill_rows(&fixtures, b.id, "b1");
+        a_row["order_id"] = "AAA-order".into();
+        b_row["order_id"] = "ZZZ-order".into();
+        a_row["client_order_id"] = "repair-a".into();
+        b_row["client_order_id"] = "repair-b".into();
+        b_row["created_time"] = a_row["created_time"].clone();
+        b_row["last_update_time"] = a_row["last_update_time"].clone();
+        b_fill["created_time"] = a_fill["created_time"].clone();
+        for (row, fill) in [(&mut a_row, &mut a_fill), (&mut b_row, &mut b_fill)] {
+            row["yes_price_dollars"] = "0.700000".into();
+            row["no_price_dollars"] = "0.300000".into();
+            fill["yes_price_dollars"] = "0.700000".into();
+            fill["no_price_dollars"] = "0.300000".into();
+            fill["order_id"] = row["order_id"].clone();
+        }
+        a_row["initial_count_fp"] = "5".into();
+        a_row["fill_count_fp"] = "0".into();
+        a_row["remaining_count_fp"] = "5".into();
+        b_row["initial_count_fp"] = "1".into();
+        b_row["fill_count_fp"] = "1".into();
+        b_row["remaining_count_fp"] = "0".into();
+        b_row["status"] = "executed".into();
+        a_fill["count_fp"] = "2".into();
+        b_fill["count_fp"] = "1".into();
+        let mut second = a_fill.clone();
+        second["fill_id"] = "late-a2".into();
+        let updated: jiff::Timestamp =
+            serde_json::from_value(a_row["last_update_time"].clone()).unwrap();
+        let (pa, ma) = repair_market(a.id, "0", updated);
+        let (pb, mb) = repair_market(b.id, "0", updated);
+        let a_source = serde_json::from_value(a_row.clone()).unwrap();
+        let b_source = serde_json::from_value(b_row.clone()).unwrap();
+        a_row["status"] = "canceled".into();
+        a_row["remaining_count_fp"] = "0".into();
+        a_row["fill_count_fp"] = if blocked { "1" } else { "0" }.into();
+        let mut r_row = a_row.clone();
+        r_row["order_id"] = "r-order".into();
+        r_row["client_order_id"] = "r-client".into();
+        r_row["fill_count_fp"] = "0".into();
+        r_row["created_time"] = r_row["last_update_time"].clone();
+        let r_source: crate::http::models::Order = serde_json::from_value(r_row.clone()).unwrap();
+        let r_id = ClientOrderId::from(r_source.client_order_id.as_str());
+        let a_id = ClientOrderId::from("repair-a");
+        let b_id = ClientOrderId::from("repair-b");
+        let hold = Decimal::new(350, 2);
+        let total = Decimal::from(if blocked { 101 } else { 100 });
+        let expected = (
+            total,
+            hold,
+            Decimal::new(if blocked { 9750 } else { 9650 }, 2),
+        );
+        let usd = |balance: &AccountBalance| {
+            assert_eq!(balance.currency, Currency::USD());
+            (
+                balance.total.as_decimal(),
+                balance.locked.as_decimal(),
+                balance.free.as_decimal(),
+            )
+        };
+
+        let mut arms = Vec::new();
+        for &has_row in if blocked { &[true][..] } else { &[true, false] } {
+            let mut cut = RecoveryCut {
+                orders: vec![],
+                fills: vec![],
+                positions: vec![],
+                settled: vec![],
+                markets: vec![],
+            };
+            if reject {
+                cut.orders = vec![a_row.clone(), b_row.clone()];
+                cut.fills = if blocked {
+                    vec![a_fill.clone(), second.clone(), b_fill.clone()]
+                } else {
+                    vec![b_fill.clone()]
+                };
+                cut.settled = vec![pa.clone(), pb.clone()];
+                cut.markets = vec![ma.clone(), mb.clone()];
+            }
+            if has_row {
+                cut.orders.push(r_row.clone());
+            }
+            let (mut private, http, socket, _ws_events) =
+                repair_peer(Arc::new(Mutex::new(cut)), Some(a.clone())).await;
+            let (out, mut events) = tokio::sync::mpsc::unbounded_channel();
+            private.emitter.set_sender(out);
+            let (_pending, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+            let time = UnixNanos::from(1);
+            if reject {
+                private
+                    .state
+                    .lock()
+                    .unwrap()
+                    .seed_positions([(a.id, Decimal::ONE, time), (b.id, Decimal::ONE, time)])
+                    .unwrap();
+                repeated_fill_order(&mut private, a.clone(), &a_source);
+                repeated_fill_order(&mut private, b.clone(), &b_source);
+            }
+            let u = timestamp(&r_source.last_update_time).unwrap();
+            let submitted = u + DurationNanos::new(1);
+            let mut r = OrderTestBuilder::new(OrderType::Limit)
+                .trader_id(private.emitter.trader_id())
+                .instrument_id(a.id)
+                .client_order_id(r_id)
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from("5.00"))
+                .price(Price::from("0.700000"))
+                .time_in_force(TimeInForce::Gtc)
+                .post_only(true)
+                .ts_init(u - DurationNanos::new(1))
+                .build();
+            r.apply(OrderEventAny::Submitted(OrderSubmitted::new(
+                r.trader_id(),
+                r.strategy_id(),
+                a.id,
+                r_id,
+                private.emitter.account_id(),
+                UUID4::new(),
+                submitted,
+                submitted,
+            )))
+            .unwrap();
+            {
+                let mut state = private.state.lock().unwrap();
+                state.restore(r);
+                state.seed_positions([]).unwrap();
+                let mut holds = HashMap::from([(ReservationId::Client(r_id), hold)]);
+                if reject {
+                    holds.insert(ReservationId::Client(a_id), hold);
+                }
+                state.ledger.refresh(total, holds).unwrap();
+                assert!(state.recovery_initialized());
+            }
+            if reject && !blocked {
+                apply_repeated_fill_snapshot(
+                    &private,
+                    &KalshiExecutionSnapshot {
+                        orders: vec![a_source.clone()],
+                        fills: vec![],
+                        positions: vec![],
+                        positions_settled: vec![],
+                        cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+                        lookback_start: None,
+                        ts_init: time,
+                    },
+                );
+                let notice = serde_json::from_value(json!({"type":"fill","sid":0,"msg":{
+                    "order_id":"AAA-order","market_ticker":a.id.symbol.as_str(),"fill_id":"late-a1",
+                    "trade_id":"late-a1","subaccount":0,"exchange_index":3,
+                    "ts_ms":updated.as_millisecond()
+                }}))
+                .unwrap();
+                private
+                    .state
+                    .lock()
+                    .unwrap()
+                    .notice(&notice, false)
+                    .unwrap();
+            }
+            while events.try_recv().is_ok() {}
+
+            let epoch = private.ws_client.connection_epoch().unwrap();
+            let mut notices = RecoveryNotices::default();
+            let collected = private
+                .collect(&mut receiver, &private.config.account_query(), &mut notices)
+                .await
+                .unwrap();
+            let retained = collected
+                .snapshot
+                .orders
+                .iter()
+                .find(|r| r.order_id == "r-order");
+            assert_eq!(retained.is_some(), has_row);
+            if let Some(row) = retained {
+                assert_eq!(timestamp(&row.created_time).unwrap(), u);
+                assert_eq!(timestamp(&row.last_update_time).unwrap(), u);
+                let order = private
+                    .state
+                    .lock()
+                    .unwrap()
+                    .source_order(row)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(order.client_order_id(), r_id);
+                assert_eq!(order.status(), OrderStatus::Submitted);
+                assert!(order.venue_order_id().is_none());
+                assert!(order.ts_init() < u && u < order.ts_last());
+            }
+            let (settlements, orders) = private
+                .prepare(
+                    &mut receiver,
+                    &mut notices,
+                    &collected.snapshot,
+                    collected.started_at,
+                )
+                .await
+                .unwrap();
+            assert!(
+                !orders
+                    .plans
+                    .iter()
+                    .any(|plan| plan.client_order_id() == r_id)
+            );
+            assert_eq!(
+                orders.holds.get(&ReservationId::Client(r_id)).copied(),
+                has_row.then_some(hold)
+            );
+            assert!(orders.stale_unmapped.is_empty());
+            if reject && !blocked {
+                assert!(
+                    orders
+                        .plans
+                        .iter()
+                        .any(|plan| plan.client_order_id() == a_id && plan.held_cancel)
+                );
+            }
+
+            if reject {
+                let (before, after) = {
+                    let mut state = private.state.lock().unwrap();
+                    let before = state.ledger.balance().unwrap();
+                    state
+                        .reject_submission(
+                            r_id,
+                            "Post-only order would cross",
+                            true,
+                            &private.emitter,
+                        )
+                        .unwrap();
+                    (before, state.ledger.balance().unwrap())
+                };
+                assert_eq!(
+                    usd(&before),
+                    (
+                        total,
+                        Decimal::from(7),
+                        Decimal::from(if blocked { 94 } else { 93 }),
+                    )
+                );
+                assert_eq!(usd(&after), expected);
+                assert!(matches!(events.try_recv().unwrap(),
+                    ExecutionEvent::Order(OrderEventAny::Rejected(event))
+                    if event.client_order_id == r_id && event.due_post_only));
+                assert!(
+                    matches!(events.try_recv().unwrap(), ExecutionEvent::Account(account)
+                    if account.balances.as_slice() == [after] && account.info.is_none())
+                );
+            }
+            assert!(events.is_empty());
+
+            let mut first = Some((collected, settlements, orders));
+            let mut balances = Vec::new();
+            for pass in 0..2 {
+                let result = if let Some((collected, settlements, orders)) = first.take() {
+                    private.apply_recovery(epoch, &notices, collected, settlements, orders)
+                } else {
+                    private.recover(&mut receiver).await
+                };
+                if reject {
+                    assert!(
+                        matches!(result, Ok(RecoveryOutcome::Incomplete(_))),
+                        "{result:?}"
+                    );
+                } else {
+                    assert!(
+                        matches!(result, Ok(RecoveryOutcome::Complete)),
+                        "{result:?}"
+                    );
+                }
+                let recorded: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+                let account_events = if reject && pass == 0 {
+                    let [
+                        ExecutionEvent::Order(OrderEventAny::Accepted(accepted)),
+                        ExecutionEvent::Order(OrderEventAny::Filled(fill)),
+                        ExecutionEvent::Report(ExecutionReport::Position(flat)),
+                        rest @ ..,
+                    ] = recorded.as_slice()
+                    else {
+                        panic!("Expected B's acceptance, fill and flat position: {recorded:?}");
+                    };
+                    assert_eq!(accepted.client_order_id, b_id);
+                    assert_eq!(accepted.venue_order_id, VenueOrderId::from("ZZZ-order"));
+                    assert_eq!(fill.client_order_id, b_id);
+                    assert_eq!(fill.venue_order_id, accepted.venue_order_id);
+                    assert_eq!(fill.trade_id, TradeId::from("b1"));
+                    assert_eq!(fill.last_qty.as_decimal(), Decimal::ONE);
+                    assert_eq!(fill.last_px.as_decimal(), Decimal::new(70, 2));
+                    assert_eq!(flat.instrument_id, b.id);
+                    assert_eq!(flat.signed_decimal_qty, Decimal::ZERO);
+                    rest
+                } else {
+                    recorded.as_slice()
+                };
+                let account = if blocked {
+                    assert!(account_events.is_empty(), "{account_events:?}");
+                    None
+                } else {
+                    let [ExecutionEvent::Account(account)] = account_events else {
+                        panic!("Expected one recovery account event: {account_events:?}");
+                    };
+                    assert_eq!(account.account_id, private.emitter.account_id());
+                    assert!(account.is_reported);
+                    assert_eq!(account.info.is_none(), reject);
+                    let [balance] = account.balances.as_slice() else {
+                        panic!("Expected one recovery balance: {account:?}");
+                    };
+                    Some(usd(balance))
+                };
+                let mut ledger = {
+                    let state = private.state.lock().unwrap();
+                    let barrier = state.barrier.lock().unwrap();
+                    assert_eq!(
+                        state.orders[&r_id].order.status(),
+                        if reject {
+                            OrderStatus::Rejected
+                        } else {
+                            OrderStatus::Submitted
+                        }
+                    );
+                    assert!(state.orders[&r_id].order.venue_order_id().is_none());
+                    assert_eq!(state.epoch.is_none(), reject);
+                    assert_eq!(private.ready.load(Ordering::Acquire), !reject);
+                    assert!(!barrier.sealed(a.id));
+                    assert_eq!(barrier.sealed(b.id), reject);
+                    if reject {
+                        assert!(!state.orders[&a_id].order.is_closed());
+                        assert_eq!(state.has_market_notice(a.id), !blocked);
+                        assert_eq!(state.positions[&a.id], Decimal::ONE);
+                        assert_eq!(state.positions[&b.id], Decimal::ZERO);
+                    }
+                    state.ledger.clone()
+                };
+                let balance = usd(&ledger.balance().unwrap());
+                ledger.release(r_id);
+                let after_r = ledger.balance().unwrap().locked.as_decimal();
+                ledger.release(a_id);
+                let after_a = ledger.balance().unwrap().locked.as_decimal();
+                eprintln!(
+                    "REST row present: {has_row}, pass: {pass}, ledger: {balance:?}, recovery account: {account:?}, locked after releasing R and A on the clone: {after_r}, {after_a}",
+                );
+                balances.push((balance, account, after_r, after_a));
+            }
+            private.ws_client.stop().await.unwrap();
+            http.abort();
+            socket.abort();
+            arms.push(balances);
+        }
+
+        let expected_observation = (
+            expected,
+            (!blocked).then_some(expected),
+            if reject { hold } else { Decimal::ZERO },
+            Decimal::ZERO,
+        );
+        for balances in &arms {
+            assert_eq!(balances.as_slice(), [expected_observation; 2], "{arms:?}");
+        }
+        assert!(arms.windows(2).all(|pair| pair[0] == pair[1]), "{arms:?}");
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[tokio::test]
+    async fn recovery_rejection_supersedes_open_unmapped_plan() {
+        use nautilus_common::messages::{ExecutionEvent, ExecutionReport};
+        use nautilus_model::{
+            enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
+            events::{OrderEventAny, OrderSubmitted},
+            identifiers::TradeId,
+            orders::builder::OrderTestBuilder,
+            types::{AccountBalance, Price, Quantity},
+        };
+        use serde_json::{Value, json};
+
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut a = repeated_fill_instrument();
+        let mut b = a.clone();
+        let mut c = a.clone();
+        for (instrument, ticker) in [(&mut a, "AAA"), (&mut b, "ZZZ"), (&mut c, "CCC")] {
+            instrument.id.symbol = ticker.into();
+            instrument.raw_symbol = instrument.id.symbol;
+        }
+
+        let (mut a_row, a_fill) = repeated_fill_rows(&fixtures, a.id, "late-a1");
+        let (mut b_row, mut b_fill) = repeated_fill_rows(&fixtures, b.id, "b1");
+        a_row["order_id"] = "AAA-order".into();
+        b_row["order_id"] = "ZZZ-order".into();
+        a_row["client_order_id"] = "repair-a".into();
+        b_row["client_order_id"] = "repair-b".into();
+        b_row["created_time"] = a_row["created_time"].clone();
+        b_row["last_update_time"] = a_row["last_update_time"].clone();
+        b_fill["created_time"] = a_fill["created_time"].clone();
+        for row in [&mut a_row, &mut b_row] {
+            row["yes_price_dollars"] = "0.700000".into();
+            row["no_price_dollars"] = "0.300000".into();
+        }
+        a_row["initial_count_fp"] = "5".into();
+        a_row["fill_count_fp"] = "0".into();
+        a_row["remaining_count_fp"] = "5".into();
+        b_row["initial_count_fp"] = "1".into();
+        b_row["fill_count_fp"] = "1".into();
+        b_row["remaining_count_fp"] = "0".into();
+        b_row["status"] = "executed".into();
+        b_fill["order_id"] = b_row["order_id"].clone();
+        b_fill["yes_price_dollars"] = "0.700000".into();
+        b_fill["no_price_dollars"] = "0.300000".into();
+        b_fill["count_fp"] = "1".into();
+
+        let updated: jiff::Timestamp =
+            serde_json::from_value(a_row["last_update_time"].clone()).unwrap();
+        let (pa, ma) = repair_market(a.id, "0", updated);
+        let (pb, mb) = repair_market(b.id, "0", updated);
+        let a_source = serde_json::from_value(a_row.clone()).unwrap();
+        let b_source = serde_json::from_value(b_row.clone()).unwrap();
+        a_row["status"] = "canceled".into();
+        a_row["remaining_count_fp"] = "0".into();
+        let mut r_row = a_row.clone();
+        r_row["order_id"] = "r-order".into();
+        r_row["client_order_id"] = "r-client".into();
+        r_row["ticker"] = c.id.symbol.as_str().into();
+        r_row["type"] = "new_type".into();
+        let r_source: crate::http::models::Order = serde_json::from_value(r_row.clone()).unwrap();
+        let submitted = timestamp(&r_source.created_time).unwrap();
+        let row_updated = timestamp(&r_source.last_update_time).unwrap();
+        assert!(submitted < row_updated);
+
+        let a_id = ClientOrderId::from("repair-a");
+        let b_id = ClientOrderId::from("repair-b");
+        let r_id = ClientOrderId::from("r-client");
+        let total = Decimal::new(10000, 2);
+        let hold = Decimal::new(350, 2);
+        let expected = (total, hold, Decimal::new(9650, 2));
+        let usd = |balance: &AccountBalance| {
+            assert_eq!(balance.currency, Currency::USD());
+            (
+                balance.total.as_decimal(),
+                balance.locked.as_decimal(),
+                balance.free.as_decimal(),
+            )
+        };
+
+        let time = UnixNanos::from(1);
+        let opening_snapshot = KalshiExecutionSnapshot {
+            orders: vec![a_source],
+            fills: vec![],
+            positions: vec![],
+            positions_settled: vec![],
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+            lookback_start: None,
+            ts_init: time,
+        };
+        let notice = serde_json::from_value(json!({"type":"fill","sid":0,"msg":{
+            "order_id":"AAA-order","market_ticker":a.id.symbol.as_str(),"fill_id":"late-a1",
+            "trade_id":"late-a1","subaccount":0,"exchange_index":3,
+            "ts_ms":updated.as_millisecond()
+        }}))
+        .unwrap();
+
+        let mut arms = Vec::new();
+        for has_row in [true, false] {
+            let mut cut = RecoveryCut {
+                orders: vec![a_row.clone(), b_row.clone()],
+                fills: vec![b_fill.clone()],
+                positions: vec![],
+                settled: vec![pa.clone(), pb.clone()],
+                markets: vec![ma.clone(), mb.clone()],
+            };
+            if has_row {
+                cut.orders.push(r_row.clone());
+            }
+            let (mut private, http, socket, _ws_events) =
+                repair_peer(Arc::new(Mutex::new(cut)), Some(a.clone())).await;
+            let (out, mut events) = tokio::sync::mpsc::unbounded_channel();
+            private.emitter.set_sender(out);
+            let (_pending, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+            private
+                .state
+                .lock()
+                .unwrap()
+                .seed_positions([(a.id, Decimal::ONE, time), (b.id, Decimal::ONE, time)])
+                .unwrap();
+            repeated_fill_order(&mut private, a.clone(), &opening_snapshot.orders[0]);
+            repeated_fill_order(&mut private, b.clone(), &b_source);
+            private.instruments.insert(c.id);
+            private.definitions.write().unwrap().insert(c.id, c.clone());
+
+            let account_id = private.emitter.account_id();
+            let mut r = OrderTestBuilder::new(OrderType::Limit)
+                .trader_id(private.emitter.trader_id())
+                .instrument_id(c.id)
+                .client_order_id(r_id)
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from("5.00"))
+                .price(Price::from("0.700000"))
+                .time_in_force(TimeInForce::Gtc)
+                .post_only(true)
+                .ts_init(submitted)
+                .build();
+            r.apply(OrderEventAny::Submitted(OrderSubmitted::new(
+                r.trader_id(),
+                r.strategy_id(),
+                c.id,
+                r_id,
+                account_id,
+                UUID4::new(),
+                submitted,
+                submitted,
+            )))
+            .unwrap();
+            {
+                let mut state = private.state.lock().unwrap();
+                state.restore(r);
+                let holds = HashMap::from([
+                    (ReservationId::Client(a_id), hold),
+                    (ReservationId::Client(r_id), hold),
+                ]);
+                state.ledger.refresh(total, holds).unwrap();
+                assert!(state.recovery_initialized());
+                assert!(!state.reports_admitted);
+            }
+
+            apply_repeated_fill_snapshot(&private, &opening_snapshot);
+            private
+                .state
+                .lock()
+                .unwrap()
+                .notice(&notice, false)
+                .unwrap();
+            while events.try_recv().is_ok() {}
+
+            let epoch = private.ws_client.connection_epoch().unwrap();
+            let mut notices = RecoveryNotices::default();
+            let collected = private
+                .collect(&mut receiver, &private.config.account_query(), &mut notices)
+                .await
+                .unwrap();
+            assert_eq!(collected.balance, total);
+            assert!(collected.snapshot.lookback_start.unwrap() <= submitted);
+            let retained = collected
+                .snapshot
+                .orders
+                .iter()
+                .find(|row| row.order_id == "r-order");
+            assert_eq!(retained.is_some(), has_row);
+            if let Some(row) = retained {
+                assert_eq!(timestamp(&row.created_time).unwrap(), submitted);
+                assert_eq!(timestamp(&row.last_update_time).unwrap(), row_updated);
+            }
+
+            let (settlements, orders) = private
+                .prepare(
+                    &mut receiver,
+                    &mut notices,
+                    &collected.snapshot,
+                    collected.started_at,
+                )
+                .await
+                .unwrap();
+            assert_eq!(settlements.len(), 2);
+            for id in [a.id, b.id] {
+                assert!(
+                    settlements
+                        .iter()
+                        .any(|settlement| settlement.instrument_id == id)
+                );
+            }
+            assert!(orders.blocked.is_empty());
+            assert!(orders.stale_unmapped.is_empty());
+            assert!(
+                orders
+                    .plans
+                    .iter()
+                    .any(|plan| plan.client_order_id() == a_id && plan.held_cancel)
+            );
+            let mut r_plans = orders
+                .plans
+                .iter()
+                .filter(|plan| plan.client_order_id() == r_id);
+            let r_plan = r_plans.next();
+            assert_eq!(r_plan.is_some(), has_row);
+            assert!(r_plans.next().is_none());
+            assert_eq!(
+                orders.holds.get(&ReservationId::Client(r_id)).copied(),
+                has_row.then_some(hold)
+            );
+
+            let after = {
+                let mut state = private.state.lock().unwrap();
+                let r = &state.orders[&r_id].order;
+                assert_eq!(r.status(), OrderStatus::Submitted);
+                assert!(r.venue_order_id().is_none());
+                assert_eq!(r.ts_init(), submitted);
+                assert_eq!(r.ts_last(), submitted);
+                if let Some(plan) = r_plan {
+                    assert_eq!(plan.instrument_id(), c.id);
+                    assert!(state.plan_is_current(plan) && plan.is_open() && !plan.mapped);
+                    assert!(plan.ahead_start().is_none() && !plan.held_cancel);
+                }
+
+                assert_eq!(
+                    usd(&state.ledger.balance().unwrap()),
+                    (total, Decimal::new(700, 2), Decimal::new(9300, 2))
+                );
+                state
+                    .reject_submission(r_id, "Post-only order would cross", true, &private.emitter)
+                    .unwrap();
+                let r = &state.orders[&r_id].order;
+                assert_eq!(r.status(), OrderStatus::Rejected);
+                assert!(r.venue_order_id().is_none());
+                assert!(row_updated < r.ts_last());
+                if let (Some(plan), Some(row)) = (r_plan, retained) {
+                    assert!(!state.plan_is_current(plan));
+                    let matched = state.source_order(row).unwrap().unwrap();
+                    assert_eq!(matched.client_order_id(), r_id);
+                    assert_eq!(matched.status(), OrderStatus::Rejected);
+                    assert!(matched.venue_order_id().is_none());
+                }
+                state.ledger.balance().unwrap()
+            };
+            assert_eq!(usd(&after), expected);
+            assert!(matches!(
+                events.try_recv().unwrap(), ExecutionEvent::Order(OrderEventAny::Rejected(event))
+                if event.client_order_id == r_id && event.instrument_id == c.id
+                    && event.account_id == account_id && event.due_post_only
+            ));
+            assert!(matches!(
+                events.try_recv().unwrap(), ExecutionEvent::Account(account)
+                if account.account_id == account_id && account.is_reported
+                    && account.balances.as_slice() == [after] && account.info.is_none()
+            ));
+            assert!(events.is_empty());
+
+            let mut first = Some((collected, settlements, orders));
+            let mut observations = Vec::new();
+            for (pass, label) in ["first apply", "unchanged retry"].into_iter().enumerate() {
+                let result = if let Some((collected, settlements, orders)) = first.take() {
+                    private.apply_recovery(epoch, &notices, collected, settlements, orders)
+                } else {
+                    private.recover(&mut receiver).await
+                };
+                assert!(
+                    matches!(result, Ok(RecoveryOutcome::Incomplete(_))),
+                    "{result:?}"
+                );
+                assert_eq!(private.ws_client.connection_epoch(), Some(epoch));
+                assert!(!private.ready.load(Ordering::Acquire));
+
+                let recorded: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+                let account = if pass == 0 {
+                    let [
+                        ExecutionEvent::Order(OrderEventAny::Accepted(accepted)),
+                        ExecutionEvent::Order(OrderEventAny::Filled(fill)),
+                        ExecutionEvent::Report(ExecutionReport::Position(flat)),
+                        ExecutionEvent::Account(account),
+                    ] = recorded.as_slice()
+                    else {
+                        panic!(
+                            "Expected B's acceptance, fill, flat position and cash: {recorded:?}"
+                        );
+                    };
+                    assert_eq!(accepted.client_order_id, b_id);
+                    assert_eq!(accepted.venue_order_id, VenueOrderId::from("ZZZ-order"));
+                    assert_eq!(accepted.instrument_id, b.id);
+                    assert_eq!(accepted.account_id, account_id);
+                    assert_eq!(fill.client_order_id, b_id);
+                    assert_eq!(fill.venue_order_id, accepted.venue_order_id);
+                    assert_eq!(fill.instrument_id, b.id);
+                    assert_eq!(fill.account_id, account_id);
+                    assert_eq!(fill.trade_id, TradeId::from("b1"));
+                    assert_eq!(fill.order_side, OrderSide::Buy);
+                    assert_eq!(fill.last_qty.as_decimal(), Decimal::ONE);
+                    assert_eq!(fill.last_px.as_decimal(), Decimal::new(70, 2));
+                    assert_eq!(flat.account_id, account_id);
+                    assert_eq!(flat.instrument_id, b.id);
+                    assert_eq!(flat.signed_decimal_qty, Decimal::ZERO);
+                    account
+                } else {
+                    let [ExecutionEvent::Account(account)] = recorded.as_slice() else {
+                        panic!("Expected one recovery account event on retry: {recorded:?}");
+                    };
+                    account
+                };
+                assert_eq!(account.account_id, account_id);
+                assert!(account.is_reported);
+                assert!(account.info.is_none());
+                let [account_balance] = account.balances.as_slice() else {
+                    panic!("Expected one USD recovery balance: {account:?}");
+                };
+                let account = usd(account_balance);
+
+                let mut ledger = {
+                    let state = private.state.lock().unwrap();
+                    let barrier = state.barrier.lock().unwrap();
+                    assert!(state.epoch.is_none());
+                    assert!(!barrier.sealed(a.id));
+                    assert!(barrier.sealed(b.id));
+                    assert!(!barrier.sealed(c.id));
+                    let a_order = &state.orders[&a_id].order;
+                    assert!(a_order.is_open());
+                    assert_eq!(
+                        a_order.venue_order_id(),
+                        Some(VenueOrderId::from("AAA-order"))
+                    );
+                    assert!(state.has_market_notice(a.id));
+                    assert_eq!(state.positions[&a.id], Decimal::ONE);
+                    assert_eq!(state.positions[&b.id], Decimal::ZERO);
+                    assert!(state.positions.get(&c.id).is_none_or(Decimal::is_zero));
+                    assert!(!state.external_leaves.keys().any(|(id, _)| *id == c.id));
+                    let r = &state.orders[&r_id].order;
+                    assert_eq!(r.status(), OrderStatus::Rejected);
+                    assert!(r.venue_order_id().is_none());
+                    state.ledger.clone()
+                };
+                let balance = usd(&ledger.balance().unwrap());
+                ledger.release(r_id);
+                let after_r = ledger.balance().unwrap().locked.as_decimal();
+                ledger.release(a_id);
+                let after_a = ledger.balance().unwrap().locked.as_decimal();
+                eprintln!(
+                    "REST row present: {has_row}, pass: {label}, ledger: {balance:?}, \
+                     recovery account: {account:?}, locked after releasing R and A on the clone: \
+                     {after_r}, {after_a}"
+                );
+                observations.push((balance, account, after_r, after_a));
+            }
+            private.ws_client.stop().await.unwrap();
+            http.abort();
+            socket.abort();
+            arms.push(observations);
+        }
+
+        let expected_observation = (expected, expected, hold, Decimal::ZERO);
+        assert_eq!(
+            arms[1].as_slice(),
+            [expected_observation; 2],
+            "REST row absent"
+        );
+        assert_eq!(
+            arms[0][1], expected_observation,
+            "REST row present, unchanged retry"
+        );
+        assert_eq!(
+            arms[0][0], expected_observation,
+            "REST row present, first apply"
+        );
+        assert_eq!(arms[0], arms[1]);
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::matching(true)]
+    #[case::nonmatching(false)]
+    #[tokio::test]
+    async fn repair_confirms_only_matching_order_terms_on_opening_error(#[case] matching: bool) {
+        use serde_json::{Value, json};
+
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let a = repeated_fill_instrument();
+        let mut b = a.clone();
+        b.id.symbol = "SECOND".into();
+        b.raw_symbol = b.id.symbol;
+        let (mut row, _) = repeated_fill_rows(&fixtures, a.id, "unused");
+        row["fill_count_fp"] = "0".into();
+        row["remaining_count_fp"] = "2".into();
+        row["yes_price_dollars"] = "0.400000".into();
+        row["no_price_dollars"] = "0.600000".into();
+        let notice =
+            serde_json::from_value(json!({"type":"user_order","sid":0,"msg":row})).unwrap();
+        if !matching {
+            row["yes_price_dollars"] = "0.450000".into();
+            row["no_price_dollars"] = "0.550000".into();
+        }
+        let updated: jiff::Timestamp =
+            serde_json::from_value(row["last_update_time"].clone()).unwrap();
+        let (bad_position, _) = repair_market(b.id, "2", updated);
+        let cut = Arc::new(Mutex::new(RecoveryCut {
+            orders: vec![row],
+            fills: vec![],
+            positions: vec![bad_position],
+            settled: vec![],
+            markets: vec![],
+        }));
+        let (mut private, http, socket, _ws_events) = repair_peer(Arc::clone(&cut), None).await;
+        private
+            .definitions
+            .write()
+            .unwrap()
+            .extend([(a.id, a.clone()), (b.id, b.clone())]);
+        private.instruments.insert(a.id);
+        let (out, events) = tokio::sync::mpsc::unbounded_channel();
+        private.emitter.set_sender(out);
+        let (_pending, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let start = {
+            let mut state = private.state.lock().unwrap();
+            state
+                .seed_positions([(b.id, Decimal::ONE, UnixNanos::from(1))])
+                .unwrap();
+            state.notice(&notice, false).unwrap();
+            state.start
+        };
+        let result = private.recover(&mut receiver).await.unwrap_err();
+        assert!(
+            result.to_string().contains("cached opening authority"),
+            "{result:#}"
+        );
+        assert!(events.is_empty());
+        {
+            let state = private.state.lock().unwrap();
+            assert!(state.has_market_notice(a.id));
+            assert!(state.epoch.is_none());
+            assert_eq!(state.start, start);
+            assert!(state.orders.is_empty());
+        }
+        {
+            let mut cut = cut.lock().unwrap();
+            cut.positions[0]["position_fp"] = "1".into();
+            cut.orders[0]["yes_price_dollars"] = "0.500000".into();
+            cut.orders[0]["no_price_dollars"] = "0.500000".into();
+            cut.orders[0]["last_update_time"] = json!(
+                updated
+                    .checked_add(jiff::SignedDuration::from_secs(1))
+                    .unwrap()
+            );
+        }
+        for _ in 0..2 {
+            let outcome = private.recover(&mut receiver).await.unwrap();
+            assert_eq!(
+                matches!(outcome, RecoveryOutcome::Complete),
+                matching,
+                "{outcome:?}"
+            );
+            let state = private.state.lock().unwrap();
+            assert_eq!(state.has_market_notice(a.id), !matching);
+            assert_eq!(state.epoch.is_some(), matching);
+            assert_eq!(private.ready.load(Ordering::Acquire), matching);
+        }
+        private.ws_client.stop().await.unwrap();
+        http.abort();
+        socket.abort();
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::accounted("accounted")]
+    #[case::connection_set("connection")]
+    #[case::resting_zero_leaves("leaves")]
+    #[case::pre_creation("creation")]
+    #[case::short_history_with_unrelated_notice("short")]
+    #[case::post_snapshot("future")]
+    #[case::projected_time("time")]
+    #[case::held_time("held_time")]
+    #[tokio::test]
+    async fn repair_private_fill_boundaries(#[case] mode: &str) {
+        use nautilus_common::messages::{ExecutionEvent, ExecutionReport};
+        use serde_json::{Value, json};
+
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let a = repeated_fill_instrument();
+        let (mut row, mut fill) = repeated_fill_rows(&fixtures, a.id, "repair-fill");
+        let updated: jiff::Timestamp =
+            serde_json::from_value(row["last_update_time"].clone()).unwrap();
+        let updated_ns = timestamp(&serde_json::from_value(json!(updated)).unwrap()).unwrap();
+        let later = updated
+            .checked_add(jiff::SignedDuration::from_secs(1))
+            .unwrap();
+        let later_ns = timestamp(&serde_json::from_value(json!(later)).unwrap()).unwrap();
+        let fill_first = mode == "accounted";
+        let cold_binding = mode == "connection";
+        let projected = matches!(mode, "time" | "held_time");
+        let initial = if mode == "leaves" { "1" } else { "3" };
+        row["initial_count_fp"] = initial.into();
+        row["fill_count_fp"] = if fill_first { "1" } else { "0" }.into();
+        row["remaining_count_fp"] = if fill_first { "2" } else { initial }.into();
+        fill["count_fp"] = "1".into();
+        let (position, _) = repair_market(a.id, if fill_first { "1" } else { "0" }, later);
+        let cut = Arc::new(Mutex::new(RecoveryCut {
+            orders: if cold_binding {
+                vec![]
+            } else {
+                vec![row.clone()]
+            },
+            fills: if fill_first {
+                vec![fill.clone()]
+            } else {
+                vec![]
+            },
+            positions: vec![position],
+            settled: vec![],
+            markets: vec![],
+        }));
+        let preloaded = (!cold_binding).then(|| a.clone());
+        let (mut private, mut http, mut socket, mut ws_events) =
+            repair_peer(Arc::clone(&cut), preloaded).await;
+        if cold_binding {
+            private.definitions.write().unwrap().insert(a.id, a.clone());
+        }
+        private
+            .state
+            .lock()
+            .unwrap()
+            .seed_positions([(a.id, Decimal::ZERO, UnixNanos::from(1))])
+            .unwrap();
+        if mode == "short" {
+            repeated_fill_order(
+                &mut private,
+                a.clone(),
+                &serde_json::from_value(row.clone()).unwrap(),
+            );
+        }
+        let (out, mut events) = tokio::sync::mpsc::unbounded_channel();
+        private.emitter.set_sender(out.clone());
+        let (_pending, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        private.state.lock().unwrap().start = UnixNanos::from(1);
+        assert!(matches!(
+            private.recover(&mut receiver).await.unwrap(),
+            RecoveryOutcome::Complete
+        ));
+        let initial_events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        if projected {
+            assert!(initial_events.iter().any(|e| matches!(e,
+                ExecutionEvent::Report(ExecutionReport::OrderWithFills(r, _)) if r.ts_last == updated_ns)));
+        }
+        {
+            let mut cut = cut.lock().unwrap();
+            cut.orders = vec![row.clone()];
+            cut.fills = vec![fill.clone()];
+            match mode {
+                "accounted" => cut.fills[0]["count_fp"] = "2".into(),
+                "leaves" => {
+                    cut.orders[0]["fill_count_fp"] = "1".into();
+                    cut.orders[0]["remaining_count_fp"] = "0".into();
+                    cut.fills[0]["created_time"] = json!(later);
+                }
+                "creation" => {
+                    let created: jiff::Timestamp =
+                        serde_json::from_value(row["created_time"].clone()).unwrap();
+                    cut.fills[0]["created_time"] = json!(
+                        created
+                            .checked_sub(jiff::SignedDuration::from_secs(1))
+                            .unwrap()
+                    );
+                }
+                "future" => {
+                    cut.fills[0]["created_time"] = json!(
+                        later
+                            .checked_add(jiff::SignedDuration::from_secs(600))
+                            .unwrap()
+                    )
+                }
+                "time" => cut.fills[0]["created_time"] = json!(later),
+                "short" => {
+                    cut.orders[0]["fill_count_fp"] = "2".into();
+                    cut.orders[0]["remaining_count_fp"] = "1".into();
+                }
+                "held_time" => {
+                    cut.orders[0]["status"] = "canceled".into();
+                    cut.orders[0]["remaining_count_fp"] = "0".into();
+                    cut.fills.clear();
+                }
+                _ => {}
+            }
+        }
+        if mode == "held_time" {
+            let notice = serde_json::from_value(json!({"type":"fill","sid":0,"msg":{
+                "order_id":row["order_id"],"market_ticker":a.id.symbol.as_str(),"fill_id":"repair-fill",
+                "trade_id":"repair-fill","subaccount":0,"exchange_index":3,"ts_ms":later.as_millisecond()
+            }})).unwrap();
+            private
+                .state
+                .lock()
+                .unwrap()
+                .notice(&notice, false)
+                .unwrap();
+        }
+        if mode == "short" {
+            let notice = serde_json::from_value(json!({"type":"fill","sid":0,"msg":{
+                "order_id":"unrelated-order","market_ticker":"OTHER","fill_id":"unrelated",
+                "trade_id":"unrelated","subaccount":0,"exchange_index":3,"ts_ms":later.as_millisecond()
+            }})).unwrap();
+            private
+                .state
+                .lock()
+                .unwrap()
+                .notice(&notice, false)
+                .unwrap();
+        }
+        private.invalidate();
+        let receipt_probe = get_atomic_clock_realtime().get_time_ns();
+        let receipt_start = private
+            .state
+            .lock()
+            .unwrap()
+            .barrier
+            .lock()
+            .unwrap()
+            .recovery_start(receipt_probe, receipt_probe);
+        let runs = if projected { 2 } else { 1 };
+        for _ in 0..runs {
+            private.state.lock().unwrap().start = UnixNanos::from(1);
+            let result = private.recover(&mut receiver).await;
+            if projected || mode == "future" {
+                assert!(
+                    if mode == "future" {
+                        matches!(result, Ok(RecoveryOutcome::Complete))
+                    } else {
+                        matches!(result, Ok(RecoveryOutcome::Incomplete(_)))
+                    },
+                    "{result:?}"
+                );
+                let recorded: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+                assert!(
+                    !recorded
+                        .iter()
+                        .any(|e| matches!(e, ExecutionEvent::Report(ExecutionReport::Fill(_))))
+                );
+                assert!(
+                    recorded.iter().any(|e| matches!(e,
+                        ExecutionEvent::Report(ExecutionReport::OrderWithFills(r, _))
+                        if r.ts_last == updated_ns && r.filled_qty.as_decimal().is_zero()
+                    )),
+                    "{recorded:?}"
+                );
+            } else {
+                let error = result.unwrap_err();
+                let expected = match mode {
+                    "accounted" => "fill exceeds reported cumulative count",
+                    "connection" => {
+                        "external fill instrument must be loaded before execution connects"
+                    }
+                    "leaves" => "resting order has no remaining quantity",
+                    "creation" => "private fill predates order",
+                    "short" => {
+                        assert!(error.is::<IncompleteFillCoverage>());
+                        "private order fill coverage is incomplete"
+                    }
+                    _ => unreachable!(),
+                };
+                assert!(error.to_string().contains(expected), "{error:#}");
+                assert!(events.is_empty());
+                let state = private.state.lock().unwrap();
+                assert!(state.epoch.is_none());
+                assert!(!private.ready.load(Ordering::Acquire));
+                assert_eq!(
+                    state
+                        .barrier
+                        .lock()
+                        .unwrap()
+                        .recovery_start(receipt_probe, receipt_probe),
+                    receipt_start
+                );
+                assert_eq!(
+                    state.positions[&a.id],
+                    if fill_first {
+                        Decimal::ONE
+                    } else {
+                        Decimal::ZERO
+                    }
+                );
+                assert_eq!(state.orders.len(), usize::from(!cold_binding));
+                if !cold_binding {
+                    let order = &state.orders[&ClientOrderId::from("repeat-client")].order;
+                    assert_eq!(
+                        order.filled_qty().as_decimal(),
+                        if fill_first {
+                            Decimal::ONE
+                        } else {
+                            Decimal::ZERO
+                        }
+                    );
+                }
+            }
+        }
+        if mode == "short" {
+            private.ws_client.stop().await.unwrap();
+            http.abort();
+            socket.abort();
+            return;
+        }
+        if cold_binding {
+            private.ws_client.stop().await.unwrap();
+            http.abort();
+            socket.abort();
+            drop(ws_events);
+            (private, http, socket, ws_events) =
+                repair_peer(Arc::clone(&cut), Some(a.clone())).await;
+            private
+                .state
+                .lock()
+                .unwrap()
+                .seed_positions([(a.id, Decimal::ZERO, UnixNanos::from(1))])
+                .unwrap();
+            private.emitter.set_sender(out);
+        }
+        {
+            let mut cut = cut.lock().unwrap();
+            cut.fills = vec![fill];
+            cut.orders[0]["fill_count_fp"] = "1".into();
+            cut.orders[0]["remaining_count_fp"] = if mode == "leaves" || mode == "held_time" {
+                "0"
+            } else {
+                "2"
+            }
+            .into();
+            if mode == "leaves" {
+                cut.orders[0]["status"] = "executed".into();
+            }
+            cut.orders[0]["last_update_time"] = json!(later);
+            cut.positions[0]["position_fp"] = "1".into();
+        }
+        for pass in 0..2 {
+            private.state.lock().unwrap().start = UnixNanos::from(1);
+            let result = private.recover(&mut receiver).await;
+            assert!(
+                matches!(result, Ok(RecoveryOutcome::Complete)),
+                "{result:?}"
+            );
+            let recorded: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+            assert_eq!(
+                recorded
+                    .iter()
+                    .filter(|e| matches!(e, ExecutionEvent::Report(ExecutionReport::Fill(_))))
+                    .count(),
+                usize::from(!fill_first && pass == 0)
+            );
+            if projected {
+                assert!(recorded.iter().any(|e| matches!(e,
+                    ExecutionEvent::Report(ExecutionReport::OrderWithFills(r, _))
+                    if r.ts_last == later_ns && r.filled_qty.as_decimal() == Decimal::ONE
+                )));
+            }
+            assert!(private.ready.load(Ordering::Acquire));
+        }
+        private.ws_client.stop().await.unwrap();
+        http.abort();
+        socket.abort();
+        drop(ws_events);
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test]
+    async fn repair_gap_combines_accounted_and_cached_fills() {
+        use nautilus_common::messages::ExecutionEvent;
+        use nautilus_model::{events::OrderEventAny, identifiers::TradeId, types::Quantity};
+        use serde_json::{Value, json};
+
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let instrument = repeated_fill_instrument();
+        let id = instrument.id;
+        let (mut row, mut accounted) = repeated_fill_rows(&fixtures, id, "accounted");
+        let original = KalshiExecutionSnapshot {
+            orders: vec![serde_json::from_value(row.clone()).unwrap()],
+            fills: vec![serde_json::from_value(accounted.clone()).unwrap()],
+            positions: vec![],
+            positions_settled: vec![],
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+            lookback_start: None,
+            ts_init: get_atomic_clock_realtime().get_time_ns(),
+        };
+        let update: jiff::Timestamp =
+            serde_json::from_value(row["last_update_time"].clone()).unwrap();
+        let (position, _) = repair_market(id, "2", update);
+        let mut cached = accounted.clone();
+        cached["fill_id"] = "cached-only".into();
+        cached["count_fp"] = "0.24".into();
+        let mut withheld = accounted.clone();
+        withheld["fill_id"] = "lagged".into();
+        withheld["count_fp"] = "1".into();
+        withheld["created_time"] = json!(update);
+        accounted["count_fp"] = "0.74".into();
+        row["fill_count_fp"] = "1".into();
+        row["remaining_count_fp"] = "1".into();
+        let cut = Arc::new(Mutex::new(RecoveryCut {
+            orders: vec![row],
+            fills: vec![accounted, cached, withheld],
+            positions: vec![position],
+            settled: vec![],
+            markets: vec![],
+        }));
+        let (mut private, http, socket, _ws_events) = repair_peer(Arc::clone(&cut), None).await;
+        let (out, mut events) = tokio::sync::mpsc::unbounded_channel();
+        private.emitter.set_sender(out);
+        let (_pending, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let order = repeated_fill_order(&mut private, instrument, &original.orders[0]);
+        let client = order.client_order_id();
+        private
+            .state
+            .lock()
+            .unwrap()
+            .ledger
+            .refresh(Decimal::from(100), HashMap::new())
+            .unwrap();
+        apply_repeated_fill_snapshot(&private, &original);
+        {
+            let mut state = private.state.lock().unwrap();
+            let mut order = state.orders[&client].order.clone();
+            let OrderEventAny::Filled(mut fill) = order.events_ref().last().unwrap().clone() else {
+                panic!("expected an accounted native execution");
+            };
+            fill.trade_id = TradeId::from("cached-only");
+            fill.last_qty = Quantity::from("0.25");
+            fill.event_id = UUID4::new();
+            order.apply(OrderEventAny::Filled(fill)).unwrap();
+            state.restore(order);
+            assert!(state.report_covered(client, Some("accounted".into()), Decimal::ONE));
+            assert!(!state.report_covered(client, Some("cached-only".into()), Decimal::ONE));
+        }
+        while events.try_recv().is_ok() {}
+        for pass in 0..4 {
+            if pass == 2 {
+                let mut cut = cut.lock().unwrap();
+                cut.orders[0]["status"] = "executed".into();
+                cut.orders[0]["fill_count_fp"] = "2".into();
+                cut.orders[0]["remaining_count_fp"] = "0".into();
+            }
+            let result = private.recover(&mut receiver).await;
+            assert!(
+                if pass < 2 {
+                    matches!(result, Ok(RecoveryOutcome::Incomplete(_)))
+                } else {
+                    matches!(result, Ok(RecoveryOutcome::Complete))
+                },
+                "pass {pass}: {result:?}"
+            );
+            let trades: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+                .filter_map(|event| match event {
+                    ExecutionEvent::Order(OrderEventAny::Filled(fill)) => Some(fill.trade_id),
+                    ExecutionEvent::Account(account) => {
+                        assert_eq!(account.info.is_some(), pass >= 2);
+                        assert_eq!(
+                            account.balances[0].locked.as_decimal(),
+                            if pass < 2 {
+                                Decimal::new(6, 1)
+                            } else {
+                                Decimal::ZERO
+                            }
+                        );
+                        None
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                trades,
+                if pass == 2 {
+                    vec![TradeId::from("lagged")]
+                } else {
+                    vec![]
+                }
+            );
+            let state = private.state.lock().unwrap();
+            assert_eq!(
+                state.positions[&id],
+                if pass < 2 {
+                    Decimal::ONE
+                } else {
+                    Decimal::from(2)
+                }
+            );
+            assert!(state.report_covered(client, Some("cached-only".into()), Decimal::ONE));
+            assert_eq!(state.epoch.is_some(), pass >= 2);
+        }
+        private.ws_client.stop().await.unwrap();
+        http.abort();
+        socket.abort();
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[tokio::test]
+    async fn recovery_external_report_time_survives_late_old_fill() {
+        use nautilus_common::messages::{ExecutionEvent, ExecutionReport};
+        use serde_json::{Value, json};
+
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let instrument = repeated_fill_instrument();
+        let (mut order, mut fill) = repeated_fill_rows(&fixtures, instrument.id, "x");
+        let base = jiff::Timestamp::now().as_second() - 60;
+        let at = |offset| jiff::Timestamp::from_second(base + offset).unwrap();
+        let nanos = |offset| UnixNanos::from(u64::try_from(at(offset).as_nanosecond()).unwrap());
+        order["initial_count_fp"] = "4".into();
+        order["created_time"] = json!(at(1));
+        fill["count_fp"] = "1".into();
+        let fill_at = |id: &str, time| {
+            let mut row = fill.clone();
+            row["fill_id"] = id.into();
+            row["created_time"] = json!(at(time));
+            row
+        };
+        let (x, y, z) = (fill_at("x", 8), fill_at("y", 6), fill_at("z", 10));
+        let cut = Arc::new(Mutex::new(RecoveryCut {
+            orders: vec![],
+            fills: vec![],
+            positions: vec![],
+            settled: vec![],
+            markets: vec![],
+        }));
+        let (mut private, http, socket, _ws_events) =
+            repair_peer(Arc::clone(&cut), Some(instrument.clone())).await;
+        private
+            .state
+            .lock()
+            .unwrap()
+            .seed_positions([(instrument.id, Decimal::ZERO, nanos(1))])
+            .unwrap();
+        let (out, mut events) = tokio::sync::mpsc::unbounded_channel();
+        private.emitter.set_sender(out);
+        let (_pending, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+
+        let all = vec![y, x.clone(), z.clone()];
+        let passes = [
+            (0, 5, vec![], 5, &[][..], &[5, 5][..]),
+            (1, 8, vec![x, z], 11, &["x"][..], &[8][..]),
+            (2, 9, all.clone(), 12, &["y"][..], &[8][..]),
+            (2, 9, all.clone(), 12, &[][..], &[8][..]),
+            (3, 10, all.clone(), 13, &["z"][..], &[10][..]),
+            (3, 10, all, 13, &[][..], &[10][..]),
+        ];
+        for (pass, (count, updated, visible, position_time, trades, report_times)) in
+            passes.into_iter().enumerate()
+        {
+            {
+                let mut cut = cut.lock().unwrap();
+                order["fill_count_fp"] = count.to_string().into();
+                order["remaining_count_fp"] = (4 - count).to_string().into();
+                order["last_update_time"] = json!(at(updated));
+                cut.orders = vec![order.clone()];
+                cut.fills = visible;
+                cut.positions =
+                    vec![repair_market(instrument.id, &count.to_string(), at(position_time)).0];
+            }
+            let result = private.recover(&mut receiver).await.unwrap();
+            assert_eq!(
+                matches!(result, RecoveryOutcome::Incomplete(_)),
+                (1..=3).contains(&pass),
+                "pass {pass}: {result:?}"
+            );
+            let mut stages = Vec::new();
+            let mut delivered = Vec::new();
+            while let Ok(event) = events.try_recv() {
+                match event {
+                    ExecutionEvent::Report(ExecutionReport::OrderWithFills(report, fills)) => {
+                        assert!(fills.is_empty());
+                        assert_eq!(report.filled_qty.as_decimal(), Decimal::from(count));
+                        stages.push(report.ts_last);
+                    }
+                    ExecutionEvent::Report(ExecutionReport::Fill(fill)) => {
+                        delivered.push(fill.trade_id.to_string());
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(delivered, trades, "pass {pass}");
+            assert_eq!(
+                stages,
+                report_times.iter().copied().map(nanos).collect::<Vec<_>>(),
+                "pass {pass}, expected report times {report_times:?}",
+            );
+            if pass == 0 {
+                // The mock rows predate wall-clock collection. Keep the next read before Y.
+                private.state.lock().unwrap().start = nanos(5);
+            }
+        }
+        private.ws_client.stop().await.unwrap();
+        http.abort();
+        socket.abort();
     }
 
     #[cfg(not(all(feature = "simulation", madsim)))]
@@ -4912,11 +7950,12 @@ mod tests {
                                 collected.started_at,
                             )
                             .await?;
-                        private.state.lock().unwrap().check_recovery_notices(
+                        private.state.lock().unwrap().check_recovery_notice_scope(
                             &collected.snapshot,
                             &orders.plans,
                             &notices,
                             collected.notices_cutoff,
+                            &HashSet::new(),
                         )
                     }
                 } else {

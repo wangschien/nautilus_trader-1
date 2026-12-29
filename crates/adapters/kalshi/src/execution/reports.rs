@@ -96,26 +96,16 @@ fn order_inner(
         .checked_add(value.remaining_count_fp.0)
         .context("order total overflow")?;
 
+    validate_status_counts(value.status, filled.as_decimal(), remaining.as_decimal())?;
     let status = match value.status {
         VenueOrderStatus::Resting => {
-            anyhow::ensure!(
-                remaining.is_positive(),
-                "resting order has no remaining quantity"
-            );
-
             if filled.is_zero() {
                 OrderStatus::Accepted
             } else {
                 OrderStatus::PartiallyFilled
             }
         }
-        VenueOrderStatus::Executed => {
-            anyhow::ensure!(
-                remaining.is_zero() && !filled.is_zero(),
-                "invalid executed order counts"
-            );
-            OrderStatus::Filled
-        }
+        VenueOrderStatus::Executed => OrderStatus::Filled,
         VenueOrderStatus::Canceled => OrderStatus::Canceled,
         VenueOrderStatus::Unknown => anyhow::bail!("unknown Kalshi order status"),
     };
@@ -256,6 +246,27 @@ pub fn fill(
     order: &VenueOrder,
     ts_init: UnixNanos,
 ) -> anyhow::Result<FillReport> {
+    fill_inner(value, instrument, account_id, order, ts_init, true)
+}
+
+pub(super) fn recovery_fill(
+    value: &Fill,
+    instrument: &BinaryOption,
+    account_id: AccountId,
+    order: &VenueOrder,
+    ts_init: UnixNanos,
+) -> anyhow::Result<FillReport> {
+    fill_inner(value, instrument, account_id, order, ts_init, false)
+}
+
+fn fill_inner(
+    value: &Fill,
+    instrument: &BinaryOption,
+    account_id: AccountId,
+    order: &VenueOrder,
+    ts_init: UnixNanos,
+    strict: bool,
+) -> anyhow::Result<FillReport> {
     anyhow::ensure!(
         parse_instrument_id(&value.ticker)? == instrument.id
             && value.market_ticker == value.ticker
@@ -272,7 +283,7 @@ pub fn fill(
     let qty = size(value.count_fp, instrument.size_precision)?;
     let px = price(value.yes_price_dollars, instrument.price_precision)?;
     anyhow::ensure!(
-        value.count_fp.0 <= order.fill_count_fp.0,
+        !strict || value.count_fp.0 <= order.fill_count_fp.0,
         "fill exceeds reported cumulative count"
     );
     anyhow::ensure!(value.fee_cost.0 >= Decimal::ZERO, "negative fill fee");
@@ -350,6 +361,25 @@ pub(super) fn position(
     );
 
     Ok(report)
+}
+
+pub(super) fn validate_status_counts(
+    status: VenueOrderStatus,
+    filled: Decimal,
+    remaining: Decimal,
+) -> anyhow::Result<()> {
+    match status {
+        VenueOrderStatus::Resting => anyhow::ensure!(
+            remaining > Decimal::ZERO,
+            "resting order has no remaining quantity"
+        ),
+        VenueOrderStatus::Executed => anyhow::ensure!(
+            remaining.is_zero() && filled > Decimal::ZERO,
+            "invalid executed order counts"
+        ),
+        _ => {}
+    }
+    Ok(())
 }
 
 pub(super) fn quantity(value: FixedPoint, precision: u8) -> anyhow::Result<Quantity> {
@@ -516,6 +546,30 @@ mod tests {
     }
 
     #[rstest]
+    fn recovery_defers_only_the_cumulative_fill_bound() {
+        let instrument = instrument();
+        let mut value: Fill = serde_json::from_value(fixture("fills")["fills"][0].clone()).unwrap();
+        value.ticker = instrument.id.symbol.to_string();
+        value.market_ticker = value.ticker.clone();
+        value.outcome_side = OutcomeSide::Yes;
+        let mut order = venue_order(&instrument);
+        order.book_side = BookSide::Bid;
+        order.outcome_side = OutcomeSide::Yes;
+        order.fill_count_fp = FixedPoint(Decimal::ZERO);
+        let account = AccountId::from("KALSHI-007");
+        let now = UnixNanos::from(543);
+        assert_eq!(
+            fill(&value, &instrument, account, &order, now)
+                .unwrap_err()
+                .to_string(),
+            "fill exceeds reported cumulative count"
+        );
+        let candidate = recovery_fill(&value, &instrument, account, &order, now).unwrap();
+        assert_eq!(candidate.last_qty.as_decimal(), value.count_fp.0);
+        assert_eq!(candidate.trade_id, TradeId::from(value.fill_id.as_str()));
+    }
+
+    #[rstest]
     #[case("direction")]
     #[case("price")]
     #[case("fee")]
@@ -546,6 +600,16 @@ mod tests {
 
         assert!(
             fill(
+                &value,
+                &instrument,
+                AccountId::from("KALSHI-007"),
+                &context,
+                UnixNanos::from(543)
+            )
+            .is_err()
+        );
+        assert!(
+            recovery_fill(
                 &value,
                 &instrument,
                 AccountId::from("KALSHI-007"),

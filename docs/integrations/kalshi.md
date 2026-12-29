@@ -1031,26 +1031,33 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
   advancing its history window without those reports. The next pass retries. During cold startup,
   new private evidence or a balance change between the two balance reads turns a missing-context
   error into a retry instead of a startup failure.
-- **Incomplete passes**: Each pass applies the order, fill, and position evidence that REST reports,
-  even when some notices still await coverage. Readiness returns only after a pass covers every
-  notice. Conflicting order terms remain pending across retries until REST covers them.
+- **Incomplete passes**: After startup, a lagging order count or update time can admit a proven
+  chronological prefix of whole fills. At a tied timestamp, only fills shared by every exact
+  count match can publish. An unproved count or position withholds that market's reports and
+  the aggregate account report for the pass. Independent markets can continue. Conflicting
+  order terms remain pending across retries until REST covers them.
 - **Post-only crosses**: When Create Order confirms a post-only cross, the adapter emits one
   `OrderRejected` with `due_post_only=true` and releases the order's hold. The rejection covers a
   matching `PostOnlyCrossCancel` notice even if it arrived first and REST omits the order. The
   notice alone cannot reject the create. All other order, fill, and position evidence still
   requires normal coverage.
-- **Continuous order flow**: When a pass covers every notice received before it started its REST
-  reads, it clears those notices and advances its history window. Later notices that still lack
-  coverage wait for the next pass. The window stays bounded while a strategy submits and cancels
-  without pause, but readiness still needs a pass that covers every notice.
+- **Continuous order flow**: A complete cut retires covered notices and advances the history
+  window. During a fill or settlement gap, recovery retains notices for the affected market and
+  notices without market identity, even if current REST rows cover them. A retained position
+  notice still requires matching economics on a later cut. If the position changes, a matching
+  newer notice can restore readiness. Covered notices on independent markets can retire. The
+  history window keeps the earliest unaccounted fill from a withheld market or order, and replay
+  deduplicates executions already applied.
 - **Pending settlement**: Recovery settles a market only after covering all remaining notices for
   that market. A notice without market identity holds settlement for every market. This
   prevents settlement from fixing the market's exposure before REST shows a notified fill, which
   would trigger an [irreversible block](#irreversible-blocks).
-- **Held cancellations**: A canceled order stays open until REST shows the fills that its own order
-  and fill notices report. This prevents `OrderCanceled` before those fills. Fills that REST already
-  shows, on that order and on other orders, still publish. If the order's market settles while its
-  cancellation is held, each pass fails and retries until REST shows those fills.
+- **Held cancellations**: An order stays open and keeps its cash hold while its own order or fill
+  notices lack coverage, or while leading fills keep its cancellation unconfirmed. Supported
+  fills can publish before the cancel. Recovery defers settlement for that market until the
+  cancellation and position have coverage. The notice-based settlement deferral also applies
+  during startup for a restored open order. Covered independent markets can settle while startup
+  remains pending. The chronological leading-fill exception requires initialized positions and cash.
 - **Position-only fills**: A fill that only a position notice reports does not hold a cancellation.
   `OrderCanceled` can then come before that fill, which applies to the canceled order.
 
@@ -1059,11 +1066,19 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 | Recovered state                         | Behavior                                                                                                   |
 | --------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
 | Node-owned orders                       | Retain command metadata, identity, and ownership.                                                          |
-| Unknown filled limit orders             | Recover only when complete fills and current position agree with retained opening context or a flat start. |
+| Unknown filled limit orders             | Recover proven progress when whole fills and current position are compatible with retained opening context or a flat start. |
 | Unknown unfilled resting orders         | Recover with current totals and principal cash holds.                                                      |
 | Unknown canceled orders with fills      | Require enough history to establish final quantity; otherwise recovery fails.                              |
 | Nonzero positions without opening proof | Require complete fill and position evidence from a flat start or matching cached authority.                |
 
+- **Opening evidence**: On a warm market without prior position authority, a fill gap can use a
+  flat opening when admitted fills and timely withheld lots explain the venue net. This assumes
+  a flat start for that market. A compatible first snapshot alone cannot establish the actual
+  opening or justify inferring a nonzero opening.
+- **Projected orders**: During a fill gap or held cancel, a recovered external order reports its
+  supported native terms and filled quantity. Its report time starts at confirmed progress and
+  acceptance and advances with supported native events. The lagging REST row cannot confirm an
+  amendment, cancellation, or release of the remaining hold.
 - **Recovered defaults**: Without instructions, use GTD when an expiration exists or GTC otherwise,
   with `post_only=false` and `reduce_only=false`. These defaults do not establish the original
   instructions.
@@ -1118,8 +1133,9 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 - **Polling**: A one-second timer requests serial recovery while the private WebSocket is active.
   Passes can run back to back when reads take longer than the interval. Basic and Advanced accounts
   have one balance read per second.
-- **Account history**: Each recovery pass that applies REST evidence publishes `AccountState`,
-  including unchanged balances. A failed pass publishes no account state.
+- **Account history**: An applying recovery pass with no blocked market publishes `AccountState`,
+  including unchanged balances. A pass with any unproved market suppresses the aggregate report
+  and preserves its holds. A failed pass publishes no account state.
   Set `LiveExecutionEngineConfig.purge_account_events_interval_mins` and
   `purge_account_events_lookback_mins` to bound in-memory history. Set `purge_from_database=True`
   to also purge persisted Redis account events. This flag also applies to closed-order and
@@ -1156,8 +1172,10 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 - **Opening average**: `PositionStatusReport` leaves `avg_px_open` and its precision unset.
   Higher-level reconstruction requires complete original fill and reduction history; venue cost and
   exposure totals are not substitutes.
-- **Position checks**: Each private recovery publishes position reports. The engine compares them
-  with cached positions and warns about discrepancies outside tolerance. These reports count as
+- **Position checks**: Recovery publishes venue position reports when the venue net agrees with
+  the opening and applied fills. If timely withheld fills explain the difference, recovery retains
+  the opening, applies the supported fills and waits to publish the venue position. The engine
+  compares published reports with cached positions and warns about discrepancies outside tolerance. These reports count as
   activity and can defer periodic position repair. Investigate repeated mismatch warnings instead
   of waiting for automatic correction.
 
@@ -1169,10 +1187,10 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 | Shared `report_id`, `ts_init`                              | Local report UUID and initialization time.                                                                                                     |
 | Order/fill `client_order_id`, `venue_order_id`             | Supplied or cached client ID; recovery uses `order_id` when empty. Venue ID is `order_id`.                                                     |
 | Order `order_side`, `price`, `order_type`                  | Canonical direction, `yes_price_dollars`, and supported venue `type=limit`.                                                                    |
-| Order `quantity`, `filled_qty`                             | Active total is `fill_count_fp + remaining_count_fp`; canceled totals require cached final-quantity evidence. Filled count is `fill_count_fp`. |
-| Order `order_status`                                       | `resting` -> accepted or partially filled; `executed` -> filled only with zero leaves; `canceled` -> canceled.                                 |
+| Order `quantity`, `filled_qty`                             | Active total is `fill_count_fp + remaining_count_fp`; canceled totals require cached final-quantity evidence. Filled count is `fill_count_fp` outside private projections. |
+| Order `order_status`                                       | `resting` -> accepted or partially filled; `executed` -> filled only with zero leaves; `canceled` -> canceled when fills and notices have coverage. |
 | Order `time_in_force`, `expire_time`                       | Cached TIF or recovered GTD/GTC default; expiration comes from venue `expiration_time`.                                                        |
-| Order `ts_accepted`, `ts_last`                             | REST creation/update times or WebSocket `created_ts_ms`/`last_updated_ts_ms`.                                                                  |
+| Order `ts_accepted`, `ts_last`                             | REST creation/update times or WebSocket `created_ts_ms`/`last_updated_ts_ms`. Partial private reports use confirmed progress and supported events. |
 | Order `avg_px`                                             | Absent from adapter order reports.                                                                                                             |
 | Order `post_only`, `reduce_only`                           | Cached instructions; private recovery defaults both to false when unavailable.                                                                 |
 | Order `cancel_reason`                                      | Absent. The adapter does not copy `last_update_reason` into `cancel_reason`.                                                                   |
