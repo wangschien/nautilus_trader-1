@@ -1751,6 +1751,10 @@ async fn split_rest_hosts_share_discovered_quota() {
             ] {
                 let request = reply(&read_listener, 200, body).await;
                 assert_eq!(request.lines().next(), Some(target));
+
+                if target == "GET /read/v2/account/limits HTTP/1.1" {
+                    assert_signature(&request, "GET", "/read/v2/account/limits");
+                }
             }
 
             let cancel = reply(&write_listener, 200, fixture("cancel")).await;
