@@ -539,8 +539,9 @@ async fn redirect_rejects_unsupported_scheme() {
 #[case::buffered(false)]
 #[case::streamed(true)]
 #[tokio::test]
-async fn truncated_body_returns_transport_error(
+async fn truncated_body_transport_error_retains_status(
     #[case] streamed: bool,
+    #[values(200, 503)] status: u16,
     #[values(false, true)] redact_url: bool,
 ) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -548,10 +549,9 @@ async fn truncated_body_returns_transport_error(
     let peer = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
         read_headers(&mut stream).await;
-        stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nshort")
-            .await
-            .unwrap();
+        let status = http::StatusCode::from_u16(status).unwrap();
+        let response = format!("HTTP/1.1 {status}\r\nContent-Length: 8\r\n\r\nshort");
+        stream.write_all(response.as_bytes()).await.unwrap();
         stream.shutdown().await.unwrap();
     });
 
@@ -577,10 +577,21 @@ async fn truncated_body_returns_transport_error(
 
     peer.await.unwrap();
 
-    let HttpClientError::TransportError(message) = error else {
-        panic!("expected transport error, was {error:?}");
+    assert_eq!(error.status().map(|status| status.as_u16()), Some(status));
+    assert!(!error.is_timeout());
+    let rendered = error.to_string();
+    let HttpClientError::ResponseBodyError {
+        status: retained,
+        ref message,
+        timed_out: false,
+    } = error
+    else {
+        panic!("expected response body transport error, was {error:?}");
     };
 
+    assert_eq!(retained.as_u16(), status);
+    assert!(rendered.contains(&status.to_string()), "{rendered}");
+    assert!(rendered.contains(message), "{rendered}");
     assert!(
         message.contains("end of file before message length reached"),
         "{message}"
@@ -663,7 +674,13 @@ async fn streamed_response_url_policy_redacts_debug_and_body_errors(
     );
     assert_eq!(authorization, expected_authorization);
     assert!(
-        matches!(error, HttpClientError::TransportError(_)),
+        matches!(
+            error,
+            HttpClientError::ResponseBodyError {
+                timed_out: false,
+                ..
+            }
+        ),
         "{error:?}"
     );
 
@@ -706,13 +723,23 @@ async fn body_deadline_overrides_default_and_closes_connection() {
         .use_system_proxy(false)
         .build()
         .unwrap();
-    let result = client
+    let error = client
         .get(format!("http://{addr}/slow"), None, None, Some(1), None)
-        .await;
+        .await
+        .unwrap_err();
     assert!(
-        matches!(result, Err(HttpClientError::TimeoutError(_))),
-        "{result:?}"
+        matches!(
+            error,
+            HttpClientError::ResponseBodyError {
+                timed_out: true,
+                ..
+            }
+        ),
+        "{error:?}"
     );
+    assert_eq!(error.status().map(|status| status.as_u16()), Some(200));
+    assert!(error.is_timeout());
+    assert!(!error.to_string().contains(&addr.to_string()));
     peer.await.unwrap();
 }
 
@@ -884,10 +911,20 @@ async fn streamed_response_releases_partial_body(#[case] timeout: bool) {
 
     if timeout {
         tokio::time::sleep(Duration::from_millis(1050)).await;
-        assert!(matches!(
-            response.chunk().await,
-            Err(HttpClientError::TimeoutError(_))
-        ));
+        let error = response.chunk().await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                HttpClientError::ResponseBodyError {
+                    timed_out: true,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(error.status().map(|status| status.as_u16()), Some(200));
+        assert!(error.is_timeout());
+        assert!(!error.to_string().contains(&addr.to_string()));
     }
 
     drop(response);

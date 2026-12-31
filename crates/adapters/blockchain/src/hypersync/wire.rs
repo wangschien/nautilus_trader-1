@@ -307,7 +307,9 @@ impl RequestError {
         match self {
             Self::Http(error) => matches!(
                 error,
-                HttpClientError::TimeoutError(_) | HttpClientError::TransportError(_)
+                HttpClientError::TimeoutError(_)
+                    | HttpClientError::TransportError(_)
+                    | HttpClientError::ResponseBodyError { .. }
             ),
             Self::Status {
                 status,

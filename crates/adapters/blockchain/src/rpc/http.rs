@@ -1028,9 +1028,10 @@ fn rpc_response_preview(raw_response: &str) -> String {
 /// client does not expose the connect-phase distinction, so the conservative outcome never
 /// risks a rebroadcast. Sanitized to never carry the endpoint URL or request payload.
 fn classify_broadcast_transport_error(error: &HttpClientError) -> BroadcastError {
-    match error {
-        HttpClientError::TimeoutError(_) => BroadcastError::TimeoutAfterSend,
-        _ => BroadcastError::Failed("transport error".to_string()),
+    if error.is_timeout() {
+        BroadcastError::TimeoutAfterSend
+    } else {
+        BroadcastError::Failed("transport error".to_string())
     }
 }
 

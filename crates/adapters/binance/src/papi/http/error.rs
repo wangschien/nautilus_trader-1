@@ -153,6 +153,15 @@ impl From<HttpClientError> for BinancePapiHttpError {
     fn from(err: HttpClientError) -> Self {
         match err {
             HttpClientError::TimeoutError(msg) => Self::Timeout(msg),
+            HttpClientError::ResponseBodyError {
+                message, timed_out, ..
+            } => {
+                if timed_out {
+                    Self::Timeout(message)
+                } else {
+                    Self::NetworkError(message)
+                }
+            }
             HttpClientError::InvalidProxy(msg) | HttpClientError::ClientBuildError(msg) => {
                 Self::NetworkError(msg)
             }

@@ -193,8 +193,11 @@ impl Error {
 
     pub fn from_http_client(error: HttpClientError) -> Self {
         match error {
-            HttpClientError::TimeoutError(_) => Self::Timeout,
-            error => Self::transport(format!("HTTP client error: {error}")),
+            HttpClientError::TimeoutError(_)
+            | HttpClientError::ResponseBodyError {
+                timed_out: true, ..
+            } => Self::Timeout,
+            e => Self::transport(format!("HTTP client error: {e}")),
         }
     }
 

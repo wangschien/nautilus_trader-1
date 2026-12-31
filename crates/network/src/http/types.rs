@@ -24,7 +24,7 @@ use jiff::{Timestamp, fmt::rfc2822::DateTimeParser};
 /// An HTTP status code.
 ///
 /// Wraps [`http::StatusCode`] to reuse its validation and convenience methods.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct HttpStatus {
     inner: StatusCode,
 }

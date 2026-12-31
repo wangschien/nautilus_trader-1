@@ -20,7 +20,7 @@ use http::{HeaderMap, StatusCode};
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 
-use super::{HttpClientError, client::REQUEST_TIMEOUT_MESSAGE, error::transport_error};
+use super::{HttpClientError, HttpStatus, client::REQUEST_TIMEOUT_MESSAGE, error::transport_error};
 use crate::dst::time::Instant;
 
 /// An HTTP response whose body is consumed incrementally.
@@ -56,9 +56,10 @@ impl HttpResponseStream {
     ///
     /// Returns an error if the transport fails or the original request deadline expires.
     pub async fn chunk(&mut self) -> Result<Option<Bytes>, HttpClientError> {
+        let status = self.response.status();
         read_chunk(self.response.body_mut(), self.deadline)
             .await
-            .map_err(|e| response_error(e, self.origin.as_deref()))
+            .map_err(|e| response_error(response_body_error(e, status), self.origin.as_deref()))
     }
 }
 
@@ -104,13 +105,36 @@ pub(super) fn check_deadline(deadline: Option<Instant>) -> Result<(), HttpClient
     Ok(())
 }
 
-pub(super) fn response_error(error: HttpClientError, origin: Option<&str>) -> HttpClientError {
-    match (error, origin) {
-        (HttpClientError::TransportError(message), Some(origin)) => {
-            HttpClientError::TransportError(format!("{message} for origin ({origin})"))
+pub(super) fn response_body_error(e: HttpClientError, status: StatusCode) -> HttpClientError {
+    let timed_out = e.is_timeout();
+    match e {
+        HttpClientError::TransportError(message) | HttpClientError::TimeoutError(message) => {
+            HttpClientError::ResponseBodyError {
+                status: HttpStatus::new(status),
+                message,
+                timed_out,
+            }
         }
-        (error, _) => error,
+        e => e,
     }
+}
+
+pub(super) fn response_error(mut e: HttpClientError, origin: Option<&str>) -> HttpClientError {
+    if let (
+        HttpClientError::TransportError(message)
+        | HttpClientError::ResponseBodyError {
+            message,
+            timed_out: false,
+            ..
+        },
+        Some(origin),
+    ) = (&mut e, origin)
+    {
+        message.push_str(" for origin (");
+        message.push_str(origin);
+        message.push(')');
+    }
+    e
 }
 
 #[cfg(test)]

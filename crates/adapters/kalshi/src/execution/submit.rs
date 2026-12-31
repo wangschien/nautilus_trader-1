@@ -494,8 +494,12 @@ pub(super) fn is_rate_limited(error: &KalshiHttpError) -> bool {
 pub(super) fn classify_failure(error: &KalshiHttpError) -> CommandFailure {
     let reason = error.to_string();
     if error.is_definitely_not_sent() {
-        CommandFailure::not_sent(reason)
-    } else if matches!(
+        return CommandFailure::not_sent(reason);
+    }
+    if error.has_retained_success_status() {
+        return CommandFailure::ambiguous(reason);
+    }
+    if matches!(
         venue_code(error),
         // Kalshi answers operations on a closed or settled market with HTTP 409
         Some((400 | 401 | 403 | 409, code)) if rejection_code(code).is_some()
@@ -583,6 +587,7 @@ pub(super) mod tests {
         orders::builder::OrderTestBuilder,
         types::{Currency, Price, Quantity},
     };
+    use nautilus_network::http::{HttpClientError, HttpStatus};
     use rstest::rstest;
 
     use super::*;
@@ -912,6 +917,40 @@ pub(super) mod tests {
         };
 
         assert_eq!(classify_failure(&error), expected);
+    }
+
+    #[rstest]
+    #[case::created(Some(201), false, false, true)]
+    #[case::created_after_send(Some(201), true, true, true)]
+    #[case::unavailable(Some(503), false, false, false)]
+    #[case::bad_request(Some(400), false, false, false)]
+    #[case::no_status(None, false, false, false)]
+    fn body_read_failure_classification_preserves_response_evidence(
+        #[case] status: Option<u16>,
+        #[case] timed_out: bool,
+        #[case] after_send: bool,
+        #[case] retained_success: bool,
+    ) {
+        let message = "failed to read response body".to_string();
+        let inner = match status {
+            Some(status) => HttpClientError::ResponseBodyError {
+                status: HttpStatus::try_from(status).unwrap(),
+                message,
+                timed_out,
+            },
+            None => HttpClientError::TransportError(message),
+        };
+        let mut error = KalshiHttpError::Transport(inner);
+        if after_send {
+            error = KalshiHttpError::AfterSend(Box::new(error));
+        }
+
+        assert_eq!(error.has_retained_success_status(), retained_success);
+        assert!(error.is_retryable());
+        assert_eq!(
+            classify_failure(&error),
+            CommandFailure::ambiguous(error.to_string())
+        );
     }
 
     #[rstest]

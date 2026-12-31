@@ -407,9 +407,9 @@ impl From<HttpClientError> for HistoryHttpError {
     fn from(error: HttpClientError) -> Self {
         // Transport error text can come from the peer or contain signed request material
         match error {
-            HttpClientError::TransportError(_) | HttpClientError::TimeoutError(_) => {
-                Self::Transport
-            }
+            HttpClientError::TransportError(_)
+            | HttpClientError::TimeoutError(_)
+            | HttpClientError::ResponseBodyError { .. } => Self::Transport,
             _ => Self::Request,
         }
     }
