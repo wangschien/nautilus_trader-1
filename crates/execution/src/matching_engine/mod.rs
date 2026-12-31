@@ -4186,9 +4186,10 @@ impl OrderMatchingEngine {
         if self.market_status == MarketStatus::Open {
             // Process bids before snapshotting asks so cross-side contingencies take effect
             let actions = self.core.iterate_bids();
-            matched_order = self.process_match_actions(actions, match_mode);
+            matched_order = self.process_match_actions(actions, match_mode, aggressor_side);
             let actions = self.core.iterate_asks();
-            matched_order = self.process_match_actions(actions, match_mode) || matched_order;
+            matched_order =
+                self.process_match_actions(actions, match_mode, aggressor_side) || matched_order;
         }
 
         self.maintain_orders_after_match(timestamp_ns, matched_order);
@@ -4222,6 +4223,7 @@ impl OrderMatchingEngine {
         &mut self,
         actions: Vec<MatchAction>,
         match_mode: OrderMatchMode,
+        aggressor_side: AggressorSide,
     ) -> bool {
         let mut matched_order = false;
 
@@ -4237,7 +4239,7 @@ impl OrderMatchingEngine {
             };
 
             match action {
-                MatchAction::FillLimit(id) => self.fill_resting_limit_order(id),
+                MatchAction::FillLimit(id) => self.fill_resting_limit_order(id, aggressor_side),
                 MatchAction::TriggerStop(id) => self.trigger_stop_order(id),
             }
 
@@ -4390,12 +4392,27 @@ impl OrderMatchingEngine {
         self.decrement_queue_on_trade(price.raw(), size.raw(), aggressor_side, trade_ts_event);
     }
 
-    fn fill_resting_limit_order(&mut self, client_order_id: ClientOrderId) {
+    fn fill_resting_limit_order(
+        &mut self,
+        client_order_id: ClientOrderId,
+        aggressor_side: AggressorSide,
+    ) {
+        let resting = self.core.get_order(client_order_id);
+
+        if self.book_type == BookType::L2_MBP
+            && self.last_trade_size.is_some()
+            && let Some(order) = resting
+            && order.order_type == OrderType::Limit
+        {
+            match (aggressor_side, order.order_side) {
+                (AggressorSide::Buy, OrderSide::Buy) if !self.book.has_ask() => return,
+                (AggressorSide::Sell, OrderSide::Sell) if !self.book.has_bid() => return,
+                _ => {}
+            }
+        }
+
         // A market-to-limit remainder rests as maker after its initial taker fill
-        if self
-            .core
-            .get_order(client_order_id)
-            .is_some_and(|order| order.order_type == OrderType::MarketToLimit)
+        if resting.is_some_and(|order| order.order_type == OrderType::MarketToLimit)
             && let Some(mut order) = self.cache.borrow_mut().order_mut(&client_order_id)
         {
             order.set_matching_liquidity_side(LiquiditySide::Maker);
