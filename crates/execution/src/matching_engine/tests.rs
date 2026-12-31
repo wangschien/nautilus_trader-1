@@ -76,7 +76,7 @@ use crate::{
     matching_engine::config::{OrderMatchingEngineConfig, OrderPriorityResetPolicy},
     models::{
         fee::{FeeModel, FeeModelAny, FeeModelHandle, MakerTakerFeeModel},
-        fill::{FillModel, FillModelHandle},
+        fill::{DefaultFillModel, FillModel, FillModelHandle},
     },
 };
 
@@ -10862,4 +10862,262 @@ fn test_l2_queue_cap_config_controls(#[case] queue_position: bool, #[case] trade
         test.order("A", Some("2.000"), "0.000", "5.000");
     }
     assert!(test.engine.queue_cap_credits.is_empty());
+}
+
+impl QueueCapTest {
+    #[track_caller]
+    fn check_resting_limit(
+        &self,
+        side: OrderSide,
+        price: &str,
+        ahead: Option<&str>,
+        quantities: (&str, &str),
+        fill: Option<&str>,
+    ) {
+        let id = ClientOrderId::from("A");
+        let (filled, leaves) = quantities;
+        let (status, in_core) = {
+            let cache = self.engine.cache.borrow();
+            let order = cache.order(&id).unwrap();
+            let in_core = self.engine.core.order_exists(id);
+            eprintln!(
+                "Order {id}: status={:?}, filled={}, leaves={}, in_core={in_core}, events={:?}",
+                order.status(),
+                order.filled_qty(),
+                order.leaves_qty(),
+                self.events.borrow(),
+            );
+            (order.status(), in_core)
+        };
+
+        match fill {
+            Some(size) => self.fills(&[("A", side, price, size)]),
+            None => self.fills(&[]),
+        }
+        self.order("A", ahead, filled, leaves);
+        let expected_status = match (filled, leaves) {
+            (_, "0.000") => OrderStatus::Filled,
+            ("0.000", _) => OrderStatus::Accepted,
+            _ => OrderStatus::PartiallyFilled,
+        };
+        assert_eq!(status, expected_status);
+        assert_eq!(in_core, expected_status != OrderStatus::Filled);
+    }
+
+    #[track_caller]
+    fn check_book_touches(&self, bid: Option<&str>, ask: Option<&str>) {
+        let actual = (
+            self.engine.book.best_bid_price(),
+            self.engine.book.best_ask_price(),
+        );
+        eprintln!("Book touches (bid, ask): {actual:?}");
+        assert_eq!(actual, (bid.map(Price::from), ask.map(Price::from)));
+    }
+
+    #[track_caller]
+    fn submit_and_clear_resting_limit(&mut self, side: OrderSide, price: &str) {
+        self.submit("A", side, price, "5.000");
+        self.check_resting_limit(side, price, Some("10.000"), ("0.000", "5.000"), None);
+
+        let clear = self.level_delta(BookAction::Clear, NULL_ORDER, 0, 11);
+        self.apply_delta(&clear);
+        self.check_resting_limit(side, price, Some("0.000"), ("0.000", "5.000"), None);
+        self.check_book_touches(None, None);
+    }
+}
+
+#[rstest]
+#[case::buy(OrderSide::Buy, "100.00", AggressorSide::Buy, AggressorSide::Sell)]
+#[case::sell(OrderSide::Sell, "101.00", AggressorSide::Sell, AggressorSide::Buy)]
+fn test_l2_resting_limit_same_side_after_clear(
+    #[case] side: OrderSide,
+    #[case] price: &str,
+    #[case] wrong: AggressorSide,
+    #[case] correct: AggressorSide,
+    #[values(false, true)] consumption: bool,
+) {
+    let mut test = QueueCapTest::standard(consumption);
+    test.submit_and_clear_resting_limit(side, price);
+    let ahead = Some("0.000");
+
+    test.trade(wrong, price, "1.000", 11);
+    test.check_resting_limit(side, price, ahead, ("0.000", "5.000"), None);
+
+    test.trade(correct, price, "10.000", 11);
+    test.check_resting_limit(side, price, ahead, ("0.000", "5.000"), None);
+
+    test.trade(correct, price, "1.000", 11);
+    test.check_resting_limit(side, price, ahead, ("1.000", "4.000"), Some("1.000"));
+}
+
+#[rstest]
+#[case::buy(OrderSide::Buy, "100.00", AggressorSide::Buy, "98.00", "101.00")]
+#[case::sell(OrderSide::Sell, "101.00", AggressorSide::Sell, "103.00", "100.00")]
+fn test_l2_resting_limit_same_side_after_final_delete(
+    #[case] side: OrderSide,
+    #[case] price: &str,
+    #[case] wrong: AggressorSide,
+    #[case] farther: &str,
+    #[case] initial_opposite: &str,
+    #[values(false, true)] queue_position: bool,
+    #[values(false, true)] consumption: bool,
+) {
+    let (mut engine, cache) =
+        queue_amend_engine(BookType::L2_MBP, OrderPriorityResetPolicy::PriceChange);
+    engine.config.queue_position = queue_position;
+    let mut test = QueueCapTest::new(engine, cache, consumption);
+    let initial_ahead = queue_position.then_some("10.000");
+    let cleared_ahead = queue_position.then_some("0.000");
+    let opposite = side.opposite();
+
+    test.submit("A", side, price, "5.000");
+    test.check_resting_limit(side, price, initial_ahead, ("0.000", "5.000"), None);
+
+    for (action, level_side, level_price, size, time, ahead, quantities, fill) in [
+        (
+            BookAction::Add,
+            side,
+            farther,
+            "2.000",
+            8,
+            initial_ahead,
+            ("0.000", "5.000"),
+            None,
+        ),
+        (
+            BookAction::Delete,
+            side,
+            price,
+            "0.000",
+            9,
+            cleared_ahead,
+            ("0.000", "5.000"),
+            None,
+        ),
+        (
+            BookAction::Delete,
+            opposite,
+            initial_opposite,
+            "0.000",
+            10,
+            cleared_ahead,
+            ("0.000", "5.000"),
+            None,
+        ),
+        (
+            BookAction::Add,
+            opposite,
+            price,
+            "1.000",
+            11,
+            cleared_ahead,
+            ("1.000", "4.000"),
+            Some("1.000"),
+        ),
+        (
+            BookAction::Delete,
+            opposite,
+            price,
+            "0.000",
+            12,
+            cleared_ahead,
+            ("1.000", "4.000"),
+            None,
+        ),
+    ] {
+        let delta = test.level_delta(
+            action,
+            BookOrder::new(
+                level_side,
+                Price::from(level_price),
+                Quantity::from(size),
+                0,
+            ),
+            RecordFlag::F_LAST as u8,
+            time,
+        );
+        test.batch(vec![delta]);
+        test.check_resting_limit(side, price, ahead, quantities, fill);
+    }
+
+    match side {
+        OrderSide::Buy => test.check_book_touches(Some(farther), None),
+        OrderSide::Sell => test.check_book_touches(None, Some(farther)),
+    }
+
+    test.trade(wrong, price, "1.000", 12);
+    test.check_resting_limit(side, price, cleared_ahead, ("1.000", "4.000"), None);
+}
+
+#[rstest]
+#[case::buy(
+    OrderSide::Buy,
+    "100.00",
+    "99.00",
+    AggressorSide::Buy,
+    AggressorSide::Sell
+)]
+#[case::sell(
+    OrderSide::Sell,
+    "101.00",
+    "102.00",
+    AggressorSide::Sell,
+    AggressorSide::Buy
+)]
+fn test_l2_resting_limit_trade_through_direction(
+    #[case] side: OrderSide,
+    #[case] price: &str,
+    #[case] through: &str,
+    #[case] wrong: AggressorSide,
+    #[case] correct: AggressorSide,
+) {
+    let mut test = QueueCapTest::standard(false);
+    test.engine.set_fill_model(FillModelHandle::new(
+        DefaultFillModel::new(0.0, 0.0, Some(42)).unwrap(),
+    ));
+    test.submit_and_clear_resting_limit(side, price);
+    let ahead = Some("0.000");
+
+    test.trade(wrong, through, "1.000", 11);
+    test.check_resting_limit(side, price, ahead, ("0.000", "5.000"), None);
+
+    test.trade(correct, through, "1.000", 12);
+    test.check_resting_limit(side, price, ahead, ("1.000", "4.000"), Some("1.000"));
+}
+
+#[rstest]
+#[case::buy(OrderSide::Buy, "100.00", "99.00", AggressorSide::Sell)]
+#[case::sell(OrderSide::Sell, "101.00", "102.00", AggressorSide::Buy)]
+fn test_l2_resting_limit_trade_and_book_controls(
+    #[case] side: OrderSide,
+    #[case] price: &str,
+    #[case] through: &str,
+    #[case] correct: AggressorSide,
+) {
+    let mut test = QueueCapTest::standard(true);
+    test.submit_and_clear_resting_limit(side, price);
+    let ahead = Some("0.000");
+
+    test.engine.set_fill_model(FillModelHandle::new(
+        DefaultFillModel::new(0.0, 0.0, Some(42)).unwrap(),
+    ));
+    test.trade(correct, price, "1.000", 12);
+    test.check_resting_limit(side, price, ahead, ("0.000", "5.000"), None);
+
+    test.engine.set_fill_model(FillModelHandle::default());
+    test.trade(correct, price, "1.000", 13);
+    test.check_resting_limit(side, price, ahead, ("1.000", "4.000"), Some("1.000"));
+
+    test.trade(AggressorSide::NoAggressor, price, "0.500", 14);
+    test.check_resting_limit(side, price, ahead, ("1.500", "3.500"), Some("0.500"));
+
+    test.delta(BookAction::Add, side.opposite(), through, "1.000", 15);
+    test.check_resting_limit(side, price, ahead, ("2.500", "2.500"), Some("1.000"));
+
+    test.delta(BookAction::Delete, side.opposite(), through, "0.000", 16);
+    test.check_resting_limit(side, price, ahead, ("2.500", "2.500"), None);
+    test.check_book_touches(None, None);
+
+    test.trade(correct, price, "8.000", 17);
+    test.check_resting_limit(side, price, None, ("5.000", "0.000"), Some("2.500"));
 }
