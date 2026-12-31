@@ -695,13 +695,12 @@ async fn rejected_subscribe_retains_intent_without_immediate_retry(#[case] code:
         client.subscribe(book()).unwrap();
         let connecting = client.clone();
         let connect = task::spawn(async move { connecting.connect().await });
-        assert_eq!(
-            event(&mut events).await,
-            KalshiWsEvent::Error {
-                generation: 0,
-                message: format!("Kalshi WebSocket protocol error {code}")
-            }
-        );
+        let rejection = frame(&format!("limit_{code}"));
+        if code == 26 {
+            expect_decoded(&mut events, 0, &rejection).await;
+        } else {
+            expect_rejection(&mut events, 0, code, &rejection).await;
+        }
         assert!(!client.is_active());
         let error = connect.await.unwrap().unwrap_err();
         assert_eq!(
@@ -710,6 +709,13 @@ async fn rejected_subscribe_retains_intent_without_immediate_retry(#[case] code:
         );
         rejected_tx.send(()).unwrap();
         checked_rx.await.unwrap();
+
+        if code == 26 {
+            assert_eq!(
+                events.try_recv(),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+            );
+        }
         client.connect().await.unwrap();
         until_ready(&mut events, 1).await;
         assert_eq!(
@@ -1267,11 +1273,13 @@ async fn managed_replay_skips_recovery_for_market_limit_or_removed_demand(#[case
 
             let wire = subscribe_rejection(code, 2);
             socket.send(Message::text(wire.clone())).await.unwrap();
-            expect_rejection(&mut events, 1, code, &wire).await;
             if code == 26 {
+                expect_decoded(&mut events, 1, &wire).await;
                 assert!(!client.is_active());
                 expect_heartbeat_pong(&mut socket).await;
                 client.unsubscribe(&book).unwrap();
+            } else {
+                expect_rejection(&mut events, 1, code, &wire).await;
             }
 
             assert_eq!(

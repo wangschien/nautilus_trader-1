@@ -1766,14 +1766,22 @@ mod tests {
         sync::{Barrier, atomic::AtomicUsize},
     };
 
+    use futures_util::SinkExt;
     use nautilus_common::testing::wait_until_async;
     use nautilus_core::UnixNanos;
     use nautilus_model::{
         data::{BookOrder, TradeTick},
-        enums::{BookAction, InstrumentCloseType, MarketStatusAction, OrderSide},
+        enums::{AggressorSide, BookAction, InstrumentCloseType, MarketStatusAction, OrderSide},
+        identifiers::TradeId,
+        types::{Price, Quantity},
     };
     use rstest::rstest;
     use serde_json::Value;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+    use tokio_tungstenite::{WebSocketStream, accept_async, tungstenite::Message};
 
     use super::*;
     use crate::{
@@ -1824,6 +1832,250 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/tests/common/data_peer.rs"
         ));
+    }
+
+    async fn without_replacement(listener: &TcpListener, operation: impl Future<Output = ()>) {
+        tokio::select! {
+            biased;
+            connection = listener.accept() => panic!("unexpected replacement connection: {connection:?}"),
+            () = operation => {},
+        }
+
+        // Fence connection attempts that have reached the listener ahead of the probe
+        let probe = async {
+            let mut stream = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            stream.write_all(&[0]).await.unwrap();
+            stream.flush().await.unwrap();
+        };
+        let accept = async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            assert_eq!(
+                stream.read_u8().await.unwrap(),
+                0,
+                "unexpected connection before completion probe"
+            );
+        };
+        tokio::join!(probe, accept);
+    }
+
+    async fn data_peer_subscribe(socket: &mut WebSocketStream<TcpStream>, params: Value) -> u64 {
+        let Some(Ok(Message::Text(text))) = socket.next().await else {
+            panic!("expected a subscribe command");
+        };
+        let command: Value = serde_json::from_str(&text).unwrap();
+        let request_id = command["id"].as_u64().unwrap();
+        assert_eq!(
+            command,
+            serde_json::json!({
+                "id": request_id, "cmd": "subscribe", "params": params,
+            })
+        );
+        request_id
+    }
+
+    async fn send_data_peer_frame(socket: &mut WebSocketStream<TcpStream>, frame: Value) {
+        socket.send(Message::text(frame.to_string())).await.unwrap();
+    }
+
+    async fn next_established_feed_event(
+        socket: &mut WebSocketStream<TcpStream>,
+        events: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+    ) -> DataEvent {
+        tokio::select! {
+            biased;
+            frame = socket.next() => panic!("unexpected established socket activity: {frame:?}"),
+            event = events.recv() => event.unwrap(),
+        }
+    }
+
+    async fn assert_established_trade(
+        socket: &mut WebSocketStream<TcpStream>,
+        events: &mut tokio::sync::mpsc::UnboundedReceiver<DataEvent>,
+        instrument_id: InstrumentId,
+        sid: u64,
+        seq: u64,
+        mut payload: Value,
+    ) {
+        let expected_id = format!("e8cb18d4-8b99-40d3-9fce-{seq:012}");
+        payload["trade_id"] = expected_id.as_str().into();
+        send_data_peer_frame(
+            socket,
+            serde_json::json!({
+                "type": "trade", "sid": sid, "seq": seq, "msg": payload,
+            }),
+        )
+        .await;
+        let DataEvent::Data(Data::Trade(tick)) = next_established_feed_event(socket, events).await
+        else {
+            panic!("expected the trade boundary");
+        };
+        assert_eq!(tick.instrument_id, instrument_id);
+        assert_eq!(tick.price, Price::from("0.123456"));
+        assert_eq!(tick.size, Quantity::from("7.25"));
+        assert_eq!(tick.aggressor_side, AggressorSide::Sell);
+        assert_eq!(tick.trade_id, TradeId::new(expected_id));
+        assert_eq!(tick.ts_event, UnixNanos::from(1_700_000_123_456_000_000));
+    }
+
+    #[tokio::test]
+    async fn rejected_book_market_limit_preserves_established_feeds() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let peer = peer::Peer::new().await;
+            let values: Value =
+                serde_json::from_str(include_str!("../test_data/instruments.json")).unwrap();
+            let mut market = values["definitions"]["live"]["market"].clone();
+            market["close_time"] = "2099-01-01T00:00:00Z".into();
+            market["latest_expiration_time"] = "2099-01-02T00:00:00Z".into();
+            *peer.market.lock().unwrap() = Some(market);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut config = peer.config.clone();
+            config.base_url_ws = Some(format!("ws://{}/trade-api/ws/v2", listener.local_addr().unwrap()).into());
+            let id = parse_instrument_id("KXBTC15M-26OCT162345-45").unwrap();
+            let ticker = id.symbol.as_str();
+            let (sender, mut events) = tokio::sync::mpsc::unbounded_channel();
+            let mut client = KalshiDataClient::new(*KALSHI_CLIENT_ID, config, vec![id], sender.into()).unwrap();
+            client.subscribe_quotes(SubscribeQuotes::new(
+                id, Some(*KALSHI_CLIENT_ID), None, UUID4::new(), UnixNanos::from(1), None, None,
+            )).unwrap();
+            client.subscribe_trades(SubscribeTrades::new(
+                id, Some(*KALSHI_CLIENT_ID), None, UUID4::new(), UnixNanos::from(1), None, None,
+            )).unwrap();
+            client.subscribe_instrument_status(SubscribeInstrumentStatus::new(
+                id, Some(*KALSHI_CLIENT_ID), None, UUID4::new(), UnixNanos::from(1), None, None,
+            )).unwrap();
+
+            let lifecycle_sid = 11;
+            let ticker_sid = 12;
+            let trade_sid = 13;
+            let (connected, mut socket) = tokio::join!(client.connect(), async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut socket = accept_async(stream).await.unwrap();
+                without_replacement(&listener, async {
+                    for (channel, sid, params) in [
+                        ("market_lifecycle_v2", lifecycle_sid, serde_json::json!({"channels": ["market_lifecycle_v2"]})),
+                        ("ticker", ticker_sid, serde_json::json!({
+                            "channels": ["ticker"], "market_tickers": [ticker], "send_initial_snapshot": true,
+                        })),
+                        ("trade", trade_sid, serde_json::json!({
+                            "channels": ["trade"], "market_tickers": [ticker],
+                        })),
+                    ] {
+                        let request_id = data_peer_subscribe(&mut socket, params).await;
+                        send_data_peer_frame(&mut socket, serde_json::json!({
+                            "type": "subscribed", "id": request_id, "msg": {"channel": channel, "sid": sid},
+                        })).await;
+                    }
+                }).await;
+                socket
+            });
+            connected.unwrap();
+
+            without_replacement(&listener, async {
+                let DataEvent::Data(Data::Instrument(definition)) =
+                    next_established_feed_event(&mut socket, &mut events).await else {
+                        panic!("expected bootstrap definition");
+                    };
+                assert_eq!(definition.id(), id);
+                let DataEvent::Data(Data::InstrumentStatus(status)) =
+                    next_established_feed_event(&mut socket, &mut events).await else {
+                        panic!("expected bootstrap status");
+                    };
+                assert_eq!(status.instrument_id, id);
+                assert!(client.is_connected());
+                let ws_client = client.ws_client.as_ref().unwrap().clone();
+                let epoch = ws_client.connection_epoch().unwrap();
+                let baseline = client.session_tasks.len();
+                assert_eq!(baseline, 1);
+
+                client.subscribe_book_deltas(SubscribeBookDeltas::new(
+                    id, BookType::L2_MBP, Some(*KALSHI_CLIENT_ID), None, UUID4::new(),
+                    UnixNanos::from(1), None, true, None, None,
+                )).unwrap();
+                let book_request = data_peer_subscribe(&mut socket, serde_json::json!({
+                    "channels": ["orderbook_delta"], "market_tickers": [ticker], "use_yes_price": true,
+                })).await;
+                send_data_peer_frame(&mut socket, serde_json::json!({
+                    "type": "error", "id": book_request,
+                    "msg": {"code": 26, "msg": "Subscription market limit exceeded"},
+                })).await;
+
+                let market_data: Value =
+                    serde_json::from_str(include_str!("../test_data/market_data.json")).unwrap();
+                assert_established_trade(&mut socket, &mut events, id, trade_sid, 1, market_data["trade"].clone()).await;
+                assert!(!client.is_connected(), "rejected book demand is still pending");
+                assert!(events.try_recv().is_err());
+                let spawner = client.session_tasks.spawner().unwrap();
+                for _ in 0..2 {
+                    client.books.monitor(&ws_client, &spawner);
+                    assert_eq!(client.session_tasks.len(), baseline, "rejection admitted a book recovery task");
+                }
+
+                send_data_peer_frame(&mut socket, serde_json::json!({
+                    "type": "ticker", "sid": ticker_sid, "seq": 1, "msg": market_data["ticker"],
+                })).await;
+                let DataEvent::Data(Data::Quote(tick)) =
+                    next_established_feed_event(&mut socket, &mut events).await else {
+                        panic!("expected ticker quote");
+                    };
+                assert_eq!(tick.instrument_id, id);
+                assert_eq!(tick.bid_price, Price::from("0.123456"));
+                assert_eq!(tick.ask_price, Price::from("0.789123"));
+                assert_eq!(tick.bid_size, Quantity::from("3.25"));
+                assert_eq!(tick.ask_size, Quantity::from("6.75"));
+                assert_eq!(tick.ts_event, UnixNanos::from(1_700_000_123_789_000_000));
+                assert_established_trade(&mut socket, &mut events, id, trade_sid, 2, market_data["trade"].clone()).await;
+
+                let lifecycle: Value =
+                    serde_json::from_str(include_str!("../test_data/lifecycle.json")).unwrap();
+                let mut pause = lifecycle["frames"][2].clone();
+                pause["type"] = "market_lifecycle_v2".into();
+                pause["sid"] = lifecycle_sid.into();
+                let ts_event = pause["sending_ts_ms"].as_u64().unwrap() * 1_000_000;
+                send_data_peer_frame(&mut socket, pause).await;
+                let DataEvent::Data(Data::Instrument(definition)) =
+                    next_established_feed_event(&mut socket, &mut events).await else {
+                        panic!("expected updated lifecycle definition");
+                    };
+                assert_eq!(definition.id(), id);
+                let DataEvent::Data(Data::InstrumentStatus(status)) =
+                    next_established_feed_event(&mut socket, &mut events).await else {
+                        panic!("expected paused market status");
+                    };
+                assert_eq!(status.instrument_id, id);
+                assert_eq!(status.action, MarketStatusAction::Pause);
+                assert_eq!(status.reason.unwrap().as_str(), "inactive");
+                assert_eq!(status.is_trading, Some(false));
+                assert_eq!(status.is_quoting, Some(false));
+                assert_eq!(status.ts_event.as_u64(), ts_event);
+
+                client.unsubscribe_book_deltas(&UnsubscribeBookDeltas::new(
+                    id, Some(*KALSHI_CLIENT_ID), None, UUID4::new(), UnixNanos::from(1), None, None,
+                )).unwrap();
+                assert_established_trade(&mut socket, &mut events, id, trade_sid, 3, market_data["trade"].clone()).await;
+                assert!(client.is_connected());
+                assert_eq!(ws_client.connection_epoch(), Some(epoch));
+                assert_eq!(client.session_tasks.len(), baseline);
+
+                let payload = b"established feeds".to_vec();
+                socket.send(Message::Ping(payload.clone().into())).await.unwrap();
+                tokio::select! {
+                    biased;
+                    event = events.recv() => panic!("unexpected data event before shutdown: {event:?}"),
+                    frame = socket.next() => assert_eq!(frame.unwrap().unwrap(), Message::Pong(payload.into())),
+                }
+            }).await;
+
+            without_replacement(&listener, async {
+                let (result, ()) = tokio::join!(client.disconnect(), async {
+                    let frame = socket.next().await;
+                    assert!(matches!(frame, Some(Ok(Message::Close(_)))), "expected requested shutdown: {frame:?}");
+                });
+                result.unwrap();
+            }).await;
+            assert!(events.try_recv().is_err());
+        }).await.unwrap();
     }
 
     #[tokio::test]
