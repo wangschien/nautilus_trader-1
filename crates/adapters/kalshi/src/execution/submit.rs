@@ -206,6 +206,9 @@ impl Submission {
                         };
                         let evidence = bytes.map(create_response_evidence).transpose();
                         let disqualified = result.is_ok()
+                            || result
+                                .as_ref()
+                                .is_err_and(KalshiHttpError::has_retained_success_status)
                             || match &evidence {
                                 Err(_) => true,
                                 Ok(evidence) => evidence

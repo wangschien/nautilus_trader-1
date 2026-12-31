@@ -4074,6 +4074,7 @@ pub(super) mod tests {
         orders::builder::OrderTestBuilder,
         types::{Money, Price},
     };
+    use nautilus_network::http::{HttpClientError, HttpStatus};
     use rstest::rstest;
     use serde_json::Value;
 
@@ -4081,6 +4082,7 @@ pub(super) mod tests {
     use crate::{
         execution::account::ReservationId,
         http::{
+            error::KalshiHttpError,
             models::{BookSide, Event, Field, Fill, FixedPoint, Market, OutcomeSide},
             parse::parse_instrument,
         },
@@ -4626,6 +4628,51 @@ pub(super) mod tests {
     }
 
     #[rstest]
+    #[case::retained_created(Some(201), None)]
+    #[case::no_status(None, Some(true))]
+    fn post_only_cross_body_read_failure(
+        #[case] status: Option<u16>,
+        #[case] expected_ambiguity: Option<bool>,
+    ) {
+        let (mut submission, mut output, _refresh) =
+            cross_submission("body-read-failure", false, false, true);
+        let client = submission.order.client_order_id();
+        admit_cross(&mut submission);
+        assert!(!submission.state.lock().unwrap().single_creates[&client].ambiguous);
+        while output.try_recv().is_ok() {}
+
+        let error = match status {
+            Some(status) => HttpClientError::ResponseBodyError {
+                status: HttpStatus::try_from(status).unwrap(),
+                message: "response body interrupted".to_owned(),
+                timed_out: false,
+            },
+            None => HttpClientError::TransportError("connection interrupted".to_owned()),
+        };
+        assert!(!submission.resolve_outcome(
+            Err(KalshiHttpError::Transport(error)),
+            Some(submit::SingleCreateBody(None)),
+        ));
+
+        {
+            let mut state = submission.state.lock().unwrap();
+            assert_eq!(
+                state.single_creates.get(&client).map(|e| e.ambiguous),
+                expected_ambiguity
+            );
+            cross_notice(&mut state, cross_wire(&submission.order, "cross-recovery"));
+        }
+        cross_oracle(
+            &submission,
+            &mut output,
+            &RecoverySources::default(),
+            &empty_cross_snapshot(),
+            expected_ambiguity == Some(true),
+            false,
+        );
+    }
+
+    #[rstest]
     #[case::decode(false, false, "{", None, false)]
     #[case::response(true, false, "{}", None, true)]
     #[case::wrapped_decode(false, true, "{}", Some(b"{".as_slice()), false)]
@@ -4638,7 +4685,7 @@ pub(super) mod tests {
         #[case] original: Option<&[u8]>,
         #[case] qualifies: bool,
     ) {
-        use crate::http::error::{KalshiHttpError, ResponseEvidence};
+        use crate::http::error::ResponseEvidence;
 
         let (mut submission, mut output, _refresh) =
             cross_submission("retained", false, false, true);
