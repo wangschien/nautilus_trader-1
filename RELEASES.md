@@ -15,6 +15,9 @@ Released on TBD (UTC).
 - Added optional `max_quote_age_ns` for aggregated spread leg quotes (#6004), thanks @faysou
 - Added support for Binance Global Spot order book snapshots up to 7,500 levels per side
 - Added FinFeed WebSocket streaming for live Polymarket and Kalshi quotes and trades
+- Added Parquet catalog support and Python constructors for `GridNewsEvent` and `GridNewsSource`
+- Added `GridNewsEvent.withheld` to mark historical items that GridNews withholds from its stream
+- Added value equality, hashing, and `repr` for Python `GridNewsEvent` and `GridNewsSource`
 
 ### Breaking Changes
 
@@ -26,12 +29,15 @@ Released on TBD (UTC).
 - Renamed `Position::inverse_gross_pnl_closed` to `gross_pnl_closed`
 - Changed position `realized_return` to divide total closing PnL by the entry value of the closed quantity
 - Changed order, fill, and mass-status Arrow columns; migrate catalogs before filtering on new columns
+- Changed `Strategy` facade, timer, denial, and pending-marker overrides to direct calls; enforce limits in risk engine
+- Changed `ExecutionAlgorithm` command routing to bypass `execute` overrides; implement `on_order` or `on_order_list`
 - Changed Python `StrategyConfig` argument order after `market_exit_reduce_only`; pass later arguments by keyword
 - Changed exhaustive `RiskEngineConfig`/`LiveRiskEngineConfig` literals to require `initial_trading_state` (`Active`)
 - Changed Python `FillReport` and `OrderStatusReport` `to_dict()["avg_px"]` to `str | None`. Parse `str` with `Decimal`
 - Changed Python `ExecutionMassStatus.to_dict()` to encode nested `avg_px` values as strings when set
 - Changed Python `@customdataclass` `to_dict()` to encode set `Decimal` fields as `str`; parse `str` with `Decimal`
 - Changed exhaustive `FinFeedDataClientConfig` literals to require `ws` (use `..Default::default()`)
+- Changed exhaustive `GridNewsEvent` literals to require `withheld`
 
 ### Security
 
@@ -54,6 +60,9 @@ Released on TBD (UTC).
 - Fixed Parquet consolidation and migration rejecting Arrow records written back from a catalog query
 - Fixed Python `LiveNode` runs omitting the underlying cause of reconciliation and component startup failures
 - Fixed Python `@customdataclass` JSON, Arrow, and Parquet catalog round trips for `Decimal` fields
+- Fixed Python `OrderTriggered` and `OrderModifyRejected` `to_dict()` encoding unset IDs as `"None"`
+- Fixed Python `AccountState` `to_dict()` encoding unset `base_currency` as `"None"`; `from_dict()` accepts both
+- Fixed Python `InstrumentClose.__repr__` returning `InstrumentStatus` instead of `InstrumentClose`
 - Fixed recurring calendar time bar schedules drifting off the calendar grid (#6002), thanks @faysou
 - Fixed reconciliation replacing valid fills after position flips (#6003), thanks @yutianjiang39
 - Fixed `next_bid_price` and `next_ask_price` to return `None` on decimal overflow without a tick scheme
@@ -62,6 +71,7 @@ Released on TBD (UTC).
 - Fixed `NautilusDataType` round trips for custom type names beginning with `Custom:`
 - Fixed FFI `quote_tick_eq` aborting on unequal quotes instead of returning `0`
 - Fixed `StopOrderAny::stop_px` returning `activation_price` after trailing stop activation
+- Fixed `nautilus-testkit` placing downloaded files at the target path before checksum verification
 - Fixed Binance Spot sending `icebergQty` when `display_qty` is not below the order quantity
 - Fixed Binance book snapshot and bulk instrument requests hanging on failure or cancellation
 - Fixed Binance trade, bar, and open interest requests hanging on failure or cancellation
@@ -113,6 +123,8 @@ Released on TBD (UTC).
 - Optimized memory use when encoding small batches of records from JSON to Arrow
 - Refined order, position, order book, account, and DeFi pool internals in the domain model
 - Refined `DataTester` subscriptions, `ExecTester` order handling, and download checksum checks
+- Refined backtest engine, simulated exchange, and simulation module internals
+- Refined Databento live session handling, historical range queries, and DBN record dispatch
 - Improved test coverage for Hyperliquid compact `l2` depth-only stream recovery
 - Improved Kalshi resting order recovery query reuse and test coverage (#6046), thanks @wangschien
 - Added deterministic simulation tests for Lighter market data and order execution
