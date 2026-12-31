@@ -9563,6 +9563,7 @@ mod tests {
                 let mut state = private.state.lock().unwrap();
                 let cash = (case == 41).then(|| StartupCash::new(nanos(at(-5))));
                 state.activate_recovery(token.clone(), cash).unwrap();
+
                 if case == 41 {
                     None
                 } else {
