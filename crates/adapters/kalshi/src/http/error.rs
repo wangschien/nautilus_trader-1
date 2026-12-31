@@ -127,7 +127,9 @@ impl KalshiHttpError {
             Self::AfterSend(source) => source.is_retryable(),
             Self::Status(500 | 502..=504) => true,
             Self::Transport(
-                HttpClientError::TransportError(_) | HttpClientError::TimeoutError(_),
+                HttpClientError::TransportError(_)
+                | HttpClientError::TimeoutError(_)
+                | HttpClientError::ResponseBodyError { .. },
             ) => true,
             Self::Http {
                 status: 500 | 502..=504,
@@ -214,6 +216,18 @@ impl KalshiHttpError {
                     ..
                 }
         )
+    }
+
+    /// Returns whether a body read failed after receiving a success status.
+    ///
+    /// A retained success status disqualifies notice-based rejection.
+    #[must_use]
+    pub fn has_retained_success_status(&self) -> bool {
+        match self {
+            Self::Transport(e) => e.status().is_some_and(|status| status.is_success()),
+            Self::AfterSend(e) => e.has_retained_success_status(),
+            _ => false,
+        }
     }
 }
 

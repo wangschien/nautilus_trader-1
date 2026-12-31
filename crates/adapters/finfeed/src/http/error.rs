@@ -101,8 +101,14 @@ impl Error {
 impl From<HttpClientError> for Error {
     fn from(e: HttpClientError) -> Self {
         match e {
-            HttpClientError::TransportError(_) => Self::Transport,
-            HttpClientError::TimeoutError(_) => Self::Timeout,
+            HttpClientError::TransportError(_)
+            | HttpClientError::ResponseBodyError {
+                timed_out: false, ..
+            } => Self::Transport,
+            HttpClientError::TimeoutError(_)
+            | HttpClientError::ResponseBodyError {
+                timed_out: true, ..
+            } => Self::Timeout,
             _ => Self::Configuration,
         }
     }

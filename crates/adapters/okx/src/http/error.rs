@@ -163,7 +163,9 @@ impl OKXHttpError {
         matches!(
             self,
             Self::HttpClientError(
-                HttpClientError::TransportError(_) | HttpClientError::TimeoutError(_)
+                HttpClientError::TransportError(_)
+                    | HttpClientError::TimeoutError(_)
+                    | HttpClientError::ResponseBodyError { .. }
             ) | Self::RetryableOkxError { .. }
                 | Self::RetryableStatus { .. }
                 | Self::OperationTimeout { .. }

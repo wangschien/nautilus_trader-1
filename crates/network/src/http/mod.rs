@@ -44,11 +44,12 @@
 //! precedence over ambient lookup. Passing `use_system_proxy(false)` disables ambient lookup, so
 //! requests route directly only when `proxy_url` is unset.
 //!
-//! HTTP status errors remain [`HttpResponse`] values for adapter-specific handling. The transport
-//! retries requests canceled before transmission on reused connections, and allows two retries for
-//! remote HTTP/2 `GOAWAY(NO_ERROR)` or `REFUSED_STREAM` errors. Other transport failures and HTTP
-//! status codes do not trigger retries. Adapters can apply [`crate::retry::RetryManager`] when the
-//! operation and venue error are safe to retry.
+//! HTTP status errors remain [`HttpResponse`] values for adapter-specific handling.
+//! Transport failures and timeouts while reading a response body retain its HTTP status.
+//! The transport retries requests canceled before transmission on reused connections, and allows
+//! two retries for remote HTTP/2 `GOAWAY(NO_ERROR)` or `REFUSED_STREAM` errors. Other transport
+//! failures and HTTP status codes do not trigger retries. Adapters can apply
+//! [`crate::retry::RetryManager`] when the operation and venue error are safe to retry.
 //!
 //! # Connection and response policy
 //!

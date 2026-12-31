@@ -310,10 +310,15 @@ mod tests {
                 request.abort();
                 assert!(request.await.unwrap_err().is_cancelled());
             } else {
-                assert!(
-                    matches!(request.await.unwrap(), Err(HttpClientError::TimeoutError(message))
-                    if message == "simulated request deadline elapsed")
-                );
+                assert!(matches!(
+                    request.await.unwrap(),
+                    Err(HttpClientError::ResponseBodyError {
+                        status,
+                        message,
+                        timed_out: true,
+                    }) if status.as_u16() == 200
+                        && message == "simulated request deadline elapsed"
+                ));
             }
 
             peer.await.unwrap();

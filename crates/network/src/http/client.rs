@@ -31,7 +31,7 @@ use ustr::Ustr;
 
 use super::{
     HttpClientError, HttpResponse, HttpResponseStream, HttpStatus,
-    stream::{check_deadline, read_chunk, response_error},
+    stream::{check_deadline, read_chunk, response_body_error, response_error},
 };
 use crate::ratelimiter::{RateLimiter, clock::MonotonicClock, quota::Quota};
 
@@ -878,7 +878,10 @@ impl InnerHttpClient {
         }
 
         let mut buf = bytes::BytesMut::new();
-        while let Some(chunk) = read_chunk(&mut body, deadline).await? {
+        while let Some(chunk) = read_chunk(&mut body, deadline)
+            .await
+            .map_err(|e| response_body_error(e, parts.status))?
+        {
             if chunk.len() > max - buf.len() {
                 return Err(HttpClientError::Error(format!(
                     "HTTP response body exceeds maximum of {max} bytes",
@@ -1543,12 +1546,22 @@ mod tests {
     async fn test_body_ready_at_deadline_is_rejected() {
         let client = inner_client();
         let response = http::Response::new(Full::new(Bytes::from_static(b"ready")));
-        let result = client
+        let error = client
             .consume_response(response, Some(crate::dst::time::Instant::now()), false)
-            .await;
+            .await
+            .unwrap_err();
         assert!(
-            matches!(result, Err(HttpClientError::TimeoutError(message)) if message == REQUEST_TIMEOUT_MESSAGE)
+            matches!(
+                error,
+                HttpClientError::ResponseBodyError {
+                    ref message,
+                    timed_out: true,
+                    ..
+                } if message == REQUEST_TIMEOUT_MESSAGE
+            ),
+            "{error:?}"
         );
+        assert_eq!(error.status().map(|status| status.as_u16()), Some(200));
     }
 
     #[tokio::test]
@@ -2022,10 +2035,13 @@ mod tests {
             .send_request(Method::GET, url, None, None, None, Some(1))
             .await;
 
+        let error = result.unwrap_err();
         assert!(
-            matches!(&result, Err(HttpClientError::TimeoutError(_))),
-            "Expected a timeout error, was: {result:?}"
+            matches!(error, HttpClientError::TimeoutError(_)),
+            "{error:?}"
         );
+        assert_eq!(error.status().map(|status| status.as_u16()), None);
+        assert!(error.is_timeout());
     }
 
     #[rstest]
@@ -2262,6 +2278,8 @@ mod tests {
             matches!(error, HttpClientError::TransportError(_)),
             "{error:?}"
         );
+        assert_eq!(error.status().map(|status| status.as_u16()), None);
+        assert!(!error.is_timeout());
 
         for rendered in [error.to_string(), format!("{error:?}")] {
             assert!(!rendered.contains(USERINFO_SECRET));

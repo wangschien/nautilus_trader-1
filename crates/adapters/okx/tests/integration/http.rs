@@ -8411,7 +8411,11 @@ async fn test_place_order_truncated_response_is_ambiguous_transport_failure() {
 
     assert!(matches!(
         &error,
-        OKXHttpError::HttpClientError(HttpClientError::TransportError(_))
+        OKXHttpError::HttpClientError(HttpClientError::ResponseBodyError {
+            status,
+            timed_out: false,
+            ..
+        }) if status.as_u16() == 200
     ));
     assert!(matches!(
         classify_okx_http_failure(&error),

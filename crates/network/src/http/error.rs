@@ -17,6 +17,8 @@
 
 use std::error::Error;
 
+use super::HttpStatus;
+
 /// Errors returned by the HTTP client.
 ///
 /// Includes generic transport errors, timeouts, and proxy configuration errors.
@@ -31,11 +33,43 @@ pub enum HttpClientError {
     #[error("HTTP request timed out: {0}")]
     TimeoutError(String),
 
+    /// Transport failure or timeout after receiving response headers.
+    #[error("HTTP response body error ({}): {message}", .status.as_u16())]
+    ResponseBodyError {
+        status: HttpStatus,
+        message: String,
+        timed_out: bool,
+    },
+
     #[error("Invalid proxy URL: {0}")]
     InvalidProxy(String),
 
     #[error("Failed to build HTTP client: {0}")]
     ClientBuildError(String),
+}
+
+impl HttpClientError {
+    /// Returns the status received before a response body read failed.
+    #[must_use]
+    pub fn status(&self) -> Option<HttpStatus> {
+        match self {
+            Self::ResponseBodyError { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
+    /// Returns whether the failure was a timeout.
+    #[must_use]
+    pub fn is_timeout(&self) -> bool {
+        matches!(
+            self,
+            Self::TimeoutError(_)
+                | Self::ResponseBodyError {
+                    timed_out: true,
+                    ..
+                }
+        )
+    }
 }
 
 impl From<String> for HttpClientError {

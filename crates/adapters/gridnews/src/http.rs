@@ -548,9 +548,9 @@ impl PageError {
 impl From<HttpClientError> for PageError {
     fn from(e: HttpClientError) -> Self {
         match e {
-            HttpClientError::TransportError(_) | HttpClientError::TimeoutError(_) => {
-                Self::Transport
-            }
+            HttpClientError::TransportError(_)
+            | HttpClientError::TimeoutError(_)
+            | HttpClientError::ResponseBodyError { .. } => Self::Transport,
             _ => Self::Request,
         }
     }

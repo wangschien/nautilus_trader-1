@@ -139,7 +139,10 @@ impl Error {
     /// Map HTTP client errors to appropriate error types
     pub fn from_http_client(error: HttpClientError) -> Self {
         match error {
-            HttpClientError::TimeoutError(_) => Self::Timeout,
+            HttpClientError::TimeoutError(_)
+            | HttpClientError::ResponseBodyError {
+                timed_out: true, ..
+            } => Self::Timeout,
             e => Self::transport(format!("HTTP client error: {e}")),
         }
     }

@@ -574,7 +574,10 @@ impl AxRawHttpClient {
                 .await
                 .map_err(|e| {
                     let message = match e {
-                        HttpClientError::TimeoutError(_) => "Authentication request timed out",
+                        HttpClientError::TimeoutError(_)
+                        | HttpClientError::ResponseBodyError {
+                            timed_out: true, ..
+                        } => "Authentication request timed out",
                         _ => "Authentication HTTP request failed",
                     };
 

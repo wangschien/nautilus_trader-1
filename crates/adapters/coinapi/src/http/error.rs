@@ -53,7 +53,9 @@ impl Error {
     pub fn is_retryable(&self) -> bool {
         match self {
             Self::Transport(
-                HttpClientError::TransportError(_) | HttpClientError::TimeoutError(_),
+                HttpClientError::TransportError(_)
+                | HttpClientError::TimeoutError(_)
+                | HttpClientError::ResponseBodyError { .. },
             )
             | Self::Retry(RetryError::OperationTimeout { .. }) => true,
             Self::Http { status, .. } | Self::Venue { status, .. } => {
