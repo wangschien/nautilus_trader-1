@@ -11964,7 +11964,7 @@ fn dispatch_pending_change(
     );
 
     if mode == "cancel" {
-        let mut pending = OrderPendingCancel::new(
+        let pending = OrderPendingCancel::new(
             trader,
             strategy,
             instrument,
@@ -11975,11 +11975,12 @@ fn dispatch_pending_change(
             now,
             false,
             venue,
+            Some(command_id),
         );
-        pending.causation_id = Some(command_id);
         AsyncRunner::handle_exec_event(ExecutionEvent::Order(OrderEventAny::PendingCancel(
             pending,
         )));
+
         let command = CancelOrder::new(
             trader,
             Some(harness.client_id()),
@@ -11989,6 +11990,7 @@ fn dispatch_pending_change(
             venue,
             command_id,
             now,
+            None,
             None,
             None,
         );
@@ -12008,7 +12010,8 @@ fn dispatch_pending_change(
             _ => unreachable!(),
         };
         let price = (mode == "price").then(|| Price::from("0.500000"));
-        let mut pending = OrderPendingUpdate::new(
+
+        let pending = OrderPendingUpdate::new(
             trader,
             strategy,
             instrument,
@@ -12020,11 +12023,12 @@ fn dispatch_pending_change(
             false,
             venue,
             order.pending_update_quantity(qty),
+            Some(command_id),
         );
-        pending.causation_id = Some(command_id);
         AsyncRunner::handle_exec_event(ExecutionEvent::Order(OrderEventAny::PendingUpdate(
             pending,
         )));
+
         let command = ModifyOrder::new(
             trader,
             Some(harness.client_id()),
@@ -12037,6 +12041,7 @@ fn dispatch_pending_change(
             None,
             command_id,
             now,
+            None,
             None,
             None,
         );

@@ -1049,9 +1049,13 @@ mod tests {
                 let venue = order.venue_order_id();
 
                 match self {
-                    Self::Cancel => Command::Cancel(CancelOrder::new(
-                        trader, None, strategy, instrument, id, venue, command_id, now, None, None,
-                    )),
+                    Self::Cancel => Command::Cancel(
+                        CancelOrder::new(
+                            trader, None, strategy, instrument, id, venue, command_id, now, None,
+                            None, None,
+                        ),
+                        None,
+                    ),
                     Self::Amend | Self::Decrease => Command::Modify(ModifyOrder::new(
                         trader,
                         None,
@@ -1064,6 +1068,7 @@ mod tests {
                         None,
                         command_id,
                         now,
+                        None,
                         None,
                         None,
                     )),
@@ -1295,6 +1300,7 @@ mod tests {
                             Decimal::new(75, 2),
                             None,
                             &submission.emitter,
+                            None,
                         )
                         .unwrap();
                     let accepted_at = get_atomic_clock_realtime().get_time_ns();
@@ -1305,6 +1311,7 @@ mod tests {
                             accepted_at,
                             Decimal::ZERO,
                             &submission.emitter,
+                            None,
                         )
                         .unwrap();
                     state.orders[&id].order.clone()
@@ -1369,6 +1376,7 @@ mod tests {
                         id,
                         PendingMutation {
                             command_id,
+                            causation_id: command_id,
                             started: now,
                             dispatched: false,
                             acknowledgement: None,
