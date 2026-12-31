@@ -6594,6 +6594,160 @@ async fn post_only_cross_lifecycle(schedule: CrossSchedule) {
     .unwrap();
 }
 
+#[rstest]
+#[case::a34_named_primary("outside", 0)]
+#[case::a35_empty_numbered("", 7)]
+#[tokio::test]
+async fn native_untracked_post_only_cross_recovers_without_order_row(
+    #[case] client_order_id: &str,
+    #[case] subaccount: u32,
+) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let peer = Peer::with_scope(None, 10, subaccount).await;
+        peer.balance.lock().unwrap()["balance_dollars"] = "10.0001".into();
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        *peer.orders.lock().unwrap() = fixtures["empty_orders"].clone();
+        *peer.orders_archive.lock().unwrap() = Some(fixtures["empty_orders"].clone());
+        *peer.fills.lock().unwrap() = fixtures["empty_fills"].clone();
+        assert!(peer.order_lookup.lock().unwrap().is_none());
+
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+        let connected = || {
+            harness
+                .exec_engine()
+                .borrow()
+                .get_client(&harness.client_id())
+                .unwrap()
+                .is_connected()
+        };
+        let account = || {
+            harness
+                .cache()
+                .borrow()
+                .account(&harness.account_id())
+                .unwrap()
+                .last_event()
+                .unwrap()
+        };
+        let drain = |output: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>| {
+            let mut accounts = Vec::new();
+
+            while let Ok(event) = output.try_recv() {
+                match &event {
+                    ExecutionEvent::Account(account) => accounts.push(account.clone()),
+                    ExecutionEvent::Report(ExecutionReport::Position(_))
+                    | ExecutionEvent::Data(_) => {}
+                    ExecutionEvent::Report(ExecutionReport::MassStatus(report)) => {
+                        assert!(report.order_reports().is_empty());
+                        assert!(report.fill_reports().is_empty());
+                    }
+                    _ => panic!("unexpected order or fill output: {event:?}"),
+                }
+                AsyncRunner::handle_exec_event(event);
+            }
+            accounts
+        };
+        let baseline = native_balance(&harness);
+        let mut before = account();
+        assert!(post_only_cross_session(&before).is_some_and(|session| !session.is_empty()));
+        assert!(connected());
+        assert!(
+            harness
+                .cache()
+                .borrow()
+                .positions_refs(None, None, None, None, None)
+                .is_empty()
+        );
+
+        let request = json!({
+            "client_order_id": client_order_id,
+            "ticker": bootstrap_instrument().id.symbol.as_str(),
+            "side": "bid",
+            "price": "0.60",
+            "count": "1.25",
+        });
+        let mut notice = post_only_cross_notice(&peer, &request);
+        let body = notice["msg"].as_object_mut().unwrap();
+        body.remove("post_only");
+        body.remove("no_price_dollars");
+        body.insert("side".into(), "yes".into());
+        body.insert("is_yes".into(), true.into());
+
+        let cutoff = peer.cutoff_read.notified();
+        peer.cutoff_gate
+            .forget_permits(peer.cutoff_gate.available_permits());
+        native_refresh(&harness);
+        cutoff.await;
+        drain(&mut output);
+
+        for _ in 0..2 {
+            assert_eq!(peer.cutoff_gate.available_permits(), 0);
+            assert!(
+                peer.notification
+                    .lock()
+                    .unwrap()
+                    .replace(notice.clone())
+                    .is_none()
+            );
+            peer.notification_ready.notify_one();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while connected() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("readiness did not drop");
+            assert!(drain(&mut output).is_empty());
+            assert_eq!(native_balance(&harness), baseline);
+
+            let next_cutoff = peer.cutoff_read.notified();
+            native_refresh(&harness);
+            peer.cutoff_gate.add_permits(1);
+            next_cutoff.await;
+            let accounts = drain(&mut output);
+            let [recovered] = accounts.as_slice() else {
+                panic!("expected one account state after recovery: {accounts:?}");
+            };
+            assert!(recovered.is_reported);
+            assert_eq!(recovered.account_id, harness.account_id());
+            assert_eq!(recovered.balances, [baseline]);
+            assert_ne!(recovered.event_id, before.event_id);
+            let session = post_only_cross_session(recovered);
+            assert!(
+                session.is_some_and(|session| !session.is_empty()) && connected(),
+                "untracked post-only cross without an order row left recovery incomplete"
+            );
+            assert_ne!(session, post_only_cross_session(&before));
+            assert_eq!(account().event_id, recovered.event_id);
+            before = recovered.clone();
+        }
+
+        peer.cutoff_gate
+            .add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+        native_disconnect(&harness).await;
+        drain(&mut output);
+
+        let venue = VenueOrderId::from("native-1");
+        let cache = harness.cache().borrow();
+        assert!(cache.client_order_id(&venue).is_none());
+        let key = if client_order_id.is_empty() {
+            venue.as_str()
+        } else {
+            client_order_id
+        };
+        assert!(cache.order(&ClientOrderId::from(key)).is_none());
+        assert!(
+            cache
+                .positions_refs(None, None, None, None, None)
+                .is_empty()
+        );
+        assert!(peer.submissions.writes.lock().unwrap().is_empty());
+    })
+    .await
+    .unwrap();
+}
+
 #[allow(
     clippy::await_holding_refcell_ref,
     reason = "single-threaded harness holds the client borrow only while collecting mass reports"

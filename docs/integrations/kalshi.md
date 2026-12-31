@@ -1066,6 +1066,17 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
   A pending Create Order request waits for its result. A definite result determines the outcome.
   The notice alone cannot reject an order. If both the Create Order reply and the private notice
   are lost, the order can remain `Submitted` with its reservation held indefinitely.
+
+  Recovery can cover a complete, consistent `PostOnlyCrossCancel` notice for an untracked order
+  without a REST row when it proves cancellation with zero fills, remaining quantity, costs and
+  fees. Possible local ownership, conflicting identity, a reservation, or a linked pending fill
+  prevents this exception. An explicitly empty client ID uses the venue ID as its key. A missing
+  client ID does not qualify. On the same active connection, a completed scoped snapshot or a
+  validated order lookup added to it removes this exception for a pending notice if a row names
+  its venue ID or matches its effective client key, even when the pass later returns an error.
+  Repeating the notice cannot restore the exception.
+  The order's own row can still provide normal coverage. All other order, fill and position evidence
+  requires normal coverage.
 - **Continuous order flow**: When a pass covers every notice received before it started its REST
   reads, it clears those notices and advances its history window. Later notices that still lack
   coverage wait for the next pass. The window stays bounded while a strategy submits and cancels
