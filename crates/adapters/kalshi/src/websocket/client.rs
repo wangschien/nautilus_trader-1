@@ -232,14 +232,11 @@ impl KalshiWebSocketClient {
     ) -> anyhow::Result<Arc<WebSocketClient>> {
         let input = sender.clone();
         let startup = Arc::downgrade(startup);
-        let subscriptions = self.inner.subscriptions.clone();
         let state_sink = {
             let sender = sender.clone();
             SocketStateSink::new(move |state| {
                 if state == SocketState::Disconnected {
-                    if let Some(signal) = startup.upgrade()
-                        && !subscriptions.pending_subscribe().is_empty()
-                    {
+                    if let Some(signal) = startup.upgrade() {
                         signal.notify_one();
                     }
 
@@ -1570,6 +1567,79 @@ pub(super) mod tests {
                 .unwrap();
         }
 
+        enum StartupSubscriptions {
+            Confirmed,
+            Unsubscribed,
+            Empty,
+        }
+
+        #[rstest]
+        #[case::final_confirmation(StartupSubscriptions::Confirmed)]
+        #[case::mid_startup_unsubscribe(StartupSubscriptions::Unsubscribed)]
+        #[case::zero_subscriptions(StartupSubscriptions::Empty)]
+        #[tokio::test]
+        async fn managed_startup_disconnect_without_pending_subscriptions(
+            #[case] subscriptions: StartupSubscriptions,
+        ) {
+            time::timeout(Duration::from_secs(15), async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut config = config(listener.local_addr().unwrap(), false);
+                config.ws_timeout_secs = 2;
+                let timeout = Duration::from_secs(config.ws_timeout_secs);
+                let (client, mut events) = KalshiWebSocketClient::new(config).unwrap();
+
+                let book = KalshiSubscription {
+                    channel: KalshiChannel::OrderbookDelta,
+                    market_tickers: vec!["MARKET-A".into()],
+                };
+
+                if !matches!(subscriptions, StartupSubscriptions::Empty) {
+                    client.subscribe(book.clone()).unwrap();
+                    assert!(!client.inner.subscriptions.pending_subscribe().is_empty());
+                }
+
+                let (sender, _receiver) = tokio::sync::mpsc::unbounded_channel();
+                let startup = Arc::new(tokio::sync::Notify::new());
+                let (_, mut peer) =
+                    open_startup_test_transport(&client, &listener, &sender, false, &startup).await;
+                let initial = client.wait_ready(Some(&startup));
+                tokio::pin!(initial);
+                let started = time::Instant::now();
+                assert!(futures_util::poll!(&mut initial).is_pending());
+
+                // Leave the handler unpolled to hold startup before Ready publication
+                match subscriptions {
+                    StartupSubscriptions::Confirmed => {
+                        client.inner.subscriptions.confirm_subscribe(&book.topic());
+                    }
+                    StartupSubscriptions::Unsubscribed => {
+                        client.unsubscribe(&book).unwrap();
+                        assert!(client.inner.state.lock().unwrap().desired.is_empty());
+                    }
+                    StartupSubscriptions::Empty => {}
+                }
+                assert!(client.inner.subscriptions.pending_subscribe().is_empty());
+                assert!(!client.is_active());
+                assert!(events.try_recv().is_err());
+
+                peer.send(Message::Close(None)).await.unwrap();
+                let (held, _) = listener.accept().await.unwrap();
+                assert_startup_reconnecting(&client);
+                let result = initial.await;
+                let elapsed = started.elapsed();
+                client.stop().await.unwrap();
+                drop(held);
+
+                assert!(elapsed >= timeout);
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "Kalshi WebSocket disconnected before subscription confirmation"
+                );
+            })
+            .await
+            .expect("Startup disconnect test exceeded its 15-second guard");
+        }
+
         #[rstest]
         #[case::before_first_timeout(false, false)]
         #[case::partway_timeout(true, false)]
@@ -2058,7 +2128,6 @@ pub(super) mod tests {
                                 report_disconnect: false
                             }
                         ));
-                        eprintln!("Opening loss published");
                         let (replacement, _) = listener.accept().await.unwrap();
                         peer = accept_async(replacement).await.unwrap();
                         let reconnected = receiver.recv().await.unwrap();
@@ -2100,7 +2169,6 @@ pub(super) mod tests {
                 assert!(started.elapsed() >= Duration::from_secs(2));
                 assert!(!client.is_active());
                 assert!(events.try_recv().is_err());
-                eprintln!("Readiness alarm woke the waiter");
 
                 let before_ready = if order == StartupDeadlineOrder::FirstReadyBeforeExpiry {
                     None
@@ -2110,7 +2178,6 @@ pub(super) mod tests {
                         result.is_err(),
                         "Wait completed successfully before confirmation"
                     );
-                    eprintln!("Readiness waiter completed before the late action");
                     Some(result)
                 };
                 let outcome = if let Some(mut handler) = handler.as_mut().as_pin_mut() {
@@ -2139,13 +2206,10 @@ pub(super) mod tests {
                         () = &mut handler => panic!("Handler exited during replay confirmation"),
                         () = confirm => {}
                     }
-                    eprintln!("First Ready published at generation 1");
                     let result = if let Some(result) = before_ready {
                         result
                     } else {
-                        let result = initial.as_mut().await;
-                        eprintln!("Readiness waiter completed after first Ready");
-                        result
+                        initial.as_mut().await
                     };
                     let (stopped, ()) = tokio::join!(client.stop(), &mut handler);
                     stopped.unwrap();
@@ -2160,7 +2224,6 @@ pub(super) mod tests {
                         }
                     ));
                     assert!(!client.inner.subscriptions.pending_subscribe().is_empty());
-                    eprintln!("First loss published after the waiter completed");
                     let result = before_ready.unwrap();
                     client.stop().await.unwrap();
                     result
