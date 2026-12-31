@@ -735,6 +735,27 @@ impl KalshiHttpClient {
         subaccount: u32,
         request: &AmendOrderRequest,
     ) -> Result<AmendOrderResponse, KalshiHttpError> {
+        self.amend_order_with_operation(order_id, subaccount, request, Operation::Write)
+            .await
+    }
+
+    pub(crate) async fn amend_order_for_execution(
+        &self,
+        order_id: &str,
+        subaccount: u32,
+        request: &AmendOrderRequest,
+    ) -> Result<AmendOrderResponse, KalshiHttpError> {
+        self.amend_order_with_operation(order_id, subaccount, request, Operation::ModifyOrder)
+            .await
+    }
+
+    async fn amend_order_with_operation(
+        &self,
+        order_id: &str,
+        subaccount: u32,
+        request: &AmendOrderRequest,
+        operation: Operation,
+    ) -> Result<AmendOrderResponse, KalshiHttpError> {
         validate_subaccount(subaccount)?;
         validate_order_values(&request.ticker, request.price, request.count)?;
         self.send(
@@ -742,7 +763,7 @@ impl KalshiHttpClient {
             &["portfolio", "events", "orders", order_id, "amend"],
             &[("subaccount", subaccount)],
             Some(request),
-            true,
+            operation,
         )
         .await
     }
@@ -759,6 +780,27 @@ impl KalshiHttpClient {
         order_id: &str,
         subaccount: u32,
         request: &DecreaseOrderRequest,
+    ) -> Result<DecreaseOrderResponse, KalshiHttpError> {
+        self.decrease_order_with_operation(order_id, subaccount, request, Operation::Write)
+            .await
+    }
+
+    pub(crate) async fn decrease_order_for_execution(
+        &self,
+        order_id: &str,
+        subaccount: u32,
+        request: &DecreaseOrderRequest,
+    ) -> Result<DecreaseOrderResponse, KalshiHttpError> {
+        self.decrease_order_with_operation(order_id, subaccount, request, Operation::ModifyOrder)
+            .await
+    }
+
+    async fn decrease_order_with_operation(
+        &self,
+        order_id: &str,
+        subaccount: u32,
+        request: &DecreaseOrderRequest,
+        operation: Operation,
     ) -> Result<DecreaseOrderResponse, KalshiHttpError> {
         validate_subaccount(subaccount)?;
 
@@ -779,7 +821,7 @@ impl KalshiHttpClient {
             &["portfolio", "events", "orders", order_id, "decrease"],
             &[("subaccount", subaccount)],
             Some(request),
-            true,
+            operation,
         )
         .await
     }
@@ -814,7 +856,7 @@ impl KalshiHttpClient {
                 market_ticker: ticker,
             },
             Option::<&()>::None,
-            true,
+            Operation::Write,
         )
         .await
     }
@@ -1243,10 +1285,10 @@ impl KalshiHttpClient {
         path: &[&str],
         query: &Q,
         body: Option<&B>,
-        authenticated: bool,
+        operation: Operation,
     ) -> Result<R, KalshiHttpError> {
         let response = self
-            .send_raw(method, path, query, body, authenticated, Operation::Write)
+            .send_raw(method, path, query, body, true, operation)
             .await?;
         decode_response(response)
     }
@@ -1438,7 +1480,7 @@ impl KalshiHttpClient {
 
         if matches!(
             request.operation,
-            Operation::SubmitOrder | Operation::SubmitBatch
+            Operation::ModifyOrder | Operation::SubmitOrder | Operation::SubmitBatch
         ) {
             // The order outcome is known as soon as the final 429 headers arrive
             return self
@@ -1571,6 +1613,7 @@ type QuotaOwners = HashMap<(String, Vec<u8>), Arc<KalshiQuota>>;
 enum Operation {
     Read,
     Write,
+    ModifyOrder,
     SubmitOrder,
     /// A batch order submission dispatched by the execution client. It keeps
     /// the per-order write quota charge of `Write` while skipping the response
@@ -1623,7 +1666,10 @@ fn request_charge(
         Operation::Read if path == ["portfolio", "balance"] => Bucket::Balance,
         Operation::Read => Bucket::Read,
         Operation::Write | Operation::SubmitBatch if batch => Bucket::Write(0),
-        Operation::Write | Operation::SubmitOrder | Operation::SubmitBatch => match shard {
+        Operation::Write
+        | Operation::ModifyOrder
+        | Operation::SubmitOrder
+        | Operation::SubmitBatch => match shard {
             Some(shard) => Bucket::Write(
                 u32::try_from(shard)
                     .map_err(|_| KalshiHttpError::Quota("invalid exchange shard"))?,
