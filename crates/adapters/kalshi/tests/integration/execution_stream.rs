@@ -10297,6 +10297,183 @@ async fn native_closed_order_changes_are_denied_before_dispatch(
     .unwrap();
 }
 
+#[tokio::test]
+async fn native_post_only_cross_denials_survive_reconnect() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let peer = Peer::with_timeout(None, 10).await;
+        peer.balance.lock().unwrap()["balance_dollars"] = "10.0001".into();
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        *peer.orders.lock().unwrap() = fixtures["empty_orders"].clone();
+        *peer.orders_archive.lock().unwrap() = Some(fixtures["empty_orders"].clone());
+        *peer.fills.lock().unwrap() = fixtures["empty_fills"].clone();
+        assert!(peer.order_lookup.lock().unwrap().is_none());
+        *peer.submissions.outcome.lock().unwrap() = "post-only-no-row".into();
+        let (harness, mut output, _data) = native_consumer(&peer).await;
+        let connected = || {
+            harness
+                .exec_engine()
+                .borrow()
+                .get_client(&harness.client_id())
+                .unwrap()
+                .is_connected()
+        };
+        let account = || {
+            harness
+                .cache()
+                .borrow()
+                .account(&harness.account_id())
+                .unwrap()
+                .last_event()
+                .unwrap()
+        };
+
+        let baseline = native_balance(&harness);
+        assert_eq!(baseline.total.as_decimal(), dec("10.0001"));
+        let previous_session = post_only_cross_session(&account()).unwrap().to_owned();
+        assert!(!previous_session.is_empty());
+
+        let cutoff = peer.cutoff_read.notified();
+        peer.cutoff_gate
+            .forget_permits(peer.cutoff_gate.available_permits());
+        native_refresh(&harness);
+        cutoff.await;
+        assert!(connected());
+
+        let order = native_order(&harness, "cross-reconnect", OrderSide::Buy, true);
+        let id = order.client_order_id();
+        let mut events = Vec::new();
+        native_submit(&harness, &order, None);
+        peer.submissions.written.notified().await;
+
+        while native_status(&harness, id) != OrderStatus::Submitted {
+            dispatch_post_only_cross(output.recv().await.unwrap(), id, &mut events);
+        }
+        let held = native_balance(&harness);
+        assert_eq!(held.total, baseline.total);
+        assert_eq!(held.locked.as_decimal() - baseline.locked.as_decimal(), dec("0.75"));
+        assert_eq!(baseline.free.as_decimal() - held.free.as_decimal(), dec("0.75"));
+
+        let request = peer.submissions.writes.lock().unwrap()[0].clone();
+        assert_eq!(request["client_order_id"], id.as_str());
+        assert_eq!(request["post_only"], true);
+        *peer.notification.lock().unwrap() = Some(post_only_cross_notice(&peer, &request));
+        peer.notification_ready.notify_one();
+        wait_until_async(|| async { !connected() }, Duration::from_secs(5)).await;
+
+        peer.submissions.ack_gate.add_permits(1);
+
+        loop {
+            let event = output.recv().await.unwrap();
+            let is_rejection = matches!(
+                &event,
+                ExecutionEvent::Order(OrderEventAny::Rejected(rejected))
+                    if rejected.client_order_id == id
+            );
+            let is_account = matches!(&event, ExecutionEvent::Account(_));
+            dispatch_post_only_cross(event, id, &mut events);
+            assert!(!is_account, "expected the target rejection before the release");
+
+            if is_rejection {
+                break;
+            }
+        }
+
+        let rejected = harness.cache().borrow().order(&id).unwrap().clone();
+        assert_eq!(rejected.status(), OrderStatus::Rejected);
+        assert!(matches!(
+            rejected.last_event(),
+            OrderEventAny::Rejected(event)
+                if event.due_post_only && !event.reconciliation
+                    && event.reason == "Post-only order would cross"
+        ));
+
+        let event = output.recv().await.unwrap();
+        let release = match &event {
+            ExecutionEvent::Account(account) => Some(account.clone()),
+            _ => None,
+        };
+        dispatch_post_only_cross(event, id, &mut events);
+        let release = release.expect("expected the account release immediately after the rejection");
+        assert_eq!(release.balances[0], baseline);
+        assert_eq!(post_only_cross_session(&release), None);
+
+        let modify_id = native_modify(&harness, &rejected, None, Some(Price::from("0.500000")));
+        let modified = loop {
+            dispatch_post_only_cross(output.recv().await.unwrap(), id, &mut events);
+            let cached = harness.cache().borrow().order(&id).unwrap().clone();
+            if matches!(
+                cached.last_event(),
+                OrderEventAny::ModifyDenied(event) if event.causation_id == Some(modify_id)
+            ) {
+                break cached;
+            }
+        };
+        let cancel_id = native_cancel(&harness, &modified);
+
+        loop {
+            dispatch_post_only_cross(output.recv().await.unwrap(), id, &mut events);
+
+            if matches!(
+                harness.cache().borrow().order(&id).unwrap().last_event(),
+                OrderEventAny::CancelDenied(event) if event.causation_id == Some(cancel_id)
+            ) {
+                break;
+            }
+        }
+        let cached = harness.cache().borrow().order(&id).unwrap().clone();
+        assert_eq!(cached.status(), OrderStatus::Rejected);
+        assert_eq!(cached.ts_last(), rejected.ts_last());
+        assert_eq!(native_balance(&harness), baseline);
+        assert!(!connected());
+
+        native_disconnect(&harness).await;
+        peer.cutoff_gate.add_permits(tokio::sync::Semaphore::MAX_PERMITS);
+
+        for event in native_reconnect(&harness, &mut output).await {
+            dispatch_post_only_cross(event, id, &mut events);
+        }
+
+        while let Ok(event) = output.try_recv() {
+            dispatch_post_only_cross(event, id, &mut events);
+        }
+        let recovered = account();
+        let session = post_only_cross_session(&recovered)
+            .filter(|session| !session.is_empty())
+            .expect("recovery must publish a fresh session after restoring the command denials");
+        assert_ne!(session, previous_session);
+        assert!(connected());
+        assert_eq!(recovered.balances[0], baseline);
+        assert!(matches!(
+            events.as_slice(),
+            [
+                OrderEventAny::Submitted(_),
+                OrderEventAny::Rejected(rejection),
+                OrderEventAny::ModifyDenied(modify),
+                OrderEventAny::CancelDenied(cancel),
+            ] if rejection.due_post_only && !rejection.reconciliation
+                && rejection.reason == "Post-only order would cross"
+                && modify.causation_id == Some(modify_id)
+                && cancel.causation_id == Some(cancel_id)
+                && modify.ts_event == rejection.ts_event && cancel.ts_event == rejection.ts_event
+                && modify.reason == "VALIDATION_FAILED: Kalshi order is already closed"
+                && cancel.reason == "VALIDATION_FAILED: Kalshi order is already closed"
+        ), "unexpected order transcript: {events:?}");
+        let restored = harness.cache().borrow().order(&id).unwrap().clone();
+        assert_eq!(restored.status(), OrderStatus::Rejected);
+        assert_eq!(&restored.events_ref()[1..], events.as_slice());
+        assert!(restored.filled_qty().is_zero());
+        assert!(restored.trade_ids().is_empty());
+        assert_eq!(restored.venue_order_id(), None);
+        assert_eq!(peer.submissions.writes.lock().unwrap().len(), 1);
+        assert!(peer.changes.writes.lock().unwrap().is_empty());
+        assert!(peer.batches.writes.lock().unwrap().is_empty());
+        native_disconnect(&harness).await;
+    })
+    .await
+    .unwrap();
+}
+
 #[rstest]
 #[case::buy_first([("stop-buy", OrderSide::Buy), ("stop-sell", OrderSide::Sell)])]
 #[case::sell_first([("stop-sell", OrderSide::Sell), ("stop-buy", OrderSide::Buy)])]
