@@ -1032,6 +1032,13 @@ impl PrivateState {
                 .context("private order notification lacks identity")?,
         )?;
 
+        let client = client.and_then(|client| ClientOrderId::new_checked(client).ok());
+        if let Some(client) = &client
+            && self.conflicting_notice_identity(client.as_str(), id.as_str())
+        {
+            self.observe_affirmative_order(Some(client.as_str()), raw_venue);
+        }
+
         let updated = value
             .get("last_updated_ts_ms")
             .and_then(serde_json::Value::as_u64)
@@ -1057,12 +1064,6 @@ impl PrivateState {
             Some(PostOnlyCross::Owned(client)) => Some(client),
             _ => None,
         };
-        let client = client.and_then(|client| ClientOrderId::new_checked(client).ok());
-        if let Some(client) = &client
-            && self.conflicting_notice_identity(client.as_str(), id.as_str())
-        {
-            self.observe_affirmative_order(Some(client.as_str()), raw_venue);
-        }
         let complete_cross = cross_client
             .zip(scope)
             .is_some_and(|(client, scope)| self.complete_cross_terms(client, value, scope));
@@ -4941,6 +4942,7 @@ pub(super) mod tests {
     #[case::incomplete_then_complete("incomplete")]
     #[case::non_post_only("non_post")]
     #[case::ws_client_conflicting_venue("ws_client")]
+    #[case::overflow_conflicting_venue("overflow_conflict")]
     fn post_only_cross_evidence(#[case] case: &str) {
         use crate::http::error::KalshiHttpError;
 
@@ -5222,6 +5224,21 @@ pub(super) mod tests {
         }
 
         cross_notice(&mut submission.state.lock().unwrap(), wire);
+        if case == "overflow_conflict" {
+            let mut overflow = cross_wire(&submission.order, "different-venue");
+            overflow["msg"]["last_update_reason"] = "ExpiryCancel".into();
+            overflow["msg"]["last_updated_ts_ms"] = 18_446_744_073_710_u64.into();
+            let message = serde_json::from_value(overflow).unwrap();
+            let mut state = submission.state.lock().unwrap();
+            let cutoff = state.notices_sequence;
+
+            assert_eq!(
+                state.notice(&message, true, None).unwrap_err().to_string(),
+                "private order notification timestamp overflow",
+            );
+            assert_eq!(state.notices_sequence, cutoff);
+            assert_eq!(state.notices_orders.len(), 1);
+        }
         cross_oracle(
             &submission,
             &mut output,

@@ -5012,6 +5012,25 @@ fn dispatch_post_only_cross(
     AsyncRunner::handle_exec_event(event);
 }
 
+async fn post_only_cross_account(
+    output: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+    id: ClientOrderId,
+    orders: &mut Vec<OrderEventAny>,
+) -> AccountState {
+    loop {
+        let event = output.recv().await.unwrap();
+        let account = match &event {
+            ExecutionEvent::Account(account) => Some(account.clone()),
+            _ => None,
+        };
+        dispatch_post_only_cross(event, id, orders);
+
+        if let Some(account) = account {
+            return account;
+        }
+    }
+}
+
 async fn post_only_cross_release(
     harness: &ExecutionHarness,
     output: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
