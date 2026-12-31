@@ -533,6 +533,7 @@ impl PrivateStream {
                         POST_ONLY_CROSS_REASON,
                         true,
                         &self.emitter,
+                        None,
                     )?;
                     staged.push((candidate, rejection));
                 }
@@ -4101,7 +4102,7 @@ mod tests {
                         .price(Price::from("0.60"))
                         .build();
                     state
-                        .deny_submission(&mut order, "fixture", &fixture.private.emitter)
+                        .deny_submission(&mut order, "fixture", &fixture.private.emitter, None)
                         .unwrap();
                     assert!(order.is_closed());
                 }
@@ -4367,6 +4368,7 @@ mod tests {
                     UnixNanos::default(),
                     None,
                     None,
+                    None,
                 ))
                 .unwrap();
             assert!(matches!(
@@ -4448,6 +4450,7 @@ mod tests {
                     UUID4::new(),
                     now,
                     now,
+                    None,
                 )))
                 .unwrap();
             order
@@ -4462,6 +4465,7 @@ mod tests {
                     now,
                     now,
                     false,
+                    None,
                 )))
                 .unwrap();
             let trade = format!("trade-{venue}");
@@ -4485,6 +4489,7 @@ mod tests {
                 false,
                 Some(position_id),
                 Some(Money::from_decimal_exact(Decimal::ZERO, Currency::USD()).unwrap()),
+                None,
                 None,
             );
             order.apply(OrderEventAny::Filled(event.clone())).unwrap();
@@ -7016,7 +7021,7 @@ mod tests {
                 notice["msg"]["market_ticker"] = id.symbol.as_str().into();
                 notice["msg"]["ts_ms"] = json!(b_time.as_u64() / 1_000_000 + 1000);
                 state
-                    .notice(&serde_json::from_value(notice).unwrap(), false)
+                    .notice(&serde_json::from_value(notice).unwrap(), false, None)
                     .unwrap();
             }
         }
@@ -7095,7 +7100,7 @@ mod tests {
             for (_, message) in logs {
                 assert!(message.contains("recorded[last_qty=0.75 "));
                 assert!(message.contains(&format!("received[last_qty={received_qty} ")));
-                assert!(message.ends_with(" continuing recovery"));
+                assert!(message.ends_with(']'), "{message}");
             }
             assert_fill_mismatch_errors(TRADE_B, 0);
             assert_fill_mismatch_errors(OMITTED_TRADE, 0);
@@ -7247,7 +7252,7 @@ mod tests {
         for (_, message) in &logs {
             assert!(message.contains(&format!("ts_event_ns={}]", recorded_time.as_u64())));
             assert!(message.contains(&format!("ts_event_ns={}]", received_time.as_nanosecond())));
-            assert!(message.ends_with("continuing recovery"));
+            assert!(message.ends_with(']'), "{message}");
         }
 
         let apply = |prepared: PreparedOrders, snapshot: &KalshiExecutionSnapshot| {
@@ -7255,7 +7260,7 @@ mod tests {
             let plans = prepared.plans;
             let mut state = private.state.lock().unwrap();
             let openings = state.openings(&plans, &snapshot.positions, &[]).unwrap();
-            let projected = state.preview(&plans, &openings, &[]).unwrap();
+            let projected = state.preview(&plans, &openings, &[], &[]).unwrap();
             assert_eq!(
                 private
                     .prepare_positions(snapshot, &projected)
@@ -7703,6 +7708,7 @@ mod tests {
         let (_pending, receiver) = mpsc::unbounded_channel();
         let (started, startup) = oneshot::channel();
         let cancellation = CancellationToken::new();
+        activate(&private, &cancellation);
         let ready = Arc::clone(&private.ready);
         assert!(ready.load(Ordering::Acquire));
         refresh.send(PrivateStreamCommand::Refresh).unwrap();

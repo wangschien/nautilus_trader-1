@@ -712,7 +712,7 @@ impl PrivateState {
         emitter: &ExecutionEventEmitter,
         causation_id: Option<UUID4>,
     ) -> anyhow::Result<()> {
-        let rejection = self.stage_rejection(id, reason, due_post_only, emitter)?;
+        let rejection = self.stage_rejection(id, reason, due_post_only, emitter, causation_id)?;
         let ts_event = rejection.1.ts_event();
         self.route_rejection(id, rejection, emitter)?;
         self.publish_balance(emitter, ts_event)
@@ -724,6 +724,7 @@ impl PrivateState {
         reason: &str,
         due_post_only: bool,
         emitter: &ExecutionEventEmitter,
+        causation_id: Option<UUID4>,
     ) -> anyhow::Result<(OrderAny, OrderEventAny)> {
         let order = &self
             .orders
@@ -4128,6 +4129,7 @@ pub(super) mod tests {
                 Decimal::new(75, 2),
                 None,
                 &submission.emitter,
+                Some(submission.command_id),
             )
             .unwrap();
         state.record_single_create(&submission.order, &submission.request);
@@ -4217,6 +4219,7 @@ pub(super) mod tests {
                 submit::POST_ONLY_CROSS_REASON,
                 true,
                 &submission.emitter,
+                None,
             )
             .unwrap();
         state
@@ -4872,6 +4875,7 @@ pub(super) mod tests {
                         now,
                         Decimal::ZERO,
                         &submission.emitter,
+                        Some(submission.command_id),
                     )
                     .unwrap();
                 assert!(matches!(
@@ -4893,6 +4897,7 @@ pub(super) mod tests {
                         now,
                         now,
                         false,
+                        None,
                     )))
                     .unwrap();
                 submission.state.lock().unwrap().restore(other);
@@ -4962,6 +4967,7 @@ pub(super) mod tests {
                         None,
                         Some(Money::from_decimal_exact(Decimal::ZERO, Currency::USD()).unwrap()),
                         None,
+                        None,
                     );
                     other
                         .apply(OrderEventAny::Accepted(OrderAccepted::new(
@@ -4975,6 +4981,7 @@ pub(super) mod tests {
                             now,
                             now,
                             false,
+                            None,
                         )))
                         .unwrap();
                     other.apply(OrderEventAny::Filled(other_fill)).unwrap();
@@ -5109,6 +5116,7 @@ pub(super) mod tests {
                     submit::POST_ONLY_CROSS_REASON,
                     true,
                     &target.emitter,
+                    None,
                 )
                 .unwrap();
             state
@@ -9417,7 +9425,7 @@ pub(super) mod tests {
         );
         assert!(!barrier.sealed(instrument.id));
         let rejection = state
-            .stage_rejection(client, submit::POST_ONLY_CROSS_REASON, true, emitter)
+            .stage_rejection(client, submit::POST_ONLY_CROSS_REASON, true, emitter, None)
             .unwrap();
         barrier.receipt(state.route_rejection(client, rejection, emitter).unwrap());
         state.clear_cross_notice(venue);
