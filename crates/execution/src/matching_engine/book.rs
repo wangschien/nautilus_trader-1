@@ -94,7 +94,7 @@ impl OrderMatchingEngine {
             }
 
             if snapshot_complete || (delta.action == BookAction::Clear && !is_snapshot) {
-                self.rebase_queue_positions();
+                self.rebase_queue_positions(delta.ts_event);
                 self.seed_tob_baseline();
             } else if !self.queue_snapshot_in_progress {
                 self.adjust_queue_for_delta(delta);
@@ -168,7 +168,7 @@ impl OrderMatchingEngine {
                 if RecordFlag::F_SNAPSHOT.matches(delta.flags) || delta.action == BookAction::Clear
                 {
                     self.queue_snapshot_in_progress = false;
-                    self.rebase_queue_positions();
+                    self.rebase_queue_positions(deltas.ts_event);
                     self.seed_tob_baseline();
                     break;
                 }
@@ -349,7 +349,7 @@ impl OrderMatchingEngine {
 
         // Depth always replaces the full book via apply_depth regardless of flags
         if self.config.queue_position {
-            self.rebase_queue_positions();
+            self.rebase_queue_positions(depth.ts_event);
             let bid_price_raw = top_bid.map_or(0, |order| order.price.raw());
             let bid_size_raw = top_bid.map_or(0, |order| order.size.raw());
             let ask_price_raw = top_ask.map_or(0, |order| order.price.raw());

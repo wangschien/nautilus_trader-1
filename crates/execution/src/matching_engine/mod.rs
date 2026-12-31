@@ -30,6 +30,7 @@ mod tests;
 use std::{
     cell::{Cell, RefCell},
     cmp::min,
+    collections::BTreeMap,
     fmt::Debug,
     mem,
     ops::{Add, ControlFlow, Sub},
@@ -151,6 +152,7 @@ pub struct OrderMatchingEngine {
     queue_pending: IndexMap<ClientOrderId, PriceRaw>,
     queue_ahead_orders: IndexMap<ClientOrderId, IndexMap<OrderId, QuantityRaw>>,
     queue_ahead_total: IndexMap<ClientOrderId, (PriceRaw, QuantityRaw)>,
+    queue_cap_credits: IndexMap<ClientOrderId, BTreeMap<UnixNanos, QuantityRaw>>,
     queue_snapshot_in_progress: bool,
     queue_ids_by_price: IndexMap<PriceRaw, IndexSet<ClientOrderId>>,
     queue_excess: IndexMap<ClientOrderId, QuantityRaw>,
@@ -255,6 +257,7 @@ impl OrderMatchingEngine {
             queue_pending: IndexMap::new(),
             queue_ahead_orders: IndexMap::new(),
             queue_ahead_total: IndexMap::new(),
+            queue_cap_credits: IndexMap::new(),
             queue_snapshot_in_progress: false,
             queue_ids_by_price: IndexMap::new(),
             queue_excess: IndexMap::new(),
@@ -445,6 +448,7 @@ impl OrderMatchingEngine {
             .shift_remove(&client_order_id)
             .map(|(price_raw, _)| price_raw);
         self.queue_ahead_orders.shift_remove(&client_order_id);
+        self.queue_cap_credits.shift_remove(&client_order_id);
         if let Some(unused_raw) = self.queue_excess.shift_remove(&client_order_id) {
             self.release_queue_excess(client_order_id, unused_raw);
         }
@@ -478,6 +482,7 @@ impl OrderMatchingEngine {
         price_raw: PriceRaw,
         trade_size_raw: QuantityRaw,
         aggressor_side: AggressorSide,
+        trade_ts_event: Option<UnixNanos>,
     ) {
         if !self.config.queue_position {
             return;
@@ -488,6 +493,7 @@ impl OrderMatchingEngine {
         let keys = self.take_queue_ids_at_price(price_raw);
         let mut entries = Self::take_cleared(&mut self.queue_trade_entries);
         let mut stale = Self::take_cleared(&mut self.queue_stale_scratch);
+        let (mut bid_bound, mut ask_bound) = (0, 0);
 
         for client_order_id in keys.iter().copied() {
             let (order_price_raw, ahead_raw) =
@@ -532,7 +538,7 @@ impl OrderMatchingEngine {
                 continue;
             };
 
-            if order_price_raw != price_raw || ahead_raw == 0 {
+            if order_price_raw != price_raw {
                 continue;
             }
 
@@ -540,8 +546,24 @@ impl OrderMatchingEngine {
                 || (aggressor_side == AggressorSide::Buy && order_side == OrderSide::Sell)
                 || (aggressor_side == AggressorSide::Sell && order_side == OrderSide::Buy);
 
-            if should_decrement {
-                entries.push((client_order_id, ahead_raw, leaves_raw));
+            if !should_decrement {
+                continue;
+            }
+
+            let credit = trade_ts_event.map_or(0, |ts_event| {
+                self.take_queue_cap_credit(client_order_id, ts_event, trade_size_raw)
+            });
+            let bound = match order_side {
+                OrderSide::Buy => &mut bid_bound,
+                OrderSide::Sell => &mut ask_bound,
+            };
+            // A later join cannot pass a reconstructed position on the same side.
+            let position = (ahead_raw + credit).max(*bound);
+            if credit > 0 {
+                *bound = position;
+            }
+            if position > 0 {
+                entries.push((client_order_id, position, leaves_raw));
             }
         }
 
@@ -553,17 +575,73 @@ impl OrderMatchingEngine {
         entries.sort_by_key(|&(_, ahead, _)| ahead);
 
         let mut allocation = QueueAllocation::new(trade_size_raw);
-        for (client_order_id, ahead_raw, leaves_raw) in &entries {
-            let (new_ahead, excess) = allocation.allocate(*ahead_raw, *leaves_raw);
-            self.reduce_queue_ahead(*client_order_id, price_raw, *ahead_raw, new_ahead);
+        for &(client_order_id, position, leaves_raw) in &entries {
+            let (new_ahead, excess) = allocation.allocate(position, leaves_raw);
+            let (_, ahead_raw) = self.queue_ahead_total[&client_order_id];
+            let new_ahead = ahead_raw.min(new_ahead);
+            self.reduce_queue_ahead(client_order_id, price_raw, ahead_raw, new_ahead);
+            // A cleared L2 row with an exhausted allocation cannot fall back to a trade fill.
+            let excess = excess
+                .or_else(|| (self.book_type == BookType::L2_MBP && new_ahead == 0).then_some(0));
             if let Some(excess) = excess {
-                self.queue_excess.insert(*client_order_id, excess);
+                self.queue_excess.insert(client_order_id, excess);
             }
         }
 
         self.queue_id_scratch = keys;
         self.queue_trade_entries = entries;
         self.queue_stale_scratch = stale;
+    }
+
+    fn record_queue_cap(
+        &mut self,
+        client_order_id: ClientOrderId,
+        ts_event: UnixNanos,
+        before: QuantityRaw,
+        after: QuantityRaw,
+    ) {
+        if self.book_type == BookType::L2_MBP
+            && self.config.queue_position
+            && self.config.trade_execution
+            && before > after
+        {
+            *self
+                .queue_cap_credits
+                .entry(client_order_id)
+                .or_default()
+                .entry(ts_event)
+                .or_default() += before - after;
+        }
+    }
+
+    fn take_queue_cap_credit(
+        &mut self,
+        client_order_id: ClientOrderId,
+        ts_event: UnixNanos,
+        trade_size_raw: QuantityRaw,
+    ) -> QuantityRaw {
+        let Some(credits) = self.queue_cap_credits.get_mut(&client_order_id) else {
+            return 0;
+        };
+
+        let mut remaining = trade_size_raw;
+        while remaining > 0 {
+            // Earlier eligible caps are spent first so later prints can still use later caps.
+            let Some((&cap_time, &amount)) = credits.range(ts_event..).next() else {
+                break;
+            };
+            let used = remaining.min(amount);
+            remaining -= used;
+            if used == amount {
+                credits.remove(&cap_time);
+            } else {
+                credits.insert(cap_time, amount - used);
+            }
+        }
+        if credits.is_empty() {
+            self.queue_cap_credits.shift_remove(&client_order_id);
+        }
+        trade_size_raw - remaining
     }
 
     /// Reduces an order's quantity ahead, front-consuming its tracked orders by
@@ -703,7 +781,7 @@ impl OrderMatchingEngine {
     /// simulated order disappeared. Preserve the old estimate, capped by the
     /// newly visible quantity at that price. For L3 books, retain only the
     /// previously tracked orders that are still present in the replacement.
-    fn rebase_queue_positions(&mut self) {
+    fn rebase_queue_positions(&mut self, ts_event: UnixNanos) {
         if !self.config.queue_position {
             return;
         }
@@ -759,6 +837,7 @@ impl OrderMatchingEngine {
                 self.queue_ahead_total
                     .insert(client_order_id, (price_raw, total_raw));
             } else {
+                self.record_queue_cap(client_order_id, ts_event, ahead_raw, rebased_raw);
                 self.queue_ahead_total
                     .insert(client_order_id, (price_raw, rebased_raw));
             }
@@ -776,7 +855,11 @@ impl OrderMatchingEngine {
             if self.is_order_granular_delta(delta.flags) {
                 self.advance_l3_queue_on_delete(delta.order.order_id);
             } else {
-                self.clear_queue_on_delete(delta.order.price.raw(), delta.order.side);
+                self.clear_queue_on_delete(
+                    delta.order.price.raw(),
+                    delta.order.side,
+                    delta.ts_event,
+                );
             }
         } else if delta.action == BookAction::Update {
             if self.is_order_granular_delta(delta.flags) {
@@ -786,6 +869,7 @@ impl OrderMatchingEngine {
                     delta.order.price.raw(),
                     delta.order.size.raw(),
                     delta.order.side,
+                    Some(delta.ts_event),
                 );
             }
         }
@@ -795,6 +879,7 @@ impl OrderMatchingEngine {
         &mut self,
         deleted_price_raw: PriceRaw,
         deleted_side: Option<OrderSide>,
+        ts_event: UnixNanos,
     ) {
         let keys = self.take_queue_ids_at_price(deleted_price_raw);
         for client_order_id in keys.iter().copied() {
@@ -809,6 +894,7 @@ impl OrderMatchingEngine {
                     .is_some_and(|o| Some(o.order_side()) == deleted_side);
 
                 if matches_side {
+                    self.record_queue_cap(client_order_id, ts_event, ahead_raw, 0);
                     self.reduce_queue_ahead(client_order_id, order_price_raw, ahead_raw, 0);
                 }
             }
@@ -873,6 +959,7 @@ impl OrderMatchingEngine {
         price_raw: PriceRaw,
         size_raw: QuantityRaw,
         order_side: Option<OrderSide>,
+        ts_event: Option<UnixNanos>,
     ) {
         let keys = self.take_queue_ids_at_price(price_raw);
         let mut stale = Self::take_cleared(&mut self.queue_stale_scratch);
@@ -897,6 +984,9 @@ impl OrderMatchingEngine {
                 continue;
             }
 
+            if let Some(ts_event) = ts_event {
+                self.record_queue_cap(client_order_id, ts_event, ahead_raw, size_raw);
+            }
             self.reduce_queue_ahead(client_order_id, order_price_raw, ahead_raw, size_raw);
         }
 
@@ -942,8 +1032,8 @@ impl OrderMatchingEngine {
 
         // Resolve pending snapshots when BBO reaches a tracked order's price
         self.resolve_pending_l1_snapshots(bid_price_raw, bid_size_raw, ask_price_raw, ask_size_raw);
-        self.cap_queue_ahead(bid_price_raw, bid_size_raw, Some(OrderSide::Buy));
-        self.cap_queue_ahead(ask_price_raw, ask_size_raw, Some(OrderSide::Sell));
+        self.cap_queue_ahead(bid_price_raw, bid_size_raw, Some(OrderSide::Buy), None);
+        self.cap_queue_ahead(ask_price_raw, ask_size_raw, Some(OrderSide::Sell), None);
     }
 
     fn adjust_l1_queue_on_price_move(
@@ -1222,6 +1312,7 @@ impl OrderMatchingEngine {
         self.queue_pending.clear();
         self.queue_ahead_orders.clear();
         self.queue_ahead_total.clear();
+        self.queue_cap_credits.clear();
         self.queue_ids_by_price.clear();
         self.queue_excess.clear();
         self.prev_bid_price_raw = 0;
@@ -1401,6 +1492,7 @@ impl OrderMatchingEngine {
             mark.ts_init,
             AggressorSide::NoAggressor,
             OrderMatchMode::StopTriggers(TriggerType::MarkPrice),
+            None,
         );
     }
 
@@ -1886,7 +1978,12 @@ impl OrderMatchingEngine {
             );
         }
 
-        self.iterate(trade.ts_init, aggressor_side);
+        self.iterate_with_mode(
+            trade.ts_init,
+            aggressor_side,
+            OrderMatchMode::All,
+            Some(trade.ts_event),
+        );
         self.finish_trade_iteration();
         self.restore_trade_prices(trade, original_bid, original_ask);
     }
@@ -1905,6 +2002,7 @@ impl OrderMatchingEngine {
                 trade.ts_init,
                 AggressorSide::NoAggressor,
                 OrderMatchMode::StopTriggers(TriggerType::LastPrice),
+                None,
             );
         }
     }
@@ -4037,7 +4135,7 @@ impl OrderMatchingEngine {
     /// When not `NoAggressor`, the book-based bid/ask reset is skipped to preserve
     /// transient trade price overrides.
     pub fn iterate(&mut self, timestamp_ns: UnixNanos, aggressor_side: AggressorSide) {
-        self.iterate_with_mode(timestamp_ns, aggressor_side, OrderMatchMode::All);
+        self.iterate_with_mode(timestamp_ns, aggressor_side, OrderMatchMode::All, None);
     }
 
     fn iterate_with_mode(
@@ -4045,11 +4143,12 @@ impl OrderMatchingEngine {
         timestamp_ns: UnixNanos,
         aggressor_side: AggressorSide,
         match_mode: OrderMatchMode,
+        trade_ts_event: Option<UnixNanos>,
     ) {
         // Any new work required on idle iterations must run before this return
         // or keep the full path active through `has_nothing_to_match`
         if self.has_nothing_to_match(timestamp_ns) {
-            self.process_trade_queue(aggressor_side);
+            self.process_trade_queue(aggressor_side, trade_ts_event);
             self.sync_book_prices();
             return;
         }
@@ -4058,7 +4157,7 @@ impl OrderMatchingEngine {
         self.purge_applied_order_state();
 
         self.expire_gtd_orders(timestamp_ns);
-        self.process_trade_queue(aggressor_side);
+        self.process_trade_queue(aggressor_side, trade_ts_event);
 
         // Only reset bid/ask from book when not processing trade execution
         // (preserves transient trade price override for L2/L3 books). The
@@ -4278,13 +4377,17 @@ impl OrderMatchingEngine {
         }
     }
 
-    fn process_trade_queue(&mut self, aggressor_side: AggressorSide) {
+    fn process_trade_queue(
+        &mut self,
+        aggressor_side: AggressorSide,
+        trade_ts_event: Option<UnixNanos>,
+    ) {
         let (Some(size), Some(price)) = (self.last_trade_size, self.core.last) else {
             return;
         };
 
         self.resolve_pending_on_trade(price.raw());
-        self.decrement_queue_on_trade(price.raw(), size.raw(), aggressor_side);
+        self.decrement_queue_on_trade(price.raw(), size.raw(), aggressor_side, trade_ts_event);
     }
 
     fn fill_resting_limit_order(&mut self, client_order_id: ClientOrderId) {

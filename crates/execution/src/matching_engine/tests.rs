@@ -22,14 +22,18 @@ use std::{
     rc::Rc,
 };
 
-use nautilus_common::{cache::Cache, clock::VirtualClock, messages::execution::ModifyOrder};
+use nautilus_common::{
+    cache::Cache,
+    clock::VirtualClock,
+    messages::execution::{CancelOrder, ModifyOrder},
+};
 use nautilus_core::{UUID4, UnixNanos, correctness::CorrectnessError};
 use nautilus_model::{
     data::{
         Bar, BarType, DEPTH10_LEN, IndexPriceUpdate, InstrumentClose, MarkPriceUpdate,
         OrderBookDelta, OrderBookDeltas, OrderBookDepth, QuoteTick, TradeTick,
         option_chain::OptionGreeks,
-        order::{BookOrder, OrderId},
+        order::{BookOrder, NULL_ORDER, OrderId},
     },
     enums::{
         AccountType, AggressorSide, BookAction, BookType, ContingencyType, InstrumentCloseType,
@@ -5353,8 +5357,8 @@ fn test_queue_refresh_removes_missing_or_closed_orders(
     }
 
     match refresh {
-        "snapshot" => engine.rebase_queue_positions(),
-        "size_cap" => engine.cap_queue_ahead(price_raw, 0, Some(OrderSide::Buy)),
+        "snapshot" => engine.rebase_queue_positions(1.into()),
+        "size_cap" => engine.cap_queue_ahead(price_raw, 0, Some(OrderSide::Buy), None),
         "price_move" => engine.adjust_l1_queue_on_price_move(price_raw, 0, OrderSide::Buy),
         "quote" => engine.resolve_pending_l1_snapshots(price_raw, 0, price_raw, 0),
         "trade" => engine.process_trade_tick(&TradeTick::new(
@@ -9912,4 +9916,950 @@ mod spread_price_allocator {
     fn square(value: Decimal) -> Decimal {
         value * value
     }
+}
+
+struct QueueCapTest {
+    engine: OrderMatchingEngine,
+    events: Rc<RefCell<Vec<OrderEventAny>>>,
+    ts_init: u64,
+    book_sequence: u64,
+    trade_number: u64,
+}
+
+impl QueueCapTest {
+    fn new(
+        engine: OrderMatchingEngine,
+        cache: Rc<RefCell<Cache>>,
+        liquidity_consumption: bool,
+    ) -> Self {
+        let mut engine = engine;
+        engine.config.liquidity_consumption = liquidity_consumption;
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let saved_events = Rc::clone(&events);
+        engine.set_event_handler(Rc::new(move |event| {
+            cache.borrow_mut().update_order(&event).unwrap();
+            saved_events.borrow_mut().push(event);
+        }));
+        eprintln!(
+            "queue_position={}, trade_execution={}, liquidity_consumption={liquidity_consumption}",
+            engine.config.queue_position, engine.config.trade_execution,
+        );
+        Self {
+            engine,
+            events,
+            ts_init: 20_000_000,
+            book_sequence: 2,
+            trade_number: 0,
+        }
+    }
+
+    fn standard(liquidity_consumption: bool) -> Self {
+        let (engine, cache) =
+            queue_amend_engine(BookType::L2_MBP, OrderPriorityResetPolicy::PriceChange);
+        Self::new(engine, cache, liquidity_consumption)
+    }
+
+    fn submit(&mut self, id: &str, side: OrderSide, price: &str, size: &str) {
+        let mut order = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(self.engine.instrument.id())
+            .client_order_id(ClientOrderId::from(id))
+            .side(side)
+            .price(Price::from(price))
+            .quantity(Quantity::from(size))
+            .post_only(true)
+            .submit(true)
+            .build();
+        process_cached_order(&mut self.engine, &mut order, AccountId::from("SIM-001"));
+        eprintln!("Submit {id} {side:?} {size} at {price}");
+    }
+
+    fn receipt(&mut self) -> u64 {
+        let ts_init = self.ts_init;
+        self.ts_init += 1;
+        ts_init
+    }
+
+    fn next_book_sequence(&mut self) -> u64 {
+        self.book_sequence += 1;
+        self.book_sequence
+    }
+
+    fn delta(
+        &mut self,
+        action: BookAction,
+        side: OrderSide,
+        price: &str,
+        size: &str,
+        ts_event: u64,
+    ) {
+        let delta = self.level_delta(
+            action,
+            BookOrder::new(side, Price::from(price), Quantity::from(size), 0),
+            0,
+            ts_event,
+        );
+        self.apply_delta(&delta);
+    }
+
+    fn level_delta(
+        &mut self,
+        action: BookAction,
+        order: BookOrder,
+        flags: u8,
+        ts_event: u64,
+    ) -> OrderBookDelta {
+        let ts_init = self.receipt();
+        let sequence = self.next_book_sequence();
+        OrderBookDelta::new(
+            self.engine.instrument.id(),
+            action,
+            order,
+            flags,
+            sequence,
+            ts_event.into(),
+            ts_init.into(),
+        )
+    }
+
+    fn apply_delta(&mut self, delta: &OrderBookDelta) {
+        eprintln!("{delta:?}");
+        self.engine.process_order_book_delta(delta).unwrap();
+    }
+
+    fn batch(&mut self, deltas: Vec<OrderBookDelta>) {
+        let batch = OrderBookDeltas::new(self.engine.instrument.id(), deltas);
+        eprintln!("{batch:?}");
+        self.engine.process_order_book_deltas(&batch).unwrap();
+    }
+
+    fn cap(&mut self, size: &str, ts_event: u64) {
+        self.delta(BookAction::Update, OrderSide::Buy, "100.00", size, ts_event);
+    }
+
+    fn trade(&mut self, side: AggressorSide, price: &str, size: &str, ts_event: u64) {
+        let ts_init = self.receipt();
+        self.trade_number += 1;
+        let trade_id = TradeId::from(format!("T-{}", self.trade_number).as_str());
+        let trade = TradeTick::new(
+            self.engine.instrument.id(),
+            Price::from(price),
+            Quantity::from(size),
+            side,
+            trade_id,
+            ts_event.into(),
+            ts_init.into(),
+        );
+        eprintln!("{trade:?}");
+        self.engine.process_trade_tick(&trade);
+    }
+
+    fn sell(&mut self, size: &str, ts_event: u64) {
+        self.trade(AggressorSide::Sell, "100.00", size, ts_event);
+    }
+
+    #[track_caller]
+    fn order(&self, id: &str, ahead: Option<&str>, filled: &str, leaves: &str) {
+        let id = ClientOrderId::from(id);
+        let cache = self.engine.cache.borrow();
+        let order = cache.order(&id).unwrap();
+        let actual_ahead = self.engine.queue_ahead_total.get(&id).map(|(_, qty)| *qty);
+        let expected = (
+            ahead.map(|qty| Quantity::from(qty).raw()),
+            Quantity::from(filled),
+            Quantity::from(leaves),
+        );
+        let actual = (actual_ahead, order.filled_qty(), order.leaves_qty());
+        eprintln!(
+            "Order {id}: (ahead raw, filled, leaves) expected {expected:?}, actual {actual:?}"
+        );
+        assert_eq!(actual, expected, "Order {id}: (ahead raw, filled, leaves)");
+    }
+
+    #[track_caller]
+    fn fills(&self, expected: &[(&str, OrderSide, &str, &str)]) {
+        let actual: Vec<_> = self
+            .events
+            .borrow()
+            .iter()
+            .filter_map(|event| match event {
+                OrderEventAny::Filled(fill) => {
+                    assert_eq!(fill.liquidity_side, LiquiditySide::Maker);
+                    Some((
+                        fill.client_order_id,
+                        fill.order_side,
+                        fill.last_px,
+                        fill.last_qty,
+                    ))
+                }
+                _ => None,
+            })
+            .collect();
+        let expected: Vec<_> = expected
+            .iter()
+            .map(|(id, side, price, size)| {
+                (
+                    ClientOrderId::from(*id),
+                    *side,
+                    Price::from(*price),
+                    Quantity::from(*size),
+                )
+            })
+            .collect();
+        eprintln!("Fills: expected {expected:?}, actual {actual:?}");
+        assert_eq!(actual, expected);
+        self.events.borrow_mut().clear();
+    }
+
+    #[track_caller]
+    fn buy_fill(&self, qty: &str) {
+        self.fills(&[("A", OrderSide::Buy, "100.00", qty)]);
+    }
+}
+
+#[rstest]
+#[case::equal(11, 11)]
+#[case::earlier(10, 11)]
+#[case::earlier_across_milliseconds(10_000_000, 11_000_000)]
+fn test_l2_queue_cap_overlapping_pair(
+    #[case] trade_time: u64,
+    #[case] cap_time: u64,
+    #[values(false, true)] trade_first: bool,
+    #[values(false, true)] liquidity_consumption: bool,
+) {
+    let mut test = QueueCapTest::standard(liquidity_consumption);
+    test.submit("A", OrderSide::Buy, "100.00", "5.000");
+    test.order("A", Some("10.000"), "0.000", "5.000");
+    test.fills(&[]);
+
+    if trade_first {
+        test.sell("8.000", trade_time);
+    } else {
+        test.cap("2.000", cap_time);
+    }
+    test.order("A", Some("2.000"), "0.000", "5.000");
+    test.fills(&[]);
+
+    if trade_first {
+        test.cap("2.000", cap_time);
+    } else {
+        test.sell("8.000", trade_time);
+    }
+    test.fills(&[]);
+    test.order("A", Some("2.000"), "0.000", "5.000");
+
+    test.sell("2.000", cap_time + 1);
+    test.order("A", Some("0.000"), "0.000", "5.000");
+    test.fills(&[]);
+    test.sell("0.250", cap_time + 2);
+    test.buy_fill("0.250");
+    test.order("A", Some("0.000"), "0.250", "4.750");
+}
+
+#[rstest]
+#[case::cap_first(false, OrderSide::Buy, "0.60", AggressorSide::Sell)]
+#[case::trade_first(true, OrderSide::Buy, "0.60", AggressorSide::Sell)]
+#[case::resting_sell(false, OrderSide::Sell, "0.40", AggressorSide::Buy)]
+fn test_l2_queue_cap_fractional_reduction(
+    #[case] trade_first: bool,
+    #[case] side: OrderSide,
+    #[case] opposite_price: &str,
+    #[case] aggressor: AggressorSide,
+) {
+    let instrument = InstrumentAny::CryptoPerpetual(crypto_perpetual_ethusdt());
+    let (engine, cache) = get_queue_engine(instrument, BookType::L2_MBP);
+    let mut test = QueueCapTest::new(engine, cache, false);
+    let event_time = 1_795_135_500_090_000_000;
+    let opposite = side.opposite();
+    test.ts_init = 1_795_135_500_123_318_868;
+    test.delta(BookAction::Add, side, "0.50", "100.000", 1);
+    test.delta(BookAction::Add, opposite, opposite_price, "10.000", 1);
+    test.submit("A", side, "0.50", "1.000");
+    test.order("A", Some("100.000"), "0.000", "1.000");
+    test.fills(&[]);
+    test.delta(BookAction::Update, side, "0.50", "100.010", 2);
+    test.order("A", Some("100.000"), "0.000", "1.000");
+    test.fills(&[]);
+
+    if trade_first {
+        test.trade(aggressor, "0.50", "63.000", event_time);
+        test.order("A", Some("37.000"), "0.000", "1.000");
+    } else {
+        test.delta(BookAction::Update, side, "0.50", "37.010", event_time);
+        test.order("A", Some("37.010"), "0.000", "1.000");
+    }
+    test.fills(&[]);
+
+    test.ts_init = 1_795_135_500_123_341_031;
+    if trade_first {
+        test.delta(BookAction::Update, side, "0.50", "37.010", event_time);
+    } else {
+        test.trade(aggressor, "0.50", "63.000", event_time);
+    }
+    test.fills(&[]);
+    test.order("A", Some("37.000"), "0.000", "1.000");
+    test.trade(aggressor, "0.50", "37.000", event_time + 1);
+    test.order("A", Some("0.000"), "0.000", "1.000");
+    test.fills(&[]);
+    test.trade(aggressor, "0.50", "0.250", event_time + 2);
+    test.fills(&[("A", side, "0.50", "0.250")]);
+    test.order("A", Some("0.000"), "0.250", "0.750");
+}
+
+#[rstest]
+#[case::cap_first(Some(false))]
+#[case::trade_first(Some(true))]
+#[case::trade_only(None)]
+fn test_l2_queue_cap_true_excess(
+    #[case] trade_first: Option<bool>,
+    #[values(false, true)] liquidity_consumption: bool,
+) {
+    let mut test = QueueCapTest::standard(liquidity_consumption);
+    test.submit("A", OrderSide::Buy, "100.00", "5.000");
+    test.order("A", Some("10.000"), "0.000", "5.000");
+    test.fills(&[]);
+
+    if trade_first == Some(false) {
+        test.cap("2.000", 11);
+        test.order("A", Some("2.000"), "0.000", "5.000");
+        test.fills(&[]);
+    }
+    test.sell("11.250", 10);
+    test.buy_fill("1.250");
+    test.order("A", Some("0.000"), "1.250", "3.750");
+
+    if trade_first == Some(true) {
+        test.cap("2.000", 11);
+        test.order("A", Some("0.000"), "1.250", "3.750");
+        test.fills(&[]);
+    }
+    test.sell("0.250", 10);
+    test.buy_fill("0.250");
+    test.order("A", Some("0.000"), "1.500", "3.500");
+}
+
+#[rstest]
+#[case::cap_first(false)]
+#[case::first_print_before_cap(true)]
+fn test_l2_queue_cap_split_print(#[case] trade_first: bool) {
+    let mut test = QueueCapTest::standard(false);
+    test.submit("A", OrderSide::Buy, "100.00", "5.000");
+    test.order("A", Some("10.000"), "0.000", "5.000");
+    test.fills(&[]);
+
+    if trade_first {
+        test.sell("3.000", 11);
+        test.order("A", Some("7.000"), "0.000", "5.000");
+    } else {
+        test.cap("2.000", 11);
+        test.order("A", Some("2.000"), "0.000", "5.000");
+    }
+    test.fills(&[]);
+
+    if trade_first {
+        test.cap("2.000", 11);
+    } else {
+        test.sell("3.000", 11);
+    }
+    test.order("A", Some("2.000"), "0.000", "5.000");
+    test.fills(&[]);
+    test.sell("5.000", 11);
+    test.order("A", Some("2.000"), "0.000", "5.000");
+    test.fills(&[]);
+    test.sell("2.000", 11);
+    test.order("A", Some("0.000"), "0.000", "5.000");
+    test.fills(&[]);
+    test.sell("0.250", 11);
+    test.buy_fill("0.250");
+    test.order("A", Some("0.000"), "0.250", "4.750");
+}
+
+#[rstest]
+#[case::batch_both_eligible(true, &[("8.000", 10, "2.000")])]
+#[case::batch_between_caps(true, &[("6.000", 12, "1.000"), ("3.000", 11, "1.000")])]
+#[case::batch_earliest_first(true, &[("3.000", 10, "2.000"), ("5.000", 12, "2.000")])]
+#[case::two_updates_same_time(false, &[("8.000", 10, "2.000")])]
+fn test_l2_queue_cap_several_reductions(#[case] batch: bool, #[case] prints: &[(&str, u64, &str)]) {
+    let mut test = QueueCapTest::standard(false);
+    test.submit("A", OrderSide::Buy, "100.00", "5.000");
+    test.order("A", Some("10.000"), "0.000", "5.000");
+    test.fills(&[]);
+
+    if batch {
+        let first = test.level_delta(
+            BookAction::Update,
+            BookOrder::new(
+                OrderSide::Buy,
+                Price::from("100.00"),
+                Quantity::from("7.000"),
+                0,
+            ),
+            0,
+            11,
+        );
+        let last = test.level_delta(
+            BookAction::Update,
+            BookOrder::new(
+                OrderSide::Buy,
+                Price::from("100.00"),
+                Quantity::from("2.000"),
+                0,
+            ),
+            RecordFlag::F_LAST as u8,
+            13,
+        );
+        test.batch(vec![first, last]);
+    } else {
+        test.cap("7.000", 11);
+        test.order("A", Some("7.000"), "0.000", "5.000");
+        test.fills(&[]);
+        test.cap("2.000", 11);
+    }
+    test.order("A", Some("2.000"), "0.000", "5.000");
+    test.fills(&[]);
+
+    for &(size, time, ahead) in prints {
+        test.sell(size, time);
+        test.order("A", Some(ahead), "0.000", "5.000");
+        test.fills(&[]);
+    }
+}
+
+#[rstest]
+#[case::fresh_after_restatement(true)]
+#[case::display_above_ahead(false)]
+fn test_l2_queue_cap_fresh_print(#[case] actual_cap: bool) {
+    let mut test = QueueCapTest::standard(false);
+    test.submit("A", OrderSide::Buy, "100.00", "5.000");
+    test.order("A", Some("10.000"), "0.000", "5.000");
+    test.fills(&[]);
+
+    if actual_cap {
+        test.cap("2.000", 11);
+        test.order("A", Some("2.000"), "0.000", "5.000");
+        test.fills(&[]);
+        test.cap("2.000", 13);
+        test.order("A", Some("2.000"), "0.000", "5.000");
+        test.fills(&[]);
+        test.delta(BookAction::Update, OrderSide::Sell, "101.00", "9.000", 13);
+        test.order("A", Some("2.000"), "0.000", "5.000");
+        test.fills(&[]);
+        test.sell("3.000", 12);
+    } else {
+        test.cap("12.000", 11);
+        test.order("A", Some("10.000"), "0.000", "5.000");
+        test.fills(&[]);
+        test.cap("11.000", 13);
+        test.order("A", Some("10.000"), "0.000", "5.000");
+        test.fills(&[]);
+        test.sell("11.000", 13);
+    }
+    test.buy_fill("1.000");
+    test.order("A", Some("0.000"), "1.000", "4.000");
+}
+
+#[rstest]
+#[case::sell(AggressorSide::Sell)]
+#[case::no_aggressor(AggressorSide::NoAggressor)]
+fn test_l2_queue_cap_price_and_aggressor(#[case] aggressor: AggressorSide) {
+    let mut test = QueueCapTest::standard(false);
+    test.submit("A", OrderSide::Buy, "100.00", "5.000");
+    test.order("A", Some("10.000"), "0.000", "5.000");
+    test.fills(&[]);
+    test.cap("2.000", 11);
+    test.order("A", Some("2.000"), "0.000", "5.000");
+    test.fills(&[]);
+
+    for (side, price) in [
+        (AggressorSide::Buy, "100.00"),
+        (AggressorSide::Sell, "100.50"),
+        (aggressor, "100.00"),
+    ] {
+        test.trade(side, price, "8.000", 11);
+        test.order("A", Some("2.000"), "0.000", "5.000");
+        test.fills(&[]);
+    }
+}
+
+#[rstest]
+#[case::delete(BookAction::Delete, 0, false)]
+#[case::plain_clear(BookAction::Clear, 0, false)]
+#[case::snapshot_omits_bid(BookAction::Clear, RecordFlag::F_SNAPSHOT as u8, false)]
+#[case::fresh_after_delete(BookAction::Delete, 0, true)]
+fn test_l2_queue_cap_zero_ahead(
+    #[case] action: BookAction,
+    #[case] flags: u8,
+    #[case] fresh: bool,
+) {
+    let mut test = QueueCapTest::standard(false);
+    test.submit("A", OrderSide::Buy, "100.00", "5.000");
+    test.order("A", Some("10.000"), "0.000", "5.000");
+    test.fills(&[]);
+
+    let deleted = if action == BookAction::Delete {
+        BookOrder::new(
+            OrderSide::Buy,
+            Price::from("100.00"),
+            Quantity::from("0.000"),
+            0,
+        )
+    } else {
+        NULL_ORDER
+    };
+    let start = test.level_delta(action, deleted, flags, 11);
+    test.apply_delta(&start);
+
+    if flags != 0 {
+        test.order("A", Some("10.000"), "0.000", "5.000");
+        test.fills(&[]);
+        let ask = test.level_delta(
+            BookAction::Add,
+            BookOrder::new(
+                OrderSide::Sell,
+                Price::from("101.00"),
+                Quantity::from("10.000"),
+                0,
+            ),
+            RecordFlag::F_LAST as u8,
+            11,
+        );
+        test.apply_delta(&ask);
+    }
+    test.order("A", Some("0.000"), "0.000", "5.000");
+    test.fills(&[]);
+
+    if fresh {
+        test.sell("5.000", 12);
+        test.buy_fill("5.000");
+        test.order("A", None, "5.000", "0.000");
+    } else {
+        for size in ["4.000", "6.000"] {
+            test.sell(size, 11);
+            test.order("A", Some("0.000"), "0.000", "5.000");
+            test.fills(&[]);
+        }
+        test.sell("0.250", 11);
+        test.buy_fill("0.250");
+        test.order("A", Some("0.000"), "0.250", "4.750");
+    }
+}
+
+#[derive(Clone, Copy)]
+enum QueueBookReplacement {
+    Single,
+    Batch,
+    Depth,
+}
+
+#[rstest]
+#[case::single(QueueBookReplacement::Single)]
+#[case::batch(QueueBookReplacement::Batch)]
+#[case::depth(QueueBookReplacement::Depth)]
+fn test_l2_queue_cap_full_replacement(#[case] replacement: QueueBookReplacement) {
+    let mut test = QueueCapTest::standard(false);
+    test.submit("A", OrderSide::Buy, "100.00", "5.000");
+    test.order("A", Some("10.000"), "0.000", "5.000");
+    test.fills(&[]);
+
+    let bid = BookOrder::new(
+        OrderSide::Buy,
+        Price::from("100.00"),
+        Quantity::from("2.000"),
+        0,
+    );
+    let ask = BookOrder::new(
+        OrderSide::Sell,
+        Price::from("101.00"),
+        Quantity::from("10.000"),
+        0,
+    );
+    match replacement {
+        QueueBookReplacement::Depth => {
+            let mut bids = [BookOrder::default(); DEPTH10_LEN];
+            let mut asks = [BookOrder::default(); DEPTH10_LEN];
+            bids[0] = bid;
+            asks[0] = ask;
+            let ts_init = test.receipt();
+            let sequence = test.next_book_sequence();
+            let depth = OrderBookDepth::new(
+                test.engine.instrument.id(),
+                bids,
+                asks,
+                [0; DEPTH10_LEN],
+                [0; DEPTH10_LEN],
+                0,
+                sequence,
+                11.into(),
+                ts_init.into(),
+            );
+            eprintln!("{depth:?}");
+            test.engine.process_order_book_depth(&depth).unwrap();
+        }
+        QueueBookReplacement::Single | QueueBookReplacement::Batch => {
+            let clear = test.level_delta(
+                BookAction::Clear,
+                NULL_ORDER,
+                RecordFlag::F_SNAPSHOT as u8,
+                9,
+            );
+            let ask = test.level_delta(BookAction::Add, ask, 0, 11);
+            let bid = test.level_delta(BookAction::Add, bid, RecordFlag::F_LAST as u8, 11);
+            if matches!(replacement, QueueBookReplacement::Batch) {
+                test.batch(vec![clear, ask, bid]);
+            } else {
+                for delta in [clear, ask] {
+                    test.apply_delta(&delta);
+                    test.order("A", Some("10.000"), "0.000", "5.000");
+                    test.fills(&[]);
+                }
+                test.apply_delta(&bid);
+            }
+        }
+    }
+
+    test.order("A", Some("2.000"), "0.000", "5.000");
+    test.fills(&[]);
+    test.sell("8.000", 10);
+    test.order("A", Some("2.000"), "0.000", "5.000");
+    test.fills(&[]);
+    test.sell("2.250", 10);
+    test.buy_fill("0.250");
+    test.order("A", Some("0.000"), "0.250", "4.750");
+}
+
+#[rstest]
+#[case::cap_first_excess(false, "13.000", true)]
+#[case::trade_first_excess(true, "13.000", true)]
+#[case::cap_first_no_excess(false, "8.000", false)]
+fn test_l2_queue_cap_shared_budget(
+    #[case] trade_first: bool,
+    #[case] print: &str,
+    #[case] fills: bool,
+) {
+    let mut test = QueueCapTest::standard(false);
+    for id in ["A", "B"] {
+        test.submit(id, OrderSide::Buy, "100.00", "2.000");
+        test.order(id, Some("10.000"), "0.000", "2.000");
+    }
+    test.fills(&[]);
+
+    if !trade_first {
+        test.cap("2.000", 11);
+        for id in ["A", "B"] {
+            test.order(id, Some("2.000"), "0.000", "2.000");
+        }
+        test.fills(&[]);
+    }
+    test.sell(print, 10);
+    if fills {
+        test.fills(&[
+            ("A", OrderSide::Buy, "100.00", "2.000"),
+            ("B", OrderSide::Buy, "100.00", "1.000"),
+        ]);
+        test.order("A", None, "2.000", "0.000");
+        test.order("B", Some("0.000"), "1.000", "1.000");
+    } else {
+        test.fills(&[]);
+        for id in ["A", "B"] {
+            test.order(id, Some("2.000"), "0.000", "2.000");
+        }
+    }
+    if trade_first {
+        test.cap("2.000", 11);
+        test.fills(&[]);
+        test.order("A", None, "2.000", "0.000");
+        test.order("B", Some("0.000"), "1.000", "1.000");
+    }
+}
+
+#[rstest]
+#[case::join_at_capped_display(11)]
+fn test_l2_queue_cap_later_join(#[case] cap_time: u64) {
+    let mut test = QueueCapTest::standard(false);
+    test.submit("A", OrderSide::Buy, "100.00", "2.000");
+    test.order("A", Some("10.000"), "0.000", "2.000");
+    test.fills(&[]);
+    test.cap("2.000", cap_time);
+    test.order("A", Some("2.000"), "0.000", "2.000");
+    test.fills(&[]);
+    test.submit("B", OrderSide::Buy, "100.00", "2.000");
+    test.order("B", Some("2.000"), "0.000", "2.000");
+    test.fills(&[]);
+
+    test.sell("8.000", 10);
+    for id in ["A", "B"] {
+        test.order(id, Some("2.000"), "0.000", "2.000");
+    }
+    test.fills(&[]);
+    test.sell("3.000", 12);
+    test.buy_fill("1.000");
+    test.order("A", Some("0.000"), "1.000", "1.000");
+    test.order("B", Some("0.000"), "0.000", "2.000");
+}
+
+#[rstest]
+#[case::cap_first(false)]
+#[case::trade_first(true)]
+fn test_l2_queue_cap_exhausted_gap(#[case] trade_first: bool) {
+    let mut test = QueueCapTest::standard(false);
+    test.cap("1.000", 2);
+    test.submit("A", OrderSide::Buy, "100.00", "2.000");
+    test.submit("B", OrderSide::Buy, "100.00", "1.000");
+    test.order("A", Some("1.000"), "0.000", "2.000");
+    test.order("B", Some("1.000"), "0.000", "1.000");
+    test.fills(&[]);
+    test.cap("5.000", 3);
+    test.order("A", Some("1.000"), "0.000", "2.000");
+    test.order("B", Some("1.000"), "0.000", "1.000");
+    test.fills(&[]);
+    test.submit("C", OrderSide::Buy, "100.00", "1.000");
+    test.order("C", Some("5.000"), "0.000", "1.000");
+    test.fills(&[]);
+
+    if !trade_first {
+        test.cap("1.000", 11);
+        test.order("A", Some("1.000"), "0.000", "2.000");
+        test.order("B", Some("1.000"), "0.000", "1.000");
+        test.order("C", Some("1.000"), "0.000", "1.000");
+        test.fills(&[]);
+    }
+    test.sell("5.000", 10);
+    test.fills(&[
+        ("A", OrderSide::Buy, "100.00", "2.000"),
+        ("B", OrderSide::Buy, "100.00", "1.000"),
+    ]);
+    test.order("A", None, "2.000", "0.000");
+    test.order("B", None, "1.000", "0.000");
+    test.order("C", Some("0.000"), "0.000", "1.000");
+
+    if trade_first {
+        test.cap("1.000", 11);
+        test.order("C", Some("0.000"), "0.000", "1.000");
+        test.fills(&[]);
+    }
+    test.sell("1.000", 12);
+    test.fills(&[("C", OrderSide::Buy, "100.00", "1.000")]);
+    test.order("C", None, "1.000", "0.000");
+}
+
+#[rstest]
+#[case::rejected(
+    OrderPriorityResetPolicy::PriceChange, &[(Some("101.00"), None)], true, "5.000", false
+)]
+#[case::decrease(
+    OrderPriorityResetPolicy::PriceChange, &[(None, Some("4.000"))], false, "4.000", false
+)]
+#[case::increase(
+    OrderPriorityResetPolicy::PriceOrQuantityIncrease, &[(None, Some("6.000"))], false, "6.000", true
+)]
+#[case::unchanged(
+    OrderPriorityResetPolicy::AnyModify, &[(None, Some("5.000"))], false, "5.000", true
+)]
+#[case::away_and_back(
+    OrderPriorityResetPolicy::PriceChange,
+    &[(Some("99.00"), None), (Some("100.00"), None)],
+    false,
+    "5.000",
+    true
+)]
+fn test_l2_queue_cap_amendment_priority(
+    #[case] policy: OrderPriorityResetPolicy,
+    #[case] changes: &[(Option<&str>, Option<&str>)],
+    #[case] rejected: bool,
+    #[case] size: &str,
+    #[case] fills: bool,
+) {
+    let (engine, cache) = queue_amend_engine(BookType::L2_MBP, policy);
+    let mut test = QueueCapTest::new(engine, cache, false);
+    let id = ClientOrderId::from("A");
+    test.submit("A", OrderSide::Buy, "100.00", "5.000");
+    test.order("A", Some("10.000"), "0.000", "5.000");
+    test.fills(&[]);
+    test.cap("2.000", 11);
+    test.order("A", Some("2.000"), "0.000", "5.000");
+    test.fills(&[]);
+
+    for &(price, quantity) in changes {
+        let order = test.engine.order_snapshot(id).unwrap();
+        let ts_init = test.receipt();
+        let command = ModifyOrder::new(
+            order.trader_id(),
+            None,
+            order.strategy_id(),
+            order.instrument_id(),
+            id,
+            order.venue_order_id(),
+            quantity.map(Quantity::from),
+            price.map(Price::from),
+            None,
+            UUID4::new(),
+            ts_init.into(),
+            None,
+            None,
+            None,
+        );
+        eprintln!("{command:?}");
+        test.engine
+            .process_modify(&command, AccountId::from("SIM-001"));
+        assert!(test.events.borrow().iter().any(|event| if rejected {
+            matches!(event, OrderEventAny::ModifyRejected(_))
+        } else {
+            matches!(event, OrderEventAny::Updated(_))
+        }));
+        let expected_price = if rejected {
+            order.price()
+        } else {
+            command.price.or(order.price())
+        };
+        assert_eq!(
+            test.engine.order_snapshot(id).unwrap().price(),
+            expected_price
+        );
+        let ahead = if price == Some("99.00") {
+            "0.000"
+        } else {
+            "2.000"
+        };
+        test.order("A", Some(ahead), "0.000", size);
+        test.fills(&[]);
+    }
+
+    test.sell("3.000", 11);
+    if fills {
+        test.buy_fill("1.000");
+        let leaves = Quantity::from(size).as_decimal() - dec!(1);
+        test.order("A", Some("0.000"), "1.000", &leaves.to_string());
+    } else {
+        test.fills(&[]);
+        test.order("A", Some("2.000"), "0.000", size);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum QueueLifetimeEnd {
+    Cancel,
+    Reset,
+    PrecisionChange,
+}
+
+#[rstest]
+#[case::cancel(QueueLifetimeEnd::Cancel)]
+#[case::reset(QueueLifetimeEnd::Reset)]
+#[case::precision_change(QueueLifetimeEnd::PrecisionChange)]
+fn test_l2_queue_cap_end_of_lifetime(#[case] end: QueueLifetimeEnd) {
+    let mut test = QueueCapTest::standard(false);
+    let id = ClientOrderId::from("A");
+    test.submit("A", OrderSide::Buy, "100.00", "5.000");
+    test.order("A", Some("10.000"), "0.000", "5.000");
+    test.fills(&[]);
+    test.cap("2.000", 11);
+    test.order("A", Some("2.000"), "0.000", "5.000");
+    test.fills(&[]);
+
+    match end {
+        QueueLifetimeEnd::Cancel => {
+            let order = test.engine.order_snapshot(id).unwrap();
+            let ts_init = test.receipt();
+            let command = CancelOrder::new(
+                order.trader_id(),
+                None,
+                order.strategy_id(),
+                order.instrument_id(),
+                id,
+                order.venue_order_id(),
+                UUID4::new(),
+                ts_init.into(),
+                None,
+                None,
+                None,
+            );
+            eprintln!("{command:?}");
+            test.engine
+                .process_cancel(&command, AccountId::from("SIM-001"));
+            assert!(
+                test.events
+                    .borrow()
+                    .iter()
+                    .any(|event| matches!(event, OrderEventAny::Canceled(_)))
+            );
+        }
+        QueueLifetimeEnd::Reset => test.engine.reset(),
+        QueueLifetimeEnd::PrecisionChange => {
+            let InstrumentAny::CryptoPerpetual(mut instrument) = test.engine.instrument.clone()
+            else {
+                unreachable!("Expected a perpetual instrument");
+            };
+            instrument.price_precision = 3;
+            instrument.price_increment = Price::from("0.001");
+            test.engine
+                .update_instrument(InstrumentAny::CryptoPerpetual(instrument))
+                .unwrap();
+        }
+    }
+
+    test.order("A", None, "0.000", "5.000");
+    test.fills(&[]);
+    assert!(test.engine.queue_ahead_total.is_empty());
+    assert!(test.engine.queue_cap_credits.is_empty());
+
+    if matches!(end, QueueLifetimeEnd::Cancel) {
+        test.submit("B", OrderSide::Buy, "100.00", "5.000");
+        test.order("B", Some("2.000"), "0.000", "5.000");
+        test.fills(&[]);
+        test.sell("3.000", 11);
+        test.fills(&[("B", OrderSide::Buy, "100.00", "1.000")]);
+        test.order("B", Some("0.000"), "1.000", "4.000");
+    }
+}
+
+#[rstest]
+#[case::book_partial_then_prints("0.250")]
+fn test_l2_queue_cap_book_partial(#[case] partial: &str) {
+    let mut test = QueueCapTest::standard(false);
+    test.submit("A", OrderSide::Buy, "100.00", "5.000");
+    test.order("A", Some("10.000"), "0.000", "5.000");
+    test.fills(&[]);
+    test.delta(BookAction::Delete, OrderSide::Buy, "100.00", "0.000", 11);
+    test.order("A", Some("0.000"), "0.000", "5.000");
+    test.fills(&[]);
+
+    test.delta(BookAction::Add, OrderSide::Sell, "99.00", partial, 12);
+    test.buy_fill(partial);
+    test.order("A", Some("0.000"), "0.250", "4.750");
+    test.delta(BookAction::Delete, OrderSide::Sell, "99.00", "0.000", 13);
+    test.order("A", Some("0.000"), "0.250", "4.750");
+    test.fills(&[]);
+    test.sell("10.000", 11);
+    test.order("A", Some("0.000"), "0.250", "4.750");
+    test.fills(&[]);
+    test.sell("0.250", 11);
+    test.buy_fill("0.250");
+    test.order("A", Some("0.000"), "0.500", "4.500");
+}
+
+#[rstest]
+#[case::queue_disabled(false, true)]
+#[case::trade_execution_disabled(true, false)]
+fn test_l2_queue_cap_config_controls(#[case] queue_position: bool, #[case] trade_execution: bool) {
+    let (mut engine, cache) =
+        queue_amend_engine(BookType::L2_MBP, OrderPriorityResetPolicy::PriceChange);
+    engine.config.queue_position = queue_position;
+    engine.config.trade_execution = trade_execution;
+    let mut test = QueueCapTest::new(engine, cache, false);
+    test.submit("A", OrderSide::Buy, "100.00", "5.000");
+    test.order("A", queue_position.then_some("10.000"), "0.000", "5.000");
+    test.fills(&[]);
+    test.cap("2.000", 11);
+    test.order("A", queue_position.then_some("2.000"), "0.000", "5.000");
+    test.fills(&[]);
+    assert!(test.engine.queue_cap_credits.is_empty());
+
+    test.sell("8.000", 11);
+    if trade_execution {
+        test.buy_fill("5.000");
+        test.order("A", None, "5.000", "0.000");
+    } else {
+        test.fills(&[]);
+        test.order("A", Some("2.000"), "0.000", "5.000");
+    }
+    assert!(test.engine.queue_cap_credits.is_empty());
 }
