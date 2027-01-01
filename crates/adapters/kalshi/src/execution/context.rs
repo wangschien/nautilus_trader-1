@@ -4639,6 +4639,7 @@ pub(super) mod tests {
         let client = submission.order.client_order_id();
         admit_cross(&mut submission);
         assert!(!submission.state.lock().unwrap().single_creates[&client].ambiguous);
+
         while output.try_recv().is_ok() {}
 
         let error = match status {

@@ -569,9 +569,11 @@ pub(super) fn classify_failure(error: &KalshiHttpError) -> CommandFailure {
     if error.is_definitely_not_sent() {
         return CommandFailure::not_sent(reason);
     }
+
     if error.has_retained_success_status() {
         return CommandFailure::ambiguous(reason);
     }
+
     if matches!(
         venue_code(error),
         // Kalshi answers operations on a closed or settled market with HTTP 409
