@@ -5454,6 +5454,7 @@ pub(super) mod tests {
         }
 
         cross_notice(&mut submission.state.lock().unwrap(), wire);
+
         if case == "overflow_conflict" {
             let conflicting_venue = VenueOrderId::from("different-venue");
             let mut overflow = cross_wire(&submission.order, conflicting_venue.as_str());
