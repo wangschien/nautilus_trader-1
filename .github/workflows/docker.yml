@@ -28,10 +28,10 @@ jobs:
       matrix:
         include:
           - platform: linux/amd64
-            runner: [self-hosted, Linux, X64, self-hosted-linux-x86]
+            runner: ubuntu-22.04
             cache-scope: nautilus_trader-linux-amd64
           - platform: linux/arm64
-            runner: ${{ github.ref_name == 'nightly' && 'ubuntu-22.04-arm' || 'depot-ubuntu-22.04-arm-8' }}
+            runner: ubuntu-22.04-arm
             build-args: CARGO_PROFILE_RELEASE_LTO=thin
     steps:
       # https://github.com/step-security/harden-runner
@@ -269,7 +269,7 @@ jobs:
       matrix:
         include:
           - platform: linux/amd64
-            runner: [self-hosted, Linux, X64, self-hosted-linux-x86]
+            runner: ubuntu-22.04
           - platform: linux/arm64
             runner: ubuntu-22.04-arm
     steps:
