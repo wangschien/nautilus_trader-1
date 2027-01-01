@@ -334,10 +334,10 @@ Serialization emits plaintext values. Do not log serialized configurations.
 - **Selected-market fallback**: The data client adds selected tickers only when none of `tickers`,
   `event_ticker`, `series_ticker`, `min_updated_ts`, or `max_updated_ts` is present. `status` or
   `exchange_index` alone does not override that fallback.
-- **Live queries**: The provider sets `mve_filter=exclude` on every live bulk query and sends the
-  remaining selectors unchanged. Kalshi does not permit `tickers` and update-time filters in one
-  query; local filtering applies only to records Kalshi returns. This filter also excludes on-demand
-  `KXRFQ*` markets from bulk discovery, while direct ticker requests can still load them.
+- **Live queries**: The provider sets `mve_filter=exclude` on every live bulk instrument request and
+  sends the remaining selectors unchanged. Kalshi does not permit `tickers` and update-time filters
+  in one query; local filtering applies only to records Kalshi returns. This filter also excludes
+  on-demand `KXRFQ*` markets from bulk discovery, while direct ticker requests can still load them.
 - **Unsupported markets**: Bulk results omit unsupported economics; a direct request rejects them.
   Multivariate-only requests are rejected.
 
@@ -354,8 +354,8 @@ A nonempty starting `cursor` is rejected.
   trigger an archive lookup.
 - **Explicit historical requests**: Set `historical=true` to select the archive directly. These
   requests do not retry 404.
-- **Bulk requests**: Query live and archived sources separately. The provider does not merge across
-  the historical cutoff.
+- **Bulk instrument requests**: Query live and archived sources separately. The provider does not
+  merge across the historical cutoff.
 
 ### Time bounds
 
@@ -373,7 +373,20 @@ A nonempty starting `cursor` is rejected.
 ### Metadata refreshes
 
 At startup, `connect()` waits synchronously for fresh instrument definitions and any selected-market
-refreshes triggered before `Ready` before streaming begins.
+refreshes triggered before `Ready` before streaming begins. It loads the selected markets before
+opening the WebSocket and again after lifecycle confirmation. Each pass lists markets by ticker in
+batches, with no other filter, and reads each distinct event and series once. A market missing from
+the list, or in a batch whose response cannot be decoded, is loaded as a
+[direct live request](#pagination-and-archived-definitions), including the archive lookup.
+
+If a pass cannot load every selected market, `connect()` fails and the data client logs each market
+it found unloadable with a reason. That pass publishes none of its definitions. A failed list
+request, or another failure not specific to one record (such as HTTP 403 or exhausted retries),
+stops the pass early, so the log can omit markets that were not yet checked.
+
+Kalshi list responses can lag direct reads. The second pass can therefore miss a change made just
+before lifecycle confirmation, and a reconnect soon after a market change can fail for that market
+until the list catches up.
 
 After startup, lifecycle recovery runs in the background so WebSocket quotes, trades, and
 synchronized order book updates continue flowing without blocking on REST. Published market status
@@ -889,10 +902,9 @@ managing an uncertain modification or cancellation again.
   reconnects, or after readiness returns for a reduce-only session change.
 - **Uncertain outcomes**: Timeouts, cancellation after transmission, malformed success responses,
   and other uncertain outcomes retain order identity, command context, and funds for recovery. They
-  do not create a rejection. Reconcile venue evidence before retrying. An uncertain submission can
-  be resolved by later definitive venue evidence. For single post-only limit orders, see the
-  private recovery rules for post-only crosses. A missing REST order or a 404 response alone never
-  establishes rejection.
+  do not create a rejection. A missing REST order or a `404` response alone never establishes
+  rejection. Reconcile venue evidence before retrying. For single post-only limit orders, see
+  [Post-only crosses](#post-only-crosses).
 - **Unresolved commands**: An unresolved outcome has no automatic expiry or operator override.
   Expiry alone never releases an ambiguous hold. The outcome can block writes after an explicit
   reconnect and keep `is_connected()` false, preventing a `LiveNode` restart.
@@ -1057,34 +1069,6 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 - **Incomplete passes**: Each pass applies the order, fill, and position evidence that REST reports,
   even when some notices still await coverage. Readiness returns only after a pass covers every
   notice. Conflicting order terms remain pending across retries until REST covers them.
-- **Post-only crosses**: When Create Order confirms a post-only cross, the adapter emits one
-  `OrderRejected` with `due_post_only=true` and releases the order's reservation. A matching
-  `PostOnlyCrossCancel` notice is covered even if it arrived first and REST omits the order.
-
-  When the outcome of a single post-only limit submission is unknown, the adapter records the
-  notice and waits for a completed recovery pass. The notice must identify both the client order
-  and venue order, match the account scope and submitted terms, and show a canceled order with
-  nothing filled or remaining. The pass must begin its reads after the notice, remain on one
-  connection, complete all other recovery checks, and find no contradictory order, fill, identity
-  or unapplied report evidence. Recovery then emits one post-only rejection and releases the
-  reservation. Affirmative order or fill evidence observed during an earlier recovery pass can
-  prevent rejection even if that pass failed before the venue order could be linked to the
-  submission.
-
-  A pending Create Order request waits for its result. A definite result determines the outcome.
-  The notice alone cannot reject an order. If both the Create Order reply and the private notice
-  are lost, the order can remain `Submitted` with its reservation held indefinitely.
-
-  Recovery can cover a complete, consistent `PostOnlyCrossCancel` notice for an untracked order
-  without a REST row when it proves cancellation with zero fills, remaining quantity, costs and
-  fees. Possible local ownership, conflicting identity, a reservation, or a linked pending fill
-  prevents this exception. An explicitly empty client ID uses the venue ID as its key. A missing
-  client ID does not qualify. On the same active connection, a completed scoped snapshot or a
-  validated order lookup added to it removes this exception for a pending notice if a row names
-  its venue ID or matches its effective client key, even when the pass later returns an error.
-  Repeating the notice cannot restore the exception.
-  The order's own row can still provide normal coverage. All other order, fill and position evidence
-  requires normal coverage.
 - **Continuous order flow**: When a pass covers every notice received before it started its REST
   reads, it clears those notices and advances its history window. Later notices that still lack
   coverage wait for the next pass. The window stays bounded while a strategy submits and cancels
@@ -1099,6 +1083,45 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
   cancellation is held, each pass fails and retries until REST shows those fills.
 - **Position-only fills**: A fill that only a position notice reports does not hold a cancellation.
   `OrderCanceled` can then come before that fill, which applies to the canceled order.
+
+#### Post-only crosses
+
+When Create Order confirms a post-only cross, the adapter emits one `OrderRejected` with
+`due_post_only=true` and releases the reservation unless venue evidence already establishes the
+order. The rejection covers a matching `PostOnlyCrossCancel` notice even if the notice arrives
+first and REST omits the order. A later modify or cancel denial leaves that coverage in place.
+
+For a single post-only limit order with an unknown submission outcome, recovery can emit the
+same rejection and release the reservation only when all of the following conditions hold.
+
+- **Create Order**: The request must no longer be pending. A retained HTTP `2xx` reply blocks
+  notice-based rejection even if the body is malformed. Order IDs in the reply can also rule
+  out rejection of other submissions. A `duplicate_client_order_id` response requires ordinary
+  reconciliation.
+- **Private notice**: The `PostOnlyCrossCancel` notice must identify both the client and venue
+  order IDs, match the account scope and submitted terms, and show a canceled order with
+  nothing filled or remaining.
+- **Recovery checks**: The pass must start its REST reads after the notice and stay on one
+  connection. Recovery must cover all other notices and pass the usual consistency checks.
+  The adapter reconciles any REST order matching either ID normally, even a canceled order
+  with no fills. A linked fill, conflicting identity, or unapplied report also blocks rejection.
+  Order or fill evidence from an earlier failed pass can still block rejection.
+
+A rejection can reach the strategy before recovery finishes. If publication then stops, the
+adapter keeps the reservation released but does not restore readiness. If both the Create Order
+reply and the private notice are lost, the order can remain `Submitted` indefinitely with its
+reservation held.
+
+Recovery can cover a complete, consistent `PostOnlyCrossCancel` notice for an untracked order
+without a REST row when it proves cancellation with zero fills, remaining quantity, costs and
+fees. Possible local ownership, conflicting identity, a reservation, or a linked pending fill
+prevents this exception. An explicitly empty client ID uses the venue ID as its key. A missing
+client ID does not qualify. On the same active connection, a completed scoped snapshot or a
+validated order lookup added to it removes this exception for a pending notice if a row names
+its venue ID or matches its effective client key, even when the pass later returns an error.
+Repeating the notice cannot restore the exception.
+The order's own row can still provide normal coverage. All other order, fill and position evidence
+requires normal coverage.
 
 #### Recovered orders
 
@@ -1128,6 +1151,7 @@ explains the rounding mechanics; it does not establish `fee_cost` semantics.
 - **Connection**: `connect()` waits for the current account session and recovered protocol
   generation. Node startup reconciliation must also finish before order flow. A failed data or execution
   connection aborts node startup; the startup error names the failed client without provider error text.
+  The data client logs the markets a startup pass could not load.
 - During **cold startup**, recovery compares the balance for the configured subaccount and shard
   with the latest startup fill in completed REST recovery snapshots. A balance timestamp in an
   earlier second triggers a retry within `ws_timeout_secs`. Recovery accepts a same-second

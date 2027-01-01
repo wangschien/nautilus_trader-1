@@ -45,11 +45,11 @@ use super::{
     account::ReservationId,
     collect_recovery_snapshot,
     context::{
-        IncompleteFillCoverage, OrderPlan, PrivateState, RecoveryContextError, RecoveryNotices,
-        RecoverySources, Settlement,
+        CrossCandidate, IncompleteFillCoverage, OrderPlan, PrivateState, RecoveryContextError,
+        RecoveryNotices, RecoverySources, Settlement,
     },
     load_definition, reports,
-    snapshot::RecoverySource,
+    snapshot::{RecoverySource, admit_definition},
     submit::POST_ONLY_CROSS_REASON,
     timestamp,
 };
@@ -58,7 +58,7 @@ use crate::{
     config::KalshiExecutionClientConfig,
     http::{
         client::KalshiHttpClient,
-        models::{Field, OrderStatus as VenueStatus},
+        models::{Field, Market, OrderStatus as VenueStatus},
         query::{AccountQuery, SettlementsQuery},
     },
     websocket::{
@@ -110,6 +110,7 @@ impl PrivateReceiverGuard {
         while self.receivers.len() > remaining {
             let receiver = self.receivers.front_mut().expect("retiring receiver");
             receiver.close();
+
             while let Some(event) = receiver.recv().await {
                 if let KalshiWsEvent::Message { message, .. } = event
                     && let Err(e) = stream.notice(&message, None)
@@ -117,6 +118,7 @@ impl PrivateReceiverGuard {
                     log::warn!("Kalshi retiring private notification requires recovery: {e}");
                 }
             }
+
             self.receivers.pop_front();
         }
 
@@ -161,12 +163,14 @@ impl PrivateStream {
             .state
             .lock()
             .map_err(|_| anyhow::anyhow!("private state lock is poisoned"))?;
+
         let mut receivers = match state.receiver_return.as_mut() {
             Some(prior) => prior
                 .try_recv()
                 .context("prior private stream did not return receiver ownership")?,
             None => VecDeque::new(),
         };
+
         state.receiver_return = Some(returned);
         drop(state);
         receivers.push_back(receiver);
@@ -297,6 +301,7 @@ impl PrivateStream {
                 collected.started_at,
             )
             .await;
+
         let (settlements, orders) = match prepared {
             Ok(prepared) => prepared,
             Err(e) => {
@@ -309,6 +314,7 @@ impl PrivateStream {
                 return retry_if_active(Err(e), collected.cash_changed || notices.received());
             }
         };
+
         let snapshot = &collected.snapshot;
         let holds = &orders.holds;
 
@@ -340,33 +346,16 @@ impl PrivateStream {
 
     fn complete_recovery(
         &self,
-        prepared: PreparedRecovery,
+        mut prepared: PreparedRecovery,
         receiver: &PrivateReceiver,
         token: &CancellationToken,
         startup: &mut Option<tokio::sync::oneshot::Sender<anyhow::Result<()>>>,
     ) -> anyhow::Result<RecoveryOutcome> {
-        let PreparedRecovery {
-            epoch,
-            reject_through,
-            collected:
-                CollectedRecovery {
-                    balance,
-                    ts_event,
-                    cash_changed,
-                    snapshot,
-                    started_at,
-                    notices_cutoff,
-                },
-            notices,
-            settlements,
-            orders:
-                PreparedOrders {
-                    mut plans,
-                    mut holds,
-                    incomplete_fills,
-                },
-            external_leaves,
-        } = prepared;
+        let epoch = prepared.epoch;
+        let collected = &prepared.collected;
+        let snapshot = &collected.snapshot;
+        let plans = &mut prepared.orders.plans;
+        let incomplete_fills = prepared.orders.incomplete_fills;
         anyhow::ensure!(
             self.ws_client.connection_epoch() == Some(epoch),
             "private connection changed during recovery"
@@ -380,9 +369,7 @@ impl PrivateStream {
             "private connection changed during recovery"
         );
 
-        // Scoped REST contradictions revoke the exception even if this pass cannot commit
         state.retire_untracked_crosses(snapshot.orders.iter());
-
         if !state.generation_allows_recovery(token) {
             return Ok(RecoveryOutcome::Incomplete(anyhow::anyhow!(
                 "private recovery generation retired"
@@ -402,17 +389,17 @@ impl PrivateStream {
         let prepared_count = plans.len();
         plans.retain(|plan| state.plan_is_current(plan));
 
-        let amendments = state.check_amendments(&plans);
+        let amendments = state.check_amendments(plans);
         let mapped = plans.iter().all(|plan| plan.mapped);
+
         let mut crosses =
-            if plans.len() == prepared_count && mapped && !incomplete_fills && amendments.is_ok() {
-                let sources = notices.sources.lock().expect("recovery source lock");
+            if plans.len() == prepared_count && !incomplete_fills && amendments.is_ok() {
                 state.cross_candidates(
-                    reject_through,
+                    prepared.reject_through,
                     self.emitter.account_id(),
-                    &sources,
-                    &snapshot,
-                    &plans,
+                    &collected.sources,
+                    snapshot,
+                    plans,
                 )
             } else {
                 Vec::new()
@@ -420,40 +407,50 @@ impl PrivateStream {
 
         // REST can lack notices received after its reads began; those wait for the next pass
         let (coverage, pending) = match state.check_recovery_notices_with_crosses(
-            &snapshot,
-            &plans,
-            &notices,
+            snapshot,
+            plans,
+            &prepared.notices,
             u64::MAX,
             &crosses,
         ) {
             Ok(()) => (Ok(u64::MAX), None),
             Err(e) => {
                 crosses.clear();
+
                 (
                     state
-                        .check_recovery_notices(&snapshot, &plans, &notices, notices_cutoff)
-                        .map(|()| notices_cutoff),
+                        .check_recovery_notices(
+                            snapshot,
+                            plans,
+                            &prepared.notices,
+                            collected.notices_cutoff,
+                        )
+                        .map(|()| collected.notices_cutoff),
                     Some(e.context("REST lacks notices received after its reads began")),
                 )
             }
         };
+
         let coverage = coverage.and_then(|covered| {
             anyhow::ensure!(!incomplete_fills, IncompleteFillCoverage);
             Ok(covered)
         });
 
-        holds.extend(pending_holds(&state, &snapshot)?);
+        prepared
+            .orders
+            .holds
+            .extend(pending_holds(&state, snapshot)?);
 
         let openings = retry_if_active(
-            state.openings(&plans, &snapshot.positions, &settlements),
-            cash_changed || notices.received() || incomplete_fills,
+            state.openings(plans, &snapshot.positions, &prepared.settlements),
+            collected.cash_changed || prepared.notices.received() || incomplete_fills,
         )?;
-        state.check_settlements(&plans, &settlements, &crosses)?;
-        let projected = state.preview(&plans, &openings, &settlements, &crosses)?;
-        let mut positions = self.prepare_positions(&snapshot, &projected)?;
+        state.check_settlements(plans, &prepared.settlements, &crosses)?;
+        let projected = state.preview(plans, &openings, &prepared.settlements, &crosses)?;
+        let positions = self.prepare_positions(snapshot, &projected)?;
 
         let exposure_changed =
-            projected != state.positions || external_leaves != state.external_leaves;
+            projected != state.positions || prepared.external_leaves != state.external_leaves;
         let has_crosses = !crosses.is_empty();
 
         if exposure_changed
@@ -465,174 +462,263 @@ impl PrivateStream {
             state.invalidate_coverage();
         }
 
-        state.ledger.refresh(balance, holds)?;
-        let outcome = (|| {
-            state.record_execution(&plans);
-            state.positions = openings;
-            state.apply_plans(plans, &self.emitter)?;
-            if mapped && let Ok(covered) = coverage {
-                state.clear_notices(covered, &crosses);
-            }
+        let ts_event = collected.ts_event;
+        let started_at = collected.started_at;
+        state.ledger.refresh(
+            collected.balance,
+            std::mem::take(&mut prepared.orders.holds),
+        )?;
+        state.record_execution(plans);
+        state.positions = openings;
+        let covered = coverage.as_ref().ok().copied().filter(|_| mapped);
 
-            let barrier = Arc::clone(&state.barrier);
-            let mut deferred = Vec::new();
+        let applied =
+            self.apply_recovery(&mut state, prepared, positions, crosses, covered, |state| {
+                self.check_publication(state, token, receiver, epoch, has_crosses)
+            });
 
-            for settlement in settlements {
-                let id = settlement.instrument_id;
-                let pending_notice = state.has_market_notice(id);
-                if pending_notice && !has_crosses {
-                    continue;
+        let outcome = match (applied, coverage) {
+            (Err(e), _) => Err(e),
+            (Ok(Some(outcome)), _) => Ok(outcome),
+            (Ok(None), Err(e)) => Ok(RecoveryOutcome::Incomplete(e)),
+            (Ok(None), Ok(_)) => {
+                if mapped && !has_crosses {
+                    state.advance_recovery(started_at);
                 }
 
-                let definition = self
-                    .instrument_definition(&id)
-                    .context("settlement instrument definition missing")?;
+                Ok(pending.map_or(RecoveryOutcome::Complete, RecoveryOutcome::Incomplete))
+            }
+        };
 
-                if pending_notice {
-                    // Full coverage with crosses retains only their exact notices,
-                    // so defer this settlement and any later current report for the market.
-                    let reports = positions
-                        .extract_if(.., |report| report.instrument_id == id)
-                        .collect::<Vec<_>>();
-                    deferred.push((settlement, definition, reports));
-                } else {
-                    state.settle(
-                        &definition,
-                        settlement.value,
-                        settlement.ts_event,
-                        snapshot.ts_init,
-                        &self.emitter,
-                        &mut barrier.lock().expect("settlement barrier lock"),
-                    )?;
-                }
+        if let Some(outcome) = self.publish_recovery_balance(
+            &mut state,
+            outcome,
+            epoch,
+            ts_event,
+            has_crosses.then_some(started_at),
+        )? {
+            return Ok(outcome);
+        }
+
+        let ready = amendments
+            .inspect_err(|e| log::debug!("Kalshi command admission remains blocked: {e}"))
+            .is_ok();
+        state.batches_blocking_admission.clear();
+        self.ready.store(ready, Ordering::Release);
+
+        if let Some(startup) = startup.take() {
+            let _ = startup.send(Ok(()));
+        }
+
+        Ok(RecoveryOutcome::Complete)
+    }
+
+    fn apply_recovery(
+        &self,
+        state: &mut PrivateState,
+        prepared: PreparedRecovery,
+        mut positions: Vec<PositionStatusReport>,
+        crosses: Vec<CrossCandidate>,
+        covered: Option<u64>,
+        check: impl Fn(&PrivateState) -> anyhow::Result<Option<RecoveryOutcome>>,
+    ) -> anyhow::Result<Option<RecoveryOutcome>> {
+        state.apply_plans(prepared.orders.plans, &self.emitter)?;
+
+        if let Some(covered) = covered {
+            state.clear_notices(covered, &crosses);
+        }
+
+        let ts_init = prepared.collected.snapshot.ts_init;
+        let deferred = self.apply_settlements(
+            state,
+            prepared.settlements,
+            &mut positions,
+            !crosses.is_empty(),
+            ts_init,
+        )?;
+
+        for position in positions {
+            state.apply_position(position, &self.emitter)?;
+        }
+
+        state.external_leaves = prepared.external_leaves;
+
+        if !crosses.is_empty()
+            && let Some(outcome) = self.publish_crosses(
+                state,
+                crosses,
+                deferred,
+                prepared.reject_through,
+                ts_init,
+                &check,
+            )?
+        {
+            return Ok(Some(outcome));
+        }
+
+        check(state)
+    }
+
+    fn apply_settlements(
+        &self,
+        state: &mut PrivateState,
+        settlements: Vec<Settlement>,
+        positions: &mut Vec<PositionStatusReport>,
+        has_crosses: bool,
+        ts_init: UnixNanos,
+    ) -> anyhow::Result<Vec<DeferredSettlement>> {
+        let barrier = Arc::clone(&state.barrier);
+        let mut deferred = Vec::new();
+
+        for settlement in settlements {
+            let id = settlement.instrument_id;
+            let pending_notice = state.has_market_notice(id);
+            if pending_notice && !has_crosses {
+                continue;
             }
 
-            for position in positions {
-                state.apply_position(position, &self.emitter)?;
+            let definition = self
+                .instrument_definition(&id)
+                .context("settlement instrument definition missing")?;
+
+            if pending_notice {
+                // Full coverage with crosses retains only their exact notices,
+                // so defer this settlement and any later current report for the market.
+                let reports = positions
+                    .extract_if(.., |report| report.instrument_id == id)
+                    .collect::<Vec<_>>();
+                deferred.push((settlement, definition, reports));
+            } else {
+                state.settle(
+                    &definition,
+                    settlement.value,
+                    settlement.ts_event,
+                    ts_init,
+                    &self.emitter,
+                    &mut barrier.lock().expect("settlement barrier lock"),
+                )?;
+            }
+        }
+
+        Ok(deferred)
+    }
+
+    fn publish_crosses(
+        &self,
+        state: &mut PrivateState,
+        crosses: Vec<CrossCandidate>,
+        deferred: Vec<DeferredSettlement>,
+        reject_through: u64,
+        ts_init: UnixNanos,
+        check: impl Fn(&PrivateState) -> anyhow::Result<Option<RecoveryOutcome>>,
+    ) -> anyhow::Result<Option<RecoveryOutcome>> {
+        let barrier = Arc::clone(&state.barrier);
+        let mut barrier = barrier.lock().expect("settlement barrier lock");
+        for (settlement, _, _) in &deferred {
+            barrier.check_signature(
+                settlement.instrument_id,
+                settlement.value,
+                settlement.ts_event,
+            )?;
+        }
+
+        let mut staged = Vec::with_capacity(crosses.len());
+
+        for candidate in crosses {
+            if !state.cross_is_current(
+                candidate,
+                reject_through,
+                self.emitter.account_id(),
+                &barrier,
+            ) {
+                return Ok(Some(RecoveryOutcome::Incomplete(anyhow::anyhow!(
+                    "post-only cross recovery evidence changed"
+                ))));
             }
 
-            state.external_leaves = external_leaves;
+            let rejection = state.stage_rejection(
+                candidate.client,
+                POST_ONLY_CROSS_REASON,
+                true,
+                &self.emitter,
+                state.orders[&candidate.client]
+                    .order
+                    .last_event()
+                    .causation_id(),
+            )?;
+            staged.push((candidate, rejection));
+        }
 
-            if has_crosses {
-                let mut barrier = barrier.lock().expect("settlement barrier lock");
-                for (settlement, _, _) in &deferred {
-                    barrier.check_signature(
-                        settlement.instrument_id,
-                        settlement.value,
-                        settlement.ts_event,
-                    )?;
-                }
-
-                let mut staged = Vec::with_capacity(crosses.len());
-                for candidate in crosses {
-                    if !state.cross_is_current(
-                        candidate,
-                        reject_through,
-                        self.emitter.account_id(),
-                        &barrier,
-                    ) {
-                        return Ok(RecoveryOutcome::Incomplete(anyhow::anyhow!(
-                            "post-only cross recovery evidence changed"
-                        )));
-                    }
-                    let rejection = state.stage_rejection(
-                        candidate.client,
-                        POST_ONLY_CROSS_REASON,
-                        true,
-                        &self.emitter,
-                        None,
-                    )?;
-                    staged.push((candidate, rejection));
-                }
-
-                for (candidate, rejection) in staged {
-                    if let Some(outcome) =
-                        self.check_publication(&state, token, receiver, epoch, true)?
-                    {
-                        return Ok(outcome);
-                    }
-                    let order =
-                        state.route_rejection(candidate.client, rejection, &self.emitter)?;
-                    barrier.receipt(order);
-                    state.clear_cross_notice(candidate.venue);
-                }
-
-                for (settlement, definition, reports) in deferred {
-                    if let Some(outcome) =
-                        self.check_publication(&state, token, receiver, epoch, true)?
-                    {
-                        return Ok(outcome);
-                    }
-
-                    if state.has_market_notice(settlement.instrument_id) {
-                        return Ok(RecoveryOutcome::Incomplete(anyhow::anyhow!(
-                            "settlement has uncovered market notices"
-                        )));
-                    }
-                    state.settle(
-                        &definition,
-                        settlement.value,
-                        settlement.ts_event,
-                        snapshot.ts_init,
-                        &self.emitter,
-                        &mut barrier,
-                    )?;
-
-                    for report in reports {
-                        state.apply_position(report, &self.emitter)?;
-                    }
-                }
+        for (candidate, rejection) in staged {
+            if let Some(outcome) = check(state)? {
+                return Ok(Some(outcome));
             }
 
-            if let Some(outcome) =
-                self.check_publication(&state, token, receiver, epoch, has_crosses)?
-            {
-                return Ok(outcome);
+            let order = state.route_rejection(candidate.client, rejection, &self.emitter)?;
+            barrier.receipt(order);
+            state.record_cross_rejection(candidate);
+        }
+
+        for (settlement, definition, reports) in deferred {
+            if let Some(outcome) = check(state)? {
+                return Ok(Some(outcome));
             }
 
-            if let Err(e) = coverage {
-                return Ok(RecoveryOutcome::Incomplete(e));
+            if state.has_market_notice(settlement.instrument_id) {
+                return Ok(Some(RecoveryOutcome::Incomplete(anyhow::anyhow!(
+                    "settlement has uncovered market notices"
+                ))));
             }
 
-            if mapped && !has_crosses {
-                state.advance_recovery(started_at);
+            state.settle(
+                &definition,
+                settlement.value,
+                settlement.ts_event,
+                ts_init,
+                &self.emitter,
+                &mut barrier,
+            )?;
+
+            for report in reports {
+                state.apply_position(report, &self.emitter)?;
             }
+        }
 
-            Ok(pending.map_or(RecoveryOutcome::Complete, RecoveryOutcome::Incomplete))
-        })();
+        Ok(None)
+    }
 
+    fn publish_recovery_balance(
+        &self,
+        state: &mut PrivateState,
+        outcome: anyhow::Result<RecoveryOutcome>,
+        epoch: (u64, u64),
+        ts_event: UnixNanos,
+        advance: Option<UnixNanos>,
+    ) -> anyhow::Result<Option<RecoveryOutcome>> {
         if !matches!(outcome, Ok(RecoveryOutcome::Complete)) {
             self.ready.store(false, Ordering::Release);
 
             if state.epoch.is_some() {
                 state.invalidate_coverage();
             }
+
             let balance = state.publish_balance(&self.emitter, ts_event);
-            return outcome.and_then(|outcome| balance.map(|()| outcome));
+            return outcome.and_then(|outcome| balance.map(|()| Some(outcome)));
         }
 
         state.epoch = Some(epoch);
+
         if let Err(e) = state.publish_balance(&self.emitter, ts_event) {
             self.ready.store(false, Ordering::Release);
             state.invalidate_coverage();
             return Err(e);
         }
 
-        if has_crosses {
-            state.advance_recovery(started_at);
+        if let Some(start) = advance {
+            state.advance_recovery(start);
         }
 
-        if let Err(e) = &amendments {
-            log::debug!("Kalshi command admission remains blocked: {e}");
-        }
-
-        state.batches_blocking_admission.clear();
-        self.ready.store(amendments.is_ok(), Ordering::Release);
-
-        if let Some(startup) = startup.take() {
-            let _ = startup.send(Ok(()));
-        }
-        Ok(RecoveryOutcome::Complete)
+        Ok(None)
     }
 
     fn check_publication(
@@ -652,6 +738,7 @@ impl PrivateStream {
                 "private execution input changed before post-only cross publication"
             ))));
         }
+
         Ok((!state.generation_allows_recovery(token)).then(|| {
             RecoveryOutcome::Incomplete(anyhow::anyhow!("private recovery generation retired"))
         }))
@@ -843,16 +930,10 @@ impl PrivateStream {
 
         // Serialize notice invalidation with startup account observation
         self.ready.store(false, Ordering::Release);
-        let result = state.notice(message, recovery.is_some(), Some(&scope));
+        state.notice(message, recovery.is_some(), Some(&scope))?;
+
         if let Some(notices) = recovery {
-            {
-                let sources = notices.sources.lock().expect("recovery source lock");
-                state.observe_notice_identity(message, &sources);
-            }
-            result?;
             notices.record(message)?;
-        } else {
-            result?;
         }
 
         Ok(true)
@@ -895,6 +976,7 @@ impl PrivateStream {
             .state
             .lock()
             .expect("private state lock is not poisoned");
+
         if state.has_single_creates() {
             let mut sources = sources.lock().expect("recovery source lock");
             state.observe_recovery_source(&mut sources, source);
@@ -909,10 +991,11 @@ impl PrivateStream {
         epoch: (u64, u64),
     ) -> anyhow::Result<CollectedRecovery> {
         let http = self.http.clone();
-        let sources = Arc::clone(&notices.sources);
-        let observe = |source: RecoverySource<'_>| self.observe_source(&sources, source);
+
         let mut completed = None;
         let collection = async {
+            let sources = Mutex::new(RecoverySources::default());
+            let observe = |source: RecoverySource<'_>| self.observe_source(&sources, source);
             let before = http.get_account_balance(query).await?;
             let started_at = get_atomic_clock_realtime().get_time_ns();
 
@@ -944,24 +1027,23 @@ impl PrivateStream {
                 )
             };
 
-            let snapshot = completed.insert(
-                collect_recovery_snapshot(
-                    &http,
-                    query,
-                    start,
-                    &tracked,
-                    &owned,
-                    Some(&observe),
-                    |fill| {
-                        self.state
-                            .lock()
-                            .expect("private state lock is not poisoned")
-                            .observe_recovery_fill(fill)
-                    },
-                )
-                .await?,
-            );
+            let snapshot = collect_recovery_snapshot(
+                &http,
+                query,
+                start,
+                &tracked,
+                &owned,
+                Some(&observe),
+                |fill| {
+                    self.state
+                        .lock()
+                        .expect("private state lock is not poisoned")
+                        .observe_recovery_fill(fill)
+                },
+            )
+            .await?;
 
+            let snapshot = completed.insert(snapshot);
             for id in external {
                 if snapshot
                     .orders
@@ -972,9 +1054,8 @@ impl PrivateStream {
                 }
 
                 let order = http.get_order(id.as_str()).await?.order;
-                if super::validate_order_scope(&order, query, false)? {
-                    observe(RecoverySource::Order(&order));
-                }
+                super::validate_order_scope(&order, query, false)?;
+                observe(RecoverySource::Order(&order));
                 anyhow::ensure!(
                     order.order_id == id.as_str(),
                     "external order lookup identity mismatch"
@@ -1008,6 +1089,7 @@ impl PrivateStream {
                 snapshot: completed
                     .take()
                     .expect("completed recovery snapshot was inserted"),
+                sources: sources.into_inner().expect("recovery source lock"),
                 started_at,
                 notices_cutoff,
             })
@@ -1093,22 +1175,19 @@ impl PrivateStream {
         &self,
         snapshot: &KalshiExecutionSnapshot,
     ) -> anyhow::Result<Vec<Settlement>> {
-        let mut settlement_targets: HashSet<_> = self
-            .state
-            .lock()
-            .expect("private state lock is not poisoned")
-            .positions
-            .keys()
-            .map(|id| id.symbol.to_string())
-            .collect();
-        settlement_targets.extend(
-            self.state
+        let mut settlement_targets: HashSet<_> = {
+            let state = self
+                .state
                 .lock()
-                .expect("private state lock is not poisoned")
-                .recovery_targets()
-                .iter()
-                .map(|id| id.symbol.to_string()),
-        );
+                .expect("private state lock is not poisoned");
+            state
+                .positions
+                .keys()
+                .chain(state.notices_positions.keys())
+                .map(|id| id.symbol.to_string())
+                .collect()
+        };
+
         settlement_targets.extend(snapshot.fills.iter().map(|fill| fill.ticker.clone()));
         let settled: Vec<_> = snapshot
             .positions_settled
@@ -1131,9 +1210,7 @@ impl PrivateStream {
             )
             .await?;
             anyhow::ensure!(
-                market.ticker == position.ticker
-                    && market.status == MarketStatus::Finalized
-                    && matches!(market.exchange_index, Field::Value(shard) if i64::from(shard) == i64::from(self.config.exchange_index)),
+                self.is_finalized_market(&market, &position.ticker),
                 "settlement market identity or shard mismatch"
             );
 
@@ -1154,51 +1231,11 @@ impl PrivateStream {
                 .positions
                 .contains_key(&id);
 
-            let mut net = None;
-
-            if needs_opening {
-                let page = self
-                    .http
-                    .get_all_settlements(
-                        SettlementsQuery {
-                            ticker: Some(position.ticker.clone()),
-                            subaccount: self.config.subaccount,
-                            ..Default::default()
-                        },
-                        100,
-                    )
-                    .await?;
-
-                anyhow::ensure!(page.complete, "settlement pagination is incomplete");
-
-                let records: Vec<_> = page
-                    .records
-                    .iter()
-                    .filter(|record| {
-                        record.ticker == position.ticker
-                            && i64::from(record.exchange_index)
-                                == i64::from(self.config.exchange_index)
-                    })
-                    .collect();
-
-                anyhow::ensure!(
-                    records.len() == 1,
-                    "settlement lacks unique contract-count authority"
-                );
-                let record = records[0];
-                anyhow::ensure!(
-                    record.yes_count_fp.0 >= Decimal::ZERO
-                        && record.no_count_fp.0 >= Decimal::ZERO
-                        && timestamp(&Field::Value(record.settled_time))? == ts_settled,
-                    "settlement counts or timestamp disagree"
-                );
-                let count = record
-                    .yes_count_fp
-                    .0
-                    .checked_sub(record.no_count_fp.0)
-                    .context("settled contract count overflow")?;
-                net = Some(count);
-            }
+            let net = if needs_opening {
+                Some(self.settled_net(&position.ticker, ts_settled).await?)
+            } else {
+                None
+            };
 
             settlements.push(Settlement {
                 instrument_id: id,
@@ -1231,9 +1268,7 @@ impl PrivateStream {
             )
             .await?;
             anyhow::ensure!(
-                market.ticker == id.symbol.as_str()
-                    && market.status == MarketStatus::Finalized
-                    && matches!(market.exchange_index, Field::Value(shard) if i64::from(shard) == i64::from(self.config.exchange_index))
+                self.is_finalized_market(&market, id.symbol.as_str())
                     && matches!(market.settlement_value_dollars, Field::Value(actual) if actual.0 == value)
                     && timestamp(&market.settlement_ts)? == ts_event,
                 "final close lacks authoritative settlement metadata"
@@ -1255,6 +1290,54 @@ impl PrivateStream {
         }
 
         Ok(settlements)
+    }
+
+    fn is_finalized_market(&self, market: &Market, ticker: &str) -> bool {
+        market.ticker == ticker
+            && market.status == MarketStatus::Finalized
+            && matches!(market.exchange_index, Field::Value(shard) if i64::from(shard) == i64::from(self.config.exchange_index))
+    }
+
+    async fn settled_net(&self, ticker: &str, ts_settled: UnixNanos) -> anyhow::Result<Decimal> {
+        let page = self
+            .http
+            .get_all_settlements(
+                SettlementsQuery {
+                    ticker: Some(ticker.to_string()),
+                    subaccount: self.config.subaccount,
+                    ..Default::default()
+                },
+                100,
+            )
+            .await?;
+
+        anyhow::ensure!(page.complete, "settlement pagination is incomplete");
+
+        let records: Vec<_> = page
+            .records
+            .iter()
+            .filter(|record| {
+                record.ticker == ticker
+                    && i64::from(record.exchange_index) == i64::from(self.config.exchange_index)
+            })
+            .collect();
+
+        anyhow::ensure!(
+            records.len() == 1,
+            "settlement lacks unique contract-count authority"
+        );
+        let record = records[0];
+        anyhow::ensure!(
+            record.yes_count_fp.0 >= Decimal::ZERO
+                && record.no_count_fp.0 >= Decimal::ZERO
+                && timestamp(&Field::Value(record.settled_time))? == ts_settled,
+            "settlement counts or timestamp disagree"
+        );
+        record
+            .yes_count_fp
+            .0
+            .checked_sub(record.no_count_fp.0)
+            .context("settled contract count overflow")
     }
 
     async fn load_definitions(
@@ -1306,28 +1389,16 @@ impl PrivateStream {
                         Ok(definition)
                     });
 
-                let mut definitions = self
-                    .definitions
-                    .write()
-                    .expect("instrument definitions lock is not poisoned");
+                admit_definition(&self.definitions, id, definition, |definition| {
+                    if let Some(sender) = &self.data_sender {
+                        let data = InstrumentAny::BinaryOption(definition.clone()).into();
+                        sender
+                            .send(DataEvent::Data(data))
+                            .map_err(|_| anyhow::anyhow!("private instrument receiver closed"))?;
+                    }
 
-                if definitions.get(&id).is_some_and(|current| {
-                    definition
-                        .as_ref()
-                        .map_or(true, |loaded| current.ts_init >= loaded.ts_init)
-                }) {
-                    continue;
-                }
-
-                let definition = definition?;
-                if let Some(sender) = &self.data_sender {
-                    let data = InstrumentAny::BinaryOption(definition.clone()).into();
-                    sender
-                        .send(DataEvent::Data(data))
-                        .map_err(|_| anyhow::anyhow!("private instrument receiver closed"))?;
-                }
-
-                definitions.insert(id, definition);
+                    Ok(())
+                })?;
             }
         }
 
@@ -1517,6 +1588,8 @@ enum RecoveryOutcome {
     Incomplete(anyhow::Error),
 }
 
+type DeferredSettlement = (Settlement, BinaryOption, Vec<PositionStatusReport>);
+
 struct PreparedRecovery {
     epoch: (u64, u64),
     reject_through: u64,
@@ -1532,6 +1605,7 @@ struct CollectedRecovery {
     ts_event: UnixNanos,
     cash_changed: bool,
     snapshot: KalshiExecutionSnapshot,
+    sources: RecoverySources,
     started_at: UnixNanos,
     notices_cutoff: u64,
 }
@@ -1747,6 +1821,7 @@ mod tests {
                 first.request.subaccount = subaccount;
                 let http = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
                 let ws = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+
                 let transport = KalshiDataClientConfig {
                     api_key_id: Some("cross-recovery-test".into()),
                     private_key: Some(keys::rsa_pkcs8().into()),
@@ -1754,6 +1829,7 @@ mod tests {
                     base_url_ws: Some(format!("ws://{}", ws.local_addr().unwrap()).into()),
                     ..Default::default()
                 };
+
                 let (ws_client, transport_events) =
                     KalshiWebSocketClient::new(transport.clone()).unwrap();
                 let (ws_frames, mut frames) = tokio::sync::mpsc::unbounded_channel::<Value>();
@@ -1792,12 +1868,14 @@ mod tests {
                         }
                     }
                 }); // tokio-import-ok
+
                 ws_client
                     .subscribe(KalshiSubscription {
                         channel: KalshiChannel::Fill,
                         market_tickers: Vec::new(),
                     })
                     .unwrap();
+
                 ws_client.connect_private().await.unwrap();
                 let mut private = stream(&transport);
                 private.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
@@ -1830,6 +1908,7 @@ mod tests {
                 let fixtures: Value =
                     serde_json::from_str(include_str!("../../test_data/rest_responses.json"))
                         .unwrap();
+
                 let http_task = tokio::spawn(serve_recovery_responses(http, move |target| {
                     let path = target.split('?').next().unwrap();
                     let mut replies = server_replies.lock().unwrap();
@@ -1838,6 +1917,7 @@ mod tests {
                         .as_ref()
                         .filter(|gate| path == gate.path)
                         .map(|gate| (Arc::clone(&gate.entered), Arc::clone(&gate.release)));
+
                     let (status, body) = match path {
                         "/account/limits" => (200, fixtures["limits"].clone()),
                         "/account/endpoint_costs" => (200, fixtures["costs"].clone()),
@@ -1849,6 +1929,7 @@ mod tests {
                             let n = balance_reads.fetch_add(1, Ordering::SeqCst);
                             let mut cash = fixtures["balance"].clone();
                             cash["balance_dollars"] = replies.cash.unwrap_or("10.0001").into();
+
                             (
                                 if replies.fail_closing && n % 2 == 1 {
                                     403
@@ -1880,8 +1961,10 @@ mod tests {
                                         .to_string()
                                         .into();
                                 }
+
                                 fill
                             });
+
                             (
                                 200,
                                 json!({"fills": fill.into_iter().collect::<Vec<_>>(), "cursor": ""}),
@@ -1913,11 +1996,13 @@ mod tests {
                             .unwrap();
                             let mut market = definitions["definitions"]["live"]["market"].clone();
                             market["exchange_index"] = 3.into();
+
                             if let Some(ts) = replies.settlement_ts {
                                 market["status"] = "finalized".into();
                                 market["settlement_value_dollars"] = "1.00".into();
                                 market["settlement_ts"] = ts.to_string().into();
                             }
+
                             (200, json!({"market": market}))
                         }
                         _ if path.starts_with("/events/") => {
@@ -1938,12 +2023,15 @@ mod tests {
                         }
                         _ => panic!("unexpected cross fixture request {target}"),
                     };
+
                     replies.requests.push((target, status));
+
                     async move {
                         if let Some((entered, release)) = gate {
                             entered.notify_one();
                             release.acquire_owned().await.unwrap().forget();
                         }
+
                         (status, body)
                     }
                 })); // tokio-import-ok
@@ -1954,6 +2042,7 @@ mod tests {
                     private.emitter.account_id(),
                     first.definition.clone().into(),
                 );
+
                 let mut fixture = Self {
                     private,
                     cache: Rc::clone(harness.cache()),
@@ -1976,11 +2065,13 @@ mod tests {
                 if count == 0 {
                     let id = first.order.client_order_id();
                     drop(first);
+
                     let ExecutionEvent::Order(OrderEventAny::Denied(denied)) =
                         fixture.output.try_recv().unwrap()
                     else {
                         panic!("expected seed order denial");
                     };
+
                     assert_eq!(denied.client_order_id, id);
                     assert!(fixture.output.is_empty());
                 } else {
@@ -1992,6 +2083,7 @@ mod tests {
                         cross_submission("cross-b", false, false, true);
                     Box::pin(fixture.admit(second)).await;
                 }
+
                 fixture
             }
 
@@ -2009,6 +2101,7 @@ mod tests {
                 let venue = format!("venue-{id}");
                 self.wire
                     .push(serde_json::from_value(cross_wire(&submission.order, &venue)).unwrap());
+
                 {
                     let mut cache = self.cache.borrow_mut();
                     cache
@@ -2023,6 +2116,7 @@ mod tests {
                         )
                         .unwrap();
                 }
+
                 private
                     .definitions
                     .write()
@@ -2036,11 +2130,13 @@ mod tests {
                 let account = self.output.try_recv().unwrap();
                 assert!(matches!(account, ExecutionEvent::Account(_)));
                 AsyncRunner::handle_exec_event(account);
+
                 let ExecutionEvent::Order(event @ OrderEventAny::Submitted(_)) =
                     self.output.try_recv().unwrap()
                 else {
                     panic!("native submit event missing");
                 };
+
                 AsyncRunner::handle_exec_event(ExecutionEvent::Order(event));
                 let order = self.cache.borrow().order_owned(&id).unwrap();
                 assert_eq!(order.status(), OrderStatus::Submitted);
@@ -2064,6 +2160,7 @@ mod tests {
             fn client(&self) -> KalshiExecutionClient {
                 let mut config = self.private.config.clone();
                 config.account_id = self.private.emitter.account_id();
+
                 let core = ExecutionClientCore::new(
                     TraderId::from("TRADER-001"),
                     *KALSHI_CLIENT_ID,
@@ -2074,6 +2171,7 @@ mod tests {
                     Some(Currency::USD()),
                     Rc::clone(&self.cache),
                 );
+
                 let mut client = KalshiExecutionClient::new(core, config).unwrap();
                 client.private = Arc::clone(&self.private.state);
                 client.ready = Arc::clone(&self.private.ready);
@@ -2110,6 +2208,7 @@ mod tests {
                 row["outcome_side"] = "yes".into();
                 row["yes_price_dollars"] = "0.60".into();
                 row["no_price_dollars"] = "0.40".into();
+                row["self_trade_prevention_type"] = "taker_at_cross".into();
                 row["initial_count_fp"] = "1.25".into();
                 row["remaining_count_fp"] = if status == "resting" { "1.25" } else { "0" }.into();
                 row["fill_count_fp"] = "0.00".into();
@@ -2117,6 +2216,7 @@ mod tests {
                 row["last_update_time"] = now.to_string().into();
                 row["exchange_index"] = 3.into();
                 row["subaccount_number"] = 0.into();
+
                 for key in [
                     "maker_fill_cost_dollars",
                     "taker_fill_cost_dollars",
@@ -2125,6 +2225,7 @@ mod tests {
                 ] {
                     row[key] = "0.0000".into();
                 }
+
                 row
             }
 
@@ -2170,6 +2271,7 @@ mod tests {
                 replies.settled = Some(self.positions(net));
                 replies.positions = None;
                 let ts = timestamp(&Field::Value(now)).unwrap();
+
                 InstrumentClose::new(
                     self.submitted[0].instrument_id(),
                     Price::from("1.00"),
@@ -2187,6 +2289,7 @@ mod tests {
                     entered: Arc::clone(&entered),
                     release: Arc::clone(&release),
                 });
+
                 (entered, release)
             }
 
@@ -2213,6 +2316,7 @@ mod tests {
                         ExecutionEvent::Account(account) => {
                             accounts += 1;
                             assert!(account.is_reported);
+
                             if let Some(ts_event) = ts_event {
                                 assert_eq!(account.ts_event, ts_event);
                             }
@@ -2224,6 +2328,7 @@ mod tests {
                             {
                                 markers += 1;
                             }
+
                             let balance =
                                 self.private.state.lock().unwrap().ledger.balance().unwrap();
                             assert_eq!(account.balances, [balance]);
@@ -2251,6 +2356,7 @@ mod tests {
                         event => panic!("unexpected recovery event {event:?}"),
                     }
                 }
+
                 let balance = self.private.state.lock().unwrap().ledger.balance().unwrap();
                 assert_eq!(
                     orders, rejected,
@@ -2268,6 +2374,7 @@ mod tests {
                 let OrderEventAny::Rejected(rejected) = &event else {
                     panic!("expected native cross rejection");
                 };
+
                 assert!(rejected.due_post_only);
                 assert!(!rejected.reconciliation);
                 assert_eq!(rejected.reason, POST_ONLY_CROSS_REASON);
@@ -2285,6 +2392,7 @@ mod tests {
                     let ExecutionEvent::Order(event) = self.output.try_recv().unwrap() else {
                         panic!("expected ordinary order event");
                     };
+
                     assert_eq!(event.client_order_id(), id);
                     AsyncRunner::handle_exec_event(ExecutionEvent::Order(event));
                     assert_eq!(self.cache.borrow().order(&id).unwrap().status(), status);
@@ -2297,6 +2405,7 @@ mod tests {
                 else {
                     panic!("expected flat position before balance");
                 };
+
                 assert_eq!(report.account_id, self.private.emitter.account_id());
                 assert_eq!(report.instrument_id, self.submitted[0].instrument_id());
                 assert_eq!(report.position_side, PositionSide::Flat);
@@ -2344,11 +2453,13 @@ mod tests {
                 for (order, &held) in self.submitted.iter().zip(expected) {
                     let id = order.client_order_id();
                     assert_eq!(state.ledger.client_reservation(id), held.then_some(hold));
+
                     let status = if held {
                         OrderStatus::Submitted
                     } else {
                         OrderStatus::Rejected
                     };
+
                     assert_eq!(state.orders[&id].order.status(), status);
                     assert_eq!(cache.order(&id).unwrap().status(), status);
                 }
@@ -2393,6 +2504,7 @@ mod tests {
                     market_tickers: Vec::new(),
                 })
                 .unwrap();
+
                 ws.connect_private().await.unwrap();
                 self.private.ws_client = ws;
                 self.transport_events = transport_events;
@@ -2434,6 +2546,7 @@ mod tests {
                 get_atomic_clock_realtime().get_time_ns(),
                 None,
             );
+
             let mut state = private.state.lock().unwrap();
             state
                 .admit_checked_reports(&Cache::default(), &[], &[report], None)
@@ -2474,6 +2587,7 @@ mod tests {
                     body.remove(key);
                 }
             }
+
             let message = serde_json::from_value(wire).unwrap();
             let read = fixture.private.notice(&message, None).unwrap();
             assert_eq!(
@@ -2493,6 +2607,7 @@ mod tests {
             let KalshiWsMessage::UserOrder(data) = message else {
                 unreachable!()
             };
+
             data.msg["exchange_index"]
                 .as_u64()
                 .is_none_or(|shard| shard == 3)
@@ -2513,6 +2628,7 @@ mod tests {
         #[case::order_send_failure("order_send_failure")]
         #[case::admission_during_read("admission_during_read")]
         #[case::orphan_fill("orphan_fill")]
+        #[case::missing_fill_id("missing_fill_id")]
         #[case::incomplete_fills("incomplete_fills")]
         #[case::filtered_order("filtered_order")]
         #[case::filtered_fill("filtered_fill")]
@@ -2548,6 +2664,7 @@ mod tests {
                     for count in [0, 1, 2] {
                         Box::pin(cancel_during_route(count)).await;
                     }
+
                     Box::pin(construction_without_poll()).await;
                     return;
                 }
@@ -2566,10 +2683,12 @@ mod tests {
                     if matching {
                         Box::pin(queued_fill(true, ReceiverShutdown::ClosedAdmission)).await;
                     }
+
                     return;
                 }
                 _ => (),
             }
+
             let count = if matches!(
                 case,
                 "clean"
@@ -2583,6 +2702,7 @@ mod tests {
             } else {
                 1
             };
+
             let mut fixture = Box::pin(CrossFixture::new(count)).await;
             let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
             let token = CancellationToken::new();
@@ -2593,6 +2713,7 @@ mod tests {
                     | "definition"
                     | "resting_then_failed_then_empty"
                     | "orphan_fill"
+                    | "missing_fill_id"
                     | "unrelated_orphan_fill"
                     | "admission_during_read"
             );
@@ -2608,6 +2729,7 @@ mod tests {
             } else if !later_notice {
                 fixture.notice();
             }
+
             let orphan = matches!(case, "orphan_fill" | "unrelated_orphan_fill");
             if orphan {
                 assert!(matches!(
@@ -2623,6 +2745,7 @@ mod tests {
                 assert!(fixture.private.ready.load(Ordering::Acquire));
                 fixture.replies.lock().unwrap().requests.clear();
             }
+
             let instrument = fixture.submitted[0].instrument_id();
             let foreign_fill = || fill_notice(&fixture, "other-venue".into());
 
@@ -2690,17 +2813,24 @@ mod tests {
                     let KalshiWsEvent::Message { message, .. } = foreign_fill() else {
                         unreachable!()
                     };
+
                     fixture.private.notice(&message, None).unwrap();
                 }
                 "closing_error" => fixture.replies.lock().unwrap().fail_closing = true,
-                "orphan_fill" | "unrelated_orphan_fill" | "filtered_fill" => {
+                "orphan_fill" | "unrelated_orphan_fill" | "missing_fill_id" | "filtered_fill" => {
                     let venue = if case == "unrelated_orphan_fill" {
                         "other-venue".into()
                     } else {
                         fixture.venue()
                     };
+
                     let mut replies = fixture.replies.lock().unwrap();
-                    replies.fill = Some(fixture.fill(venue));
+                    let mut fill = fixture.fill(venue);
+                    if case == "missing_fill_id" {
+                        fill["fill_id"] = "".into();
+                    }
+
+                    replies.fill = Some(fill);
                     replies.future_fill = case == "filtered_fill";
                 }
                 "filtered_order" => {
@@ -2731,9 +2861,11 @@ mod tests {
                     row["order_id"] = "disputed-venue".into();
                     row["client_order_id"] = fixture.submitted[1].client_order_id().as_str().into();
                     row["fill_count_fp"] = "0.25".into();
+
                     let KalshiWsEvent::Message { message, .. } = foreign_fill() else {
                         unreachable!()
                     };
+
                     fixture.private.notice(&message, None).unwrap();
                     let mut fill = fixture.fill("other-venue".into());
                     fill["order_id"] = "disputed-venue".into();
@@ -2768,6 +2900,7 @@ mod tests {
                 "admission_during_opening" => Some("/portfolio/balance".into()),
                 _ => None,
             };
+
             let prepared = if let Some(path) = gate {
                 let (entered, release) = fixture.gate(&path);
                 let mut ready = Box::pin(entered.notified());
@@ -2789,9 +2922,11 @@ mod tests {
                     } else {
                         private_message(fixture.wire[0].clone())
                     };
+
                     sender.send(event).unwrap();
                     assert!(futures_util::poll!(&mut prepare).is_pending());
                 }
+
                 assert_ne!(private_state.lock().unwrap().session, session);
                 release.add_permits(1);
                 prepare.await
@@ -2801,7 +2936,10 @@ mod tests {
 
             if matches!(
                 case,
-                "orphan_fill" | "unrelated_orphan_fill" | "resting_then_failed_then_empty"
+                "orphan_fill"
+                    | "unrelated_orphan_fill"
+                    | "missing_fill_id"
+                    | "resting_then_failed_then_empty"
             ) {
                 let error = prepared
                     .err()
@@ -2839,17 +2977,22 @@ mod tests {
                             "missing ticker fallback after direct lookup: {path}"
                         );
                     }
+                } else if case == "missing_fill_id" {
+                    assert_eq!(error.to_string(), "parse error: missing fill identity");
                 } else {
                     assert!(error.to_string().contains("403"), "{error:#}");
                 }
+
                 assert_eq!(fixture.drain(0, 0), 0);
                 fixture.held(&[true]);
+
                 {
                     let mut replies = fixture.replies.lock().unwrap();
                     replies.order = None;
                     replies.fill = None;
                     replies.fail_positions = false;
                 }
+
                 let order = fixture.cache.borrow().order_owned(&fixture.id()).unwrap();
                 fixture.private.state.lock().unwrap().restore(order);
                 fixture.notice();
@@ -2862,6 +3005,7 @@ mod tests {
                 fixture.drain(usize::from(qualifies), usize::from(qualifies));
                 fixture.held(&[!qualifies]);
                 assert_eq!(fixture.private.ready.load(Ordering::Acquire), qualifies);
+
                 if qualifies {
                     assert!(matches!(outcome, RecoveryOutcome::Complete));
                     fixture.notice();
@@ -2888,6 +3032,7 @@ mod tests {
                     assert!(matches!(outcome, RecoveryOutcome::Incomplete(error)
                         if format!("{error:#}").contains("REST recovery lacks a notified order")));
                 }
+
                 return;
             }
 
@@ -2899,6 +3044,7 @@ mod tests {
             }
 
             let prepared = prepared.unwrap();
+
             if case == "filtered_order" {
                 assert!(prepared.collected.snapshot.orders.is_empty());
             }
@@ -2950,6 +3096,7 @@ mod tests {
                 send_failure(&mut fixture, prepared, &mut receiver, &token).await;
                 return;
             }
+
             let ts_event = prepared.collected.ts_event;
             let result = fixture
                 .private
@@ -2957,11 +3104,13 @@ mod tests {
 
             if case == "unmapped" {
                 assert!(matches!(result.unwrap(), RecoveryOutcome::Incomplete(_)));
+
                 let ExecutionEvent::Order(event @ OrderEventAny::Accepted(_)) =
                     fixture.output.try_recv().unwrap()
                 else {
                     panic!("ordinary unmapped plan did not confirm venue identity");
                 };
+
                 let order = fixture.cache.borrow_mut().update_order(&event).unwrap();
                 assert_eq!(
                     order.client_order_id(),
@@ -3009,6 +3158,7 @@ mod tests {
             match case {
                 "clean" => {
                     assert!(matches!(result.unwrap(), RecoveryOutcome::Complete));
+
                     {
                         let state = fixture.private.state.lock().unwrap();
                         let barrier = state.barrier.lock().unwrap();
@@ -3021,6 +3171,7 @@ mod tests {
                             );
                         }
                     }
+
                     assert_eq!(fixture.drain(2, 1), 1);
                     fixture.held(&[false, false]);
                 }
@@ -3096,6 +3247,7 @@ mod tests {
             activate(&fixture.private, &token);
             let instrument = fixture.submitted[0].instrument_id();
             let account = fixture.private.emitter.account_id();
+
             if exposed {
                 restore_accounted_fill(&fixture, "prior-settled-venue".into());
             } else {
@@ -3107,6 +3259,7 @@ mod tests {
                     .seed_positions([(instrument, Decimal::ZERO, UnixNanos::default())])
                     .unwrap();
             }
+
             let close = fixture.settle_position(if exposed { "0.25" } else { "0" });
             let (sender, mut closes) = tokio::sync::mpsc::unbounded_channel();
             let sender: EventSender<_> = sender.into();
@@ -3125,6 +3278,7 @@ mod tests {
                         .unwrap(),
                     _ => "2100-01-01T00:00:00Z".parse().unwrap(),
                 };
+
                 current_ts = Some(timestamp(&Field::Value(updated)).unwrap());
                 let mut position = fixture.positions("0");
                 position["market_positions"][0]["last_updated_ts"] = updated.to_string().into();
@@ -3142,6 +3296,7 @@ mod tests {
                 row["order_id"] = "ordinary-canceled".into();
                 fixture.replies.lock().unwrap().order = Some(row);
             }
+
             fixture.private.notice(&fixture.wire[0], None).unwrap();
             fixture.assert_retained_crosses(&[0]);
             let (input, mut receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -3150,6 +3305,7 @@ mod tests {
                 .prepare_recovery(&mut receiver)
                 .await
                 .unwrap();
+
             {
                 let state = fixture.private.state.lock().unwrap();
                 let snapshot = &prepared.collected.snapshot;
@@ -3162,13 +3318,12 @@ mod tests {
                         .all(|row| row.client_order_id != fixture.id().as_str()
                             && row.order_id != fixture.venue().as_str())
                 );
-                let sources = prepared.notices.sources.lock().unwrap();
                 assert_eq!(
                     state
                         .cross_candidates(
                             prepared.reject_through,
                             account,
-                            &sources,
+                            &prepared.collected.sources,
                             snapshot,
                             &prepared.orders.plans
                         )
@@ -3186,20 +3341,24 @@ mod tests {
                     1 + usize::from(ordinary)
                 );
             }
+
             assert_eq!(prepared.settlements.len(), 1);
             assert_eq!(prepared.settlements[0].ts_event, close.ts_event);
             let ts_init = prepared.collected.snapshot.ts_init;
             let ts_event = prepared.collected.ts_event;
             let epoch = prepared.epoch;
+
             let rejection = if interrupted {
                 let (order_send, order_entered) = hold_next_send(&mut fixture.output);
                 let private = &fixture.private;
                 let output = &mut fixture.output;
                 let message = private_message(fixture.wire[0].clone());
+
                 let (rejection, result) = std::thread::scope(|scope| {
                     let worker = scope.spawn(|| {
                         private.complete_recovery(prepared, &receiver, &token, &mut None)
                     });
+
                     order_entered.recv_timeout(Duration::from_secs(5)).unwrap();
                     let rejection = output.try_recv().unwrap();
                     let (position_send, position_entered) = hold_next_send(output);
@@ -3213,12 +3372,15 @@ mod tests {
                     } else {
                         input.send(message).unwrap();
                     }
+
                     position_send.release.store(true, Ordering::Release);
                     let result = worker.join().unwrap();
                     assert!(!position_send.timed_out.load(Ordering::Acquire));
                     (rejection, result)
                 });
+
                 assert!(!order_send.timed_out.load(Ordering::Acquire));
+
                 if account_error {
                     assert!(
                         result
@@ -3230,6 +3392,7 @@ mod tests {
                     assert!(matches!(result.unwrap(), RecoveryOutcome::Incomplete(e)
                         if e.to_string().contains("private execution input changed")));
                 }
+
                 rejection
             } else {
                 assert!(matches!(
@@ -3243,8 +3406,10 @@ mod tests {
                 if ordinary {
                     fixture.apply_ordinary_cancel(fixture.submitted[1].client_order_id());
                 }
+
                 fixture.output.try_recv().unwrap()
             };
+
             {
                 let state = fixture.private.state.lock().unwrap();
                 assert_eq!(state.positions[&instrument], Decimal::ZERO);
@@ -3256,23 +3421,28 @@ mod tests {
                 assert!(barrier.cross_conflicts(fixture.id(), fixture.venue()));
                 barrier.observe(&fixture.cache.borrow(), account);
             }
+
             assert!(!publish_close(&sender, close).unwrap());
             assert!(closes.is_empty());
 
             let ExecutionEvent::Order(rejection) = rejection else {
                 panic!("expected rejection before settlement position and balance");
             };
+
             assert_eq!(rejection.client_order_id(), fixture.id());
             fixture.apply_rejection(rejection);
+
             if let Some(expected_ts) = exposed.then_some(close.ts_event).or(current_ts) {
                 fixture.apply_flat_report(expected_ts, ts_init);
             }
+
             assert_eq!(fixture.output.len(), usize::from(!account_error));
             assert_eq!(
                 fixture.drain_at(0, usize::from(!interrupted), Some(ts_event)),
                 usize::from(!account_error)
             );
             fixture.held(&[false]);
+
             {
                 let cache = fixture.cache.borrow();
                 let net = cache
@@ -3303,6 +3473,7 @@ mod tests {
                 let KalshiWsEvent::Message { message, .. } = receiver.try_recv().unwrap() else {
                     panic!("queued private input was lost");
                 };
+
                 fixture.private.notice(&message, None).unwrap();
             }
 
@@ -3342,6 +3513,7 @@ mod tests {
             if let Some(expected_ts) = current_ts {
                 fixture.apply_flat_report(expected_ts, ts_init);
             }
+
             assert_eq!(fixture.output.len(), 1);
             assert_eq!(fixture.drain_at(0, 1, Some(ts_event)), 1);
             fixture.held(&[false]);
@@ -3388,6 +3560,7 @@ mod tests {
             let close = fixture.settle_position("0.25");
             let instrument = close.instrument_id;
             fixture.replies.lock().unwrap().cash = Some("10.1001");
+
             if case == "incomplete_notice" {
                 let mut wire = cross_wire(&fixture.submitted[0], fixture.venue().as_str());
                 wire["msg"].as_object_mut().unwrap().remove("book_side");
@@ -3405,6 +3578,7 @@ mod tests {
                 else {
                     unreachable!();
                 };
+
                 fixture.private.notice(&message, None).unwrap();
             }
 
@@ -3414,6 +3588,7 @@ mod tests {
                 row["client_order_id"] = "".into();
                 fixture.replies.lock().unwrap().order = Some(row);
             }
+
             let (input, mut receiver) = tokio::sync::mpsc::unbounded_channel();
             let mut prepared = fixture
                 .private
@@ -3421,6 +3596,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(prepared.settlements.len(), 1);
+
             if case == "external_resting" {
                 assert_eq!(prepared.orders.plans.len(), 1);
                 let plan = &prepared.orders.plans[0];
@@ -3435,6 +3611,7 @@ mod tests {
                         .contains_key(&ClientOrderId::from("external-resting-venue"))
                 );
             }
+
             let barrier = Arc::clone(&fixture.private.state.lock().unwrap().barrier);
             let (sender, _closes) = tokio::sync::mpsc::unbounded_channel();
             let sender: EventSender<_> = sender.into();
@@ -3448,6 +3625,7 @@ mod tests {
                         close_price: Price::from("0.50"),
                         ..close
                     };
+
                     assert!(!publish_close(&sender, conflicting).unwrap());
                 }
                 "preview" => prepared.settlements[0].ts_event = UnixNanos::default(),
@@ -3465,6 +3643,7 @@ mod tests {
                 "first_send_fails" => fixture.output.close(),
                 _ => (),
             }
+
             let ts_event = prepared.collected.ts_event;
             let start = fixture.private.state.lock().unwrap().start;
             let result = fixture
@@ -3517,15 +3696,18 @@ mod tests {
             let state = fixture.private.state.lock().unwrap();
             std::thread::scope(|scope| {
                 let group = &client.session_tasks;
+
                 scope.spawn(move || {
                     group.begin_shutdown();
                     signaled.send(()).unwrap();
                 });
+
                 let result = wait.recv_timeout(Duration::from_secs(5));
                 assert!(!state.generation_allows_recovery(&token));
                 drop(state);
                 result.expect("cancellation did not return while private state was held");
             });
+
             client.stop_session();
             assert!(
                 fixture
@@ -3555,11 +3737,13 @@ mod tests {
                 RecoveryOutcome::Complete
             ));
             assert_eq!(fixture.drain(0, 1), 1);
+
             if stop == "zero" {
                 fixture.replies.lock().unwrap().cash = Some("10.1001");
             } else {
                 fixture.notice();
             }
+
             let receiver = owner.receivers.back_mut().unwrap();
             let prepared = fixture.private.prepare_recovery(receiver).await.unwrap();
             let start = fixture.private.state.lock().unwrap().start;
@@ -3609,6 +3793,7 @@ mod tests {
                     assert!(token.is_cancelled());
                 }
             }
+
             assert!(
                 fixture
                     .private
@@ -3654,6 +3839,7 @@ mod tests {
                         self.timed_out.store(true, Ordering::Release);
                         break;
                     }
+
                     std::thread::yield_now();
                 }
             }
@@ -3661,11 +3847,13 @@ mod tests {
 
         fn hold_next_send(output: &mut Output) -> (Arc<HeldSend>, std::sync::mpsc::Receiver<()>) {
             let (entered, waiting) = std::sync::mpsc::sync_channel(1);
+
             let hold = Arc::new(HeldSend {
                 entered,
                 release: AtomicBool::new(false),
                 timed_out: AtomicBool::new(false),
             });
+
             let waker = Waker::from(Arc::clone(&hold));
             assert!(matches!(
                 output.poll_recv(&mut TaskContext::from_waker(&waker)),
@@ -3687,16 +3875,20 @@ mod tests {
             let client = fixture.client();
             let token = client.session_tasks.cancellation_token();
             activate(&fixture.private, &token);
+
             if has_cross {
                 fixture.private.notice(&fixture.wire[0], None).unwrap();
             }
+
             let close = conflicting_close.then(|| {
                 restore_accounted_fill(&fixture, "prior-settled-venue".into());
+
                 InstrumentClose {
                     close_price: Price::from("0.50"),
                     ..fixture.settle_position("0.25")
                 }
             });
+
             let (sender, _closes) = tokio::sync::mpsc::unbounded_channel();
             let sender: EventSender<_> = sender.into();
             let barrier = Arc::clone(&fixture.private.state.lock().unwrap().barrier);
@@ -3715,19 +3907,24 @@ mod tests {
             let ts_event = prepared.collected.ts_event;
             let start = fixture.private.state.lock().unwrap().start;
             let (hold, entered) = hold_next_send(&mut fixture.output);
+
             let result = std::thread::scope(|scope| {
                 let private = &fixture.private;
+
                 let worker = scope
                     .spawn(|| private.complete_recovery(prepared, &receiver, &token, &mut None));
                 entered.recv_timeout(Duration::from_secs(5)).unwrap();
+
                 if let Some(close) = close {
                     assert!(!publish_close(&sender, close).unwrap());
                 } else {
                     token.cancel();
                 }
+
                 hold.release.store(true, Ordering::Release);
                 worker.join().unwrap()
             });
+
             assert!(!hold.timed_out.load(Ordering::Acquire));
 
             if conflicting_close {
@@ -3744,6 +3941,7 @@ mod tests {
             } else {
                 assert!(matches!(result.unwrap(), RecoveryOutcome::Incomplete(_)));
             }
+
             fixture.apply_ordinary_cancel(ordinary);
             assert_eq!(fixture.drain_at(0, 0, Some(ts_event)), 1);
             assert_eq!(fixture.drain(0, 0), 0);
@@ -3757,11 +3955,13 @@ mod tests {
             assert_eq!(state.start, start);
             assert_eq!(state.epoch, None);
             assert!(!fixture.private.ready.load(Ordering::Acquire));
+
             let locked = if has_cross {
                 Decimal::new(75, 2)
             } else {
                 Decimal::ZERO
             };
+
             let balance = state.ledger.balance().unwrap();
             assert_eq!(balance.locked.as_decimal(), locked);
             assert_eq!(balance.free.as_decimal(), Decimal::new(100_001, 4) - locked);
@@ -3804,11 +4004,13 @@ mod tests {
             let (hold, entered) = hold_next_send(&mut fixture.output);
             let (startup, mut started) = tokio::sync::oneshot::channel();
             let mut startup = Some(startup);
+
             let result = std::thread::scope(|scope| {
                 let private = &fixture.private;
                 let receiver = &receiver;
                 let token = &token;
                 let startup = &mut startup;
+
                 let worker = scope
                     .spawn(move || private.complete_recovery(prepared, receiver, token, startup));
                 entered.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -3816,13 +4018,16 @@ mod tests {
                 hold.release.store(true, Ordering::Release);
                 worker.join().unwrap()
             });
+
             assert!(!hold.timed_out.load(Ordering::Acquire));
             assert!(matches!(result.unwrap(), RecoveryOutcome::Incomplete(_)));
+
             let ExecutionEvent::Report(ExecutionReport::Position(report)) =
                 fixture.output.try_recv().unwrap()
             else {
                 panic!("expected the ordinary position report before the unmarked balance");
             };
+
             assert_eq!(report.signed_decimal_qty, Decimal::new(25, 2));
             AsyncRunner::handle_exec_event(ExecutionEvent::Report(ExecutionReport::Position(
                 report,
@@ -3854,9 +4059,11 @@ mod tests {
             let token = client.session_tasks.cancellation_token();
             let (_sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
             activate(&fixture.private, &token);
+
             if count > 0 {
                 fixture.notice();
             }
+
             let prepared = fixture
                 .private
                 .prepare_recovery(&mut receiver)
@@ -3866,11 +4073,13 @@ mod tests {
             let (hold, entered) = hold_next_send(&mut fixture.output);
             let (startup, mut started) = tokio::sync::oneshot::channel();
             let mut startup = Some(startup);
+
             let (result, shutdown_hold, shutdown_receipt) = std::thread::scope(|scope| {
                 let private = &fixture.private;
                 let token = &token;
                 let startup = &mut startup;
                 let receiver = &receiver;
+
                 let worker = scope
                     .spawn(move || private.complete_recovery(prepared, receiver, token, startup));
                 entered.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -3878,15 +4087,18 @@ mod tests {
                     fixture.private.state.try_lock(),
                     Err(std::sync::TryLockError::WouldBlock)
                 ));
+
                 // A worker can observe cancellation even while the owner waits for this send
                 scope.spawn(|| {
                     let deadline = std::time::Instant::now() + Duration::from_secs(5);
                     while !token.is_cancelled() && std::time::Instant::now() < deadline {
                         std::thread::yield_now();
                     }
+
                     hold.release.store(true, Ordering::Release);
                     assert!(token.is_cancelled());
                 });
+
                 client.stop_session();
 
                 let observation = fixture.private.state.try_lock().ok().map(|state| {
@@ -3898,6 +4110,7 @@ mod tests {
                         .cross_conflicts(fixture.id(), fixture.venue());
                     (hold, receipt)
                 });
+
                 let result = worker.join().unwrap();
                 assert!(!hold.timed_out.load(Ordering::Acquire));
                 let (reservation, receipt) = observation
@@ -3926,6 +4139,7 @@ mod tests {
                 assert_eq!(fixture.private.state.lock().unwrap().start, start);
                 assert!(startup.is_some());
             }
+
             assert!(!fixture.private.ready.load(Ordering::Acquire));
             assert_eq!(fixture.private.state.lock().unwrap().epoch, None);
         }
@@ -3943,10 +4157,12 @@ mod tests {
             let token = CancellationToken::new();
             activate(&fixture.private, &token);
             fixture.notice();
+
             let close = (!close_output).then(|| {
                 restore_accounted_fill(&fixture, "prior-settled-venue".into());
                 fixture.settle_position("0.25")
             });
+
             let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
             let mut prepared = fixture
                 .private
@@ -3982,11 +4198,14 @@ mod tests {
                     net: None,
                 });
             }
+
             let ts_event = prepared.collected.ts_event;
             let start = fixture.private.state.lock().unwrap().start;
             let (hold, entered) = hold_next_send(&mut fixture.output);
+
             let result = std::thread::scope(|scope| {
                 let private = &fixture.private;
+
                 let worker = scope
                     .spawn(|| private.complete_recovery(prepared, &receiver, &token, &mut None));
                 entered.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -3997,9 +4216,11 @@ mod tests {
                     let message = fixture.wire[count - 1].clone();
                     sender.send(private_message(message)).unwrap();
                 }
+
                 hold.release.store(true, Ordering::Release);
                 worker.join().unwrap()
             });
+
             assert!(!hold.timed_out.load(Ordering::Acquire));
 
             if close_output {
@@ -4012,16 +4233,19 @@ mod tests {
             } else {
                 assert!(matches!(result.unwrap(), RecoveryOutcome::Incomplete(_)));
             }
+
             assert_eq!(
                 fixture.drain_at(1, 0, Some(ts_event)),
                 usize::from(!close_output)
             );
             assert_eq!(fixture.drain(0, 0), 0);
             fixture.held(if count == 2 { &[false, true] } else { &[false] });
+
             {
                 let state = fixture.private.state.lock().unwrap();
                 assert_eq!(state.start, start);
                 assert_eq!(state.epoch, None);
+
                 if let Some(close) = close {
                     assert_eq!(state.positions[&close.instrument_id], Decimal::new(25, 2));
                     let barrier = state.barrier.lock().unwrap();
@@ -4029,6 +4253,7 @@ mod tests {
                     assert!(barrier.sealed(independent));
                 }
             }
+
             assert!(!fixture.private.ready.load(Ordering::Acquire));
 
             if close_output {
@@ -4039,8 +4264,10 @@ mod tests {
                 let KalshiWsEvent::Message { message, .. } = receiver.try_recv().unwrap() else {
                     panic!("queued private input was lost");
                 };
+
                 fixture.private.notice(&message, None).unwrap();
             }
+
             assert!(matches!(
                 fixture
                     .private
@@ -4056,17 +4283,20 @@ mod tests {
                     else {
                         panic!("expected remaining rejection before settlement");
                     };
+
                     assert_eq!(
                         rejection.client_order_id(),
                         fixture.submitted[1].client_order_id()
                     );
                     fixture.apply_rejection(rejection);
                 }
+
                 let ExecutionEvent::Report(ExecutionReport::Position(report)) =
                     fixture.output.try_recv().unwrap()
                 else {
                     panic!("expected flat report on retry");
                 };
+
                 assert_eq!(report.instrument_id, close.instrument_id);
                 assert_eq!(report.ts_last, close.ts_event);
                 assert!(report.quantity.is_zero());
@@ -4074,6 +4304,7 @@ mod tests {
                 assert!(state.barrier.lock().unwrap().sealed(close.instrument_id));
                 assert_eq!(state.positions[&close.instrument_id], Decimal::ZERO);
             }
+
             assert_eq!(fixture.output.len(), 1);
             assert_eq!(fixture.drain(0, 1), 1);
             fixture.held(if count == 2 {
@@ -4096,6 +4327,7 @@ mod tests {
             fixture
                 .private
                 .observe_source(&sources, RecoverySource::Order(&row));
+
             {
                 let mut state = fixture.private.state.lock().unwrap();
                 let account = fixture.private.emitter.account_id();
@@ -4138,6 +4370,7 @@ mod tests {
                         .unwrap();
                     assert!(order.is_closed());
                 }
+
                 assert!(!state.has_single_creates());
             }
 
@@ -4151,6 +4384,7 @@ mod tests {
                     private.observe_source(&sources, RecoverySource::Fill(&fill));
                     finished.send(()).unwrap();
                 });
+
                 let result = completion.recv_timeout(Duration::from_secs(5));
                 drop(scratch);
                 result.expect("the empty observer attempted to lock pass evidence");
@@ -4179,6 +4413,7 @@ mod tests {
                 }
                 assert!(!private.state.lock().unwrap().has_single_creates());
                 let (submission, _, _) = cross_submission("admitted-during-read", false, false, true);
+
                 {
                     let mut admit = Box::pin(fixture.admit(submission));
                     assert!(futures_util::poll!(&mut admit).is_pending());
@@ -4188,23 +4423,29 @@ mod tests {
                     release.add_permits(1);
                     admit.await;
                 }
+
                 {
                     let mut replies = fixture.replies.lock().unwrap();
                     let mut row = fixture.row("resting");
                     row["client_order_id"] = "".into();
+
                     if !matching {
                         row["order_id"] = "unrelated-recovery-source".into();
                     }
+
                     replies.order = Some(row);
                     replies.fail_positions = true;
                     replies.gate = None;
                 }
+
                 assert!(prepare.await.err().unwrap().to_string().contains("403"));
+
                 {
                     let mut replies = fixture.replies.lock().unwrap();
                     replies.order = None;
                     replies.fail_positions = false;
                 }
+
                 fixture.notice();
                 let result = private.recover(&mut receiver, &token, &mut None).await.unwrap();
                 assert_eq!(matches!(result, RecoveryOutcome::Complete), !matching);
@@ -4220,9 +4461,11 @@ mod tests {
             token: &CancellationToken,
         ) {
             let (hold, entered) = hold_next_send(&mut fixture.output);
+
             let result = std::thread::scope(|scope| {
                 let private = &fixture.private;
                 let receiver = &*receiver;
+
                 let worker = scope
                     .spawn(move || private.complete_recovery(prepared, receiver, token, &mut None));
                 entered.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -4230,6 +4473,7 @@ mod tests {
                 hold.release.store(true, Ordering::Release);
                 worker.join().unwrap()
             });
+
             assert!(
                 result
                     .unwrap_err()
@@ -4286,14 +4530,18 @@ mod tests {
                     market_tickers: Vec::new(),
                 })
                 .unwrap();
+
             fixture.private.ws_client.connect_private().await.unwrap();
+
             let KalshiWsMessage::UserOrder(notice) = &fixture.wire[0] else {
                 unreachable!();
             };
+
             fixture
                 .ws_frames
                 .send(json!({"type": "user_order", "sid": 2, "msg": notice.msg}))
                 .unwrap();
+
             loop {
                 let event = fixture.transport_events.recv().await.unwrap();
 
@@ -4307,6 +4555,7 @@ mod tests {
                     break;
                 }
             }
+
             drop(owner);
             client.finish_shutdown().await.unwrap();
             client.session_tasks.start_generation().unwrap();
@@ -4322,6 +4571,7 @@ mod tests {
             activate(&fixture.private, &replacement);
             client.recovery_guard(replacement.clone()).disarm();
             let sibling = client.session_tasks.cancellation_token();
+
             {
                 let mut state = fixture.private.state.lock().unwrap();
                 state.retire_recovery(Some(&token), &fixture.private.ready);
@@ -4329,6 +4579,7 @@ mod tests {
                 assert!(!state.generation_allows_recovery(&sibling));
                 assert!(!state.generation_allows_recovery(&token));
             }
+
             let before = fixture.private.state.lock().unwrap().session.clone();
             fixture.assert_retained_crosses(&[0]);
             assert_eq!(owner.receivers.len(), 2);
@@ -4435,6 +4686,7 @@ mod tests {
                 if canceled {
                     group.begin_shutdown();
                 }
+
                 let future = private.run(receiver, requests, token, startup);
                 sender
                     .send(private_message(fixture.wire[0].clone()))
@@ -4501,6 +4753,7 @@ mod tests {
                 )))
                 .unwrap();
             let trade = format!("trade-{venue}");
+
             let event = OrderFilled::new(
                 trader,
                 strategy,
@@ -4524,6 +4777,7 @@ mod tests {
                 None,
                 None,
             );
+
             order.apply(OrderEventAny::Filled(event.clone())).unwrap();
             let position = Position::new(&InstrumentAny::BinaryOption(instrument.clone()), event);
             fixture
@@ -4573,11 +4827,13 @@ mod tests {
                 (!matching).then_some(independent),
             ))
             .await;
+
             let venue = if matching {
                 fixture.venue()
             } else {
                 independent
             };
+
             let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
             let group = TaskGroup::new();
             let token = group.cancellation_token();
@@ -4590,6 +4846,7 @@ mod tests {
                 token.clone(),
                 startup,
             ));
+
             let read = if matches!(shutdown, ReceiverShutdown::ClosedAdmission) {
                 None
             } else {
@@ -4629,6 +4886,7 @@ mod tests {
                 ReceiverShutdown::Forced => {
                     let (owned, inner_owned) = tokio::sync::oneshot::channel();
                     let (_hold, held) = tokio::sync::oneshot::channel::<()>();
+
                     group
                         .spawn(async move {
                             owned.send(()).unwrap();
@@ -4636,6 +4894,7 @@ mod tests {
                             drop(retiring);
                         })
                         .unwrap();
+
                     inner_owned.await.unwrap();
                     group.begin_shutdown();
                     group
@@ -4648,6 +4907,7 @@ mod tests {
                     assert!(group.spawn(retiring).is_err());
                 }
             }
+
             assert!(token.is_cancelled());
             fixture
                 .private
@@ -4660,6 +4920,7 @@ mod tests {
                 fixture.replies.lock().unwrap().gate = None;
                 release.add_permits(1);
             }
+
             fixture.held(&[true]);
             let cached = fixture.cache.borrow().order_owned(&fixture.id()).unwrap();
             fixture.private.state.lock().unwrap().restore(cached);
@@ -4688,6 +4949,7 @@ mod tests {
             );
             fixture.held(&[matching]);
             assert_eq!(fixture.private.ready.load(Ordering::Acquire), !matching);
+
             if !matching {
                 let assert_preserved = |fixture: &CrossFixture| {
                     let cache = fixture.cache.borrow();
@@ -4704,6 +4966,7 @@ mod tests {
                     assert_eq!(positions[0].signed_decimal_qty(), Decimal::new(25, 2));
                     assert_eq!(positions[0].trade_ids(), &[trade]);
                 };
+
                 assert_preserved(&fixture);
                 let replay = fixture.decoded_fill(venue).await;
                 let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
@@ -4908,6 +5171,7 @@ mod tests {
         );
     }
 
+    #[cfg(not(all(feature = "simulation", madsim)))]
     fn activate(private: &PrivateStream, token: &CancellationToken) {
         private
             .state
@@ -4917,6 +5181,7 @@ mod tests {
             .unwrap();
     }
 
+    #[cfg(not(all(feature = "simulation", madsim)))]
     async fn recover_fixture(
         private: &PrivateStream,
         receiver: &mut PrivateReceiver,
@@ -4928,6 +5193,7 @@ mod tests {
             .recovery_registration
             .as_ref()
             .map(|registration| registration.token.clone());
+
         let token = match token {
             Some(token) => token,
             None => {
@@ -4936,6 +5202,7 @@ mod tests {
                 token
             }
         };
+
         private.recover(receiver, &token, &mut None).await
     }
 
@@ -5313,6 +5580,221 @@ mod tests {
         assert!(stream.state.lock().unwrap().ledger.total_is_unknown());
     }
 
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::counted(2, 0, "")]
+    #[case::foreign_shard(3, 0, "settlement lacks unique contract-count authority")]
+    #[case::later_settlement(2, 1, "settlement counts or timestamp disagree")]
+    #[tokio::test]
+    async fn unknown_settled_position_takes_exposure_from_settlement_counts(
+        #[case] shard: i32,
+        #[case] delay_secs: i64,
+        #[case] error: &str,
+    ) {
+        let definitions: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+        let market = definitions["definitions"]["settled"]["market"].clone();
+        let ticker = market["ticker"].as_str().unwrap().to_string();
+        let settled: jiff::Timestamp = market["settlement_ts"].as_str().unwrap().parse().unwrap();
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut position: crate::http::models::MarketPosition =
+            serde_json::from_value(fixtures["positions"]["market_positions"][0].clone()).unwrap();
+        position.ticker = ticker.clone();
+        position.last_updated_ts = settled;
+        let mut fill: crate::http::models::Fill =
+            serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
+        fill.ticker = ticker.clone();
+
+        let snapshot = KalshiExecutionSnapshot {
+            orders: Vec::new(),
+            fills: vec![fill],
+            positions: Vec::new(),
+            positions_settled: vec![position],
+            cutoff: serde_json::from_value(fixtures["cutoff"].clone()).unwrap(),
+            lookback_start: None,
+            ts_init: UnixNanos::from(1),
+        };
+
+        let mut settlement = fixtures["settlements"]["settlements"][0].clone();
+        settlement["ticker"] = ticker.clone().into();
+        settlement["exchange_index"] = shard.into();
+        settlement["settled_time"] = settled
+            .checked_add(jiff::SignedDuration::from_secs(delay_secs))
+            .unwrap()
+            .to_string()
+            .into();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+
+        let transport = KalshiDataClientConfig {
+            base_url_http: Some(format!("http://{}", listener.local_addr().unwrap()).into()),
+            api_key_id: Some("settled-net-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            ..Default::default()
+        };
+
+        let server = serve_recovery(listener, Arc::default(), move |target| {
+            let body = match target.split('?').next().unwrap() {
+                "/account/limits" => fixtures["limits"].clone(),
+                "/account/endpoint_costs" => fixtures["costs"].clone(),
+                "/portfolio/settlements" => {
+                    serde_json::json!({"settlements": [settlement], "cursor": ""})
+                }
+                path if path.starts_with("/markets/") => serde_json::json!({"market": market}),
+                _ => panic!("unexpected target {target}"),
+            };
+
+            (200, body)
+        });
+
+        let server = tokio::spawn(server); // tokio-import-ok
+        let mut stream = stream(&transport);
+        stream.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
+        stream.config.exchange_index = 2;
+
+        let result = stream.prepare_settlements(&snapshot).await;
+        server.abort();
+
+        if error.is_empty() {
+            let settlements = result.unwrap();
+            assert_eq!(settlements.len(), 1);
+            assert_eq!(settlements[0].net, Some(Decimal::new(-125, 2)));
+        } else {
+            assert_eq!(result.err().unwrap().to_string(), error);
+        }
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::found("order_id", "old-external".into(), "")]
+    #[case::foreign_shard("exchange_index", 4.into(), "order shard mismatch")]
+    #[case::foreign_order(
+        "order_id",
+        "other-order".into(),
+        "external order lookup identity mismatch"
+    )]
+    #[tokio::test]
+    async fn notified_external_order_absent_from_the_snapshot_is_looked_up(
+        #[case] field: &str,
+        #[case] value: serde_json::Value,
+        #[case] error: &str,
+    ) {
+        use futures_util::StreamExt;
+
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let id = VenueOrderId::from("old-external");
+        let mut order = fixtures["order"]["order"].clone();
+        order["order_id"] = id.as_str().into();
+        order["status"] = "canceled".into();
+        order["fill_count_fp"] = "0.00".into();
+        order["remaining_count_fp"] = "0.00".into();
+        order[field] = value;
+        let expected: crate::http::models::Order = serde_json::from_value(order.clone()).unwrap();
+
+        let mut notice: serde_json::Value = serde_json::from_str::<serde_json::Value>(
+            include_str!("../../test_data/websocket_messages.json"),
+        )
+        .unwrap()["order_created_payload"]
+            .clone();
+        notice["order_id"] = id.as_str().into();
+
+        let notice = KalshiWsMessage::UserOrder(crate::websocket::messages::KalshiDataMessage {
+            id: None,
+            sid: 1,
+            seq: None,
+            sending_ts_ms: None,
+            msg: notice,
+        });
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (websocket, ws_address) = bind_recovery_peer().await;
+
+        let transport = KalshiDataClientConfig {
+            base_url_http: Some(format!("http://{}", listener.local_addr().unwrap()).into()),
+            base_url_ws: Some(format!("ws://{ws_address}/ws").into()),
+            api_key_id: Some("external-lookup-test".into()),
+            private_key: Some(keys::rsa_pkcs8().into()),
+            ..Default::default()
+        };
+
+        let peer = RecoveryResponses {
+            fill: fixtures["fills"]["fills"][0].clone(),
+            position: fixtures["positions"]["market_positions"][0].clone(),
+            fixtures,
+            order,
+            archived: false,
+            bound: true,
+        };
+
+        let server = serve_recovery(listener, Arc::default(), move |target| {
+            if target.starts_with("/portfolio/balance") {
+                let mut balance = peer.fixtures["balance"].clone();
+                balance["balance_dollars"] = "1.0000".into();
+                (200, balance)
+            } else {
+                peer.response(target)
+            }
+        });
+
+        let server = tokio::spawn(server); // tokio-import-ok
+        let mut private = stream(&transport);
+        private.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
+
+        {
+            let mut state = private.state.lock().unwrap();
+            state.start = UnixNanos::from(20_000_000_000);
+            state
+                .ledger
+                .refresh(
+                    Decimal::ONE,
+                    HashMap::from([(ReservationId::Venue(id), Decimal::new(1, 1))]),
+                )
+                .unwrap();
+            state.notice(&notice, false, None).unwrap();
+        }
+
+        let socket = tokio::spawn(async move {
+            // tokio-import-ok
+            let (socket, _) = websocket.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(socket).await.unwrap();
+            while socket.next().await.is_some() {}
+        });
+        let (ws_client, mut receiver) = KalshiWebSocketClient::new(transport).unwrap();
+        ws_client.connect_private().await.unwrap();
+        assert!(matches!(
+            receiver.recv().await,
+            Some(KalshiWsEvent::Ready { .. })
+        ));
+        private.ws_client = ws_client;
+        let epoch = private.ws_client.connection_epoch().unwrap();
+
+        let query = AccountQuery {
+            subaccount: 0,
+            exchange_index: 3,
+        };
+
+        let result = private
+            .collect(
+                &mut receiver,
+                &query,
+                &mut RecoveryNotices::default(),
+                epoch,
+            )
+            .await;
+        private.ws_client.stop().await.unwrap();
+        socket.abort();
+        server.abort();
+
+        if error.is_empty() {
+            assert_eq!(result.unwrap().snapshot.orders, vec![expected]);
+        } else {
+            let actual = result.err().unwrap().to_string();
+            assert!(actual.contains(error), "{actual}");
+        }
+    }
+
     #[allow(
         dead_code,
         clippy::duplicate_mod,
@@ -5624,6 +6106,7 @@ mod tests {
             }) {
                 socket.read_exact(&mut vec![0; length]).await.unwrap();
             }
+
             let (status, body) = reply(target).await;
             let body = body.to_string();
             let response = format!(
@@ -7567,6 +8050,7 @@ mod tests {
                 .unwrap(),
             })
             .unwrap();
+
         let outcome = recover_fixture(&private, &mut receiver).await;
         check_read(2);
         assert!(
@@ -8702,6 +9186,7 @@ mod tests {
             assert!(!private.ready.load(Ordering::Acquire));
             pass.store(3, Ordering::SeqCst);
         }
+
         let caught_up = recover_fixture(&private, &mut receiver).await;
         assert!(
             matches!(caught_up, Ok(RecoveryOutcome::Complete)),
@@ -9094,8 +9579,16 @@ mod tests {
                     #[cfg(all(feature = "simulation", madsim))]
                     {
                         private.scope_position_notices(&mut receiver, &mut notices).await?;
+                        assert_eq!(private.ws_client.connection_epoch(), None);
+                        // The handler advances the generation before any connection can be ready
+                        let disconnected_epoch = (0, 0);
                         let collected = private
-                            .collect(&mut receiver, &private.config.account_query(), &mut notices, (0, 0))
+                            .collect(
+                                &mut receiver,
+                                &private.config.account_query(),
+                                &mut notices,
+                                disconnected_epoch,
+                            )
                             .await?;
                         let (_, orders) = private
                             .prepare(
@@ -9385,767 +9878,6 @@ mod tests {
             http.abort();
             sockets.abort();
         }).await.unwrap();
-    }
-
-    #[cfg(not(all(feature = "simulation", madsim)))]
-    #[rstest]
-    #[case::a09_missing_definition(9)]
-    #[case::a36_report_admission(36)]
-    #[tokio::test]
-    async fn untracked_post_only_cross_survives_aborted_recovery(#[case] case: u8) {
-        untracked_cross_failed_pass(case).await;
-    }
-
-    #[cfg(not(all(feature = "simulation", madsim)))]
-    #[rstest]
-    #[case::a37_http_error(37)]
-    #[case::a38_cash_precision(38)]
-    #[case::a39_negative_timestamp(39)]
-    #[case::a40_timestamp_overflow(40)]
-    #[case::a41_startup_cash(41)]
-    #[case::a42_lookup_error(42)]
-    #[case::a43_lookup_scope(43)]
-    #[case::a44_lookup_identity(44)]
-    #[case::a45_accepted_append(45)]
-    #[case::a46_late_cross(46)]
-    #[case::a47_notice_error(47)]
-    #[case::a48_transport_error(48)]
-    #[case::a49_replaced_epoch(49)]
-    #[case::a50_partial_snapshot(50)]
-    #[case::a51_no_positive_confirmation(51)]
-    #[case::a52_owned_http_rejection(52)]
-    #[case::a53_ambiguous_create(53)]
-    #[tokio::test]
-    async fn untracked_post_only_cross_survives_failed_second_balance(#[case] case: u8) {
-        untracked_cross_failed_pass(case).await;
-    }
-
-    #[cfg(not(all(feature = "simulation", madsim)))]
-    async fn untracked_cross_failed_pass(case: u8) {
-        use std::sync::atomic::AtomicUsize;
-
-        use futures_util::StreamExt;
-        use nautilus_common::messages::ExecutionEvent;
-        use nautilus_model::{
-            enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
-            events::{OrderAccepted, OrderCanceled, OrderEventAny},
-            identifiers::StrategyId,
-            orders::builder::OrderTestBuilder,
-            types::{Price, Quantity},
-        };
-        use serde_json::{Value, json};
-
-        use super::super::{context::StartupCash, submit};
-        use crate::http::{
-            error::{KalshiHttpError, ResponseEvidence},
-            models::Order as VenueOrder,
-        };
-
-        tokio::time::timeout(Duration::from_secs(15), Box::pin(async {
-            let listener = RecoveryListener::bind("127.0.0.1:0").await.unwrap();
-            let websocket = RecoveryListener::bind("127.0.0.1:0").await.unwrap();
-            let transport = KalshiDataClientConfig {
-                api_key_id: Some("untracked-cross-test".into()),
-                private_key: Some(keys::rsa_pkcs8().into()),
-                base_url_http: Some(format!("http://{}", listener.local_addr().unwrap()).into()),
-                base_url_ws: Some(format!("ws://{}/ws", websocket.local_addr().unwrap()).into()),
-                ..Default::default()
-            };
-            let fixtures: Value =
-                serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
-            let definitions: Value =
-                serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
-            let instrument = repeated_fill_instrument();
-            let id = instrument.id;
-            let mut market = definitions["definitions"]["live"]["market"].clone();
-            let mut event = definitions["definitions"]["live"]["event"].clone();
-            market["ticker"] = "OTHER-MARKET".into();
-            market["exchange_index"] = 3.into();
-            event["exchange_index"] = 3.into();
-            let other = crate::http::parse::parse_instrument(
-                &serde_json::from_value(market).unwrap(),
-                &serde_json::from_value(event).unwrap(),
-                UnixNanos::from(1),
-            )
-            .unwrap();
-
-            let now = jiff::Timestamp::now().as_second();
-            let at = |offset| jiff::Timestamp::from_second(now + offset).unwrap();
-            let nanos = |time: jiff::Timestamp| UnixNanos::from(u64::try_from(time.as_nanosecond()).unwrap());
-            let mut cross = fixtures["order"]["order"].clone();
-            cross["order_id"] = "foreign-cross".into();
-            cross["client_order_id"] = "outside".into();
-            cross["ticker"] = id.symbol.as_str().into();
-            cross["book_side"] = "bid".into();
-            cross["outcome_side"] = "yes".into();
-            cross["status"] = "canceled".into();
-            cross["yes_price_dollars"] = "0.60".into();
-            cross["no_price_dollars"] = "0.40".into();
-            cross["initial_count_fp"] = "1.25".into();
-            cross["created_time"] = json!(at(-4));
-            cross["last_update_time"] = json!(at(if case == 41 { -4 } else { -3 }));
-            for key in [
-                "fill_count_fp",
-                "remaining_count_fp",
-                "maker_fees_dollars",
-                "taker_fees_dollars",
-                "maker_fill_cost_dollars",
-                "taker_fill_cost_dollars",
-            ] {
-                cross[key] = "0.00".into();
-            }
-
-            let mut witness = cross.clone();
-            witness["order_id"] = "different-order".into();
-            witness["ticker"] = other.id.symbol.as_str().into();
-            witness["status"] = "resting".into();
-            witness["remaining_count_fp"] = "1.25".into();
-            if case == 51 {
-                witness["order_id"] = cross["order_id"].clone();
-                witness["ticker"] = cross["ticker"].clone();
-                witness["no_price_dollars"] = "0.41".into();
-            } else if case == 53 {
-                witness["client_order_id"] = "other-client".into();
-            }
-
-            let (mut fill_order, mut fill) = repeated_fill_rows(&fixtures, id, "independent-fill");
-            fill_order["created_time"] = json!(at(-3));
-            fill_order["last_update_time"] = json!(at(-1));
-            fill_order["maker_fill_cost_dollars"] = "0.45".into();
-            fill_order["taker_fill_cost_dollars"] = "0.00".into();
-            fill_order["maker_fees_dollars"] = "0.00".into();
-            fill_order["taker_fees_dollars"] = "0.00".into();
-            fill["book_side"] = "bid".into();
-            fill["created_time"] = json!(at(-2));
-            fill["fee_cost"] = "0.00".into();
-            let mut private = stream(&transport);
-            private.config.exchange_index = 3;
-            private.config.subaccount = 0;
-            private.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
-            if case == 41 {
-                private.instruments.insert(id);
-            }
-
-            let admission = (case == 36).then(|| {
-                reports::fill(
-                    &serde_json::from_value(fill.clone()).unwrap(),
-                    &instrument,
-                    private.emitter.account_id(),
-                    &serde_json::from_value(fill_order.clone()).unwrap(),
-                    nanos(at(0)),
-                )
-                .unwrap()
-            });
-
-            let sockets = tokio::spawn(async move { // tokio-import-ok
-                loop {
-                    let (socket, _) = websocket.accept().await.unwrap();
-                    let mut connection = tokio_tungstenite::accept_async(socket).await.unwrap();
-                    while connection.next().await.is_some() {}
-                }
-            });
-            let (ws_client, mut transport_events) = KalshiWebSocketClient::new(transport).unwrap();
-            ws_client.connect().await.unwrap();
-            let epoch = ws_client.connection_epoch().unwrap();
-            let Some(KalshiWsEvent::Ready { generation }) = transport_events.recv().await else {
-                panic!("expected initial transport readiness");
-            };
-            private.ws_client = ws_client.clone();
-            {
-                let mut definitions = private.definitions.write().unwrap();
-                definitions.insert(id, instrument.clone());
-                if case != 9 {
-                    definitions.insert(other.id, other.clone());
-                }
-            }
-            let token = CancellationToken::new();
-            let baseline = {
-                let mut state = private.state.lock().unwrap();
-                let cash = (case == 41).then(|| StartupCash::new(nanos(at(-5))));
-                state.activate_recovery(token.clone(), cash).unwrap();
-
-                if case == 41 {
-                    None
-                } else {
-                    state.ledger.refresh(Decimal::new(10001, 4), HashMap::new()).unwrap();
-                    Some(state.ledger.balance().unwrap())
-                }
-            };
-            let (output, mut events) = tokio::sync::mpsc::unbounded_channel();
-            private.emitter.set_sender(output);
-            let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
-
-            let (submission, mut refresh) = if matches!(case, 52 | 53) {
-                let (mut submission, output, refresh) = submit::tests::pending_with_id("mine");
-                submission.definition = instrument.clone();
-                submission.order = OrderTestBuilder::new(OrderType::Limit)
-                    .instrument_id(id)
-                    .trader_id(private.emitter.trader_id())
-                    .client_order_id("mine".into())
-                    .side(OrderSide::Buy)
-                    .quantity(Quantity::from("1.25"))
-                    .price(Price::from("0.6000"))
-                    .time_in_force(TimeInForce::Gtc)
-                    .post_only(true)
-                    .build();
-                submission.request = submit::request(&submission.order, None, 3, 0).unwrap();
-                submission.http = private.http.clone();
-                submission.ws_client = ws_client.clone();
-                submission.epoch = epoch;
-                submission.ready = Arc::clone(&private.ready);
-                submission.emitter = private.emitter.clone();
-                submission.state = Arc::clone(&private.state);
-                {
-                    let mut state = private.state.lock().unwrap();
-                    state.epoch = Some(epoch);
-                    submission.session.clone_from(&state.session);
-                    assert!(state.submissions.insert("mine".into()));
-                    submission.admit(&mut state, Decimal::new(75, 2)).unwrap();
-                }
-                drop(output);
-                let ExecutionEvent::Account(account) = events.try_recv().unwrap() else {
-                    panic!("expected held account");
-                };
-                assert_eq!(account.balances[0].locked.as_decimal(), Decimal::new(75, 2));
-                assert_eq!(account.balances[0].free.as_decimal(), Decimal::new(2501, 4));
-                assert!(matches!(events.try_recv().unwrap(), ExecutionEvent::Order(OrderEventAny::Submitted(_))));
-                assert!(events.try_recv().is_err());
-                cross["client_order_id"] = "mine".into();
-                let admitted = jiff::Timestamp::now();
-                let admitted = jiff::Timestamp::from_millisecond(admitted.as_millisecond()).unwrap();
-                cross["created_time"] = json!(admitted);
-                cross["last_update_time"] = json!(admitted);
-
-                if case == 53 {
-                    assert!(!submission.resolve(Err(KalshiHttpError::Http {
-                        status: 503,
-                        evidence: Box::new(ResponseEvidence {
-                            body: "{}".into(),
-                            venue: None,
-                            retry_after: None,
-                            request_id: None,
-                        }),
-                    })));
-                    assert!(events.try_recv().is_err());
-                }
-                (Some(submission), Some(refresh))
-            } else {
-                (None, None)
-            };
-            let owned_baseline = private.state.lock().unwrap().ledger.balance().ok();
-
-            let to_notice = |row: &Value, is_cross: bool| {
-                let mut body = row.clone();
-                body.as_object_mut().unwrap().remove("no_price_dollars");
-                body["created_ts_ms"] = row["created_time"].as_str().unwrap()
-                    .parse::<jiff::Timestamp>().unwrap().as_millisecond().into();
-                if case != 51 {
-                    body["last_updated_ts_ms"] = row["last_update_time"].as_str().unwrap()
-                        .parse::<jiff::Timestamp>().unwrap().as_millisecond().into();
-                }
-
-                if is_cross {
-                    body["last_update_reason"] = "PostOnlyCrossCancel".into();
-                }
-                serde_json::from_value::<KalshiWsMessage>(json!({"type": "user_order", "sid": 1, "msg": body})).unwrap()
-            };
-
-            let mut cross_rows = vec![cross.clone()];
-            let mut external_rows = Vec::new();
-
-            if matches!(case, 42..=45) {
-                let count = if case == 45 { 2 } else { 1 };
-
-                for (index, (venue, client)) in [("external-1", "other-1"), ("external-2", "other-2")]
-                    .into_iter().take(count).enumerate()
-                {
-                    let venue_id = VenueOrderId::from(venue);
-                    let mut owned = OrderTestBuilder::new(OrderType::Limit)
-                        .strategy_id(StrategyId::external())
-                        .instrument_id(other.id)
-                        .trader_id(private.emitter.trader_id())
-                        .client_order_id(client.into())
-                        .side(OrderSide::Buy)
-                        .quantity(Quantity::from("1.25"))
-                        .price(Price::from("0.6000"))
-                        .time_in_force(TimeInForce::Gtc)
-                        .build();
-                    let accepted = nanos(at(-20));
-                    let canceled = nanos(at(-19));
-                    owned.apply(OrderEventAny::Accepted(OrderAccepted::new(
-                        owned.trader_id(), owned.strategy_id(), other.id, owned.client_order_id(),
-                        venue_id, private.emitter.account_id(), UUID4::new(), accepted, accepted, false, None,
-                    ))).unwrap();
-                    owned.apply(OrderEventAny::Canceled(OrderCanceled::new(
-                        owned.trader_id(), owned.strategy_id(), other.id, owned.client_order_id(),
-                        UUID4::new(), canceled, canceled, false, Some(venue_id),
-                        Some(private.emitter.account_id()), None, None,
-                    ))).unwrap();
-
-                    let mut row = cross.clone();
-                    row["order_id"] = venue.into();
-                    row["client_order_id"] = client.into();
-                    row["ticker"] = other.id.symbol.as_str().into();
-                    row["created_time"] = json!(at(-20));
-                    row["last_update_time"] = json!(at(-19));
-                    let mut state = private.state.lock().unwrap();
-                    state.restore(owned);
-                    let source = serde_json::from_value(row.clone()).unwrap();
-                    let restored = state.source_order(&source).unwrap().unwrap();
-                    reports::order(&source, &other, private.emitter.account_id(), Some(&restored), canceled).unwrap();
-                    external_rows.push(row);
-
-                    if case == 45 {
-                        if index == 0 {
-                            cross_rows.clear();
-                        }
-                        let mut dependent = cross.clone();
-                        dependent["order_id"] = format!("foreign-cross-{index}").into();
-                        dependent["client_order_id"] = venue.into();
-                        cross_rows.push(dependent);
-                    } else if matches!(case, 43 | 44) {
-                        let mut control = cross.clone();
-                        control["order_id"] = "control-venue".into();
-                        control["client_order_id"] = venue.into();
-                        cross_rows.push(control);
-                    }
-                }
-            }
-
-            let late = matches!(case, 46..=48);
-            let notice = to_notice(if case == 51 { &witness } else { &cross_rows[0] }, case != 51);
-            if !late && case != 53 {
-                assert!(private.notice(&notice, None).unwrap());
-                for row in &cross_rows[1..] {
-                    assert!(private.notice(&to_notice(row, true), None).unwrap());
-                }
-                assert!(!private.ready.load(Ordering::Acquire));
-                let mut state = private.state.lock().unwrap();
-                assert!(state.has_market_notice(id));
-                if matches!(case, 51 | 52) {
-                    assert!(state.check_order_notices([], u64::MAX).is_err());
-                } else {
-                    state.check_order_notices([], u64::MAX)
-                        .expect("initial untracked cross should cover without a REST row");
-                }
-            }
-
-            for row in &external_rows {
-                assert!(private.notice(&to_notice(row, false), None).unwrap());
-            }
-            let external_ids = private.state.lock().unwrap().external_order_notices();
-            assert_eq!(external_ids.len(), external_rows.len());
-            assert!(external_rows.iter().all(|row| external_ids.contains(&VenueOrderId::from(row["order_id"].as_str().unwrap()))));
-
-            let witness_row = serde_json::from_value(witness.clone()).unwrap();
-            let companion_rows: Vec<VenueOrder> = external_rows.iter().cloned()
-                .map(|row| serde_json::from_value(row).unwrap()).collect();
-            let pass = Arc::new(AtomicUsize::new(0));
-            let balance_reads = Arc::new(AtomicUsize::new(0));
-            let reads = Arc::new(Mutex::new(Vec::new()));
-            let point_reads = Arc::new(Mutex::new(Vec::<String>::new()));
-            let blocked = Arc::new(tokio::sync::Notify::new());
-            let resume = Arc::new(tokio::sync::Notify::new());
-            let http = tokio::spawn({ // tokio-import-ok
-                let pass = Arc::clone(&pass);
-                let balance_reads = Arc::clone(&balance_reads);
-                let reads = Arc::clone(&reads);
-                let point_reads = Arc::clone(&point_reads);
-                let blocked = Arc::clone(&blocked);
-                let resume = Arc::clone(&resume);
-                let state = Arc::clone(&private.state);
-                let final_cross = cross.clone();
-                let witness = witness.clone();
-                let fixtures = fixtures.clone();
-                serve_recovery_responses(listener, move |target| {
-                    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
-                    let scoped = |parameter| query.split('&').any(|part| part == parameter);
-                    if path.starts_with("/portfolio/") && !path.starts_with("/portfolio/orders/") {
-                        assert!(scoped("exchange_index=3"), "{target}");
-                        assert!(scoped("subaccount=0"), "{target}");
-                    } else if matches!(path, "/historical/orders" | "/historical/fills" | "/historical/positions") {
-                        assert!(scoped("subaccount=0"), "{target}");
-                    }
-                    let pass = pass.load(Ordering::SeqCst);
-                    let mut gate = false;
-                    let mut status = 200;
-                    let body = match path {
-                        "/account/limits" => fixtures["limits"].clone(),
-                        "/account/endpoint_costs" => fixtures["costs"].clone(),
-                        "/portfolio/balance" => {
-                            let ordinal = balance_reads.fetch_add(1, Ordering::SeqCst);
-                            let mut balance = fixtures["balance"].clone();
-                            balance["balance_dollars"] = "1.0001".into();
-                            balance["updated_ts"] = now.into();
-
-                            if pass == 0 && ordinal == 1 {
-                                match case {
-                                    9 | 36 => {}
-                                    38 => balance["balance_dollars"] = fixtures["balance"]["balance_dollars"].clone(),
-                                    39 => balance["updated_ts"] = (-1).into(),
-                                    40 => balance["updated_ts"] = 18_446_744_074_i64.into(),
-                                    41 => balance["updated_ts"] = (now - 3).into(),
-                                    _ => {
-                                        status = 400;
-                                        gate = matches!(case, 46..=49);
-                                        balance = json!({});
-                                    }
-                                }
-                            }
-                            balance
-                        }
-                        "/historical/cutoff" => fixtures["cutoff"].clone(),
-                        "/portfolio/orders" if scoped("status=resting") && pass == 0 && !matches!(case, 45 | 52) => {
-                            json!({"orders": [witness], "cursor": ""})
-                        }
-                        "/portfolio/orders" if !scoped("status=resting") && pass == 0 && case == 41 => {
-                            json!({"orders": [fill_order], "cursor": ""})
-                        }
-                        "/portfolio/orders" if !scoped("status=resting") && ((pass == 0 && case == 52) || pass == 3) => {
-                            json!({"orders": [final_cross], "cursor": ""})
-                        }
-                        "/portfolio/orders" | "/historical/orders" => fixtures["empty_orders"].clone(),
-                        "/portfolio/fills" => {
-                            if pass == 0 && let Some(report) = &admission {
-                                let mut state = state.lock().unwrap();
-                                assert!(!state.reports_admitted);
-                                state.admit_reports(&Cache::default(), &[], std::slice::from_ref(report), None).unwrap();
-                                assert!(state.reports_admitted);
-                            }
-
-                            if pass == 0 && case == 41 {
-                                json!({"fills": [fill], "cursor": ""})
-                            } else {
-                                fixtures["empty_fills"].clone()
-                            }
-                        }
-                        "/historical/fills" => fixtures["empty_fills"].clone(),
-                        "/portfolio/positions" if pass == 0 && case == 50 => {
-                            status = 400;
-                            json!({})
-                        }
-                        "/portfolio/positions" | "/historical/positions" => fixtures["empty_positions"].clone(),
-                        "/markets/OTHER-MARKET" if pass == 0 && case == 9 => {
-                            status = 400;
-                            json!({})
-                        }
-                        _ if pass == 0 && matches!(case, 42..=45) && path.starts_with("/portfolio/orders/") => {
-                            let key = path.strip_prefix("/portfolio/orders/").unwrap();
-                            let mut row = external_rows.iter().find(|row| row["order_id"] == key).unwrap().clone();
-                            let mut points = point_reads.lock().unwrap();
-                            let first = points.is_empty();
-                            points.push(key.to_owned());
-
-                            match case {
-                                43 => {
-                                    row["exchange_index"] = 2.into();
-                                    row["client_order_id"] = "".into();
-                                    json!({"order": row})
-                                }
-                                44 => {
-                                    row["order_id"] = "control-venue".into();
-                                    json!({"order": row})
-                                }
-                                45 if first => {
-                                    row["client_order_id"] = "".into();
-                                    json!({"order": row})
-                                }
-                                _ => {
-                                    status = 400;
-                                    json!({})
-                                }
-                            }
-                        }
-                        _ => panic!("unexpected request {target}"),
-                    };
-                    reads.lock().unwrap().push((target, status));
-                    let blocked = Arc::clone(&blocked);
-                    let resume = Arc::clone(&resume);
-                    async move {
-                        if gate {
-                            blocked.notify_one();
-                            resume.notified().await;
-                        }
-                        (status, body)
-                    }
-                })
-            });
-
-            if case == 53 {
-                let state = private.state.lock().unwrap();
-                assert!(!state.has_market_notice(id));
-                assert_eq!(state.orders[&ClientOrderId::from("mine")].order.status(), OrderStatus::Submitted);
-                assert_eq!(state.ledger.balance().ok(), owned_baseline);
-            }
-
-            let e = if matches!(case, 46..=49) {
-                let mut startup = None;
-                let mut recovery = Box::pin(private.recover(&mut receiver, &token, &mut startup));
-                tokio::select! {
-                    result = &mut recovery => panic!("recovery finished before held balance: {result:?}"),
-                    () = blocked.notified() => {},
-                }
-
-                if late {
-                    sender.send(KalshiWsEvent::Message { generation, message: notice.clone() }).unwrap();
-                    tokio::select! {
-                        result = &mut recovery => panic!("recovery finished before retaining the late notice: {result:?}"),
-                        () = async {
-                            while private.ready.load(Ordering::Acquire)
-                                || !private.state.lock().unwrap().has_market_notice(id)
-                            {
-                                tokio::task::yield_now().await;
-                            }
-                        } => {},
-                    }
-                    assert_eq!(ws_client.connection_epoch(), Some(epoch));
-                } else {
-                    ws_client.stop().await.unwrap();
-                    ws_client.connect().await.unwrap();
-                    assert!(ws_client.connection_epoch().unwrap() > epoch);
-                }
-
-                match case {
-                    47 => {
-                        let KalshiWsMessage::UserOrder(mut malformed) = notice.clone() else { unreachable!() };
-                        malformed.msg.as_object_mut().unwrap().remove("order_id");
-                        sender.send(KalshiWsEvent::Message {
-                            generation,
-                            message: KalshiWsMessage::UserOrder(malformed),
-                        }).unwrap();
-                    }
-                    48 => sender.send(KalshiWsEvent::Error { generation, message: "malformed private frame".into() }).unwrap(),
-                    _ => resume.notify_one(),
-                }
-                let error = recovery.await.unwrap_err();
-
-                if matches!(case, 47 | 48) {
-                    http.abort();
-                }
-                error
-            } else {
-                private.recover(&mut receiver, &token, &mut None).await.unwrap_err()
-            };
-            let expected = match case {
-                36 => Some("execution reports were admitted during recovery"),
-                38 => Some("invalid Direct cash precision"),
-                39 => Some("negative account timestamp"),
-                40 => Some("account timestamp overflow"),
-                41 => Some("Kalshi startup balance predates a recovered fill"),
-                44 => Some("external order lookup identity mismatch"),
-                47 => Some("private order notification lacks identity"),
-                48 => Some("private transport changed during recovery"),
-                _ => None,
-            };
-
-            if case == 43 {
-                assert!(e.chain().any(|cause| matches!(
-                    cause.downcast_ref::<KalshiHttpError>(),
-                    Some(KalshiHttpError::Parse(message)) if message.as_str() == "live order shard mismatch"
-                )), "{e:#}");
-            } else if let Some(expected) = expected {
-                assert!(e.chain().any(|cause| cause.to_string() == expected), "{e:#}");
-            } else {
-                assert!(e.chain().any(|cause| matches!(
-                    cause.downcast_ref::<KalshiHttpError>(),
-                    Some(KalshiHttpError::Http { status: 400, .. })
-                )), "{e:#}");
-            }
-
-            {
-                let reads = reads.lock().unwrap();
-                let business: Vec<_> = reads.iter()
-                    .filter(|(target, _)| !target.starts_with("/account/"))
-                    .map(|(target, _)| target.split('?').next().unwrap())
-                    .collect();
-                assert_eq!(&business[..8], &[
-                    "/portfolio/balance", "/historical/cutoff", "/portfolio/orders",
-                    "/historical/orders", "/portfolio/orders", "/portfolio/fills",
-                    "/historical/fills", "/portfolio/positions",
-                ]);
-                let orders: Vec<_> = reads.iter().filter(|(target, _)| target.starts_with("/portfolio/orders?")).collect();
-                assert_eq!(orders.len(), 2);
-                assert!(orders[0].0.contains("min_ts=") && !orders[0].0.contains("status=resting"));
-                assert!(orders[1].0.contains("status=resting"));
-                let tail = &business[8..];
-                match case {
-                    9 => assert_eq!(tail, ["/portfolio/balance", "/markets/OTHER-MARKET"]),
-                    41 => assert_eq!(tail, ["/portfolio/positions", "/historical/positions", "/portfolio/balance"]),
-                    42..=44 => assert_eq!(tail, ["/portfolio/orders/external-1"]),
-                    45 => {
-                        assert_eq!(tail.len(), 2);
-                        assert!(tail.contains(&"/portfolio/orders/external-1"));
-                        assert!(tail.contains(&"/portfolio/orders/external-2"));
-                    }
-                    50 => assert!(tail.is_empty()),
-                    _ => assert_eq!(tail, ["/portfolio/balance"]),
-                }
-                let failed = usize::from(!matches!(case, 36 | 38..=41 | 43 | 44));
-                assert_eq!(reads.iter().filter(|(_, status)| *status == 400).count(), failed);
-            }
-
-            assert!(events.try_recv().is_err());
-            private.invalidate();
-
-            if case != 49 {
-                assert_eq!(ws_client.connection_epoch(), Some(epoch));
-            }
-            assert!(!private.ready.load(Ordering::Acquire));
-            {
-                let state = private.state.lock().unwrap();
-                assert_eq!(state.has_market_notice(id), case != 53);
-                assert!(!state.orders.contains_key(&"outside".into()));
-                assert!(state.source_order(&witness_row).unwrap().is_none());
-                assert_eq!(state.ledger.balance().ok(), owned_baseline);
-                assert_eq!(state.epoch, None);
-            }
-
-            if case == 9 {
-                assert!(private.instrument_definition(&other.id).is_none());
-            }
-
-            let missing = |result: anyhow::Result<()>| {
-                assert_eq!(
-                    result.expect_err("contradicted untracked cross must remain uncovered").to_string(),
-                    "REST recovery lacks a notified order",
-                );
-            };
-
-            if matches!(case, 9 | 36..=40 | 46) {
-                let baseline = baseline.unwrap();
-
-                for retry in 1..=2 {
-                    if retry == 2 {
-                        assert!(private.notice(&notice, None).unwrap());
-                    }
-                    pass.store(retry, Ordering::SeqCst);
-                    balance_reads.store(0, Ordering::SeqCst);
-                    let outcome = private.recover(&mut receiver, &token, &mut None).await.unwrap();
-                    let RecoveryOutcome::Incomplete(e) = outcome else {
-                        panic!("contradicted untracked cross should keep the empty retry incomplete");
-                    };
-                    assert_eq!(e.to_string(), "REST recovery lacks a notified order");
-                    assert_eq!(ws_client.connection_epoch(), Some(epoch));
-                    assert!(!private.ready.load(Ordering::Acquire));
-                    {
-                        let state = private.state.lock().unwrap();
-                        assert!(state.has_market_notice(id));
-                        assert!(state.orders.is_empty());
-                        assert_eq!(state.epoch, None);
-                        assert_eq!(state.ledger.balance().unwrap(), baseline);
-                    }
-                    let ExecutionEvent::Account(account) = events.try_recv().unwrap() else {
-                        panic!("expected an unchanged sessionless account");
-                    };
-                    assert!(account.info.is_none());
-                    assert_eq!(account.balances, [baseline]);
-                    assert!(events.try_recv().is_err());
-                }
-                pass.store(3, Ordering::SeqCst);
-                balance_reads.store(0, Ordering::SeqCst);
-                assert!(matches!(private.recover(&mut receiver, &token, &mut None).await.unwrap(), RecoveryOutcome::Complete));
-                assert_eq!(ws_client.connection_epoch(), Some(epoch));
-                assert!(private.ready.load(Ordering::Acquire));
-                {
-                    let state = private.state.lock().unwrap();
-                    assert!(!state.has_market_notice(id));
-                    assert!(state.orders.is_empty());
-                    assert_eq!(state.epoch, Some(epoch));
-                }
-                let ExecutionEvent::Account(account) = events.try_recv().unwrap() else {
-                    panic!("expected a recovered account");
-                };
-                assert!(account.info.as_ref().is_some_and(|info| {
-                    info.get("kalshi_session").and_then(Value::as_str).is_some_and(|session| !session.is_empty())
-                }));
-                assert_eq!(account.balances, [baseline]);
-                assert!(events.try_recv().is_err());
-            } else if matches!(case, 41..=45 | 47 | 48) {
-                let row = if case == 45 {
-                    let points = point_reads.lock().unwrap();
-                    cross_rows.iter().find(|row| row["client_order_id"] == points[0].as_str()).unwrap()
-                } else {
-                    &cross_rows[0]
-                };
-
-                for replay in [false, true] {
-                    if replay {
-                        assert!(private.notice(&to_notice(row, true), None).unwrap());
-                    }
-                    let mut state = private.state.lock().unwrap();
-                    missing(state.check_order_notices(&companion_rows, u64::MAX));
-                    assert!(state.has_market_notice(id));
-                    assert_eq!(state.ledger.balance().ok(), baseline);
-                    assert!(events.try_recv().is_err());
-                }
-                let covered: VenueOrder = serde_json::from_value(row.clone()).unwrap();
-                private.state.lock().unwrap()
-                    .check_order_notices(companion_rows.iter().chain([&covered]), u64::MAX)
-                    .expect("ordinary rows should cover the contradicted notice without the clean control");
-                assert!(events.try_recv().is_err());
-            } else if matches!(case, 49 | 50) {
-                let mut state = private.state.lock().unwrap();
-                state.check_order_notices([], u64::MAX)
-                    .expect("out-of-scope snapshot must not retire eligibility");
-                assert!(state.has_market_notice(id));
-            } else if case == 51 {
-                let mut repriced = witness.clone();
-                repriced["yes_price_dollars"] = "0.61".into();
-                repriced["no_price_dollars"] = "0.39".into();
-                repriced["last_update_time"] = json!(at(-2));
-                let repriced = serde_json::from_value(repriced).unwrap();
-                let mut original = witness;
-                original["no_price_dollars"] = "0.40".into();
-                let original = serde_json::from_value(original).unwrap();
-                let mut state = private.state.lock().unwrap();
-                assert_eq!(state.check_order_notices([&repriced], u64::MAX)
-                    .expect_err("failed collection must not date the ordinary notice").to_string(),
-                    "REST order does not yet cover notified order terms");
-                state.check_order_notices([&original], u64::MAX).unwrap();
-            } else if let Some(submission) = submission {
-                let assert_pending = || {
-                    let state = private.state.lock().unwrap();
-                    let order = &state.orders[&ClientOrderId::from("mine")].order;
-                    assert_eq!(order.status(), OrderStatus::Submitted);
-                    assert!(order.venue_order_id().is_none());
-                    assert!(order.filled_qty().is_zero());
-                    assert_eq!(state.ledger.balance().ok(), owned_baseline);
-                };
-                assert_pending();
-
-                if case == 52 {
-                    missing(private.state.lock().unwrap().check_order_notices([], u64::MAX));
-                    let reject = &fixtures["reject_post_only"];
-                    assert!(submission.resolve(Err(KalshiHttpError::Venue {
-                        status: 400,
-                        evidence: Box::new(ResponseEvidence {
-                            body: reject.to_string().into(),
-                            venue: Some(serde_json::from_value(reject.clone()).unwrap()),
-                            retry_after: None,
-                            request_id: None,
-                        }),
-                    })));
-                    assert!(matches!(events.try_recv().unwrap(), ExecutionEvent::Order(OrderEventAny::Rejected(e)) if e.due_post_only));
-                    assert!(matches!(events.try_recv().unwrap(), ExecutionEvent::Account(a) if Some(a.balances[0]) == baseline));
-                    assert!(matches!(refresh.as_mut().unwrap().try_recv().unwrap(), PrivateStreamCommand::Refresh));
-                    assert!(refresh.as_mut().unwrap().try_recv().is_err());
-                    private.state.lock().unwrap().check_order_notices([], u64::MAX).unwrap();
-                } else {
-                    pass.store(1, Ordering::SeqCst);
-                    balance_reads.store(0, Ordering::SeqCst);
-                    assert!(matches!(private.recover(&mut receiver, &token, &mut None).await.unwrap(), RecoveryOutcome::Complete));
-                    assert_pending();
-                    assert!(matches!(events.try_recv().unwrap(), ExecutionEvent::Account(a) if Some(a.balances[0]) == owned_baseline));
-                }
-                assert!(events.try_recv().is_err());
-            }
-
-            ws_client.stop().await.unwrap();
-            http.abort();
-            sockets.abort();
-        }))
-        .await
-        .unwrap();
     }
 
     #[cfg(not(all(feature = "simulation", madsim)))]
@@ -10594,5 +10326,773 @@ mod tests {
             assert!(reads.iter().all(|target| target.contains(&min_ts)));
             assert_eq!(requests.len(), 10);
         }
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::a09_missing_definition(9)]
+    #[case::a36_report_admission(36)]
+    #[case::a54_replaced_epoch_during_preparation(54)]
+    #[tokio::test]
+    async fn untracked_post_only_cross_survives_aborted_recovery(#[case] case: u8) {
+        untracked_cross_failed_pass(case).await;
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    #[rstest]
+    #[case::a37_http_error(37)]
+    #[case::a38_cash_precision(38)]
+    #[case::a39_negative_timestamp(39)]
+    #[case::a40_timestamp_overflow(40)]
+    #[case::a41_startup_cash(41)]
+    #[case::a42_lookup_error(42)]
+    #[case::a43_lookup_scope(43)]
+    #[case::a44_lookup_identity(44)]
+    #[case::a45_accepted_append(45)]
+    #[case::a46_late_cross(46)]
+    #[case::a47_notice_error(47)]
+    #[case::a48_transport_error(48)]
+    #[case::a49_replaced_epoch(49)]
+    #[case::a50_partial_snapshot(50)]
+    #[case::a51_no_positive_confirmation(51)]
+    #[case::a52_owned_http_rejection(52)]
+    #[case::a53_ambiguous_create(53)]
+    #[tokio::test]
+    async fn untracked_post_only_cross_survives_failed_second_balance(#[case] case: u8) {
+        untracked_cross_failed_pass(case).await;
+    }
+
+    #[cfg(not(all(feature = "simulation", madsim)))]
+    async fn untracked_cross_failed_pass(case: u8) {
+        use std::sync::atomic::AtomicUsize;
+
+        use futures_util::StreamExt;
+        use nautilus_common::messages::ExecutionEvent;
+        use nautilus_model::{
+            enums::{OrderSide, OrderStatus, OrderType, TimeInForce},
+            events::{OrderAccepted, OrderCanceled, OrderEventAny},
+            identifiers::StrategyId,
+            orders::builder::OrderTestBuilder,
+            types::{Price, Quantity},
+        };
+        use serde_json::{Value, json};
+
+        use super::super::{context::StartupCash, submit};
+        use crate::http::{
+            error::{KalshiHttpError, ResponseEvidence},
+            models::Order as VenueOrder,
+        };
+
+        tokio::time::timeout(Duration::from_secs(15), Box::pin(async {
+            let listener = RecoveryListener::bind("127.0.0.1:0").await.unwrap();
+            let websocket = RecoveryListener::bind("127.0.0.1:0").await.unwrap();
+            let transport = KalshiDataClientConfig {
+                api_key_id: Some("untracked-cross-test".into()),
+                private_key: Some(keys::rsa_pkcs8().into()),
+                base_url_http: Some(format!("http://{}", listener.local_addr().unwrap()).into()),
+                base_url_ws: Some(format!("ws://{}/ws", websocket.local_addr().unwrap()).into()),
+                ..Default::default()
+            };
+            let fixtures: Value =
+                serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+            let definitions: Value =
+                serde_json::from_str(include_str!("../../test_data/instruments.json")).unwrap();
+            let instrument = repeated_fill_instrument();
+            let id = instrument.id;
+            let mut market = definitions["definitions"]["live"]["market"].clone();
+            let mut event = definitions["definitions"]["live"]["event"].clone();
+            market["ticker"] = "OTHER-MARKET".into();
+            market["exchange_index"] = 3.into();
+            event["exchange_index"] = 3.into();
+            let other = crate::http::parse::parse_instrument(
+                &serde_json::from_value(market).unwrap(),
+                &serde_json::from_value(event).unwrap(),
+                UnixNanos::from(1),
+            )
+            .unwrap();
+
+            let now = jiff::Timestamp::now().as_second();
+            let at = |offset| jiff::Timestamp::from_second(now + offset).unwrap();
+            let nanos = |time: jiff::Timestamp| UnixNanos::from(u64::try_from(time.as_nanosecond()).unwrap());
+            let mut cross = fixtures["order"]["order"].clone();
+            cross["order_id"] = "foreign-cross".into();
+            cross["client_order_id"] = "outside".into();
+            cross["ticker"] = id.symbol.as_str().into();
+            cross["book_side"] = "bid".into();
+            cross["outcome_side"] = "yes".into();
+            cross["status"] = "canceled".into();
+            cross["yes_price_dollars"] = "0.60".into();
+            cross["no_price_dollars"] = "0.40".into();
+            cross["initial_count_fp"] = "1.25".into();
+            cross["created_time"] = json!(at(-4));
+            cross["last_update_time"] = json!(at(if case == 41 { -4 } else { -3 }));
+            for key in [
+                "fill_count_fp",
+                "remaining_count_fp",
+                "maker_fees_dollars",
+                "taker_fees_dollars",
+                "maker_fill_cost_dollars",
+                "taker_fill_cost_dollars",
+            ] {
+                cross[key] = "0.00".into();
+            }
+
+            let mut witness = cross.clone();
+            witness["order_id"] = "different-order".into();
+            witness["ticker"] = other.id.symbol.as_str().into();
+            witness["status"] = "resting".into();
+            witness["remaining_count_fp"] = "1.25".into();
+            if case == 51 {
+                witness["order_id"] = cross["order_id"].clone();
+                witness["ticker"] = cross["ticker"].clone();
+                witness["no_price_dollars"] = "0.41".into();
+            } else if case == 53 {
+                witness["client_order_id"] = "other-client".into();
+            }
+
+            let (mut fill_order, mut fill) = repeated_fill_rows(&fixtures, id, "independent-fill");
+            fill_order["created_time"] = json!(at(-3));
+            fill_order["last_update_time"] = json!(at(-1));
+            fill_order["maker_fill_cost_dollars"] = "0.45".into();
+            fill_order["taker_fill_cost_dollars"] = "0.00".into();
+            fill_order["maker_fees_dollars"] = "0.00".into();
+            fill_order["taker_fees_dollars"] = "0.00".into();
+            fill["book_side"] = "bid".into();
+            fill["created_time"] = json!(at(-2));
+            fill["fee_cost"] = "0.00".into();
+            let mut private = stream(&transport);
+            private.config.exchange_index = 3;
+            private.config.subaccount = 0;
+            private.http = KalshiHttpClient::new_authenticated(&transport).unwrap();
+            if case == 41 {
+                private.instruments.insert(id);
+            }
+
+            let admission = (case == 36).then(|| {
+                reports::fill(
+                    &serde_json::from_value(fill.clone()).unwrap(),
+                    &instrument,
+                    private.emitter.account_id(),
+                    &serde_json::from_value(fill_order.clone()).unwrap(),
+                    nanos(at(0)),
+                )
+                .unwrap()
+            });
+
+            let sockets = tokio::spawn(async move { // tokio-import-ok
+                loop {
+                    let (socket, _) = websocket.accept().await.unwrap();
+                    let mut connection = tokio_tungstenite::accept_async(socket).await.unwrap();
+                    while connection.next().await.is_some() {}
+                }
+            });
+            let (ws_client, mut transport_events) = KalshiWebSocketClient::new(transport).unwrap();
+            ws_client.connect().await.unwrap();
+            let epoch = ws_client.connection_epoch().unwrap();
+            let Some(KalshiWsEvent::Ready { generation }) = transport_events.recv().await else {
+                panic!("expected initial transport readiness");
+            };
+            private.ws_client = ws_client.clone();
+            {
+                let mut definitions = private.definitions.write().unwrap();
+                definitions.insert(id, instrument.clone());
+                if !matches!(case, 9 | 54) {
+                    definitions.insert(other.id, other.clone());
+                }
+            }
+            let token = CancellationToken::new();
+            let baseline = {
+                let mut state = private.state.lock().unwrap();
+                let cash = (case == 41).then(|| StartupCash::new(nanos(at(-5))));
+                state.activate_recovery(token.clone(), cash).unwrap();
+
+                if case == 41 {
+                    None
+                } else {
+                    state.ledger.refresh(Decimal::new(10001, 4), HashMap::new()).unwrap();
+                    Some(state.ledger.balance().unwrap())
+                }
+            };
+            let (output, mut events) = tokio::sync::mpsc::unbounded_channel();
+            private.emitter.set_sender(output);
+            let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+
+            let (submission, mut refresh) = if matches!(case, 52 | 53) {
+                let (mut submission, output, refresh) = submit::tests::pending_with_id("mine");
+                submission.definition = instrument.clone();
+                submission.order = OrderTestBuilder::new(OrderType::Limit)
+                    .instrument_id(id)
+                    .trader_id(private.emitter.trader_id())
+                    .client_order_id("mine".into())
+                    .side(OrderSide::Buy)
+                    .quantity(Quantity::from("1.25"))
+                    .price(Price::from("0.6000"))
+                    .time_in_force(TimeInForce::Gtc)
+                    .post_only(true)
+                    .build();
+                submission.request = submit::request(&submission.order, None, 3, 0).unwrap();
+                submission.http = private.http.clone();
+                submission.ws_client = ws_client.clone();
+                submission.epoch = epoch;
+                submission.ready = Arc::clone(&private.ready);
+                submission.emitter = private.emitter.clone();
+                submission.state = Arc::clone(&private.state);
+                {
+                    let mut state = private.state.lock().unwrap();
+                    state.epoch = Some(epoch);
+                    submission.session.clone_from(&state.session);
+                    assert!(state.submissions.insert("mine".into()));
+                    submission.admit(&mut state, Decimal::new(75, 2)).unwrap();
+                }
+                drop(output);
+                let ExecutionEvent::Account(account) = events.try_recv().unwrap() else {
+                    panic!("expected held account");
+                };
+                assert_eq!(account.balances[0].locked.as_decimal(), Decimal::new(75, 2));
+                assert_eq!(account.balances[0].free.as_decimal(), Decimal::new(2501, 4));
+                assert!(matches!(events.try_recv().unwrap(), ExecutionEvent::Order(OrderEventAny::Submitted(_))));
+                assert!(events.try_recv().is_err());
+                cross["client_order_id"] = "mine".into();
+                let admitted = jiff::Timestamp::now();
+                let admitted = jiff::Timestamp::from_millisecond(admitted.as_millisecond()).unwrap();
+                cross["created_time"] = json!(admitted);
+                cross["last_update_time"] = json!(admitted);
+
+                if case == 53 {
+                    assert!(!submission.resolve(Err(KalshiHttpError::Http {
+                        status: 503,
+                        evidence: Box::new(ResponseEvidence {
+                            body: "{}".into(),
+                            venue: None,
+                            retry_after: None,
+                            request_id: None,
+                        }),
+                    })));
+                    assert!(events.try_recv().is_err());
+                }
+                (Some(submission), Some(refresh))
+            } else {
+                (None, None)
+            };
+            let owned_baseline = private.state.lock().unwrap().ledger.balance().ok();
+
+            let to_notice = |row: &Value, is_cross: bool| {
+                let mut body = row.clone();
+                body.as_object_mut().unwrap().remove("no_price_dollars");
+                body["created_ts_ms"] = row["created_time"].as_str().unwrap()
+                    .parse::<jiff::Timestamp>().unwrap().as_millisecond().into();
+                if case != 51 {
+                    body["last_updated_ts_ms"] = row["last_update_time"].as_str().unwrap()
+                        .parse::<jiff::Timestamp>().unwrap().as_millisecond().into();
+                }
+
+                if is_cross {
+                    body["last_update_reason"] = "PostOnlyCrossCancel".into();
+                }
+                serde_json::from_value::<KalshiWsMessage>(json!({"type": "user_order", "sid": 1, "msg": body})).unwrap()
+            };
+
+            let mut cross_rows = vec![cross.clone()];
+            let mut external_rows = Vec::new();
+
+            if matches!(case, 42..=45) {
+                let count = if case == 45 { 2 } else { 1 };
+
+                for (index, (venue, client)) in [("external-1", "other-1"), ("external-2", "other-2")]
+                    .into_iter().take(count).enumerate()
+                {
+                    let venue_id = VenueOrderId::from(venue);
+                    let mut owned = OrderTestBuilder::new(OrderType::Limit)
+                        .strategy_id(StrategyId::external())
+                        .instrument_id(other.id)
+                        .trader_id(private.emitter.trader_id())
+                        .client_order_id(client.into())
+                        .side(OrderSide::Buy)
+                        .quantity(Quantity::from("1.25"))
+                        .price(Price::from("0.6000"))
+                        .time_in_force(TimeInForce::Gtc)
+                        .build();
+                    let accepted = nanos(at(-20));
+                    let canceled = nanos(at(-19));
+                    owned.apply(OrderEventAny::Accepted(OrderAccepted::new(
+                        owned.trader_id(), owned.strategy_id(), other.id, owned.client_order_id(),
+                        venue_id, private.emitter.account_id(), UUID4::new(), accepted, accepted, false, None,
+                    ))).unwrap();
+                    owned.apply(OrderEventAny::Canceled(OrderCanceled::new(
+                        owned.trader_id(), owned.strategy_id(), other.id, owned.client_order_id(),
+                        UUID4::new(), canceled, canceled, false, Some(venue_id),
+                        Some(private.emitter.account_id()), None, None,
+                    ))).unwrap();
+
+                    let mut row = cross.clone();
+                    row["order_id"] = venue.into();
+                    row["client_order_id"] = client.into();
+                    row["ticker"] = other.id.symbol.as_str().into();
+                    row["created_time"] = json!(at(-20));
+                    row["last_update_time"] = json!(at(-19));
+                    let mut state = private.state.lock().unwrap();
+                    state.restore(owned);
+                    let source = serde_json::from_value(row.clone()).unwrap();
+                    let restored = state.source_order(&source).unwrap().unwrap();
+                    reports::order(&source, &other, private.emitter.account_id(), Some(&restored), canceled).unwrap();
+                    external_rows.push(row);
+
+                    if case == 45 {
+                        if index == 0 {
+                            cross_rows.clear();
+                        }
+                        let mut dependent = cross.clone();
+                        dependent["order_id"] = format!("foreign-cross-{index}").into();
+                        dependent["client_order_id"] = venue.into();
+                        cross_rows.push(dependent);
+                    } else if matches!(case, 43 | 44) {
+                        let mut control = cross.clone();
+                        control["order_id"] = "control-venue".into();
+                        control["client_order_id"] = venue.into();
+                        cross_rows.push(control);
+                    }
+                }
+            }
+
+            let late = matches!(case, 46..=48);
+            let notice = to_notice(if case == 51 { &witness } else { &cross_rows[0] }, case != 51);
+            if !late && case != 53 {
+                assert!(private.notice(&notice, None).unwrap());
+                for row in &cross_rows[1..] {
+                    assert!(private.notice(&to_notice(row, true), None).unwrap());
+                }
+                assert!(!private.ready.load(Ordering::Acquire));
+                let mut state = private.state.lock().unwrap();
+                assert!(state.has_market_notice(id));
+                if matches!(case, 51 | 52) {
+                    assert!(state.check_order_notices([], u64::MAX).is_err());
+                } else {
+                    state.check_order_notices([], u64::MAX)
+                        .expect("initial untracked cross should cover without a REST row");
+                }
+            }
+
+            for row in &external_rows {
+                assert!(private.notice(&to_notice(row, false), None).unwrap());
+            }
+            let external_ids = private.state.lock().unwrap().external_order_notices();
+            assert_eq!(external_ids.len(), external_rows.len());
+            assert!(external_rows.iter().all(|row| external_ids.contains(&VenueOrderId::from(row["order_id"].as_str().unwrap()))));
+
+            let witness_row = serde_json::from_value(witness.clone()).unwrap();
+            let companion_rows: Vec<VenueOrder> = external_rows.iter().cloned()
+                .map(|row| serde_json::from_value(row).unwrap()).collect();
+            let pass = Arc::new(AtomicUsize::new(0));
+            let balance_reads = Arc::new(AtomicUsize::new(0));
+            let reads = Arc::new(Mutex::new(Vec::new()));
+            let point_reads = Arc::new(Mutex::new(Vec::<String>::new()));
+            let blocked = Arc::new(tokio::sync::Notify::new());
+            let resume = Arc::new(tokio::sync::Notify::new());
+            let http = tokio::spawn({ // tokio-import-ok
+                let pass = Arc::clone(&pass);
+                let balance_reads = Arc::clone(&balance_reads);
+                let reads = Arc::clone(&reads);
+                let point_reads = Arc::clone(&point_reads);
+                let blocked = Arc::clone(&blocked);
+                let resume = Arc::clone(&resume);
+                let state = Arc::clone(&private.state);
+                let final_cross = cross.clone();
+                let witness = witness.clone();
+                let fixtures = fixtures.clone();
+                serve_recovery_responses(listener, move |target| {
+                    let (path, query) = target.split_once('?').unwrap_or((&target, ""));
+                    let scoped = |parameter| query.split('&').any(|part| part == parameter);
+                    if path.starts_with("/portfolio/") && !path.starts_with("/portfolio/orders/") {
+                        assert!(scoped("exchange_index=3"), "{target}");
+                        assert!(scoped("subaccount=0"), "{target}");
+                    } else if matches!(path, "/historical/orders" | "/historical/fills" | "/historical/positions") {
+                        assert!(scoped("subaccount=0"), "{target}");
+                    }
+                    let pass = pass.load(Ordering::SeqCst);
+                    let mut gate = false;
+                    let mut status = 200;
+                    let body = match path {
+                        "/account/limits" => fixtures["limits"].clone(),
+                        "/account/endpoint_costs" => fixtures["costs"].clone(),
+                        "/portfolio/balance" => {
+                            let ordinal = balance_reads.fetch_add(1, Ordering::SeqCst);
+                            let mut balance = fixtures["balance"].clone();
+                            balance["balance_dollars"] = "1.0001".into();
+                            balance["updated_ts"] = now.into();
+
+                            if pass == 0 && ordinal == 1 {
+                                match case {
+                                    9 | 36 | 54 => {}
+                                    38 => balance["balance_dollars"] = fixtures["balance"]["balance_dollars"].clone(),
+                                    39 => balance["updated_ts"] = (-1).into(),
+                                    40 => balance["updated_ts"] = 18_446_744_074_i64.into(),
+                                    41 => balance["updated_ts"] = (now - 3).into(),
+                                    _ => {
+                                        status = 400;
+                                        gate = matches!(case, 46..=49);
+                                        balance = json!({});
+                                    }
+                                }
+                            }
+                            balance
+                        }
+                        "/historical/cutoff" => fixtures["cutoff"].clone(),
+                        "/portfolio/orders" if scoped("status=resting") && pass == 0 && !matches!(case, 45 | 52) => {
+                            json!({"orders": [witness], "cursor": ""})
+                        }
+                        "/portfolio/orders" if !scoped("status=resting") && pass == 0 && case == 41 => {
+                            json!({"orders": [fill_order], "cursor": ""})
+                        }
+                        "/portfolio/orders" if !scoped("status=resting") && ((pass == 0 && case == 52) || pass == 3) => {
+                            json!({"orders": [final_cross], "cursor": ""})
+                        }
+                        "/portfolio/orders" | "/historical/orders" => fixtures["empty_orders"].clone(),
+                        "/portfolio/fills" => {
+                            if pass == 0 && let Some(report) = &admission {
+                                let mut state = state.lock().unwrap();
+                                assert!(!state.reports_admitted);
+                                state.admit_reports(&Cache::default(), &[], std::slice::from_ref(report), None).unwrap();
+                                assert!(state.reports_admitted);
+                            }
+
+                            if pass == 0 && case == 41 {
+                                json!({"fills": [fill], "cursor": ""})
+                            } else {
+                                fixtures["empty_fills"].clone()
+                            }
+                        }
+                        "/historical/fills" => fixtures["empty_fills"].clone(),
+                        "/portfolio/positions" if pass == 0 && case == 50 => {
+                            status = 400;
+                            json!({})
+                        }
+                        "/portfolio/positions" | "/historical/positions" => fixtures["empty_positions"].clone(),
+                        "/markets/OTHER-MARKET" if pass == 0 && matches!(case, 9 | 54) => {
+                            status = 400;
+                            gate = case == 54;
+                            json!({})
+                        }
+                        _ if pass == 0 && matches!(case, 42..=45) && path.starts_with("/portfolio/orders/") => {
+                            let key = path.strip_prefix("/portfolio/orders/").unwrap();
+                            let mut row = external_rows.iter().find(|row| row["order_id"] == key).unwrap().clone();
+                            let mut points = point_reads.lock().unwrap();
+                            let first = points.is_empty();
+                            points.push(key.to_owned());
+
+                            match case {
+                                43 => {
+                                    row["exchange_index"] = 2.into();
+                                    row["client_order_id"] = "".into();
+                                    json!({"order": row})
+                                }
+                                44 => {
+                                    row["order_id"] = "control-venue".into();
+                                    json!({"order": row})
+                                }
+                                45 if first => {
+                                    row["client_order_id"] = "".into();
+                                    json!({"order": row})
+                                }
+                                _ => {
+                                    status = 400;
+                                    json!({})
+                                }
+                            }
+                        }
+                        _ => panic!("unexpected request {target}"),
+                    };
+                    reads.lock().unwrap().push((target, status));
+                    let blocked = Arc::clone(&blocked);
+                    let resume = Arc::clone(&resume);
+                    async move {
+                        if gate {
+                            blocked.notify_one();
+                            resume.notified().await;
+                        }
+                        (status, body)
+                    }
+                })
+            });
+
+            if case == 53 {
+                let state = private.state.lock().unwrap();
+                assert!(!state.has_market_notice(id));
+                assert_eq!(state.orders[&ClientOrderId::from("mine")].order.status(), OrderStatus::Submitted);
+                assert_eq!(state.ledger.balance().ok(), owned_baseline);
+            }
+
+            let e = if matches!(case, 46..=49 | 54) {
+                let mut startup = None;
+                let mut recovery = Box::pin(private.recover(&mut receiver, &token, &mut startup));
+                tokio::select! {
+                    result = &mut recovery => panic!("recovery finished before held read: {result:?}"),
+                    () = blocked.notified() => {},
+                }
+
+                if late {
+                    sender.send(KalshiWsEvent::Message { generation, message: notice.clone() }).unwrap();
+                    tokio::select! {
+                        result = &mut recovery => panic!("recovery finished before retaining the late notice: {result:?}"),
+                        () = async {
+                            while private.ready.load(Ordering::Acquire)
+                                || !private.state.lock().unwrap().has_market_notice(id)
+                            {
+                                tokio::task::yield_now().await;
+                            }
+                        } => {},
+                    }
+                    assert_eq!(ws_client.connection_epoch(), Some(epoch));
+                } else {
+                    ws_client.stop().await.unwrap();
+                    ws_client.connect().await.unwrap();
+                    assert!(ws_client.connection_epoch().unwrap() > epoch);
+                }
+
+                match case {
+                    47 => {
+                        let KalshiWsMessage::UserOrder(mut malformed) = notice.clone() else { unreachable!() };
+                        malformed.msg.as_object_mut().unwrap().remove("order_id");
+                        sender.send(KalshiWsEvent::Message {
+                            generation,
+                            message: KalshiWsMessage::UserOrder(malformed),
+                        }).unwrap();
+                    }
+                    48 => sender.send(KalshiWsEvent::Error { generation, message: "malformed private frame".into() }).unwrap(),
+                    54 => {
+                        let ready = transport_events.recv().await.unwrap();
+                        assert!(matches!(ready, KalshiWsEvent::Ready { generation: replacement } if replacement > generation));
+                        sender.send(ready).unwrap();
+                    }
+                    _ => resume.notify_one(),
+                }
+                let error = recovery.await.unwrap_err();
+
+                if matches!(case, 47 | 48) {
+                    http.abort();
+                }
+                error
+            } else {
+                private.recover(&mut receiver, &token, &mut None).await.unwrap_err()
+            };
+            let expected = match case {
+                36 => Some("execution reports were admitted during recovery"),
+                38 => Some("invalid Direct cash precision"),
+                39 => Some("negative account timestamp"),
+                40 => Some("account timestamp overflow"),
+                41 => Some("Kalshi startup balance predates a recovered fill"),
+                44 => Some("external order lookup identity mismatch"),
+                47 => Some("private order notification lacks identity"),
+                48 | 54 => Some("private transport changed during recovery"),
+                _ => None,
+            };
+
+            if case == 43 {
+                assert!(e.chain().any(|cause| matches!(
+                    cause.downcast_ref::<KalshiHttpError>(),
+                    Some(KalshiHttpError::Parse(message)) if message.as_str() == "live order shard mismatch"
+                )), "{e:#}");
+            } else if let Some(expected) = expected {
+                assert!(e.chain().any(|cause| cause.to_string() == expected), "{e:#}");
+            } else {
+                assert!(e.chain().any(|cause| matches!(
+                    cause.downcast_ref::<KalshiHttpError>(),
+                    Some(KalshiHttpError::Http { status: 400, .. })
+                )), "{e:#}");
+            }
+
+            {
+                let reads = reads.lock().unwrap();
+                let business: Vec<_> = reads.iter()
+                    .filter(|(target, _)| !target.starts_with("/account/"))
+                    .map(|(target, _)| target.split('?').next().unwrap())
+                    .collect();
+                assert_eq!(&business[..8], &[
+                    "/portfolio/balance", "/historical/cutoff", "/portfolio/orders",
+                    "/historical/orders", "/portfolio/orders", "/portfolio/fills",
+                    "/historical/fills", "/portfolio/positions",
+                ]);
+                let orders: Vec<_> = reads.iter().filter(|(target, _)| target.starts_with("/portfolio/orders?")).collect();
+                assert_eq!(orders.len(), 2);
+                assert!(orders[0].0.contains("min_ts=") && !orders[0].0.contains("status=resting"));
+                assert!(orders[1].0.contains("status=resting"));
+                let tail = &business[8..];
+                match case {
+                    9 | 54 => assert_eq!(tail, ["/portfolio/balance", "/markets/OTHER-MARKET"]),
+                    41 => assert_eq!(tail, ["/portfolio/positions", "/historical/positions", "/portfolio/balance"]),
+                    42..=44 => assert_eq!(tail, ["/portfolio/orders/external-1"]),
+                    45 => {
+                        assert_eq!(tail.len(), 2);
+                        assert!(tail.contains(&"/portfolio/orders/external-1"));
+                        assert!(tail.contains(&"/portfolio/orders/external-2"));
+                    }
+                    50 => assert!(tail.is_empty()),
+                    _ => assert_eq!(tail, ["/portfolio/balance"]),
+                }
+                let failed = usize::from(!matches!(case, 36 | 38..=41 | 43 | 44));
+                assert_eq!(reads.iter().filter(|(_, status)| *status == 400).count(), failed);
+            }
+
+            assert!(events.try_recv().is_err());
+            private.invalidate();
+
+            if !matches!(case, 49 | 54) {
+                assert_eq!(ws_client.connection_epoch(), Some(epoch));
+            }
+            assert!(!private.ready.load(Ordering::Acquire));
+            {
+                let state = private.state.lock().unwrap();
+                assert_eq!(state.has_market_notice(id), case != 53);
+                assert!(!state.orders.contains_key(&"outside".into()));
+                assert!(state.source_order(&witness_row).unwrap().is_none());
+                assert_eq!(state.ledger.balance().ok(), owned_baseline);
+                assert_eq!(state.epoch, None);
+            }
+
+            if matches!(case, 9 | 54) {
+                assert!(private.instrument_definition(&other.id).is_none());
+            }
+
+            let missing = |result: anyhow::Result<()>| {
+                assert_eq!(
+                    result.expect_err("contradicted untracked cross must remain uncovered").to_string(),
+                    "REST recovery lacks a notified order",
+                );
+            };
+
+            if matches!(case, 9 | 36..=40 | 46) {
+                let baseline = baseline.unwrap();
+
+                for retry in 1..=2 {
+                    if retry == 2 {
+                        assert!(private.notice(&notice, None).unwrap());
+                    }
+                    pass.store(retry, Ordering::SeqCst);
+                    balance_reads.store(0, Ordering::SeqCst);
+                    let outcome = private.recover(&mut receiver, &token, &mut None).await.unwrap();
+                    let RecoveryOutcome::Incomplete(e) = outcome else {
+                        panic!("contradicted untracked cross should keep the empty retry incomplete");
+                    };
+                    assert_eq!(e.to_string(), "REST recovery lacks a notified order");
+                    assert_eq!(ws_client.connection_epoch(), Some(epoch));
+                    assert!(!private.ready.load(Ordering::Acquire));
+                    {
+                        let state = private.state.lock().unwrap();
+                        assert!(state.has_market_notice(id));
+                        assert!(state.orders.is_empty());
+                        assert_eq!(state.epoch, None);
+                        assert_eq!(state.ledger.balance().unwrap(), baseline);
+                    }
+                    let ExecutionEvent::Account(account) = events.try_recv().unwrap() else {
+                        panic!("expected an unchanged sessionless account");
+                    };
+                    assert!(account.info.is_none());
+                    assert_eq!(account.balances, [baseline]);
+                    assert!(events.try_recv().is_err());
+                }
+                pass.store(3, Ordering::SeqCst);
+                balance_reads.store(0, Ordering::SeqCst);
+                assert!(matches!(private.recover(&mut receiver, &token, &mut None).await.unwrap(), RecoveryOutcome::Complete));
+                assert_eq!(ws_client.connection_epoch(), Some(epoch));
+                assert!(private.ready.load(Ordering::Acquire));
+                {
+                    let state = private.state.lock().unwrap();
+                    assert!(!state.has_market_notice(id));
+                    assert!(state.orders.is_empty());
+                    assert_eq!(state.epoch, Some(epoch));
+                }
+                let ExecutionEvent::Account(account) = events.try_recv().unwrap() else {
+                    panic!("expected a recovered account");
+                };
+                assert!(account.info.as_ref().is_some_and(|info| {
+                    info.get("kalshi_session").and_then(Value::as_str).is_some_and(|session| !session.is_empty())
+                }));
+                assert_eq!(account.balances, [baseline]);
+                assert!(events.try_recv().is_err());
+            } else if matches!(case, 41..=45 | 47 | 48) {
+                let row = if case == 45 {
+                    let points = point_reads.lock().unwrap();
+                    cross_rows.iter().find(|row| row["client_order_id"] == points[0].as_str()).unwrap()
+                } else {
+                    &cross_rows[0]
+                };
+
+                for replay in [false, true] {
+                    if replay {
+                        assert!(private.notice(&to_notice(row, true), None).unwrap());
+                    }
+                    let mut state = private.state.lock().unwrap();
+                    missing(state.check_order_notices(&companion_rows, u64::MAX));
+                    assert!(state.has_market_notice(id));
+                    assert_eq!(state.ledger.balance().ok(), baseline);
+                    assert!(events.try_recv().is_err());
+                }
+                let covered: VenueOrder = serde_json::from_value(row.clone()).unwrap();
+                private.state.lock().unwrap()
+                    .check_order_notices(companion_rows.iter().chain([&covered]), u64::MAX)
+                    .expect("ordinary rows should cover the contradicted notice without the clean control");
+                assert!(events.try_recv().is_err());
+            } else if matches!(case, 49 | 50 | 54) {
+                let mut state = private.state.lock().unwrap();
+                state.check_order_notices([], u64::MAX)
+                    .expect("out-of-scope snapshot must not retire eligibility");
+                assert!(state.has_market_notice(id));
+            } else if case == 51 {
+                let mut repriced = witness.clone();
+                repriced["yes_price_dollars"] = "0.61".into();
+                repriced["no_price_dollars"] = "0.39".into();
+                repriced["last_update_time"] = json!(at(-2));
+                let repriced = serde_json::from_value(repriced).unwrap();
+                let mut original = witness;
+                original["no_price_dollars"] = "0.40".into();
+                let original = serde_json::from_value(original).unwrap();
+                let mut state = private.state.lock().unwrap();
+                assert_eq!(state.check_order_notices([&repriced], u64::MAX)
+                    .expect_err("failed collection must not date the ordinary notice").to_string(),
+                    "REST order does not yet cover notified order terms");
+                state.check_order_notices([&original], u64::MAX).unwrap();
+            } else if let Some(submission) = submission {
+                let assert_pending = || {
+                    let state = private.state.lock().unwrap();
+                    let order = &state.orders[&ClientOrderId::from("mine")].order;
+                    assert_eq!(order.status(), OrderStatus::Submitted);
+                    assert!(order.venue_order_id().is_none());
+                    assert!(order.filled_qty().is_zero());
+                    assert_eq!(state.ledger.balance().ok(), owned_baseline);
+                };
+                assert_pending();
+
+                if case == 52 {
+                    missing(private.state.lock().unwrap().check_order_notices([], u64::MAX));
+                    let reject = &fixtures["reject_post_only"];
+                    assert!(submission.resolve(Err(KalshiHttpError::Venue {
+                        status: 400,
+                        evidence: Box::new(ResponseEvidence {
+                            body: reject.to_string().into(),
+                            venue: Some(serde_json::from_value(reject.clone()).unwrap()),
+                            retry_after: None,
+                            request_id: None,
+                        }),
+                    })));
+                    assert!(matches!(events.try_recv().unwrap(), ExecutionEvent::Order(OrderEventAny::Rejected(e)) if e.due_post_only));
+                    assert!(matches!(events.try_recv().unwrap(), ExecutionEvent::Account(a) if Some(a.balances[0]) == baseline));
+                    assert!(matches!(refresh.as_mut().unwrap().try_recv().unwrap(), PrivateStreamCommand::Refresh));
+                    assert!(refresh.as_mut().unwrap().try_recv().is_err());
+                    private.state.lock().unwrap().check_order_notices([], u64::MAX).unwrap();
+                } else {
+                    pass.store(1, Ordering::SeqCst);
+                    balance_reads.store(0, Ordering::SeqCst);
+                    assert!(matches!(private.recover(&mut receiver, &token, &mut None).await.unwrap(), RecoveryOutcome::Complete));
+                    assert_pending();
+                    assert!(matches!(events.try_recv().unwrap(), ExecutionEvent::Account(a) if Some(a.balances[0]) == owned_baseline));
+                }
+                assert!(events.try_recv().is_err());
+            }
+
+            ws_client.stop().await.unwrap();
+            http.abort();
+            sockets.abort();
+        }))
+        .await
+        .unwrap();
     }
 }

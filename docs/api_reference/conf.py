@@ -45,7 +45,7 @@ if TYPE_CHECKING:
 # -- Project information -----------------------------------------------------
 project = "NautilusTrader"
 author = "Nautech Systems Pty Ltd."
-copyright = "2015-2026 Nautech Systems Pty Ltd"
+copyright = "2015-2027 Nautech Systems Pty Ltd"
 version = nautilus_trader.__version__
 
 # -- General configuration ---------------------------------------------------

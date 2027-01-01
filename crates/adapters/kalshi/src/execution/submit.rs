@@ -104,9 +104,10 @@ impl Submission {
             &self.state,
             &self.ws_client,
             &self.cancellation,
-            Some(self.epoch),
+            self.epoch,
             session,
         );
+
         let (result, body) = match self.http.submit_order(&self.request).await {
             Ok(response) => {
                 let body = response.body.clone();
@@ -162,91 +163,32 @@ impl Submission {
         result: Result<CreateOrderResponse, KalshiHttpError>,
         single_body: Option<SingleCreateBody<'_>>,
     ) -> bool {
-        if result.as_ref().is_err_and(is_rate_limited) {
+        if result.as_ref().is_err_and(|e| e.is_rate_limited()) {
             self.reject(RATE_LIMITED_REASON, false);
             return true;
         }
 
-        self.apply_outcome(result, single_body)
-    }
-
-    fn apply_outcome(
-        &self,
-        result: Result<CreateOrderResponse, KalshiHttpError>,
-        single_body: Option<SingleCreateBody<'_>>,
-    ) -> bool {
-        let reason = result.as_ref().err().map(rejection_reason);
-
-        let (outcome, due_post_only) = match &result {
-            Ok(ack) => (
-                self.acknowledge(ack)
-                    .map_err(|e| CommandFailure::ambiguous(e.to_string())),
-                false,
-            ),
-            Err(e) => {
-                let due_post_only = post_only_rejection(e);
-                (Err(classify_failure(e)), due_post_only)
-            }
+        let ambiguity = match &result {
+            Ok(ack) => self.acknowledge(ack).err().map(|e| e.to_string()),
+            Err(e) => match classify_failure(e) {
+                CommandFailure::NotSent(_) | CommandFailure::VenueRejected(_) => {
+                    self.reject(&rejection_reason(e), post_only_rejection(e));
+                    None
+                }
+                CommandFailure::Ambiguous(reason) => Some(reason),
+            },
         };
 
-        let resolved = !matches!(&outcome, Err(CommandFailure::Ambiguous(_)));
+        let resolved = ambiguity.is_none();
 
-        if let Err(failure) = outcome {
-            match failure {
-                CommandFailure::NotSent(_) | CommandFailure::VenueRejected(_) => {
-                    self.reject(reason.as_deref().unwrap_or("Order rejected"), due_post_only);
-                }
-                CommandFailure::Ambiguous(reason) => {
-                    if let Some(SingleCreateBody(body)) = single_body {
-                        let bytes = match &result {
-                            Ok(_) => body,
-                            Err(e) => {
-                                retained_success_body(e).map(|retained| body.unwrap_or(retained))
-                            }
-                        };
-                        let evidence = bytes.map(create_response_evidence).transpose();
-                        let disqualified = result.is_ok()
-                            || result
-                                .as_ref()
-                                .is_err_and(KalshiHttpError::has_retained_success_status)
-                            || match &evidence {
-                                Err(_) => true,
-                                Ok(evidence) => evidence
-                                    .as_ref()
-                                    .is_some_and(CreateResponseEvidence::is_affirmative),
-                            };
-
-                        let mut state = self
-                            .state
-                            .lock()
-                            .expect("private state lock is not poisoned");
-                        self.ready.store(false, Ordering::Release);
-                        state.resolve_single_create(&self.order, disqualified);
-
-                        if let Ok(ack) = result {
-                            let client = match ack.client_order_id {
-                                Field::Value(client) => Some(client),
-                                Field::Missing | Field::Null => None,
-                            };
-                            state.observe_affirmative_order(client.as_deref(), Some(&ack.order_id));
-                        }
-
-                        if let Ok(Some(evidence)) = evidence {
-                            for client in evidence.clients {
-                                state.observe_affirmative_order(Some(&client), None);
-                            }
-
-                            for venue in evidence.venues {
-                                state.observe_affirmative_order(None, Some(&venue));
-                            }
-                        }
-                        state.invalidate_coverage();
-                    } else {
-                        self.invalidate();
-                    }
-                    log::warn!("Kalshi submission requires recovery: {reason}");
-                }
+        if let Some(reason) = ambiguity {
+            if let Some(SingleCreateBody(body)) = single_body {
+                self.record_ambiguous_create(result, body);
+            } else {
+                self.invalidate();
             }
+
+            log::warn!("Kalshi submission requires recovery: {reason}");
         }
 
         if !self.cancellation.is_cancelled()
@@ -256,6 +198,54 @@ impl Submission {
         }
 
         resolved
+    }
+
+    fn record_ambiguous_create(
+        &self,
+        result: Result<CreateOrderResponse, KalshiHttpError>,
+        body: Option<&[u8]>,
+    ) {
+        let (bytes, disqualified) = match &result {
+            Ok(_) => (body, true),
+            Err(e) => {
+                let bytes = retained_success_body(e).map(|retained| body.unwrap_or(retained));
+                let duplicate = matches!(venue_code(e), Some((_, "duplicate_client_order_id")));
+                (
+                    bytes,
+                    bytes.is_some() || duplicate || e.has_retained_success_status(),
+                )
+            }
+        };
+
+        let evidence = bytes.and_then(|body| create_response_evidence(body).ok());
+
+        let mut state = self
+            .state
+            .lock()
+            .expect("private state lock is not poisoned");
+        self.ready.store(false, Ordering::Release);
+        state.resolve_single_create(&self.order, disqualified);
+
+        if let Ok(ack) = result {
+            let client = match ack.client_order_id {
+                Field::Value(client) => Some(client),
+                Field::Missing | Field::Null => None,
+            };
+
+            state.observe_affirmative_order(client.as_deref(), Some(&ack.order_id));
+        }
+
+        if let Some(evidence) = evidence {
+            for client in evidence.clients {
+                state.observe_affirmative_order(Some(&client), None);
+            }
+
+            for venue in evidence.venues {
+                state.observe_affirmative_order(None, Some(&venue));
+            }
+        }
+
+        state.invalidate_coverage();
     }
 
     pub(super) fn invalidate(&self) {
@@ -357,7 +347,7 @@ pub(super) fn transport(
     state: &Arc<Mutex<PrivateState>>,
     ws_client: &KalshiWebSocketClient,
     cancellation: &CancellationToken,
-    epoch: Option<(u64, u64)>,
+    epoch: (u64, u64),
     session: Option<String>,
 ) -> KalshiHttpClient {
     let state = Arc::clone(state);
@@ -367,11 +357,10 @@ pub(super) fn transport(
         .with_dispatch_check(cancellation.clone(), move || {
             let state = state.lock().expect("private state lock is not poisoned");
             !cancellation.is_cancelled()
-                && epoch.is_some()
-                && ws_client.connection_epoch() == epoch
+                && ws_client.connection_epoch() == Some(epoch)
                 && session
                     .as_ref()
-                    .is_none_or(|session| state.session == *session && state.epoch == epoch)
+                    .is_none_or(|session| state.session == *session && state.epoch == Some(epoch))
                 && !state
                     .barrier
                     .lock()
@@ -555,15 +544,6 @@ fn flags(params: Option<&Params>) -> anyhow::Result<(SelfTradePrevention, bool)>
     Ok((stp, cancel_on_pause))
 }
 
-pub(super) fn is_rate_limited(error: &KalshiHttpError) -> bool {
-    matches!(
-        error,
-        KalshiHttpError::Venue { status: 429, .. }
-            | KalshiHttpError::Http { status: 429, .. }
-            | KalshiHttpError::Status(429)
-    )
-}
-
 pub(super) fn classify_failure(error: &KalshiHttpError) -> CommandFailure {
     let reason = error.to_string();
     if error.is_definitely_not_sent() {
@@ -609,13 +589,6 @@ fn retained_success_body(error: &KalshiHttpError) -> Option<&[u8]> {
 struct CreateResponseEvidence {
     clients: Vec<String>,
     venues: Vec<String>,
-    affirmative_amount: bool,
-}
-
-impl CreateResponseEvidence {
-    fn is_affirmative(&self) -> bool {
-        self.affirmative_amount || !self.clients.is_empty() || !self.venues.is_empty()
-    }
 }
 
 struct CreateResponseVisitor<'de> {
@@ -625,6 +598,7 @@ struct CreateResponseVisitor<'de> {
 
 fn create_response_evidence(body: &[u8]) -> anyhow::Result<CreateResponseEvidence> {
     let root = serde_json::from_str::<&RawValue>(std::str::from_utf8(body)?)?;
+
     let mut visitor = CreateResponseVisitor {
         evidence: CreateResponseEvidence::default(),
         pending: vec![root],
@@ -665,18 +639,14 @@ impl<'de> Visitor<'de> for &mut CreateResponseVisitor<'de> {
                     }
                 }
                 "order_id" => {
-                    if let Ok(venue) = serde_json::from_str::<String>(value.get())
-                        && valid_create_venue_id(&venue)
-                    {
+                    if let Ok(venue) = serde_json::from_str::<String>(value.get()) {
                         self.evidence.venues.push(venue);
                     }
-                }
-                "fill_count" | "remaining_count" | "average_fill_price" | "average_fee_paid" => {
-                    self.evidence.affirmative_amount |= is_positive_create_amount(value.get());
                 }
                 _ => (),
             }
         }
+
         Ok(())
     }
 
@@ -686,34 +656,9 @@ impl<'de> Visitor<'de> for &mut CreateResponseVisitor<'de> {
                 self.pending.push(value);
             }
         }
+
         Ok(())
     }
-}
-
-fn valid_create_venue_id(venue: &str) -> bool {
-    check_valid_string_ascii(venue, "venue_order_id").is_ok()
-}
-
-fn is_positive_create_amount(value: &str) -> bool {
-    if value.as_bytes().first().is_some_and(u8::is_ascii_digit) {
-        // A nonnegative JSON number is positive if its significand has a nonzero digit,
-        // even when the value cannot be represented by Decimal.
-        return value
-            .bytes()
-            .take_while(|digit| !matches!(digit, b'e' | b'E'))
-            .any(|digit| matches!(digit, b'1'..=b'9'));
-    }
-
-    let Ok(amount) = serde_json::from_str::<String>(value) else {
-        return false;
-    };
-    let is_digits =
-        |part: &str| !part.is_empty() && part.bytes().all(|digit| digit.is_ascii_digit());
-    let valid = match amount.split_once('.') {
-        Some((whole, fraction)) => is_digits(whole) && is_digits(fraction),
-        None => is_digits(&amount),
-    };
-    valid && amount.bytes().any(|digit| matches!(digit, b'1'..=b'9'))
 }
 
 fn venue_code(error: &KalshiHttpError) -> Option<(u16, &str)> {
