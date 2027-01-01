@@ -977,7 +977,9 @@ jobs:
     # (Linux x86_64 only there), so guard on results rather than success: require the Linux
     # build and tolerate skipped (but not failed) platform jobs. master uses the dedicated stable
     # release jobs instead, so it is intentionally excluded here.
+    # Forks skip publication to the upstream R2 index
     if: >
+      github.repository == 'nautechsystems/nautilus_trader' &&
       !cancelled() &&
       needs.build.result == 'success' &&
       needs.build-python314.result == 'success' &&
