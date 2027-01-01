@@ -854,7 +854,7 @@ struct Delta {
 mod tests {
     use nautilus_live::book::conformance::BookStreamChecker;
     #[cfg(not(all(feature = "simulation", madsim)))]
-    use nautilus_live::task::TaskGroup;
+    use nautilus_live::{book::BookSequenceOutcome, task::TaskGroup};
     use nautilus_model::{
         enums::BookType,
         types::{Price, Quantity},
@@ -2967,7 +2967,7 @@ mod tests {
                 assert!(book.sync.claim().is_none());
                 let other = state.books.get_mut(&b).unwrap();
                 assert!(other.attempt.is_none());
-                assert_eq!(other.sync.gap(), nautilus_live::book::BookSequenceOutcome::Recover);
+                assert_eq!(other.sync.gap(), BookSequenceOutcome::Recover);
             }
             assert!(output.try_recv().is_err());
 

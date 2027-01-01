@@ -562,6 +562,7 @@ impl OrderMatchingEngine {
             if credit > 0 {
                 *bound = position;
             }
+
             if position > 0 {
                 entries.push((client_order_id, position, leaves_raw));
             }
@@ -583,6 +584,7 @@ impl OrderMatchingEngine {
             // A cleared L2 row with an exhausted allocation cannot fall back to a trade fill.
             let excess = excess
                 .or_else(|| (self.book_type == BookType::L2_MBP && new_ahead == 0).then_some(0));
+
             if let Some(excess) = excess {
                 self.queue_excess.insert(client_order_id, excess);
             }
@@ -638,6 +640,7 @@ impl OrderMatchingEngine {
                 credits.insert(cap_time, amount - used);
             }
         }
+
         if credits.is_empty() {
             self.queue_cap_credits.shift_remove(&client_order_id);
         }

@@ -10472,6 +10472,7 @@ fn test_l2_queue_cap_full_replacement(#[case] replacement: QueueBookReplacement)
         Quantity::from("10.000"),
         0,
     );
+
     match replacement {
         QueueBookReplacement::Depth => {
             let mut bids = [BookOrder::default(); DEPTH10_LEN];
@@ -10563,6 +10564,7 @@ fn test_l2_queue_cap_shared_budget(
             test.order(id, Some("2.000"), "0.000", "2.000");
         }
     }
+
     if trade_first {
         test.cap("2.000", 11);
         test.fills(&[]);
