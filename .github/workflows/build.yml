@@ -1,6 +1,7 @@
 name: build
 
 # Build and publish the Python package, Rust crates, and stable release assets
+# Preserve the fork's GitHub-hosted runner labels when merging upstream workflow changes
 
 permissions:
   # Principle of least privilege
@@ -135,11 +136,7 @@ jobs:
     name: script tests
     needs: plan
     # Match pre-commit so script tests validate its execution environment.
-    runs-on: >-
-      ${{ github.event_name == 'pull_request'
-      && needs.plan.outputs.untrusted_pr != 'false'
-      && 'ubuntu-22.04'
-      || fromJson('["self-hosted", "Linux", "X64", "build"]') }}
+    runs-on: ubuntu-22.04
     steps:
       # https://github.com/step-security/harden-runner
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -224,14 +221,9 @@ jobs:
     needs:
       - plan
       - test-scripts
-    # Untrusted PRs stay on GitHub-hosted runners
-    runs-on: >-
-      ${{ github.event_name == 'pull_request'
-      && needs.plan.outputs.untrusted_pr != 'false'
-      && 'ubuntu-22.04'
-      || fromJson('["self-hosted", "Linux", "X64", "build"]') }}
+    runs-on: ubuntu-22.04
     env:
-      # Self-hosted keeps Rust artifacts outside the workspace
+      # Trusted builds keep Rust artifacts outside the workspace
       CARGO_TARGET_DIR: >-
         ${{ github.event_name == 'pull_request'
         && needs.plan.outputs.untrusted_pr != 'false'
@@ -320,11 +312,7 @@ jobs:
       - pre-commit
       - test-scripts
     name: build - python 3.13 (ubuntu-22.04)
-    runs-on: &python-build-runner >-
-      ${{ github.event_name == 'pull_request'
-      && needs.plan.outputs.untrusted_pr != 'false'
-      && 'ubuntu-22.04'
-      || fromJson('["self-hosted", "Linux", "X64", "build"]') }}
+    runs-on: &python-build-runner ubuntu-22.04
     permissions: &python-build-permissions
       contents: read
       actions: read
@@ -546,11 +534,7 @@ jobs:
        needs.plan.outputs.publish_r2 == 'true' ||
        github.ref == 'refs/heads/master')
     name: rust tests (ubuntu-22.04)
-    runs-on: >-
-      ${{ github.event_name == 'pull_request'
-      && needs.plan.outputs.untrusted_pr != 'false'
-      && 'ubuntu-22.04'
-      || fromJson('["self-hosted", "Linux", "X64", "build"]') }}
+    runs-on: ubuntu-22.04
     needs:
       - plan
       - pre-commit
@@ -668,7 +652,7 @@ jobs:
 
       - name: Run Rust tests
         run: |
-          if [[ "$RUNNER_ENVIRONMENT" == "self-hosted" ]]; then
+          if [[ "$RUNNER_ENVIRONMENT" != "github-hosted" ]]; then
             export NEXTEST_TEST_THREADS=8
           fi
           make cargo-test NEXTEST_PROFILE=ci \
@@ -694,7 +678,7 @@ jobs:
           - "3.13"
           - "3.14"
           - "3.15"
-    runs-on: depot-ubuntu-22.04-arm-16
+    runs-on: ubuntu-22.04-arm
     defaults:
       run:
         shell: bash
@@ -765,7 +749,7 @@ jobs:
           - "3.13"
           - "3.14"
           - "3.15"
-    runs-on: ${{ github.ref_name == 'master' && 'depot-macos-26' || 'macos-latest' }}
+    runs-on: macos-latest
     defaults:
       run:
         shell: bash
@@ -844,7 +828,7 @@ jobs:
           - "3.13"
           - "3.14"
           - "3.15"
-    runs-on: depot-windows-2022-8
+    runs-on: windows-2022
     defaults:
       run:
         shell: bash
@@ -1212,7 +1196,7 @@ jobs:
 
   release-docs-features-preflight:
     name: release docs/features preflight
-    runs-on: [self-hosted, Linux, X64, self-hosted-linux-x86]
+    runs-on: ubuntu-22.04
     if: github.event_name == 'push' && github.ref == 'refs/heads/master'
     permissions:
       contents: read

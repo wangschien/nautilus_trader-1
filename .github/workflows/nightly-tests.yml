@@ -47,7 +47,7 @@ jobs:
   # holds up against Miri's strict provenance and Stacked Borrows checks.
   miri:
     name: miri (${{ matrix.crate }})
-    runs-on: [self-hosted, Linux, X64, self-hosted-linux-x86]
+    runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
       matrix:
@@ -106,7 +106,7 @@ jobs:
     # Standard precision remains a supported Rust feature configuration,
     # but Clippy does not see it on PRs, so lints that fire only when the raw
     # types are u64/i64 can reach develop unnoticed.
-    runs-on: [self-hosted, Linux, X64, self-hosted-linux-x86]
+    runs-on: ubuntu-22.04
     env:
       # Outside the workspace so it survives actions/checkout's git clean -ffdx,
       # giving us persistent on-disk Rust artifact reuse between runs.
@@ -140,7 +140,7 @@ jobs:
 
   rust-doctests:
     name: Rust doctests (Python ${{ matrix.python-version }})
-    runs-on: [self-hosted, Linux, X64, self-hosted-linux-x86]
+    runs-on: ubuntu-22.04
     strategy:
       fail-fast: false
       matrix:
@@ -185,7 +185,7 @@ jobs:
 
   python-memray:
     name: Python memory leak tests
-    runs-on: [self-hosted, Linux, X64, self-hosted-linux-x86]
+    runs-on: ubuntu-22.04
     env:
       # Outside the workspace so it survives actions/checkout's git clean -ffdx,
       # giving us persistent on-disk Rust artifact reuse between runs.
@@ -221,7 +221,7 @@ jobs:
   # for the contract and scope.
   dst-smoke:
     name: dst smoke (cfg madsim)
-    runs-on: [self-hosted, Linux, X64, build]
+    runs-on: ubuntu-22.04
     env:
       RUST_BACKTRACE: 1
       # Persistent target dir outside the workspace so it survives
@@ -264,7 +264,7 @@ jobs:
 
   turmoil:
     name: turmoil network tests
-    runs-on: [self-hosted, Linux, X64, self-hosted-linux-x86]
+    runs-on: ubuntu-22.04
     env:
       # Outside the workspace so it survives actions/checkout's git clean -ffdx,
       # giving us persistent on-disk Rust artifact reuse between runs.
@@ -351,7 +351,7 @@ jobs:
 
   check-docsrs:
     name: check-docsrs
-    runs-on: [self-hosted, Linux, X64, self-hosted-linux-x86]
+    runs-on: ubuntu-22.04
     env:
       # Outside the workspace so it survives actions/checkout's git clean -ffdx,
       # giving us persistent on-disk Rust artifact reuse between runs.
@@ -393,7 +393,7 @@ jobs:
 
   check-features:
     name: check-features
-    runs-on: [self-hosted, Linux, X64, self-hosted-linux-x86]
+    runs-on: ubuntu-22.04
     env:
       # Outside the workspace so it survives actions/checkout's git clean -ffdx,
       # giving us persistent on-disk Rust artifact reuse between runs.
@@ -432,7 +432,7 @@ jobs:
 
   check-all-targets:
     name: check-all-targets
-    runs-on: [self-hosted, Linux, X64, self-hosted-linux-x86]
+    runs-on: ubuntu-22.04
     env:
       # Outside the workspace so it survives actions/checkout's git clean -ffdx,
       # giving us persistent on-disk Rust artifact reuse between runs.
