@@ -400,9 +400,13 @@ jobs:
           free-disk-space-max-build: ${{ runner.environment == 'github-hosted' && 'true' || 'false' }}
           rust-cache-enabled: "false"
 
-      - name: Limit Cargo build jobs on GitHub-hosted runners
+      # Avoid fat-LTO link OOMs on the fork's GitHub-hosted runners and preserve
+      # the job profile on self-hosted runners, including release on push.
+      - name: Configure Cargo jobs and wheel profile on GitHub-hosted runners
         if: runner.environment == 'github-hosted'
-        run: echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+        run: |
+          echo "CARGO_BUILD_JOBS=2" >> "$GITHUB_ENV"
+          echo "MATURIN_PROFILE=ci-pr-wheel" >> "$GITHUB_ENV"
 
       - name: Install Nautilus CLI
         env:
