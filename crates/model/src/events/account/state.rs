@@ -175,10 +175,7 @@ impl AccountState {
             .collect();
 
         if !holds.is_empty() {
-            let mut info = self
-                .info
-                .as_ref()
-                .map_or_default(Params::to_shared_map);
+            let mut info = self.info.as_ref().map_or_default(Params::to_shared_map);
             info.insert(
                 CASH_ORDER_HOLDS_INFO_KEY.into(),
                 Arc::new(Value::Object(holds)),
