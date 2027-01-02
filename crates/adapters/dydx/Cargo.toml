@@ -12,6 +12,11 @@ documentation.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
+[package.metadata.docs.rs]
+# Python docs depend on the local pyo3-stub-gen patch for now, which published crates do not carry
+features = ["examples", "high-precision"]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [lints]
 workspace = true
 
@@ -48,11 +53,6 @@ python = [
   "pyo3-stub-gen",
 ]
 high-precision = ["nautilus-model/high-precision"]
-
-[package.metadata.docs.rs]
-# Python docs depend on the local pyo3-stub-gen patch for now, which published crates do not carry
-features = ["examples", "high-precision"]
-rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 nautilus-common = { workspace = true, features = ["live"] }
@@ -114,30 +114,35 @@ harness = false
 [[bin]]
 name = "dydx-http-public"
 path = "bin/http_public.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
 [[bin]]
 name = "dydx-http-private"
 path = "bin/http_private.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
 [[bin]]
 name = "dydx-ws-data"
 path = "bin/ws_data.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
 [[bin]]
 name = "dydx-grpc-exec"
 path = "bin/grpc_exec.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
 [[bin]]
 name = "dydx-ws-exec"
 path = "bin/ws_exec.rs"
+required-features = ["examples"]
 doc = false
 test = false
 

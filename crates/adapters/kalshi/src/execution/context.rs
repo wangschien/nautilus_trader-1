@@ -82,7 +82,7 @@ pub struct PrivateState {
     pub(super) start: UnixNanos,
     pub(super) startup_cash: Option<StartupCash>,
     pub(super) submissions: HashSet<ClientOrderId>,
-    pub(super) batches: HashSet<UUID4>,
+    pub(super) batches: HashMap<UUID4, Vec<ClientOrderId>>,
     pub(super) batches_blocking_admission: HashSet<ClientOrderId>,
     pub(super) mutations: HashMap<ClientOrderId, PendingMutation>,
     pub(super) mutations_dispatched: HashSet<UUID4>,
@@ -363,7 +363,7 @@ impl PrivateState {
             start: get_atomic_clock_realtime().get_time_ns(),
             startup_cash: None,
             submissions: HashSet::new(),
-            batches: HashSet::new(),
+            batches: HashMap::new(),
             batches_blocking_admission: HashSet::new(),
             mutations: HashMap::new(),
             mutations_dispatched: HashSet::new(),
@@ -802,9 +802,16 @@ impl PrivateState {
             return Ok(());
         }
 
+        if denied {
+            self.mutations_dispatched.remove(&command.id());
+            self.record_denial(command);
+        }
+
+        // A submission that is not admitted yet has no private order
         let Some(context) = self.orders.get_mut(&id) else {
             self.mutations.remove(&id);
-            return Ok(());
+            let event = command.outcome(order, reason, denied, emitter);
+            return emitter.try_send_order_event(event);
         };
 
         if !context.order.is_closed() {
@@ -827,6 +834,12 @@ impl PrivateState {
 
         self.mutations.remove(&id);
         Ok(())
+    }
+
+    pub(super) fn record_denial(&mut self, command: &Command) {
+        if let Some(denied) = self.batches.get_mut(&command.causation_id()) {
+            denied.push(command.client_order_id());
+        }
     }
 
     pub(super) fn reject_submission(
@@ -2107,6 +2120,34 @@ impl PrivateState {
         same_market.then_some(expected)
     }
 
+    pub(super) fn order_fills_covered<'a>(
+        &self,
+        context: &OrderAny,
+        source: &VenueOrder,
+        fills: impl Iterator<Item = &'a Fill>,
+    ) -> bool {
+        let recorded: HashSet<_> = context.trade_ids().into_iter().copied().collect();
+
+        let filled = fills
+            .filter(|fill| fill.order_id == source.order_id)
+            .filter(|fill| {
+                TradeId::new_checked(&fill.fill_id).is_ok_and(|id| {
+                    !recorded.contains(&id)
+                        && !self.fill_accounted(context.client_order_id(), id)
+                        && !self.mismatched_fill_identity(
+                            id,
+                            &source.order_id,
+                            context.instrument_id(),
+                        )
+                })
+            })
+            .try_fold(context.filled_qty().as_decimal(), |total, fill| {
+                total.checked_add(fill.count_fp.0)
+            });
+
+        filled.is_some_and(|filled| filled >= source.fill_count_fp.0)
+    }
+
     pub(super) fn has_disputed_fill(
         &self,
         instrument: InstrumentId,
@@ -2118,14 +2159,25 @@ impl PrivateState {
     }
 
     fn mismatched_fill_notice(&self, fill: &FillReport) -> bool {
-        self.notices_fills
-            .get(&fill.trade_id)
-            .is_some_and(|notice| {
-                notice.order.is_some_and(|expected| {
-                    expected != fill.venue_order_id
-                        || notice.instrument.is_some_and(|id| id != fill.instrument_id)
-                })
+        self.mismatched_fill_identity(
+            fill.trade_id,
+            fill.venue_order_id.as_str(),
+            fill.instrument_id,
+        )
+    }
+
+    fn mismatched_fill_identity(
+        &self,
+        trade_id: TradeId,
+        venue_order_id: &str,
+        instrument_id: InstrumentId,
+    ) -> bool {
+        self.notices_fills.get(&trade_id).is_some_and(|notice| {
+            notice.order.is_some_and(|expected| {
+                expected.as_str() != venue_order_id
+                    || notice.instrument.is_some_and(|id| id != instrument_id)
             })
+        })
     }
 
     pub(super) fn clear_notices(&mut self, cutoff: u64, crosses: &[CrossCandidate]) {
@@ -2336,13 +2388,14 @@ impl PrivateState {
             "invalid executed order counts"
         );
 
+        self.check_settled_order(source, fills.reports, &order, instrument.id)?;
+
         if self.order_is_stale(source, fills.reports, &order, ts_last) {
             return Ok(None);
         }
 
         let held = source.status == VenueStatus::Canceled
             && self.order_awaits_fills(venue_id, source, fills.reports);
-        self.check_settled_order(source, fills.reports, &order, instrument.id)?;
         let mut fresh_fills = Vec::new();
         let mut effective_trades = None;
         let mut filled = order.filled_qty().as_decimal();
@@ -2505,7 +2558,7 @@ impl PrivateState {
         );
         anyhow::ensure!(
             filled <= source.fill_count_fp.0,
-            "private order fill coverage is incomplete"
+            "private order fills exceed the venue filled quantity"
         );
 
         if mapped
@@ -2715,22 +2768,18 @@ impl PrivateState {
     ) -> anyhow::Result<()> {
         let id = order.client_order_id();
 
-        if self
+        let blocked = self
             .barrier
             .lock()
             .expect("settlement barrier lock")
-            .sealed(instrument_id)
-            && (source.fill_count_fp.0 > order.filled_qty().as_decimal()
-                || fills
-                    .iter()
-                    .any(|fill| !self.fill_accounted(id, fill.trade_id)))
-        {
-            self.barrier
-                .lock()
-                .expect("settlement barrier lock")
-                .block();
-            anyhow::bail!("unapplied execution evidence after settlement");
-        }
+            .block_if_sealed(instrument_id, || {
+                source.fill_count_fp.0 > order.filled_qty().as_decimal()
+                    || fills
+                        .iter()
+                        .any(|fill| !self.fill_accounted(id, fill.trade_id))
+            });
+
+        anyhow::ensure!(!blocked, "unapplied execution evidence after settlement");
 
         Ok(())
     }
@@ -6713,6 +6762,58 @@ pub(super) mod tests {
                 .order
                 .filled_qty(),
             Quantity::from("0.75")
+        );
+    }
+
+    #[rstest]
+    #[case::new_fill("fill-b", 1, true)]
+    #[case::newer_than_order_snapshot("fill-b", 2, true)]
+    #[case::replayed_fill("fill-a", 1, false)]
+    #[case::accounted_elsewhere("fill-c", 1, false)]
+    #[case::disputed_fill("fill-d", 1, false)]
+    fn order_fill_coverage_counts_only_new_matching_fills(
+        #[case] fill_id: &str,
+        #[case] count: u32,
+        #[case] covered: bool,
+    ) {
+        use nautilus_model::orders::stubs::{OrderFilledTestBuilder, TestOrderStubs};
+
+        let instrument = instrument();
+        let mut order = source(&instrument, OrderSide::Buy);
+        order.fill_count_fp.0 = 2.into();
+        let local = OrderTestBuilder::new(OrderType::Limit)
+            .instrument_id(instrument.id)
+            .quantity(Quantity::from("3.00"))
+            .price(Price::from("0.60"))
+            .build();
+        let mut context = TestOrderStubs::make_accepted_order(&local);
+        let recorded = OrderFilledTestBuilder::new(&context, &instrument.into())
+            .trade_id("fill-a".into())
+            .last_qty(Quantity::from("1.00"))
+            .build();
+        context.apply(recorded).unwrap();
+
+        let mut state = PrivateState::new();
+        state.fills.add("fill-c".into());
+        state
+            .notice_fill(&serde_json::json!({
+                "trade_id": "fill-d",
+                "order_id": "order-b",
+                "market_ticker": order.ticker,
+            }))
+            .unwrap();
+        let fixtures: Value =
+            serde_json::from_str(include_str!("../../test_data/rest_responses.json")).unwrap();
+        let mut fill: Fill = serde_json::from_value(fixtures["fills"]["fills"][0].clone()).unwrap();
+        fill.fill_id = fill_id.into();
+        fill.ticker = order.ticker.clone();
+        fill.market_ticker = order.ticker.clone();
+        fill.order_id = order.order_id.clone();
+        fill.count_fp.0 = count.into();
+
+        assert_eq!(
+            state.order_fills_covered(&context, &order, std::iter::once(&fill)),
+            covered
         );
     }
 

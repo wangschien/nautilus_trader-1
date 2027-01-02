@@ -12,6 +12,11 @@ documentation.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
+[package.metadata.docs.rs]
+# Python docs depend on the local pyo3-stub-gen patch for now, which published crates do not carry
+features = ["examples", "high-precision"]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [lints]
 workspace = true
 
@@ -47,11 +52,6 @@ examples = [
   "nautilus-network/transport-sockudo",
   "nautilus-trading/examples",
 ]
-
-[package.metadata.docs.rs]
-# Python docs depend on the local pyo3-stub-gen patch for now, which published crates do not carry
-features = ["examples", "high-precision"]
-rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 nautilus-common = { workspace = true, features = ["live"] }
@@ -105,18 +105,21 @@ toml = { workspace = true }
 [[bin]]
 name = "coinbase-http-public"
 path = "bin/http_public.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
 [[bin]]
 name = "coinbase-cancel-all-open"
 path = "bin/cancel_all_open.rs"
+required-features = ["examples"]
 doc = false
 test = false
 
 [[bin]]
 name = "coinbase-http-private"
 path = "bin/http_private.rs"
+required-features = ["examples"]
 doc = false
 test = false
 

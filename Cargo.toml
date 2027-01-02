@@ -56,7 +56,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.72.0"
+version = "0.72.0-dev"
 edition = "2024"
 rust-version = "1.101.0"
 authors = ["Nautech Systems <info@nautechsystems.io>"]
@@ -74,56 +74,56 @@ repository = "https://github.com/nautechsystems/nautilus_trader"
 homepage = "https://nautilustrader.io"
 
 [workspace.dependencies]
-nautilus-analysis = { path = "crates/analysis", version = "0.72.0" }
-nautilus-backtest = { path = "crates/backtest", version = "0.72.0" }
-nautilus-common = { path = "crates/common", version = "0.72.0" }
-nautilus-core = { path = "crates/core", version = "0.72.0" }
-nautilus-cryptography = { path = "crates/cryptography", version = "0.72.0" }
-nautilus-data = { path = "crates/data", version = "0.72.0" }
-nautilus-execution = { path = "crates/execution", version = "0.72.0" }
-nautilus-indicators = { path = "crates/indicators", version = "0.72.0" }
-nautilus-infrastructure = { path = "crates/infrastructure", version = "0.72.0", default-features = false }
-nautilus-live = { path = "crates/live", version = "0.72.0", default-features = false }
-nautilus-macros = { path = "crates/macros", version = "0.72.0" }
-nautilus-model = { path = "crates/model", version = "0.72.0" }
-nautilus-network = { path = "crates/network", version = "0.72.0", default-features = false }
-nautilus-persistence = { path = "crates/persistence", version = "0.72.0" }
-nautilus-portfolio = { path = "crates/portfolio", version = "0.72.0" }
-nautilus-pyo3 = { path = "crates/pyo3", version = "0.72.0" }
-nautilus-risk = { path = "crates/risk", version = "0.72.0" }
-nautilus-serialization = { path = "crates/serialization", version = "0.72.0" }
-nautilus-system = { path = "crates/system", version = "0.72.0" }
-nautilus-testkit = { path = "crates/testkit", version = "0.72.0", default-features = false }
-nautilus-trading = { path = "crates/trading", version = "0.72.0" }
+nautilus-analysis = { path = "crates/analysis", version = "0.72.0-dev" }
+nautilus-backtest = { path = "crates/backtest", version = "0.72.0-dev" }
+nautilus-common = { path = "crates/common", version = "0.72.0-dev" }
+nautilus-core = { path = "crates/core", version = "0.72.0-dev" }
+nautilus-cryptography = { path = "crates/cryptography", version = "0.72.0-dev" }
+nautilus-data = { path = "crates/data", version = "0.72.0-dev" }
+nautilus-execution = { path = "crates/execution", version = "0.72.0-dev" }
+nautilus-indicators = { path = "crates/indicators", version = "0.72.0-dev" }
+nautilus-infrastructure = { path = "crates/infrastructure", version = "0.72.0-dev", default-features = false }
+nautilus-live = { path = "crates/live", version = "0.72.0-dev", default-features = false }
+nautilus-macros = { path = "crates/macros", version = "0.72.0-dev" }
+nautilus-model = { path = "crates/model", version = "0.72.0-dev" }
+nautilus-network = { path = "crates/network", version = "0.72.0-dev", default-features = false }
+nautilus-persistence = { path = "crates/persistence", version = "0.72.0-dev" }
+nautilus-portfolio = { path = "crates/portfolio", version = "0.72.0-dev" }
+nautilus-pyo3 = { path = "crates/pyo3", version = "0.72.0-dev" }
+nautilus-risk = { path = "crates/risk", version = "0.72.0-dev" }
+nautilus-serialization = { path = "crates/serialization", version = "0.72.0-dev" }
+nautilus-system = { path = "crates/system", version = "0.72.0-dev" }
+nautilus-testkit = { path = "crates/testkit", version = "0.72.0-dev", default-features = false }
+nautilus-trading = { path = "crates/trading", version = "0.72.0-dev" }
 
 # -----------------------------------------------------------------------------
 # Adapters
 #
 # Note: default-features = false keeps high-precision selection explicit
 # -----------------------------------------------------------------------------
-nautilus-aperiodic = { path = "crates/adapters/aperiodic", version = "0.72.0", default-features = false }
-nautilus-architect-ax = { path = "crates/adapters/architect_ax", version = "0.72.0" }
-nautilus-betfair = { path = "crates/adapters/betfair", version = "0.72.0", default-features = false }
-nautilus-binance = { path = "crates/adapters/binance", version = "0.72.0", default-features = false }
-nautilus-blockchain = { path = "crates/adapters/blockchain", version = "0.72.0" }
-nautilus-bybit = { path = "crates/adapters/bybit", version = "0.72.0", default-features = false }
-nautilus-coinapi = { path = "crates/adapters/coinapi", version = "0.72.0", default-features = false }
-nautilus-coinbase = { path = "crates/adapters/coinbase", version = "0.72.0", default-features = false }
-nautilus-databento = { path = "crates/adapters/databento", version = "0.72.0", default-features = false }
-nautilus-deribit = { path = "crates/adapters/deribit", version = "0.72.0", default-features = false }
-nautilus-derive = { path = "crates/adapters/derive", version = "0.72.0", default-features = false }
-nautilus-dydx = { path = "crates/adapters/dydx", version = "0.72.0", default-features = false }
-nautilus-finfeed = { path = "crates/adapters/finfeed", version = "0.72.0", default-features = false }
-nautilus-gridnews = { path = "crates/adapters/gridnews", version = "0.72.0", default-features = false }
-nautilus-hyperliquid = { path = "crates/adapters/hyperliquid", version = "0.72.0", default-features = false }
-nautilus-interactive-brokers = { path = "crates/adapters/interactive_brokers", version = "0.72.0" }
-nautilus-kalshi = { path = "crates/adapters/kalshi", version = "0.72.0", default-features = false }
-nautilus-kraken = { path = "crates/adapters/kraken", version = "0.72.0", default-features = false }
-nautilus-lighter = { path = "crates/adapters/lighter", version = "0.72.0", default-features = false }
-nautilus-okx = { path = "crates/adapters/okx", version = "0.72.0", default-features = false }
-nautilus-polymarket = { path = "crates/adapters/polymarket", version = "0.72.0", default-features = false }
-nautilus-sandbox = { path = "crates/adapters/sandbox", version = "0.72.0", default-features = false }
-nautilus-tardis = { path = "crates/adapters/tardis", version = "0.72.0", default-features = false }
+nautilus-aperiodic = { path = "crates/adapters/aperiodic", version = "0.72.0-dev", default-features = false }
+nautilus-architect-ax = { path = "crates/adapters/architect_ax", version = "0.72.0-dev" }
+nautilus-betfair = { path = "crates/adapters/betfair", version = "0.72.0-dev", default-features = false }
+nautilus-binance = { path = "crates/adapters/binance", version = "0.72.0-dev", default-features = false }
+nautilus-blockchain = { path = "crates/adapters/blockchain", version = "0.72.0-dev" }
+nautilus-bybit = { path = "crates/adapters/bybit", version = "0.72.0-dev", default-features = false }
+nautilus-coinapi = { path = "crates/adapters/coinapi", version = "0.72.0-dev", default-features = false }
+nautilus-coinbase = { path = "crates/adapters/coinbase", version = "0.72.0-dev", default-features = false }
+nautilus-databento = { path = "crates/adapters/databento", version = "0.72.0-dev", default-features = false }
+nautilus-deribit = { path = "crates/adapters/deribit", version = "0.72.0-dev", default-features = false }
+nautilus-derive = { path = "crates/adapters/derive", version = "0.72.0-dev", default-features = false }
+nautilus-dydx = { path = "crates/adapters/dydx", version = "0.72.0-dev", default-features = false }
+nautilus-finfeed = { path = "crates/adapters/finfeed", version = "0.72.0-dev", default-features = false }
+nautilus-gridnews = { path = "crates/adapters/gridnews", version = "0.72.0-dev", default-features = false }
+nautilus-hyperliquid = { path = "crates/adapters/hyperliquid", version = "0.72.0-dev", default-features = false }
+nautilus-interactive-brokers = { path = "crates/adapters/interactive_brokers", version = "0.72.0-dev" }
+nautilus-kalshi = { path = "crates/adapters/kalshi", version = "0.72.0-dev", default-features = false }
+nautilus-kraken = { path = "crates/adapters/kraken", version = "0.72.0-dev", default-features = false }
+nautilus-lighter = { path = "crates/adapters/lighter", version = "0.72.0-dev", default-features = false }
+nautilus-okx = { path = "crates/adapters/okx", version = "0.72.0-dev", default-features = false }
+nautilus-polymarket = { path = "crates/adapters/polymarket", version = "0.72.0-dev", default-features = false }
+nautilus-sandbox = { path = "crates/adapters/sandbox", version = "0.72.0-dev", default-features = false }
+nautilus-tardis = { path = "crates/adapters/tardis", version = "0.72.0-dev", default-features = false }
 
 # -----------------------------------------------------------------------------
 # Core dependencies
@@ -400,10 +400,6 @@ rstest = { version = "0.29.1", default-features = false }
 tempfile = "3.27.0"
 turmoil = "0.7.2"
 
-[patch.crates-io]
-# Use the in-tree binding metadata and its matching derive macros for workspace builds.
-pyo3-stub-gen = { path = "crates/pyo3-stubgen/src/metadata" }
-
 # -----------------------------------------------------------------------------
 # Tools (for cargo install, used by Makefile and CI)
 # -----------------------------------------------------------------------------
@@ -422,131 +418,6 @@ store = { path = ".supply-chain" }
 [workspace.metadata.cooldown]
 days = 3
 trusted-base = "origin/develop"
-
-# -----------------------------------------------------------------------------
-# Profiles
-# -----------------------------------------------------------------------------
-[profile.dev]
-opt-level = 0
-debug = false # Improves compile times
-debug-assertions = false
-overflow-checks = false # test profile keeps these on for catching overflow bugs
-strip = "debuginfo" # Improves compile times
-lto = false
-panic = "unwind"
-incremental = true
-
-# Compile third-party deps at opt-level=1 in dev/test profiles. Workspace
-# members keep opt-level=0 (fast iteration); deps recompile rarely so the
-# small one-off compile cost pays off in faster test/run loops.
-[profile.dev.package."*"]
-opt-level = 1
-
-[profile.debug-pyo3]
-inherits = "dev"
-debug = true # Enable debug symbols for debugging
-strip = false # Keep debug symbols for debugging
-
-[profile.test]
-opt-level = 0
-debug = true
-debug-assertions = true
-overflow-checks = true
-strip = false
-lto = false
-incremental = true
-
-[profile.test.package."*"]
-opt-level = 1
-
-[profile.nextest]
-inherits = "test"
-debug = false # Improves compile times
-strip = "debuginfo" # Improves compile times
-
-[profile.ci-pr]
-inherits = "test"
-opt-level = 0
-debug = false
-strip = "debuginfo"
-lto = false
-incremental = false
-codegen-units = 1
-
-[profile.ci-pr.package."*"]
-opt-level = 0
-
-[profile.ci-pr-wheel]
-inherits = "dev"
-debug = false
-strip = "debuginfo"
-incremental = false
-codegen-units = 1
-
-[profile.ci-pr-wheel.package."*"]
-opt-level = 0
-
-[profile.release]
-opt-level = 3
-debug = false
-debug-assertions = false
-overflow-checks = false
-lto = "fat"
-strip = "symbols"
-panic = "abort"
-incremental = false
-codegen-units = 1
-trim-paths = "all"
-
-[profile.release-debugging]
-inherits = "release"
-incremental = true
-debug = "full"
-strip = false
-lto = false
-trim-paths = "none"
-
-# -----------------------------------------------------------------------------
-# Benchmarks
-# -----------------------------------------------------------------------------
-# Criterion/iai benchmarks should retain debug symbols so that tools like
-# `cargo flamegraph` or `perf` produce human-readable stack traces. We inherit
-# from `release` (opt-level 3) and set `debug = "full"` to preserve symbols;
-# LTO is disabled for faster bench compile times.
-# -----------------------------------------------------------------------------
-
-[profile.bench]
-inherits = "release"
-debug = "full"
-strip = false
-lto = false
-incremental = true
-trim-paths = "none"
-# Cargo ignores `panic` for bench profile (harness requires unwind to catch failures)
-
-# -----------------------------------------------------------------------------
-# Published-benchmark profile
-# -----------------------------------------------------------------------------
-# Use for any reported or published benchmark numbers: PR description headline
-# tables, release-note figures, per-adapter `BENCHMARKS.md` files, and any
-# other numbers quoted outside an ad-hoc developer-laptop comparison. Matches
-# the production release profile (`lto = "fat"`, `codegen-units = 1`) while
-# keeping debug symbols for profilers. Pair with `setarch -R` (ASLR off) and a
-# CPU governor set to `performance` for the tightest, most reproducible
-# figures.
-#
-#   sudo cpupower frequency-set -g performance
-#   setarch -R cargo bench --profile bench-lto -p <crate> --bench <name>
-# -----------------------------------------------------------------------------
-
-[profile.bench-lto]
-inherits = "release"
-debug = "full"
-strip = false
-lto = "fat"
-incremental = false
-codegen-units = 1
-trim-paths = "none"
 
 # -----------------------------------------------------------------------------
 # Workspace lints
@@ -749,3 +620,132 @@ non_kebab_case_bins = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(madsim)"] }
 unreachable_pub = "deny"
 unknown_lints = "allow" # Tolerate nightly-only clippy lint names in crate attributes on the pinned stable toolchain
+
+[patch.crates-io]
+# Use the in-tree binding metadata and its matching derive macros for workspace builds.
+pyo3-stub-gen = { path = "crates/pyo3-stubgen/src/metadata" }
+
+# -----------------------------------------------------------------------------
+# Profiles
+# -----------------------------------------------------------------------------
+[profile.dev]
+opt-level = 0
+debug = false # Improves compile times
+debug-assertions = false
+overflow-checks = false # test profile keeps these on for catching overflow bugs
+strip = "debuginfo" # Improves compile times
+lto = false
+panic = "unwind"
+incremental = true
+
+# Compile third-party deps at opt-level=1 in dev/test profiles. Workspace
+# members keep opt-level=0 (fast iteration); deps recompile rarely so the
+# small one-off compile cost pays off in faster test/run loops.
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.debug-pyo3]
+inherits = "dev"
+debug = true # Enable debug symbols for debugging
+strip = false # Keep debug symbols for debugging
+
+[profile.test]
+opt-level = 0
+debug = true
+debug-assertions = true
+overflow-checks = true
+strip = false
+lto = false
+incremental = true
+
+[profile.test.package."*"]
+opt-level = 1
+
+[profile.nextest]
+inherits = "test"
+debug = false # Improves compile times
+strip = "debuginfo" # Improves compile times
+
+[profile.ci-pr]
+inherits = "test"
+opt-level = 0
+debug = false
+strip = "debuginfo"
+lto = false
+incremental = false
+codegen-units = 1
+
+[profile.ci-pr.package."*"]
+opt-level = 0
+
+[profile.ci-pr-wheel]
+inherits = "dev"
+debug = false
+strip = "debuginfo"
+incremental = false
+codegen-units = 1
+
+[profile.ci-pr-wheel.package."*"]
+opt-level = 0
+
+[profile.release]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+lto = "fat"
+strip = "symbols"
+panic = "abort"
+incremental = false
+codegen-units = 1
+trim-paths = "all"
+
+[profile.release-debugging]
+inherits = "release"
+incremental = true
+debug = "full"
+strip = false
+lto = false
+trim-paths = "none"
+
+# -----------------------------------------------------------------------------
+# Benchmarks
+# -----------------------------------------------------------------------------
+# Criterion/iai benchmarks should retain debug symbols so that tools like
+# `cargo flamegraph` or `perf` produce human-readable stack traces. We inherit
+# from `release` (opt-level 3) and set `debug = "full"` to preserve symbols;
+# LTO is disabled for faster bench compile times.
+# -----------------------------------------------------------------------------
+
+[profile.bench]
+inherits = "release"
+debug = "full"
+strip = false
+lto = false
+incremental = true
+trim-paths = "none"
+# Cargo ignores `panic` for bench profile (harness requires unwind to catch failures)
+
+# -----------------------------------------------------------------------------
+# Published-benchmark profile
+# -----------------------------------------------------------------------------
+# Use for any reported or published benchmark numbers: PR description headline
+# tables, release-note figures, per-adapter `BENCHMARKS.md` files, and any
+# other numbers quoted outside an ad-hoc developer-laptop comparison. Matches
+# the production release profile (`lto = "fat"`, `codegen-units = 1`) while
+# keeping debug symbols for profilers. Pair with `setarch -R` (ASLR off) and a
+# CPU governor set to `performance` for the tightest, most reproducible
+# figures.
+#
+#   sudo cpupower frequency-set -g performance
+#   setarch -R cargo bench --profile bench-lto -p <crate> --bench <name>
+# -----------------------------------------------------------------------------
+
+[profile.bench-lto]
+inherits = "release"
+debug = "full"
+strip = false
+lto = "fat"
+incremental = false
+codegen-units = 1
+trim-paths = "none"
