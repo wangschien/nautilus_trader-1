@@ -57,7 +57,7 @@ use nautilus_kalshi::{
     },
     config::{KalshiDataClientConfig, KalshiExecutionClientConfig},
     data::KalshiDataClient,
-    execution::KalshiExecutionClient,
+    execution::{KalshiExecutionClient, KalshiOrderWrite},
     factories::KalshiExecutionClientFactory,
     http::{
         client::KalshiHttpClient,
@@ -3779,6 +3779,32 @@ async fn connect_consuming_accounts(
     queued
 }
 
+fn is_order_write_notice(event: &ExecutionEvent) -> bool {
+    matches!(event, ExecutionEvent::Data(data) if data.data.as_any().is::<KalshiOrderWrite>())
+}
+
+async fn recv_order_activity(
+    output: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
+) -> ExecutionEvent {
+    loop {
+        let event = output.recv().await.unwrap();
+        if !is_order_write_notice(&event) {
+            return event;
+        }
+        AsyncRunner::handle_exec_event(event);
+    }
+}
+
+fn assert_no_order_activity(output: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>) {
+    while let Ok(event) = output.try_recv() {
+        assert!(
+            is_order_write_notice(&event),
+            "unexpected execution output: {event:?}"
+        );
+        AsyncRunner::handle_exec_event(event);
+    }
+}
+
 fn replay_bootstrap(events: &[ExecutionEvent]) {
     let (reports, orders): (Vec<_>, Vec<_>) = events
         .iter()
@@ -3788,6 +3814,9 @@ fn replay_bootstrap(events: &[ExecutionEvent]) {
         let event = match event {
             ExecutionEvent::Report(report) => ExecutionEvent::Report(report.clone()),
             ExecutionEvent::Order(order) => ExecutionEvent::Order(order.clone()),
+            ExecutionEvent::Data(data) if is_order_write_notice(event) => {
+                ExecutionEvent::Data(data.clone())
+            }
             event => panic!("unexpected bootstrap event {event:?}"),
         };
 
@@ -4701,27 +4730,48 @@ async fn native_gtc_failures_preserve_the_evidence_authority(
         native_submit(&harness, &order, None);
         peer.submissions.ack_gate.add_permits(1);
         let id = order.client_order_id();
-        let mut submitted = false;
+        let mut submitted = None;
+        let mut recovered = false;
         let mut events = Vec::new();
+        let mut notices = Vec::new();
 
         loop {
             let event = output.recv().await.unwrap();
             if let ExecutionEvent::Order(order) = &event {
-                submitted |= matches!(order, OrderEventAny::Submitted(_));
+                if let OrderEventAny::Submitted(event) = order {
+                    submitted = event.causation_id;
+                }
                 events.push(order.clone());
             }
 
-            let recovered = submitted
+            if let ExecutionEvent::Data(data) = &event
+                && let Some(notice) = data.data.as_any().downcast_ref::<KalshiOrderWrite>()
+            {
+                notices.push(notice.clone());
+            }
+
+            recovered |= submitted.is_some()
                 && matches!(&event, ExecutionEvent::Account(_))
                 && !peer.submissions.writes.lock().unwrap().is_empty();
             AsyncRunner::handle_exec_event(event);
 
             if recovered
+                && notices.len() == 2
                 && native_status(&harness, id) == expected
                 && native_balance(&harness).locked.as_decimal() == dec(locked)
             {
                 break;
             }
+        }
+
+        let [started, finished] = notices.as_slice() else {
+            panic!("expected a start and completion for the single create");
+        };
+        assert!(!started.finished);
+        assert!(finished.finished);
+        for notice in [started, finished] {
+            assert_eq!(notice.client_order_id, id);
+            assert_eq!(Some(notice.command_id), submitted);
         }
 
         assert_eq!(
@@ -7760,7 +7810,7 @@ async fn native_submissions_continue_while_recovery_applies_each_pass(#[case] ac
             let balance = native_balance(&harness);
             assert_eq!(balance.locked.as_decimal(), locked);
             assert_eq!(balance.free.as_decimal(), dec("1.0001") - locked);
-            assert!(output.is_empty());
+            assert_no_order_activity(&mut output);
 
             let retry = peer.cutoff_read.notified();
             peer.cutoff_gate.add_permits(1);
@@ -7792,7 +7842,7 @@ async fn native_submissions_continue_while_recovery_applies_each_pass(#[case] ac
         }));
 
         let remaining = if acknowledge { 0 } else { orders.len() };
-        let event = output.recv().await.unwrap();
+        let event = recv_order_activity(&mut output).await;
         assert!(matches!(&event, ExecutionEvent::Account(_)));
         AsyncRunner::handle_exec_event(event);
 
@@ -7844,7 +7894,7 @@ async fn native_late_acknowledgement_requires_fill_coverage_after_rest_binding()
         })
         .await;
 
-        let refreshed = output.recv().await.unwrap();
+        let refreshed = recv_order_activity(&mut output).await;
         assert!(matches!(refreshed, ExecutionEvent::Account(_)));
         AsyncRunner::handle_exec_event(refreshed);
         assert_eq!(peer.submissions.ack_gate.available_permits(), 0);
@@ -8142,7 +8192,7 @@ async fn native_external_cancellation_applies_during_local_submissions() {
                 row["last_update_time"] = jiff::Timestamp::now().to_string().into();
             }
 
-            assert!(output.is_empty());
+            assert_no_order_activity(&mut output);
             let retry = peer.cutoff_read.notified();
             peer.cutoff_gate.add_permits(1);
             retry.await;
@@ -8210,11 +8260,11 @@ async fn native_recovery_keeps_hold_released_after_definitive_local_rejection() 
         .await;
 
         assert!(matches!(events.as_slice(), [OrderEventAny::Rejected(_)]));
-        let balance = output.recv().await.unwrap();
+        let balance = recv_order_activity(&mut output).await;
         assert!(matches!(&balance, ExecutionEvent::Account(_)));
         AsyncRunner::handle_exec_event(balance);
         assert_eq!(native_balance(&harness).locked.as_decimal(), Decimal::ZERO);
-        assert!(output.is_empty());
+        assert_no_order_activity(&mut output);
 
         let retry = peer.cutoff_read.notified();
         peer.balance_gate.add_permits(2);
@@ -8271,7 +8321,7 @@ async fn native_rest_only_fill_publishes_during_local_submissions() {
             .await;
         }
 
-        let position = output.recv().await.unwrap();
+        let position = recv_order_activity(&mut output).await;
 
         let ExecutionEvent::Report(ExecutionReport::Position(report)) = &position else {
             panic!("expected the flat position before the account refresh");
@@ -8280,7 +8330,7 @@ async fn native_rest_only_fill_publishes_during_local_submissions() {
         assert_eq!(report.instrument_id, entry.instrument_id());
         assert_eq!(report.signed_decimal_qty, Decimal::ZERO);
         AsyncRunner::handle_exec_event(position);
-        let refreshed = output.recv().await.unwrap();
+        let refreshed = recv_order_activity(&mut output).await;
         assert!(matches!(&refreshed, ExecutionEvent::Account(_)));
         AsyncRunner::handle_exec_event(refreshed);
 
@@ -8327,7 +8377,7 @@ async fn native_rest_only_fill_publishes_during_local_submissions() {
         peer.balance.lock().unwrap()["balance_dollars"] = "1.0001".into();
         let held = native_balance(&harness);
         assert_eq!(held.total.as_decimal(), cash);
-        assert!(output.is_empty());
+        assert_no_order_activity(&mut output);
 
         // Local submission activity does not hold back the fills this pass collected
         peer.cutoff_gate.add_permits(1);
@@ -8563,7 +8613,7 @@ async fn native_quote_bursts_continue_through_account_and_fill_recovery() {
                 dec("0.06") + hold * Decimal::from(BURST * round)
             );
 
-            assert!(output.is_empty());
+            assert_no_order_activity(&mut output);
             let retry = peer.cutoff_read.notified();
             peer.cutoff_gate.add_permits(1);
             retry.await;
@@ -8608,7 +8658,7 @@ async fn native_quote_bursts_continue_through_account_and_fill_recovery() {
 
             native_quote_burst(&harness, &peer, &mut output, phase, BURST).await;
             assert_eq!(writes(), 1 + BURST * (LOCAL_ROUNDS + phase_index + 1));
-            assert!(output.is_empty());
+            assert_no_order_activity(&mut output);
             let retry = peer.cutoff_read.notified();
             peer.cutoff_gate.add_permits(1);
             retry.await;
@@ -8887,10 +8937,22 @@ async fn native_reconnect(
     harness: &ExecutionHarness,
     output: &mut tokio::sync::mpsc::UnboundedReceiver<ExecutionEvent>,
 ) -> Vec<ExecutionEvent> {
-    let mut engine = harness.exec_engine().borrow_mut();
-    let client = engine.get_client_adapter_mut(&harness.client_id()).unwrap();
-    client.stop().unwrap();
-    connect_consuming_accounts(client.as_mut(), output).await
+    let queued = {
+        let mut engine = harness.exec_engine().borrow_mut();
+        let client = engine.get_client_adapter_mut(&harness.client_id()).unwrap();
+        client.stop().unwrap();
+        connect_consuming_accounts(client.as_mut(), output).await
+    };
+    let mut recovery = Vec::new();
+
+    for event in queued {
+        if is_order_write_notice(&event) {
+            AsyncRunner::handle_exec_event(event);
+        } else {
+            recovery.push(event);
+        }
+    }
+    recovery
 }
 
 #[tokio::test]
@@ -12476,7 +12538,7 @@ async fn native_cancel_not_found_recovers_first_fill_with_another_order_resting(
 
         // The position and account events fence the replay of the same REST snapshot
         peer.cutoff_gate.add_permits(1);
-        let position = output.recv().await.unwrap();
+        let position = recv_order_activity(&mut output).await;
         assert!(
             matches!(
                 &position,
@@ -12485,7 +12547,7 @@ async fn native_cancel_not_found_recovers_first_fill_with_another_order_resting(
             "{position:?}"
         );
         AsyncRunner::handle_exec_event(position);
-        let account = output.recv().await.unwrap();
+        let account = recv_order_activity(&mut output).await;
         assert!(
             matches!(&account, ExecutionEvent::Account(_)),
             "{account:?}"
@@ -12494,7 +12556,7 @@ async fn native_cancel_not_found_recovers_first_fill_with_another_order_resting(
         assert!(connected());
         assert_eq!(native_balance(&harness), balance);
         native_disconnect(&harness).await;
-        assert!(output.is_empty());
+        assert_no_order_activity(&mut output);
         assert_eq!(peer.changes.writes.lock().unwrap().len(), 1);
     })
     .await
@@ -16278,11 +16340,13 @@ async fn conformance_schedule_preserves_order_totals_reports_and_teardown() {
         })
         .await;
 
-        assert!(matches!(events[0], OrderEventAny::Submitted(_)));
-        assert!(matches!(events[1], OrderEventAny::Accepted(_)));
-
-        let OrderEventAny::Filled(filled) = &events[2] else {
-            panic!("expected fill after accept");
+        let [
+            OrderEventAny::Submitted(submitted),
+            OrderEventAny::Accepted(_),
+            OrderEventAny::Filled(filled),
+        ] = events.as_slice()
+        else {
+            panic!("expected submission, acceptance, and fill in order");
         };
 
         assert_eq!(filled.client_order_id, client_order_id);
@@ -16292,7 +16356,6 @@ async fn conformance_schedule_preserves_order_totals_reports_and_teardown() {
         assert_eq!(filled.last_qty, Quantity::from("1.25"));
         assert_eq!(filled.last_px, Price::from("0.600000"));
         assert_eq!(filled.commission.unwrap().as_decimal(), dec("0.000100"));
-        assert_eq!(events.len(), 3);
 
         let balance = native_balance(&harness);
         assert_eq!(balance.total.as_decimal(), dec("0.250000"));
@@ -16381,6 +16444,22 @@ async fn conformance_schedule_preserves_order_totals_reports_and_teardown() {
         assert_eq!(position_reports[0].signed_decimal_qty, dec("1.25"));
 
         peer.submissions.ack_gate.add_permits(1);
+        let completion = output.recv().await.unwrap();
+        let ExecutionEvent::Data(data) = &completion else {
+            panic!("expected write completion, received {completion:?}");
+        };
+        let notice = data
+            .data
+            .as_any()
+            .downcast_ref::<KalshiOrderWrite>()
+            .expect("expected a Kalshi order write notice");
+        assert!(notice.finished);
+        assert_eq!(notice.client_order_id, client_order_id);
+        assert_eq!(notice.instrument_id, order.instrument_id());
+        assert_eq!(notice.strategy_id, order.strategy_id());
+        assert_eq!(Some(notice.command_id), submitted.causation_id);
+        AsyncRunner::handle_exec_event(completion);
+
         data_client.disconnect().await.unwrap();
         native_disconnect(&harness).await;
         let data_requests = data_peer.requests.load(Ordering::SeqCst);
