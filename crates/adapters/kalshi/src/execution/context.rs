@@ -4442,6 +4442,7 @@ pub(super) mod tests {
                     output.try_recv(),
                     Ok(ExecutionEvent::Order(OrderEventAny::Submitted(_)))
                 ));
+
                 if recovered {
                     let now = get_atomic_clock_realtime().get_time_ns();
                     let timestamp =

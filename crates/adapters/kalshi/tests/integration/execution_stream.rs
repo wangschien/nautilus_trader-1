@@ -4745,6 +4745,7 @@ async fn native_gtc_failures_preserve_the_evidence_authority(
                 }
                 events.push(order.clone());
             }
+
             if let ExecutionEvent::Data(data) = &event
                 && let Some(notice) = data.data.as_any().downcast_ref::<KalshiOrderWrite>()
             {
@@ -9087,6 +9088,7 @@ async fn native_reconnect(
         connect_consuming_accounts(client.as_mut(), output).await
     };
     let mut recovery = Vec::new();
+
     for event in queued {
         if is_order_write_notice(&event) {
             AsyncRunner::handle_exec_event(event);
