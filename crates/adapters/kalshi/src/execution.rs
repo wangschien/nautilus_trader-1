@@ -25,6 +25,7 @@ mod reports;
 mod snapshot;
 mod stream;
 mod submit;
+mod write;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -80,6 +81,7 @@ pub use self::{
     reports::{fill as fill_report, order as order_report},
     snapshot::{KalshiExecutionSnapshot, collect_snapshot},
     submit::request,
+    write::KalshiOrderWrite,
 };
 use self::{
     context::{RecoveryContextError, StartupCash, account_session},
@@ -91,6 +93,7 @@ use self::{
         timestamp, validate_definition, validate_order_scope,
     },
     stream::{PrivateStream, PrivateStreamCommand},
+    write::OrderWrite,
 };
 use crate::{
     common::{
@@ -1040,10 +1043,11 @@ impl ExecutionClient for KalshiExecutionClient {
             return Ok(());
         }
 
-        if let Some(submission) = self.submission(order, &cmd)?
-            && let Err(e) = self.command_tasks.spawn(submission.run())
-        {
-            log::warn!("Kalshi submission task was not registered: {e}");
+        if let Some(submission) = self.submission(order, &cmd)? {
+            let write = OrderWrite::start(&submission.order, cmd.command_id, &self.emitter);
+            if let Err(e) = self.command_tasks.spawn(write.track(submission.run())) {
+                log::warn!("Kalshi submission task was not registered: {e}");
+            }
         }
 
         Ok(())
@@ -2239,7 +2243,8 @@ impl KalshiExecutionClient {
             }
         };
 
-        if let Err(e) = self.command_tasks.spawn(mutation.run()) {
+        let write = OrderWrite::start(&mutation.order, command.id(), &self.emitter);
+        if let Err(e) = self.command_tasks.spawn(write.track(mutation.run())) {
             log::warn!("Kalshi change task was not registered: {e}");
         }
 

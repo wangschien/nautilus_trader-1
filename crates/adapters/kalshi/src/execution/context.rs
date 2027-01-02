@@ -948,7 +948,8 @@ impl PrivateState {
             get_atomic_clock_realtime().get_time_ns(),
             Some(Currency::USD()),
         )
-        .with_info(info);
+        .with_info(info)
+        .with_cash_order_holds(self.ledger.client_reservations());
         emitter.try_send_account_state(account)
     }
 
@@ -4354,6 +4355,125 @@ pub(super) mod tests {
             )
             .unwrap();
         state.record_single_create(&submission.order, &submission.request);
+    }
+
+    #[rstest]
+    #[case::unknown(false, false)]
+    #[case::recovered_before_503(true, false)]
+    #[case::recovered_before_ack(true, true)]
+    #[tokio::test]
+    async fn single_create_completion_is_nonterminal_and_correlated(
+        #[case] recovered: bool,
+        #[case] acknowledged: bool,
+    ) {
+        use crate::execution::write::{KalshiOrderWrite, OrderWrite};
+
+        let (mut submission, mut output, mut refresh) =
+            cross_submission("transport-notice", false, false, true);
+        let client = submission.order.client_order_id();
+        let command = submission.command_id;
+        let write = OrderWrite::start(&submission.order, command, &submission.emitter);
+        let ExecutionEvent::Data(started) = output.try_recv().unwrap() else {
+            panic!("expected a write start notice");
+        };
+        let started = started
+            .data
+            .as_any()
+            .downcast_ref::<KalshiOrderWrite>()
+            .unwrap();
+        assert!(!started.finished);
+        assert_eq!(started.client_order_id, client);
+        assert_eq!(started.command_id, command);
+
+        write
+            .track(async {
+                admit_cross(&mut submission);
+                assert!(matches!(output.try_recv(), Ok(ExecutionEvent::Account(_))));
+                assert!(matches!(
+                    output.try_recv(),
+                    Ok(ExecutionEvent::Order(OrderEventAny::Submitted(_)))
+                ));
+                if recovered {
+                    let now = get_atomic_clock_realtime().get_time_ns();
+                    let timestamp =
+                        jiff::Timestamp::from_nanosecond(i128::from(now.as_u64())).unwrap();
+                    let mut row = neutral_recovery_row(&submission.definition);
+                    row.order_id = "recovered-venue".into();
+                    row.client_order_id = client.to_string();
+                    row.status = VenueStatus::Resting;
+                    row.remaining_count_fp = row.initial_count_fp;
+                    row.created_time = Field::Value(timestamp);
+                    row.last_update_time = Field::Value(timestamp);
+
+                    let mut state = submission.state.lock().unwrap();
+                    let plan = state
+                        .plan_order(&row, &[], &submission.definition, &submission.emitter, now)
+                        .unwrap()
+                        .unwrap();
+                    state.apply_plans(vec![plan], &submission.emitter).unwrap();
+                    assert!(matches!(
+                        output.try_recv(),
+                        Ok(ExecutionEvent::Order(OrderEventAny::Accepted(event)))
+                            if event.causation_id.is_none()
+                    ));
+                }
+                assert!(output.try_recv().is_err(), "the response has not arrived");
+
+                let result = if acknowledged {
+                    let fixtures: Value =
+                        serde_json::from_str(include_str!("../../test_data/rest_responses.json"))
+                            .unwrap();
+                    let mut ack = fixtures["create"].clone();
+                    ack["order_id"] = "recovered-venue".into();
+                    ack["remaining_count"] = "1.25".into();
+                    ack["client_order_id"] = client.as_str().into();
+                    Ok(serde_json::from_value(ack).unwrap())
+                } else {
+                    Err(crate::http::error::KalshiHttpError::Status(503))
+                };
+                assert_eq!(
+                    submission.resolve_outcome(result, Some(submit::SingleCreateBody(None))),
+                    acknowledged,
+                );
+            })
+            .await;
+
+        let ExecutionEvent::Data(completed) = output.try_recv().expect("missing write completion")
+        else {
+            panic!("expected a nonterminal write completion notice");
+        };
+        let completed = completed
+            .data
+            .as_any()
+            .downcast_ref::<KalshiOrderWrite>()
+            .unwrap();
+        assert!(completed.finished);
+        assert_eq!(completed.client_order_id, client);
+        assert_eq!(completed.command_id, command);
+        assert_eq!(completed.instrument_id, submission.order.instrument_id());
+        assert_eq!(completed.strategy_id, submission.order.strategy_id());
+        assert!(
+            output.try_recv().is_err(),
+            "completion emitted an order or balance event"
+        );
+        assert!(matches!(
+            refresh.try_recv(),
+            Ok(super::super::stream::PrivateStreamCommand::Refresh)
+        ));
+        let state = submission.state.lock().unwrap();
+        let order = &state.orders[&client].order;
+        assert_eq!(
+            order.status(),
+            if recovered {
+                OrderStatus::Accepted
+            } else {
+                OrderStatus::Submitted
+            }
+        );
+        assert_eq!(
+            state.ledger.client_reservation(client),
+            Some(Decimal::new(75, 2))
+        );
     }
 
     fn cross_notice(state: &mut PrivateState, wire: Value) {
@@ -11575,8 +11695,12 @@ pub(super) mod tests {
         };
 
         assert_eq!(
-            account.info.map(|info| info["kalshi_session"].clone()),
-            recovered.then(|| Value::String(state.session.clone()))
+            account_session(&account),
+            recovered.then_some(state.session.as_str())
+        );
+        assert_eq!(
+            account.cash_order_hold(order.client_order_id(), Currency::USD()),
+            Some(Money::from("1 USD"))
         );
         assert_eq!(account.balances[0].locked.as_decimal(), Decimal::ONE);
     }

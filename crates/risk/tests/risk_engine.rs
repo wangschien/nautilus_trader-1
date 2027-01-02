@@ -7971,6 +7971,131 @@ fn test_submit_order_releases_wallet_reservation_once_order_is_in_flight(
     assert_eq!(commands, approved);
 }
 
+const CASH_EXIT_TERMS: [(&str, &str); 2] = [("0.50", "0.080"); 2];
+
+#[rstest]
+#[case::same_hold("0.08 USD", "0.04 USD", CASH_EXIT_TERMS, Some(("FIRST", "0.04")), true)]
+#[case::unidentified_hold("0.08 USD", "0.04 USD", CASH_EXIT_TERMS, None, false)]
+#[case::unrelated_hold("0.08 USD", "0.04 USD", CASH_EXIT_TERMS, Some(("EXTERNAL", "0.04")), false)]
+#[case::partial_hold("0.08 USD", "0.04 USD", CASH_EXIT_TERMS, Some(("FIRST", "0.02")), false)]
+#[case::insufficient_cash("0.07 USD", "0.04 USD", CASH_EXIT_TERMS, Some(("FIRST", "0.04")), false)]
+#[case::funded_fractional_exit(
+    "0.095 USD", "0.055 USD", [("0.55", "0.100"), ("0.40", "0.100")],
+    Some(("FIRST", "0.055")), true
+)]
+#[case::underfunded_fractional_buy(
+    "0.08 USD", "0.04 USD", [("0.50", "0.080"), ("0.50", "0.090")],
+    Some(("FIRST", "0.04")), false
+)]
+#[case::exact_fractional_buy(
+    "0.085 USD", "0.04 USD", [("0.50", "0.080"), ("0.50", "0.090")],
+    Some(("FIRST", "0.04")), true
+)]
+#[case::sub_cent_buy_without_cash(
+    "0.04 USD", "0.04 USD", [("0.50", "0.080"), ("0.50", "0.010")],
+    Some(("FIRST", "0.04")), false
+)]
+fn test_submit_cash_buy_counts_reported_order_hold_once(
+    #[case] total: &str,
+    #[case] locked: &str,
+    #[case] terms: [(&str, &str); 2],
+    #[case] reported_hold: Option<(&str, &str)>,
+    #[case] affordable: bool,
+    process_order_event_handler: TypedIntoMessageSavingHandler<OrderEventAny>,
+    execute_order_event_handler: TypedIntoMessageSavingHandler<TradingCommand>,
+) {
+    let mut instrument = binary_option();
+    instrument.id = InstrumentId::from("RISK-TEST.KALSHI");
+    instrument.currency = Currency::USD();
+    let instrument = InstrumentAny::BinaryOption(instrument);
+    let account_id = AccountId::from("KALSHI-001");
+    let total = Money::from_str_exact(total).unwrap();
+    let locked = Money::from_str_exact(locked).unwrap();
+    let state = |locked| {
+        AccountState::new(
+            account_id,
+            AccountType::Cash,
+            vec![AccountBalance::new(total, locked, total - locked)],
+            vec![],
+            true,
+            UUID4::new(),
+            UnixNanos::default(),
+            UnixNanos::default(),
+            Some(Currency::USD()),
+        )
+    };
+    let mut cache = Cache::default();
+    cache.add_instrument(instrument.clone()).unwrap();
+    cache
+        .add_account(AccountAny::Cash(CashAccount::new(
+            state(Money::zero(Currency::USD())),
+            false,
+            false,
+        )))
+        .unwrap();
+    add_position_for_account(
+        &mut cache,
+        &instrument,
+        account_id,
+        Quantity::from("1.00"),
+        PositionId::from("SHORT"),
+        PositionSide::Short,
+    );
+    let [first, second] =
+        [("FIRST", terms[0]), ("SECOND", terms[1])].map(|(id, (quantity, price))| {
+            let order = OrderTestBuilder::new(OrderType::Limit)
+                .instrument_id(instrument.id())
+                .client_order_id(ClientOrderId::from(id))
+                .side(OrderSide::Buy)
+                .quantity(Quantity::from(quantity))
+                .price(Price::from(price))
+                .post_only(true)
+                .build();
+            cache.add_order(order.clone(), None, None, false).unwrap();
+            order
+        });
+    let approved = submit_order_command(&first);
+    let next = submit_order_command(&second);
+    let mut risk = get_risk_engine(Some(Rc::new(RefCell::new(cache))), None, None, false);
+    risk.execute(approved.clone());
+
+    {
+        let mut cache = risk.cache().borrow_mut();
+        let hold = reported_hold.map(|(id, amount)| {
+            (
+                ClientOrderId::from(id),
+                Decimal::from_str_exact(amount).unwrap(),
+            )
+        });
+        cache
+            .update_account_state(&state(locked).with_cash_order_holds(hold))
+            .unwrap();
+        let mut submitted = order_submitted(&first);
+        submitted.account_id = account_id;
+        cache
+            .update_order(&OrderEventAny::Submitted(submitted))
+            .unwrap();
+    }
+
+    risk.execute(next.clone());
+
+    let commands = get_execute_order_event_handler_messages(&execute_order_event_handler);
+    let denials = get_process_order_event_handler_messages(&process_order_event_handler);
+    let cache = risk.cache().borrow();
+    let order = cache.order(&first.client_order_id()).unwrap();
+    assert_eq!(order.status(), OrderStatus::Submitted);
+    assert_eq!(order.leaves_qty(), first.quantity());
+    if affordable {
+        assert_eq!(commands, vec![approved, next]);
+        assert!(denials.is_empty());
+    } else {
+        assert_eq!(commands, vec![approved]);
+        assert!(matches!(&denials[..], [OrderEventAny::Denied(event)]
+            if event.client_order_id == second.client_order_id()
+                && event.reason.as_str().starts_with("NOTIONAL_EXCEEDS_FREE_BALANCE: ")));
+    }
+}
+
 #[rstest]
 #[case::accepted(true, "400")]
 #[case::rejected(false, "1000")]

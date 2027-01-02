@@ -1388,11 +1388,10 @@ impl RiskEngine {
     }
 
     // Orders under check are valued again, so their own reservations are excluded
-    fn unreflected_reservations<'a>(
-        &'a self,
-        account_id: AccountId,
-        orders: &'a [&OrderAny],
-    ) -> impl Iterator<Item = Money> + 'a {
+    fn unreflected_reservations(&self, account: &AccountAny, orders: &[&OrderAny]) -> Vec<Money> {
+        let account_id = account.id();
+        let state = account.events_ref().last();
+
         self.reservations
             .iter()
             .filter(move |reservation| {
@@ -1402,9 +1401,19 @@ impl RiskEngine {
                         .all(|order| order.client_order_id() != reservation.client_order_id)
             })
             .filter_map(|reservation| match reservation.exposure {
-                ReservedExposure::Balance(amount) => Some(amount),
+                ReservedExposure::Balance(amount) => {
+                    // A reported hold covers only the balance for its own order
+                    let held = state.and_then(|state| {
+                        state.cash_order_hold(reservation.client_order_id, amount.currency)
+                    });
+                    let remaining = held
+                        .and_then(|held| amount.checked_sub(held.min(amount)))
+                        .unwrap_or(amount);
+                    remaining.is_positive().then_some(remaining)
+                }
                 ReservedExposure::Position { .. } => None,
             })
+            .collect()
     }
 
     // An order without an assigned account uses the account of the client that command routing
@@ -1476,13 +1485,16 @@ impl RiskEngine {
         }
 
         let resolved_account = account_id.and_then(|account_id| {
-            self.cache
-                .borrow()
-                .account(&account_id)
-                .map(|account| account.clone_without_events())
+            let cache = self.cache.borrow();
+            let account = cache.account(&account_id)?;
+            let unreflected_reservations = match check {
+                RiskCheck::Submit(_) => self.unreflected_reservations(&account, orders),
+                RiskCheck::Modify(_, _) => Vec::new(),
+            };
+            Some((account.clone_without_events(), unreflected_reservations))
         });
 
-        let Some(account) = resolved_account else {
+        let Some((account, unreflected_reservations)) = resolved_account else {
             check.reject_orders(
                 self,
                 orders,
@@ -1531,7 +1543,7 @@ impl RiskEngine {
             instrument,
             account,
             check,
-            orders,
+            unreflected_reservations,
             full_position_exit,
             max_notional,
             allow_borrowing,
@@ -2183,7 +2195,7 @@ struct AccountRisk<'a> {
     instrument: &'a InstrumentAny,
     account: AccountAny,
     check: RiskCheck<'a>,
-    orders: &'a [&'a OrderAny],
+    unreflected_reservations: Vec<Money>,
     full_position_exit: bool,
     max_notional: Option<Money>,
     allow_borrowing: bool,
@@ -2221,26 +2233,27 @@ impl AccountRisk<'_> {
             .unwrap_or_else(|| Money::zero(currency));
 
         // Amendments are checked against the account alone and stay venue-enforced
-        if matches!(self.check, RiskCheck::Modify(_, _)) || self.engine.reservations.is_empty() {
+        if self.unreflected_reservations.is_empty() {
             return Ok(free);
         }
 
-        let free = self
-            .engine
-            .unreflected_reservations(self.account.id(), self.orders)
-            .try_fold(free, |free, amount| {
-                let amount = if self.account.base_currency() == Some(currency) {
-                    self.account_currency_amount(order, amount, OrderSide::Sell)?
-                } else {
-                    amount
-                };
+        let free =
+            self.unreflected_reservations
+                .iter()
+                .copied()
+                .try_fold(free, |free, amount| {
+                    let amount = if self.account.base_currency() == Some(currency) {
+                        self.account_currency_amount(order, amount, OrderSide::Sell)?
+                    } else {
+                        amount
+                    };
 
-                if amount.currency == currency {
-                    self.deduct_reservation(order, free, amount)
-                } else {
-                    Ok(free)
-                }
-            })?;
+                    if amount.currency == currency {
+                        self.deduct_reservation(order, free, amount)
+                    } else {
+                        Ok(free)
+                    }
+                })?;
 
         self.balances_free.borrow_mut().push((currency, free));
         Ok(free)
@@ -3089,6 +3102,19 @@ impl AccountRisk<'_> {
         quantity: Quantity,
         price: Price,
     ) -> Result<Money, String> {
+        if order.is_buy()
+            && matches!(self.account, AccountAny::Cash(_))
+            && let InstrumentAny::BinaryOption(instrument) = self.instrument
+        {
+            // Cash binary-option holds can include fractions of a currency's minor unit
+            let principal = price
+                .as_decimal()
+                .checked_mul(quantity.as_decimal())
+                .ok_or_else(|| "notional calculation overflow".to_string())?;
+            return Money::from_decimal_exact(principal, instrument.quote_currency())
+                .map_err(|e| e.to_string());
+        }
+
         if self.is_cash_disposal(order, price)
             && let AccountAny::Cash(account) = &self.account
         {

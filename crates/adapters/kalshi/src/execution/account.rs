@@ -81,6 +81,17 @@ impl AccountLedger {
         self.reservations.get(&ReservationId::Client(id)).copied()
     }
 
+    pub(super) fn client_reservations(
+        &self,
+    ) -> impl Iterator<Item = (ClientOrderId, Decimal)> + '_ {
+        self.reservations
+            .iter()
+            .filter_map(|(&id, &amount)| match id {
+                ReservationId::Client(client) => Some((client, amount)),
+                ReservationId::Venue(_) => None,
+            })
+    }
+
     pub(super) fn has_external(&self, venue_order_id: VenueOrderId) -> bool {
         self.reservations
             .contains_key(&ReservationId::Venue(venue_order_id))

@@ -13,16 +13,18 @@
 //  limitations under the License.
 // -------------------------------------------------------------------------------------------------
 
-use std::{fmt::Display, hash::Hash};
+use std::{fmt::Display, hash::Hash, sync::Arc};
 
 use ahash::AHashMap;
 use nautilus_core::{Params, UUID4, UnixNanos};
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize, Serializer, ser::SerializeStruct};
+use serde_json::{Map, Value};
 
 use crate::{
     enums::AccountType,
-    identifiers::AccountId,
-    types::{AccountBalance, Currency, MarginBalance, balance::WalletAccountBalances},
+    identifiers::{AccountId, ClientOrderId},
+    types::{AccountBalance, Currency, MarginBalance, Money, balance::WalletAccountBalances},
 };
 
 /// The `AccountState.info` key which marks a complete balance snapshot.
@@ -49,6 +51,11 @@ pub const BALANCES_ARE_EQUITY_INFO_KEY: &str = "balances_are_equity";
 /// free to use. With [`BALANCES_ARE_CASH_INFO_KEY`] set, portfolio equity for a reported margin
 /// account adds them.
 pub const BALANCES_ACCRUED_INFO_KEY: &str = "balances_accrued";
+
+/// The `AccountState.info` key for order holds included in a reported cash balance.
+///
+/// The value maps client order IDs to nonnegative decimal strings in the account's base currency.
+pub const CASH_ORDER_HOLDS_INFO_KEY: &str = "cash_order_holds";
 
 /// Represents an event which includes information on the state of the account.
 ///
@@ -154,6 +161,52 @@ impl AccountState {
     pub fn with_info(mut self, info: Option<Params>) -> Self {
         self.info = info;
         self
+    }
+
+    /// Attaches the order holds included in this reported cash balance.
+    #[must_use]
+    pub fn with_cash_order_holds(
+        mut self,
+        holds: impl IntoIterator<Item = (ClientOrderId, Decimal)>,
+    ) -> Self {
+        let holds: Map<_, _> = holds
+            .into_iter()
+            .map(|(id, amount)| (id.to_string(), Value::String(amount.to_string())))
+            .collect();
+
+        if !holds.is_empty() {
+            let mut info = self
+                .info
+                .as_ref()
+                .map(Params::to_shared_map)
+                .unwrap_or_default();
+            info.insert(
+                CASH_ORDER_HOLDS_INFO_KEY.into(),
+                Arc::new(Value::Object(holds)),
+            );
+            self.info = Some(Params::from_shared(info));
+        }
+        self
+    }
+
+    /// Returns the base currency hold for this order included in this reported cash balance.
+    #[must_use]
+    pub fn cash_order_hold(&self, order: ClientOrderId, currency: Currency) -> Option<Money> {
+        if self.account_type != AccountType::Cash
+            || !self.is_reported
+            || self.base_currency != Some(currency)
+            || !self
+                .balances
+                .iter()
+                .any(|balance| balance.currency == currency)
+        {
+            return None;
+        }
+        let holds = self.info.as_ref()?.get(CASH_ORDER_HOLDS_INFO_KEY)?;
+        let amount = Decimal::from_str_exact(holds.get(order.as_str())?.as_str()?).ok()?;
+        Money::from_decimal_exact(amount, currency)
+            .ok()
+            .filter(Money::is_positive)
     }
 
     /// Returns the currencies this account state references: those of its balances and margins, and
